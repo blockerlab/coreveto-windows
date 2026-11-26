@@ -4,6 +4,7 @@ using CoreGuard.Service.Browsers;
 using CoreGuard.Service.Ipc;
 using CoreGuard.Service.Network;
 using CoreGuard.Service.Processes;
+using CoreGuard.Service.Security;
 using CoreGuard.Service.Storage;
 using CoreGuard.Service.Workers;
 using Microsoft.Extensions.DependencyInjection;
@@ -39,6 +40,8 @@ builder.Services.AddSingleton<IBrowserPolicyWriter, WindowsBrowserPolicyWriter>(
 builder.Services.AddSingleton<WindowsHostsFileManager>();
 builder.Services.AddSingleton<RemoteBlocklistSyncManager>();
 builder.Services.AddSingleton<WindowsProcessEnforcer>();
+builder.Services.AddSingleton<WindowsSettingsVisibilityWriter>();
+builder.Services.AddSingleton<SessionAgentWatchdog>();
 builder.Services.AddHostedService<CoreGuardEnforcementWorker>();
 
 var host = builder.Build();

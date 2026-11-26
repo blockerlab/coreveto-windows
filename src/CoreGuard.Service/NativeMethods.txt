@@ -39,3 +39,8 @@ NetLocalGroupDelMembers
 // Session 0 -> Session 1+ Agent lifecycle monitoring
 WTSGetActiveConsoleSessionId
 WTSQueryUserToken
+DuplicateTokenEx
+CreateEnvironmentBlock
+DestroyEnvironmentBlock
+CreateProcessAsUser
+CloseHandle

@@ -1,27 +1,125 @@
+using CoreGuard.Core.Engine;
+using CoreGuard.Core.Models;
+using Windows.Win32;
+using Windows.Win32.UI.WindowsAndMessaging;
+
 namespace CoreGuard.Agent;
 
 /// <summary>
 /// Interactive user-session (Session 1+) companion agent monitored by CoreGuard.Service.
-/// Hosts COM UI Automation (Interop.UIAutomationClient), Element Picker, keyword/window scanner,
-/// WH_MOUSE_LL / WH_KEYBOARD_LL Settings guard, and system tray notifications.
+/// Hosts native COM UI Automation (IUIAutomation) keyword/window scanning, Element Picker inspection,
+/// WH_MOUSE_LL / WH_KEYBOARD_LL Settings Guard, and 15s IPC heartbeats on a dedicated Win32 STA pump.
 /// </summary>
 internal static class Program
 {
+    private static volatile PolicyConfiguration? _activePolicy;
+    private static volatile CompiledKeywordMatcher? _keywordMatcher;
+
     [STAThread]
-    private static async Task Main(string[] args)
+    private static void Main(string[] args)
     {
         using var cts = new CancellationTokenSource();
         AppDomain.CurrentDomain.ProcessExit += (_, _) => cts.Cancel();
 
-        // Milestone 4: Connect to \\.\pipe\CoreGuard.IPC, emit 15s heartbeats,
-        // initialize COM UIA scanner, Element Picker listener, and WH_MOUSE_LL hook.
+        var ipc = new AgentIpcClient();
+        var scanner = new ComUiAutomationScanner();
+
+        using var inputHook = new SettingsInputHook(
+            scanner,
+            () => _activePolicy,
+            evt => _ = ipc.ReportBlockedEventAsync(evt, cts.Token));
+
         try
         {
-            await Task.Delay(Timeout.Infinite, cts.Token);
+            inputHook.Install();
         }
-        catch (OperationCanceledException)
+        catch (Exception)
         {
-            // Normal exit.
+            // Non-Windows or restricted desktop environment.
+        }
+
+        // Background policy sync + heartbeat + foreground window keyword scanner.
+        _ = Task.Run(() => RunBackgroundLoopsAsync(ipc, scanner, cts.Token), cts.Token);
+
+        // Win32 STA message loop required for WH_MOUSE_LL / WH_KEYBOARD_LL hooks.
+        try
+        {
+            while (!cts.IsCancellationRequested && PInvoke.GetMessage(out MSG msg, default, 0, 0))
+            {
+                PInvoke.TranslateMessage(in msg);
+                PInvoke.DispatchMessage(in msg);
+            }
+        }
+        catch (Exception) when (cts.IsCancellationRequested)
+        {
+            // Clean exit.
+        }
+    }
+
+    private static async Task RunBackgroundLoopsAsync(
+        AgentIpcClient ipc,
+        ComUiAutomationScanner scanner,
+        CancellationToken ct)
+    {
+        var lastHeartbeatUtc = DateTimeOffset.MinValue;
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(750));
+
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                var now = DateTimeOffset.UtcNow;
+                if (now - lastHeartbeatUtc >= TimeSpan.FromSeconds(15))
+                {
+                    lastHeartbeatUtc = now;
+                    await ipc.SendHeartbeatAsync(ct);
+
+                    var snapshot = await ipc.FetchPolicySnapshotAsync(ct);
+                    if (snapshot is not null)
+                    {
+                        _activePolicy = snapshot.Configuration;
+                        _keywordMatcher = new CompiledKeywordMatcher(
+                            snapshot.Configuration.WebFilter.BlockedKeywords,
+                            snapshot.Configuration.WebFilter.IgnoredKeywords,
+                            snapshot.Configuration.WebFilter.AllowedWebPatterns,
+                            snapshot.Configuration.WebFilter.AllowlistExemptsKeywords);
+                    }
+                }
+
+                var matcher = _keywordMatcher;
+                var policy = _activePolicy;
+                if (matcher is null || matcher.IsEmpty || policy is null)
+                {
+                    continue;
+                }
+
+                var fg = scanner.CaptureForegroundWindow();
+                if (fg is null || PolicyConfiguration.IsProtectedFromBlocking(fg.ProcessName))
+                {
+                    continue;
+                }
+
+                var texts = policy.WebFilter.KeywordScope == KeywordBlockingScope.BrowsersAndWindowContent &&
+                            !string.IsNullOrWhiteSpace(fg.FocusedElementText)
+                    ? new[] { fg.WindowTitle, fg.FocusedElementText! }
+                    : new[] { fg.WindowTitle };
+
+                var hit = matcher.FindMatch(texts);
+                if (hit is not null)
+                {
+                    scanner.CloseWindow(fg.WindowHandle);
+                    await ipc.ReportBlockedEventAsync(new BlockedEventRecord(
+                        Guid.NewGuid(),
+                        DateTimeOffset.Now,
+                        BlockedEventKind.KeywordMatch,
+                        fg.ProcessName,
+                        $"Closed window matching keyword \"{hit}\"."), ct);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Shutdown cleanly.
         }
     }
 }

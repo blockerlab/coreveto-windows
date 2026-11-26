@@ -1,8 +1,10 @@
 using CoreGuard.Core.Models;
+using CoreGuard.Core.Security;
 using CoreGuard.Service.Browsers;
 using CoreGuard.Service.Ipc;
 using CoreGuard.Service.Network;
 using CoreGuard.Service.Processes;
+using CoreGuard.Service.Security;
 using CoreGuard.Service.Storage;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -25,11 +27,15 @@ public sealed class CoreGuardEnforcementWorker(
     WindowsHostsFileManager hostsFileManager,
     RemoteBlocklistSyncManager remoteSyncManager,
     WindowsProcessEnforcer processEnforcer,
+    WindowsSettingsVisibilityWriter settingsVisibilityWriter,
+    SessionAgentWatchdog agentWatchdog,
+    HttpClient httpClient,
     ILogger<CoreGuardEnforcementWorker> logger) : BackgroundService
 {
     private static readonly TimeSpan FastLoopInterval = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan ReconcileInterval = TimeSpan.FromSeconds(15);
     private readonly string _bootSessionId = Guid.NewGuid().ToString("N");
+    private DateTimeOffset _lastOnlineClockCheckUtc = DateTimeOffset.MinValue;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -103,12 +109,47 @@ public sealed class CoreGuardEnforcementWorker(
         try
         {
             var tick64 = checked((long)PInvoke.GetTickCount64());
-            var config = await stateStore.MutateAsync(engine =>
+            var (config, clockEval) = await stateStore.MutateAsync(engine =>
             {
-                engine.DefendClockTamper(new SystemBootClockReading(_bootSessionId, tick64, now));
+                var eval = engine.DefendClockTamper(new SystemBootClockReading(_bootSessionId, tick64, now));
                 engine.PruneExpiredPendingChanges(now);
-                return engine.Configuration;
+                return (engine.Configuration, eval);
             }, cancellationToken);
+
+            // Hybrid cross-reboot clock-tamper verification via multi-source HTTPS Date headers.
+            if (clockEval.RequiresOnlineVerification && now - _lastOnlineClockCheckUtc > TimeSpan.FromMinutes(2))
+            {
+                _lastOnlineClockCheckUtc = now;
+                var onlineResult = await OnlineClockVerifier.ProbeAsync(httpClient, now, cancellationToken);
+                if (onlineResult.ClockTamperConfirmed && onlineResult.ConsensusUtc is { } realUtc)
+                {
+                    logger.LogWarning("Confirmed cross-reboot clock tamper via HTTPS consensus (skew={Skew:F0}s).",
+                        onlineResult.SkewFromLocalWall.TotalSeconds);
+                    await stateStore.MutateAsync(engine =>
+                    {
+                        for (var i = 0; i < engine.PendingChanges.Count; i++)
+                        {
+                            engine.PendingChanges[i] = engine.PendingChanges[i].ShiftBy(onlineResult.SkewFromLocalWall);
+                        }
+
+                        if (engine.Configuration.AppBlocker.LockedUntil is { } lockedUntil)
+                        {
+                            engine.Configuration = engine.Configuration with
+                            {
+                                AppBlocker = engine.Configuration.AppBlocker with
+                                {
+                                    LockedUntil = lockedUntil + onlineResult.SkewFromLocalWall
+                                }
+                            };
+                        }
+
+                        engine.Stats.Record(new BlockedEventRecord(
+                            Guid.NewGuid(), realUtc, BlockedEventKind.TamperAttempt, "SystemClock",
+                            $"Neutralized cross-reboot clock jump of {onlineResult.SkewFromLocalWall.TotalSeconds:F0}s via online consensus."));
+                        return true;
+                    }, cancellationToken);
+                }
+            }
 
             var captiveState = await captivePortalDetector.CheckIfDueAsync(
                 config.Dns.CaptivePortalBypassAllowed, now, cancellationToken);
@@ -148,6 +189,12 @@ public sealed class CoreGuardEnforcementWorker(
 
             await browserPolicyWriter.ApplyAsync(config, cancellationToken);
             await hostsFileManager.ReconcileAsync(config.WebFilter, remoteSnapshot.RuleBundle.Domains, cancellationToken);
+            settingsVisibilityWriter.Reconcile(config);
+
+            var agentRequired = config.Shields.ProtectSensitiveSettingsPanesWhenLocked ||
+                                config.WebFilter.BlockedKeywords.Count > 0 ||
+                                config.RemoteLists.Enabled;
+            agentWatchdog.EnsureAgentRunningIfNeeded(now, agentRequired);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

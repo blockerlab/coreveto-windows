@@ -2,7 +2,22 @@
 SetWindowsHookEx
 UnhookWindowsHookEx
 CallNextHookEx
+MSLLHOOKSTRUCT
+KBDLLHOOKSTRUCT
+GetModuleHandle
+GetMessage
+TranslateMessage
+DispatchMessage
+GetCursorPos
+PostMessage
+WM_CLOSE
 
-// Active window inspection for COM UI Automation & Keyword Scanner
+// Active window inspection & native COM UI Automation (5-10x faster than System.Windows.Automation)
 GetForegroundWindow
 GetWindowThreadProcessId
+GetWindowText
+Windows.Win32.UI.Accessibility.IUIAutomation
+Windows.Win32.UI.Accessibility.CUIAutomation
+Windows.Win32.UI.Accessibility.IUIAutomationTogglePattern
+Windows.Win32.UI.Accessibility.IUIAutomationValuePattern
+Windows.Win32.UI.Accessibility.UIA_PATTERN_ID

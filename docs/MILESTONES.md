@@ -24,11 +24,11 @@ Use this phased plan to build from a fully tested cross-platform core up to a ha
 - [x] Interactive 12-tab Fluent WPF-UI dashboard in `CoreGuard.App` wired to `NamedPipeIpcClient`, live `RuleEvaluator`, `BrowserExtensionParser`, and folder safety validation.
 
 ## Milestone 4 — `CoreGuard.Agent`, Settings Guard & Hybrid Clock Defense
-- [ ] Session 0 -> Session 1+ agent lifecycle watchdog + 30s heartbeat.
-- [ ] `SettingsPageVisibility` native registry hardening.
-- [ ] COM UI Automation (`Interop.UIAutomationClient`) window/URL/keyword scanner and interactive **Element Picker**.
-- [ ] `SetWindowsHookEx` (`WH_MOUSE_LL` / `WH_KEYBOARD_LL`) Settings input interceptor + System Tray & Toast alerts.
-- [ ] Hybrid Clock-Tamper Defense (`GetTickCount64` + boot ID + high-water mark + HTTPS `Date`/NTS verification).
+- [x] Session 0 -> Session 1+ agent lifecycle watchdog (`WTSQueryUserToken` + `DuplicateTokenEx` + `CreateProcessAsUser`) + 30s heartbeat monitoring.
+- [x] `SettingsPageVisibility` native registry hardening (`WindowsSettingsVisibilityWriter` + `SettingsGuardRules`).
+- [x] Native COM UI Automation (`IUIAutomation` via `CsWin32`) foreground window/keyword scanner and screen-point Element Picker inspection.
+- [x] `SetWindowsHookEx` (`WH_MOUSE_LL` / `WH_KEYBOARD_LL`) 0ms Settings input interceptor with `Block`, `LockOn`, `LockOff`, `LockValue`, and `TrapClose` modes.
+- [x] Hybrid Clock-Tamper Defense (`GetTickCount64` + boot ID + high-water mark + multi-source HTTPS `Date` header consensus via `OnlineClockVerifier`).
 
 ## Milestone 5 — Hardening, Admin Demotion & Signed Installer *(Test ONLY on snapshotted Win11 VM)*
 - [ ] Service DACL hardening (`SetServiceObjectSecurity`) + `sc failure` recovery + `SYSTEM` Scheduled Task watchdog + Safe Mode `SafeBoot` registration.
