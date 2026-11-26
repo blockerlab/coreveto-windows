@@ -1,0 +1,8 @@
+// Low-level Settings & Element Picker input guard (Windows equivalent of macOS CGEventTap)
+SetWindowsHookEx
+UnhookWindowsHookEx
+CallNextHookEx
+
+// Active window inspection for COM UI Automation & Keyword Scanner
+GetForegroundWindow
+GetWindowThreadProcessId

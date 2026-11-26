@@ -1,0 +1,25 @@
+<Project>
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Host & Windows Service (.NET 10 LTS aligned) -->
+    <PackageVersion Include="Microsoft.Extensions.Hosting" Version="10.0.15" />
+    <PackageVersion Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.15" />
+
+    <!-- Win32 / WFP / SCM / Hooks source generator (MIT) -->
+    <PackageVersion Include="Microsoft.Windows.CsWin32" Version="0.3.371" />
+
+    <!-- Windows 11 Fluent UI & MVVM -->
+    <PackageVersion Include="WPF-UI" Version="4.3.0" />
+    <PackageVersion Include="CommunityToolkit.Mvvm" Version="8.4.2" />
+
+    <!-- Ed25519 release signature verification (MIT, cross-platform net10.0) -->
+    <PackageVersion Include="BouncyCastle.Cryptography" Version="2.7.0" />
+
+    <!-- Unit testing (xUnit v2 + VS runner, cross-platform on net10.0) -->
+    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
+    <PackageVersion Include="xunit" Version="2.9.3" />
+    <PackageVersion Include="xunit.runner.visualstudio" Version="3.1.5" />
+  </ItemGroup>
+</Project>

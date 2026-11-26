@@ -1,0 +1,993 @@
+using System.Text.Json;
+using CoreGuard.Core.Models;
+
+namespace CoreGuard.Core.Engine;
+
+public sealed record ChangeSubmissionResult(
+    bool AppliedImmediately,
+    PendingChange? QueuedChange,
+    string Message);
+
+public sealed record ConfirmationResult(
+    bool Succeeded,
+    PendingChange? ConfirmedChange,
+    string Message);
+
+public sealed record BackupImportResult(
+    int AppliedCount,
+    int QueuedCount);
+
+/// <summary>
+/// Platform-independent CoreGuard policy engine implementing asymmetric two-tier cooldowns,
+/// Commitment Lock enforcement, Daily Allowance breaks, temporary admin windows, uninstall authorization,
+/// salted SHA-256 emergency passcode overrides, secret-free asymmetric backup import/export,
+/// hybrid GetTickCount64() clock-tamper defense, stats, and audit logging.
+/// </summary>
+public sealed class PolicyEngine
+{
+    public const int MaxAuditEntries = 1000;
+    public static readonly TimeSpan ClockSkewThreshold = TimeSpan.FromSeconds(120);
+
+    public PolicyConfiguration Configuration { get; set; } = new();
+    public CooldownSettings Cooldown { get; set; } = new();
+    public PasscodeDigest? PasscodeDigest { get; set; }
+    public List<PendingChange> PendingChanges { get; init; } = [];
+    public DateTimeOffset? UninstallAuthorizedAt { get; set; }
+    public HashSet<string> DemotedAdminUserSids { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public MonotonicClockAnchor? ClockAnchor { get; set; }
+    public EnforcementStats Stats { get; init; } = new();
+    public List<AuditEntry> AuditLog { get; init; } = [];
+
+    public bool IsUninstallAuthorized => UninstallAuthorizedAt is not null;
+
+    /// <summary>
+    /// Low-level generic change evaluator for IPC mutations and custom rule changes.
+    /// </summary>
+    public ChangeSubmissionResult SubmitChange(
+        string deduplicationKey,
+        string summary,
+        ChangeDirection direction,
+        PolicyChangeSeverity severity,
+        string payloadJson,
+        DateTimeOffset now,
+        TimeSpan? customDelay = null)
+    {
+        PruneExpiredPendingChanges(now);
+
+        if (direction == ChangeDirection.Tightening && Cooldown.PermitDirectTightening)
+        {
+            CancelPendingByKey(deduplicationKey, now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, summary);
+            return new ChangeSubmissionResult(true, null, "Applied immediately (tightening).");
+        }
+
+        return QueuePending(deduplicationKey, summary, severity, payloadJson, now, customDelay);
+    }
+
+    public ChangeSubmissionResult SetCooldownSettings(
+        TimeSpan standardDelay,
+        TimeSpan criticalMinimumDelay,
+        bool permitDirectTightening,
+        DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var clampedStd = CooldownSettings.Clamp(standardDelay);
+        var clampedCrit = CooldownSettings.Clamp(criticalMinimumDelay);
+
+        var loosening =
+            clampedStd < Cooldown.StandardDelay ||
+            clampedCrit < Cooldown.CriticalMinimumDelay ||
+            (!Cooldown.PermitDirectTightening && permitDirectTightening);
+
+        if (!loosening || !Configuration.HasActiveRestrictions)
+        {
+            Cooldown = new CooldownSettings
+            {
+                StandardDelay = clampedStd,
+                CriticalMinimumDelay = clampedCrit,
+                PermitDirectTightening = permitDirectTightening
+            };
+            CancelPendingByKey("cooldown.settings", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, "Updated cooldown settings");
+            return new ChangeSubmissionResult(true, null, "Cooldown settings updated immediately.");
+        }
+
+        var payload = JsonSerializer.Serialize(new CooldownSettings
+        {
+            StandardDelay = clampedStd,
+            CriticalMinimumDelay = clampedCrit,
+            PermitDirectTightening = permitDirectTightening
+        }, PolicyEngineJson.Options);
+
+        return QueuePending(
+            "cooldown.settings",
+            $"Lower cooldown to {clampedStd.TotalMinutes:F0}m std / {clampedCrit.TotalMinutes:F0}m critical",
+            PolicyChangeSeverity.Critical,
+            payload,
+            now);
+    }
+
+    public ChangeSubmissionResult SetPasscode(string newPasscode, string? currentPasscode, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        if (string.IsNullOrWhiteSpace(newPasscode))
+        {
+            throw new ArgumentException("Passcode cannot be empty.", nameof(newPasscode));
+        }
+
+        var canApplyImmediately =
+            PasscodeDigest is null ||
+            (!string.IsNullOrEmpty(currentPasscode) && PasscodeDigest.Verify(currentPasscode));
+
+        var nextDigest = PasscodeDigest.Create(newPasscode);
+        if (canApplyImmediately)
+        {
+            PasscodeDigest = nextDigest;
+            CancelPendingByKey("passcode.set", now);
+            CancelPendingByKey("passcode.clear", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, "Configured emergency override passcode");
+            return new ChangeSubmissionResult(true, null, "Emergency passcode updated immediately.");
+        }
+
+        var payload = JsonSerializer.Serialize(nextDigest, PolicyEngineJson.Options);
+        return QueuePending(
+            "passcode.set",
+            "Replace emergency override passcode",
+            PolicyChangeSeverity.Critical,
+            payload,
+            now);
+    }
+
+    public ChangeSubmissionResult ClearPasscode(string? currentPasscode, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        if (PasscodeDigest is null)
+        {
+            return new ChangeSubmissionResult(true, null, "No emergency passcode is configured.");
+        }
+
+        if (!string.IsNullOrEmpty(currentPasscode) && PasscodeDigest.Verify(currentPasscode))
+        {
+            PasscodeDigest = null;
+            CancelPendingByKey("passcode.clear", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, "Cleared emergency override passcode");
+            return new ChangeSubmissionResult(true, null, "Emergency passcode cleared.");
+        }
+
+        return QueuePending(
+            "passcode.clear",
+            "Clear emergency override passcode",
+            PolicyChangeSeverity.Critical,
+            "{}",
+            now);
+    }
+
+    /// <summary>
+    /// Engages or extends a Cold Turkey-style Focus Commitment Lock.
+    /// Automatically activates Focus Mode and pushes any earlier PendingChange forward to LockedUntil.
+    /// </summary>
+    public ChangeSubmissionResult LockFocusSession(DateTimeOffset until, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var currentFloor = Configuration.AppBlocker.LockedUntil ?? now;
+        if (until <= currentFloor)
+        {
+            return new ChangeSubmissionResult(true, null, "Commitment Lock already extends at least that far.");
+        }
+
+        Configuration = Configuration with
+        {
+            AppBlocker = Configuration.AppBlocker with
+            {
+                FocusModeEnabled = true,
+                LockedUntil = until
+            }
+        };
+
+        for (var i = 0; i < PendingChanges.Count; i++)
+        {
+            if (PendingChanges[i].ReadyAt < until)
+            {
+                PendingChanges[i] = PendingChanges[i] with
+                {
+                    ReadyAt = until,
+                    ExpiresAt = until + CooldownSettings.ConfirmationWindow
+                };
+            }
+        }
+
+        AppendAudit(now, AuditActionKind.AppliedImmediately, $"Locked Focus Session until {until:O}");
+        return new ChangeSubmissionResult(true, null, $"Commitment Lock active until {until:O}.");
+    }
+
+    public ChangeSubmissionResult SetFirewallMode(FirewallMode targetMode, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        if (Configuration.Dns.FirewallMode == targetMode)
+        {
+            return new ChangeSubmissionResult(true, null, "Firewall mode unchanged.");
+        }
+
+        var isTightening = targetMode > Configuration.Dns.FirewallMode;
+        if (isTightening && Cooldown.PermitDirectTightening)
+        {
+            Configuration = Configuration with
+            {
+                Dns = Configuration.Dns with
+                {
+                    Enabled = true,
+                    WfpPortBlockEnabled = true,
+                    FirewallMode = targetMode
+                }
+            };
+            CancelPendingByKey("dns.firewallMode", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Tightened firewall mode to {targetMode}");
+            return new ChangeSubmissionResult(true, null, $"Firewall mode set to {targetMode}.");
+        }
+
+        return QueuePending(
+            "dns.firewallMode",
+            $"Change firewall mode to {targetMode}",
+            PolicyChangeSeverity.Critical,
+            JsonSerializer.Serialize(targetMode, PolicyEngineJson.Options),
+            now);
+    }
+
+    public ChangeSubmissionResult SetDnsEnabled(bool enabled, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        if (Configuration.Dns.Enabled == enabled)
+        {
+            return new ChangeSubmissionResult(true, null, "DNS enforcement unchanged.");
+        }
+
+        if (enabled && Cooldown.PermitDirectTightening)
+        {
+            Configuration = Configuration with { Dns = Configuration.Dns with { Enabled = true } };
+            CancelPendingByKey("dns.enabled", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, "Enabled DNS enforcement");
+            return new ChangeSubmissionResult(true, null, "DNS enforcement enabled.");
+        }
+
+        return QueuePending(
+            "dns.enabled",
+            enabled ? "Enable DNS enforcement" : "Disable DNS enforcement",
+            PolicyChangeSeverity.Critical,
+            JsonSerializer.Serialize(enabled, PolicyEngineJson.Options),
+            now);
+    }
+
+    public ChangeSubmissionResult SetDnsProvider(DnsProvider provider, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        if (!provider.TryValidate(out var err))
+        {
+            throw new ArgumentException(err ?? "Invalid DNS provider.", nameof(provider));
+        }
+
+        if (Configuration.Dns.Provider == provider)
+        {
+            return new ChangeSubmissionResult(true, null, "DNS provider unchanged.");
+        }
+
+        if (!Configuration.Dns.Enabled)
+        {
+            Configuration = Configuration with { Dns = Configuration.Dns with { Provider = provider } };
+            CancelPendingByKey("dns.provider", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Selected DNS provider {provider.DisplayName}");
+            return new ChangeSubmissionResult(true, null, $"DNS provider set to {provider.DisplayName}.");
+        }
+
+        return QueuePending(
+            "dns.provider",
+            $"Switch active DNS provider to {provider.DisplayName}",
+            PolicyChangeSeverity.Critical,
+            JsonSerializer.Serialize(provider, PolicyEngineJson.Options),
+            now);
+    }
+
+    public ChangeSubmissionResult SetDemoteAdminWhileLocked(bool enabled, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        if (Configuration.Shields.DemoteAdminWhileLocked == enabled)
+        {
+            return new ChangeSubmissionResult(true, null, "Admin demotion setting unchanged.");
+        }
+
+        if (enabled && Cooldown.PermitDirectTightening)
+        {
+            Configuration = Configuration with
+            {
+                Shields = Configuration.Shields with { DemoteAdminWhileLocked = true }
+            };
+            CancelPendingByKey("shields.demoteAdmin", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, "Enabled Temporary Standard-User Demotion");
+            return new ChangeSubmissionResult(true, null, "Temporary Standard-User Demotion enabled.");
+        }
+
+        var minDelay = Configuration.Shields.AdminPrivilegeCustomDelay;
+        return QueuePending(
+            "shields.demoteAdmin",
+            enabled ? "Enable Temporary Standard-User Demotion" : "Disable Temporary Standard-User Demotion",
+            PolicyChangeSeverity.Critical,
+            JsonSerializer.Serialize(enabled, PolicyEngineJson.Options),
+            now,
+            minDelay);
+    }
+
+    public ChangeSubmissionResult RequestTemporaryAdminWindow(int durationMinutes, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        if (!Configuration.Shields.DemoteAdminWhileLocked)
+        {
+            return new ChangeSubmissionResult(true, null, "Admin demotion is not active.");
+        }
+
+        var clamped = Math.Clamp(durationMinutes, 5, 120);
+        return QueuePending(
+            "shields.tempAdminWindow",
+            $"Grant {clamped}-minute temporary Administrator window",
+            PolicyChangeSeverity.Critical,
+            JsonSerializer.Serialize(clamped, PolicyEngineJson.Options),
+            now,
+            Configuration.Shields.AdminPrivilegeCustomDelay);
+    }
+
+    public ChangeSubmissionResult ProtectFolder(string folderPath, string displayName, FolderProtectionMode mode, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        if (!ResourceProtectionPolicy.IsSafeProtectableFolderPath(folderPath))
+        {
+            throw new ArgumentException($"Unsafe system or profile root path cannot be locked: {folderPath}", nameof(folderPath));
+        }
+
+        var normalized = folderPath.Trim().Replace('/', '\\').TrimEnd('\\');
+        var existing = Configuration.ResourceProtection.ProtectedFolders.FirstOrDefault(
+            f => string.Equals(f.Path, normalized, StringComparison.OrdinalIgnoreCase));
+
+        var isLoosening = existing is not null && mode < existing.Mode;
+        if (!isLoosening && Cooldown.PermitDirectTightening)
+        {
+            var next = Configuration.ResourceProtection.ProtectedFolders
+                .Where(f => !string.Equals(f.Path, normalized, StringComparison.OrdinalIgnoreCase))
+                .Append(new ProtectedFolderEntry { Path = normalized, DisplayName = displayName.Trim(), Mode = mode })
+                .ToList();
+
+            Configuration = Configuration with
+            {
+                ResourceProtection = Configuration.ResourceProtection with { ProtectedFolders = next }
+            };
+            CancelPendingByKey($"resource.folder.{normalized.ToLowerInvariant()}", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Protected folder {displayName} ({mode})");
+            return new ChangeSubmissionResult(true, null, $"Protected folder {displayName}.");
+        }
+
+        return QueuePending(
+            $"resource.folder.{normalized.ToLowerInvariant()}",
+            $"Lower folder protection mode for {displayName} to {mode}",
+            PolicyChangeSeverity.Critical,
+            JsonSerializer.Serialize(new ProtectedFolderEntry { Path = normalized, DisplayName = displayName.Trim(), Mode = mode }, PolicyEngineJson.Options),
+            now);
+    }
+
+    public ChangeSubmissionResult SetDailyAllowance(DailyAllowanceConfig config, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var normalized = config.Normalized();
+        var current = Configuration.AppBlocker.DailyAllowance;
+
+        var isLoosening =
+            (!current.Enabled && normalized.Enabled) ||
+            (normalized.Enabled &&
+             (normalized.DailyBudgetMinutes > current.DailyBudgetMinutes ||
+              normalized.EligibleAppIdentifiers.Any(id => !current.EligibleAppIdentifiers.Contains(id))));
+
+        if (!isLoosening && Cooldown.PermitDirectTightening)
+        {
+            var nextLease = normalized.Enabled
+                ? Configuration.AppBlocker.ActiveAllowanceLease
+                : Configuration.AppBlocker.ActiveAllowanceLease with { ActiveUntil = null };
+
+            Configuration = Configuration with
+            {
+                AppBlocker = Configuration.AppBlocker with
+                {
+                    DailyAllowance = normalized,
+                    ActiveAllowanceLease = nextLease
+                }
+            };
+            CancelPendingByKey("appBlocker.dailyAllowance", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, "Tightened Daily Allowance settings");
+            return new ChangeSubmissionResult(true, null, "Daily Allowance updated.");
+        }
+
+        return QueuePending(
+            "appBlocker.dailyAllowance",
+            $"Update Daily Allowance ({normalized.DailyBudgetMinutes}m/day)",
+            PolicyChangeSeverity.Standard,
+            JsonSerializer.Serialize(normalized, PolicyEngineJson.Options),
+            now);
+    }
+
+    public ChangeSubmissionResult StartAllowanceBreak(int requestedMinutes, DateTimeOffset localNow)
+    {
+        PruneExpiredPendingChanges(localNow);
+
+        if (Configuration.AppBlocker.IsLocked(localNow))
+        {
+            return new ChangeSubmissionResult(false, null, "Daily Allowance breaks are disabled while Commitment Lock is active.");
+        }
+
+        var allowance = Configuration.AppBlocker.DailyAllowance;
+        if (!allowance.Enabled || allowance.EligibleAppIdentifiers.Count == 0 || allowance.DailyBudgetMinutes <= 0)
+        {
+            return new ChangeSubmissionResult(false, null, "Daily Allowance is not configured or has zero budget.");
+        }
+
+        var todayKey = TemporaryAllowanceLease.ComputeDayKey(localNow);
+        var lease = Configuration.AppBlocker.ActiveAllowanceLease;
+        if (!string.Equals(lease.DayKey, todayKey, StringComparison.Ordinal))
+        {
+            lease = new TemporaryAllowanceLease { DayKey = todayKey, SecondsUsedToday = 0, ActiveUntil = null };
+        }
+
+        var remaining = Math.Max(0, (allowance.DailyBudgetMinutes * 60) - lease.SecondsUsedToday);
+        if (remaining <= 0)
+        {
+            return new ChangeSubmissionResult(false, null, "Daily Allowance budget is exhausted for today.");
+        }
+
+        var grantSeconds = Math.Min(Math.Max(60, requestedMinutes * 60), remaining);
+        var updatedLease = lease with
+        {
+            DayKey = todayKey,
+            SecondsUsedToday = lease.SecondsUsedToday + grantSeconds,
+            ActiveUntil = localNow.AddSeconds(grantSeconds)
+        };
+
+        Configuration = Configuration with
+        {
+            AppBlocker = Configuration.AppBlocker with { ActiveAllowanceLease = updatedLease }
+        };
+
+        AppendAudit(localNow, AuditActionKind.AppliedImmediately, $"Started {grantSeconds / 60}m Daily Allowance break");
+        return new ChangeSubmissionResult(true, null, $"Allowance break active until {updatedLease.ActiveUntil:O}.");
+    }
+
+    public bool EndAllowanceBreakEarly(DateTimeOffset now)
+    {
+        if (!Configuration.AppBlocker.ActiveAllowanceLease.IsActive(now))
+        {
+            return false;
+        }
+
+        Configuration = Configuration with
+        {
+            AppBlocker = Configuration.AppBlocker with
+            {
+                ActiveAllowanceLease = Configuration.AppBlocker.ActiveAllowanceLease with { ActiveUntil = null }
+            }
+        };
+
+        AppendAudit(now, AuditActionKind.AppliedImmediately, "Ended Daily Allowance break early");
+        return true;
+    }
+
+    public ChangeSubmissionResult RequestUninstall(DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        if (IsUninstallAuthorized)
+        {
+            return new ChangeSubmissionResult(true, null, "Uninstall is already authorized.");
+        }
+
+        if (!Configuration.HasActiveRestrictions)
+        {
+            UninstallAuthorizedAt = now;
+            AppendAudit(now, AuditActionKind.UninstallAuthorized, "Authorized uninstall (no active restrictions)");
+            return new ChangeSubmissionResult(true, null, "Uninstall authorized immediately.");
+        }
+
+        return QueuePending(
+            "system.uninstall",
+            "Authorize CoreGuard Uninstall",
+            PolicyChangeSeverity.Critical,
+            "{}",
+            now);
+    }
+
+    public ConfirmationResult ConfirmPendingChange(Guid changeId, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+
+        if (Configuration.AppBlocker.IsLocked(now))
+        {
+            return new ConfirmationResult(
+                false,
+                null,
+                $"Commitment Lock is active until {Configuration.AppBlocker.LockedUntil:O}.");
+        }
+
+        var index = PendingChanges.FindIndex(c => c.Id == changeId);
+        if (index < 0)
+        {
+            return new ConfirmationResult(false, null, "Pending change not found or already expired.");
+        }
+
+        var pending = PendingChanges[index];
+        if (!pending.IsReady(now))
+        {
+            return new ConfirmationResult(false, null, $"Pending change is not ready until {pending.ReadyAt:O}.");
+        }
+
+        PendingChanges.RemoveAt(index);
+        ApplyPendingPayload(pending, now);
+        var auditKind = pending.DeduplicationKey == "system.uninstall"
+            ? AuditActionKind.UninstallAuthorized
+            : AuditActionKind.ConfirmedPending;
+        AppendAudit(now, auditKind, pending.Summary);
+        return new ConfirmationResult(true, pending, "Pending change confirmed.");
+    }
+
+    public ConfirmationResult OverridePendingChangeWithPasscode(Guid changeId, string passcode, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+
+        if (PasscodeDigest is null)
+        {
+            return new ConfirmationResult(false, null, "No emergency passcode is configured.");
+        }
+
+        if (!PasscodeDigest.Verify(passcode))
+        {
+            AppendAudit(now, AuditActionKind.OverrideFailedInvalidPasscode, $"Failed override attempt for {changeId}");
+            return new ConfirmationResult(false, null, "Invalid emergency passcode.");
+        }
+
+        var index = PendingChanges.FindIndex(c => c.Id == changeId);
+        if (index < 0)
+        {
+            return new ConfirmationResult(false, null, "Pending change not found or already expired.");
+        }
+
+        var pending = PendingChanges[index];
+        PendingChanges.RemoveAt(index);
+        ApplyPendingPayload(pending, now);
+        var auditKind = pending.DeduplicationKey == "system.uninstall"
+            ? AuditActionKind.UninstallAuthorized
+            : AuditActionKind.OverriddenWithPasscode;
+        AppendAudit(now, auditKind, pending.Summary);
+        return new ConfirmationResult(true, pending, "Pending change overridden with emergency passcode.");
+    }
+
+    public bool CancelPendingChange(Guid changeId, DateTimeOffset now)
+    {
+        var index = PendingChanges.FindIndex(c => c.Id == changeId);
+        if (index < 0)
+        {
+            return false;
+        }
+
+        var pending = PendingChanges[index];
+        PendingChanges.RemoveAt(index);
+        AppendAudit(now, AuditActionKind.CancelledPending, pending.Summary);
+        return true;
+    }
+
+    /// <summary>
+    /// Exports a secret-free backup payload (never includes PasscodeDigest or recovery lockbox data).
+    /// </summary>
+    public CoreGuardBackupPayload ExportBackup(DateTimeOffset now) => new()
+    {
+        SchemaVersion = CoreGuardBackupPayload.CurrentSchemaVersion,
+        ExportedAt = now,
+        Configuration = Configuration,
+        Cooldown = Cooldown
+    };
+
+    /// <summary>
+    /// Imports a secret-free backup with strict cooldown asymmetry:
+    /// tightening diffs apply immediately; loosening diffs queue into PendingChanges.
+    /// </summary>
+    public BackupImportResult ImportBackup(CoreGuardBackupPayload backup, DateTimeOffset now)
+    {
+        var applied = 0;
+        var queued = 0;
+
+        void Track(ChangeSubmissionResult res)
+        {
+            if (res.AppliedImmediately)
+            {
+                applied++;
+            }
+            else if (res.QueuedChange is not null)
+            {
+                queued++;
+            }
+        }
+
+        if (backup.Cooldown != Cooldown)
+        {
+            Track(SetCooldownSettings(
+                backup.Cooldown.StandardDelay,
+                backup.Cooldown.CriticalMinimumDelay,
+                backup.Cooldown.PermitDirectTightening,
+                now));
+        }
+
+        if (backup.Configuration.Dns.Enabled != Configuration.Dns.Enabled)
+        {
+            Track(SetDnsEnabled(backup.Configuration.Dns.Enabled, now));
+        }
+
+        if (backup.Configuration.Dns.FirewallMode != Configuration.Dns.FirewallMode)
+        {
+            Track(SetFirewallMode(backup.Configuration.Dns.FirewallMode, now));
+        }
+
+        if (backup.Configuration.Dns.Provider != Configuration.Dns.Provider &&
+            backup.Configuration.Dns.Provider.TryValidate(out _))
+        {
+            Track(SetDnsProvider(backup.Configuration.Dns.Provider, now));
+        }
+
+        if (backup.Configuration.Shields.DemoteAdminWhileLocked != Configuration.Shields.DemoteAdminWhileLocked)
+        {
+            Track(SetDemoteAdminWhileLocked(backup.Configuration.Shields.DemoteAdminWhileLocked, now));
+        }
+
+        // Additive tightening on blocked domains / keywords / category packs applies immediately.
+        var addedDomains = backup.Configuration.WebFilter.BlockedDomains
+            .Where(d => !Configuration.WebFilter.BlockedDomains.Contains(d))
+            .ToList();
+        if (addedDomains.Count > 0)
+        {
+            var merged = new HashSet<string>(Configuration.WebFilter.BlockedDomains, StringComparer.OrdinalIgnoreCase);
+            merged.UnionWith(addedDomains);
+            Configuration = Configuration with
+            {
+                WebFilter = Configuration.WebFilter with { BlockedDomains = merged }
+            };
+            applied++;
+        }
+
+        var removedDomains = Configuration.WebFilter.BlockedDomains
+            .Where(d => !backup.Configuration.WebFilter.BlockedDomains.Contains(d))
+            .ToList();
+        if (removedDomains.Count > 0)
+        {
+            Track(QueuePending(
+                "backup.webFilter.removeDomains",
+                $"Remove {removedDomains.Count} blocked domain(s) from backup import",
+                PolicyChangeSeverity.Standard,
+                JsonSerializer.Serialize(removedDomains, PolicyEngineJson.Options),
+                now));
+        }
+
+        if (backup.Configuration.AppBlocker.DailyAllowance != Configuration.AppBlocker.DailyAllowance)
+        {
+            Track(SetDailyAllowance(backup.Configuration.AppBlocker.DailyAllowance, now));
+        }
+
+        return new BackupImportResult(applied, queued);
+    }
+
+    /// <summary>
+    /// Detects wall-clock forward/backward tampering relative to GetTickCount64() within a boot session
+    /// and shifts active cooldowns, commitment locks, temporary admin windows, and (on backward jumps) allowance leases.
+    /// </summary>
+    public ClockTamperEvaluation DefendClockTamper(SystemBootClockReading reading)
+    {
+        if (ClockAnchor is null)
+        {
+            ClockAnchor = new MonotonicClockAnchor(
+                reading.BootSessionId,
+                reading.TickCount64Milliseconds,
+                reading.WallClockUtc,
+                reading.WallClockUtc);
+            return new ClockTamperEvaluation(false, TimeSpan.Zero, false);
+        }
+
+        var highestObserved = reading.WallClockUtc > ClockAnchor.HighestObservedUtc
+            ? reading.WallClockUtc
+            : ClockAnchor.HighestObservedUtc;
+
+        if (!string.Equals(ClockAnchor.BootSessionId, reading.BootSessionId, StringComparison.Ordinal) ||
+            reading.TickCount64Milliseconds < ClockAnchor.TickCount64Milliseconds)
+        {
+            var suspiciousBackward = reading.WallClockUtc < ClockAnchor.HighestObservedUtc - ClockSkewThreshold;
+            var suspiciousLargeForward = reading.WallClockUtc > ClockAnchor.HighestObservedUtc + TimeSpan.FromHours(12);
+
+            ClockAnchor = new MonotonicClockAnchor(
+                reading.BootSessionId,
+                reading.TickCount64Milliseconds,
+                reading.WallClockUtc,
+                highestObserved);
+
+            if (suspiciousBackward)
+            {
+                AppendAudit(
+                    reading.WallClockUtc,
+                    AuditActionKind.TamperAttempt,
+                    "Cross-reboot backward clock jump detected",
+                    $"Current {reading.WallClockUtc:O} < HighWater {ClockAnchor.HighestObservedUtc:O}");
+                Stats.Record(new BlockedEventRecord(
+                    Guid.NewGuid(), reading.WallClockUtc, BlockedEventKind.TamperAttempt, "SystemClock",
+                    "Cross-reboot backward clock jump detected"));
+            }
+
+            return new ClockTamperEvaluation(suspiciousBackward, TimeSpan.Zero, suspiciousBackward || suspiciousLargeForward);
+        }
+
+        var elapsedMonotonic = TimeSpan.FromMilliseconds(
+            reading.TickCount64Milliseconds - ClockAnchor.TickCount64Milliseconds);
+        var expectedWallUtc = ClockAnchor.WallClockUtc + elapsedMonotonic;
+        var skew = reading.WallClockUtc - expectedWallUtc;
+
+        ClockAnchor = new MonotonicClockAnchor(
+            reading.BootSessionId,
+            reading.TickCount64Milliseconds,
+            reading.WallClockUtc,
+            highestObserved);
+
+        if (skew.Duration() <= ClockSkewThreshold)
+        {
+            return new ClockTamperEvaluation(false, TimeSpan.Zero, false);
+        }
+
+        for (var i = 0; i < PendingChanges.Count; i++)
+        {
+            PendingChanges[i] = PendingChanges[i].ShiftBy(skew);
+        }
+
+        if (Configuration.AppBlocker.LockedUntil is { } lockedUntil)
+        {
+            Configuration = Configuration with
+            {
+                AppBlocker = Configuration.AppBlocker with { LockedUntil = lockedUntil + skew }
+            };
+        }
+
+        if (skew < TimeSpan.Zero && Configuration.AppBlocker.ActiveAllowanceLease.ActiveUntil is { } leaseUntil)
+        {
+            Configuration = Configuration with
+            {
+                AppBlocker = Configuration.AppBlocker with
+                {
+                    ActiveAllowanceLease = Configuration.AppBlocker.ActiveAllowanceLease with
+                    {
+                        ActiveUntil = leaseUntil + skew
+                    }
+                }
+            };
+        }
+
+        if (skew < TimeSpan.Zero && Configuration.Shields.TemporaryAdminWindowUntil is { } adminUntil)
+        {
+            Configuration = Configuration with
+            {
+                Shields = Configuration.Shields with { TemporaryAdminWindowUntil = adminUntil + skew }
+            };
+        }
+
+        AppendAudit(
+            reading.WallClockUtc,
+            AuditActionKind.TamperAttempt,
+            "System clock manipulation detected",
+            $"Skew: {skew.TotalSeconds:F0}s");
+        AppendAudit(
+            reading.WallClockUtc,
+            AuditActionKind.TamperDefended,
+            "Shifted pending cooldowns and commitment lock to neutralize clock skew",
+            $"Adjusted by {skew.TotalSeconds:F0}s");
+        Stats.Record(new BlockedEventRecord(
+            Guid.NewGuid(), reading.WallClockUtc, BlockedEventKind.TamperAttempt, "SystemClock",
+            $"Defended clock skew of {skew.TotalSeconds:F0}s"));
+
+        return new ClockTamperEvaluation(true, skew, false);
+    }
+
+    public int PruneExpiredPendingChanges(DateTimeOffset now)
+    {
+        var expired = PendingChanges.Where(c => c.IsExpired(now)).ToList();
+        if (expired.Count == 0)
+        {
+            return 0;
+        }
+
+        foreach (var item in expired)
+        {
+            PendingChanges.Remove(item);
+            AppendAudit(now, AuditActionKind.ExpiredPending, item.Summary);
+        }
+
+        return expired.Count;
+    }
+
+    private ChangeSubmissionResult QueuePending(
+        string deduplicationKey,
+        string summary,
+        PolicyChangeSeverity severity,
+        string payloadJson,
+        DateTimeOffset now,
+        TimeSpan? minimumDelay = null)
+    {
+        var existing = PendingChanges.FirstOrDefault(
+            c => string.Equals(c.DeduplicationKey, deduplicationKey, StringComparison.Ordinal));
+        if (existing is not null)
+        {
+            return new ChangeSubmissionResult(false, existing, "An identical pending change is already queued.");
+        }
+
+        var baseDelay = Cooldown.EffectiveDelay(severity);
+        if (minimumDelay is { } floor && floor > baseDelay)
+        {
+            baseDelay = CooldownSettings.Clamp(floor);
+        }
+
+        if (Configuration.AppBlocker.LockedUntil is { } lockedUntil && lockedUntil > now)
+        {
+            var lockRemaining = lockedUntil - now;
+            if (lockRemaining > baseDelay)
+            {
+                baseDelay = lockRemaining;
+            }
+        }
+
+        if (baseDelay <= TimeSpan.Zero)
+        {
+            var immediate = new PendingChange
+            {
+                DeduplicationKey = deduplicationKey,
+                Summary = summary,
+                Severity = severity,
+                RequestedAt = now,
+                ReadyAt = now,
+                ExpiresAt = now + CooldownSettings.ConfirmationWindow,
+                PayloadJson = payloadJson
+            };
+            ApplyPendingPayload(immediate, now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, summary);
+            return new ChangeSubmissionResult(true, null, "Applied immediately (0s delay).");
+        }
+
+        var readyAt = now + baseDelay;
+        var pending = new PendingChange
+        {
+            DeduplicationKey = deduplicationKey,
+            Summary = summary,
+            Severity = severity,
+            RequestedAt = now,
+            ReadyAt = readyAt,
+            ExpiresAt = readyAt + CooldownSettings.ConfirmationWindow,
+            PayloadJson = payloadJson
+        };
+
+        PendingChanges.Add(pending);
+        AppendAudit(now, AuditActionKind.QueuedPending, summary, $"Ready at {readyAt:O}");
+        return new ChangeSubmissionResult(false, pending, $"Queued with {baseDelay.TotalMinutes:F0}m cooldown.");
+    }
+
+    private void ApplyPendingPayload(PendingChange pending, DateTimeOffset now)
+    {
+        switch (pending.DeduplicationKey)
+        {
+            case "cooldown.settings":
+                if (JsonSerializer.Deserialize<CooldownSettings>(pending.PayloadJson, PolicyEngineJson.Options) is { } nextCooldown)
+                {
+                    Cooldown = nextCooldown;
+                }
+                break;
+
+            case "passcode.set":
+                if (JsonSerializer.Deserialize<PasscodeDigest>(pending.PayloadJson, PolicyEngineJson.Options) is { } nextDigest)
+                {
+                    PasscodeDigest = nextDigest;
+                }
+                break;
+
+            case "passcode.clear":
+                PasscodeDigest = null;
+                break;
+
+            case "dns.firewallMode":
+                var mode = JsonSerializer.Deserialize<FirewallMode>(pending.PayloadJson, PolicyEngineJson.Options);
+                Configuration = Configuration with { Dns = Configuration.Dns with { FirewallMode = mode } };
+                break;
+
+            case "dns.enabled":
+                var enabled = JsonSerializer.Deserialize<bool>(pending.PayloadJson, PolicyEngineJson.Options);
+                Configuration = Configuration with { Dns = Configuration.Dns with { Enabled = enabled } };
+                break;
+
+            case "dns.provider":
+                if (JsonSerializer.Deserialize<DnsProvider>(pending.PayloadJson, PolicyEngineJson.Options) is { } provider)
+                {
+                    Configuration = Configuration with { Dns = Configuration.Dns with { Provider = provider } };
+                }
+                break;
+
+            case "shields.demoteAdmin":
+                var demote = JsonSerializer.Deserialize<bool>(pending.PayloadJson, PolicyEngineJson.Options);
+                Configuration = Configuration with
+                {
+                    Shields = Configuration.Shields with { DemoteAdminWhileLocked = demote }
+                };
+                break;
+
+            case "shields.tempAdminWindow":
+                var minutes = JsonSerializer.Deserialize<int>(pending.PayloadJson, PolicyEngineJson.Options);
+                Configuration = Configuration with
+                {
+                    Shields = Configuration.Shields with
+                    {
+                        TemporaryAdminWindowUntil = now.AddMinutes(Math.Clamp(minutes, 5, 120))
+                    }
+                };
+                break;
+
+            case "appBlocker.dailyAllowance":
+                if (JsonSerializer.Deserialize<DailyAllowanceConfig>(pending.PayloadJson, PolicyEngineJson.Options) is { } allowance)
+                {
+                    Configuration = Configuration with
+                    {
+                        AppBlocker = Configuration.AppBlocker with { DailyAllowance = allowance.Normalized() }
+                    };
+                }
+                break;
+
+            case "backup.webFilter.removeDomains":
+                if (JsonSerializer.Deserialize<List<string>>(pending.PayloadJson, PolicyEngineJson.Options) is { } toRemove)
+                {
+                    var remaining = new HashSet<string>(Configuration.WebFilter.BlockedDomains, StringComparer.OrdinalIgnoreCase);
+                    remaining.ExceptWith(toRemove);
+                    Configuration = Configuration with
+                    {
+                        WebFilter = Configuration.WebFilter with { BlockedDomains = remaining }
+                    };
+                }
+                break;
+
+            case "system.uninstall":
+                UninstallAuthorizedAt = now;
+                break;
+
+            default:
+                if (pending.DeduplicationKey.StartsWith("resource.folder.", StringComparison.Ordinal) &&
+                    JsonSerializer.Deserialize<ProtectedFolderEntry>(pending.PayloadJson, PolicyEngineJson.Options) is { } folder)
+                {
+                    var next = Configuration.ResourceProtection.ProtectedFolders
+                        .Where(f => !string.Equals(f.Path, folder.Path, StringComparison.OrdinalIgnoreCase))
+                        .Append(folder)
+                        .ToList();
+                    Configuration = Configuration with
+                    {
+                        ResourceProtection = Configuration.ResourceProtection with { ProtectedFolders = next }
+                    };
+                }
+                break;
+        }
+    }
+
+    private void CancelPendingByKey(string deduplicationKey, DateTimeOffset now)
+    {
+        for (var i = PendingChanges.Count - 1; i >= 0; i--)
+        {
+            if (string.Equals(PendingChanges[i].DeduplicationKey, deduplicationKey, StringComparison.Ordinal))
+            {
+                var removed = PendingChanges[i];
+                PendingChanges.RemoveAt(i);
+                AppendAudit(now, AuditActionKind.CancelledPending, removed.Summary);
+            }
+        }
+    }
+
+    private void AppendAudit(DateTimeOffset timestamp, AuditActionKind kind, string summary, string? details = null)
+    {
+        AuditLog.Add(new AuditEntry(Guid.NewGuid(), timestamp, kind, summary, details));
+        if (AuditLog.Count > MaxAuditEntries)
+        {
+            AuditLog.RemoveRange(0, AuditLog.Count - MaxAuditEntries);
+        }
+    }
+}

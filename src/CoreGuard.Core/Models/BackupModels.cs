@@ -1,0 +1,119 @@
+namespace CoreGuard.Core.Models;
+
+public sealed record DailyAllowanceConfig
+{
+    public bool Enabled { get; init; }
+    public int DailyBudgetMinutes { get; init; } = 15;
+    public HashSet<string> EligibleAppIdentifiers { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public DailyAllowanceConfig Normalized() => this with
+    {
+        DailyBudgetMinutes = Math.Clamp(DailyBudgetMinutes, 0, 240),
+        EligibleAppIdentifiers = EligibleAppIdentifiers
+            .Select(x => x.Trim())
+            .Where(x => !string.IsNullOrEmpty(x))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase)
+    };
+
+    public bool Equals(DailyAllowanceConfig? other)
+    {
+        if (other is null)
+        {
+            return false;
+        }
+
+        if (ReferenceEquals(this, other))
+        {
+            return true;
+        }
+
+        return Enabled == other.Enabled &&
+               DailyBudgetMinutes == other.DailyBudgetMinutes &&
+               EligibleAppIdentifiers.SetEquals(other.EligibleAppIdentifiers);
+    }
+
+    public override int GetHashCode()
+    {
+        var hc = new HashCode();
+        hc.Add(Enabled);
+        hc.Add(DailyBudgetMinutes);
+        foreach (var id in EligibleAppIdentifiers.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+        {
+            hc.Add(id, StringComparer.OrdinalIgnoreCase);
+        }
+
+        return hc.ToHashCode();
+    }
+}
+
+public sealed record TemporaryAllowanceLease
+{
+    public string DayKey { get; init; } = string.Empty;
+    public int SecondsUsedToday { get; init; }
+    public DateTimeOffset? ActiveUntil { get; init; }
+
+    public bool IsActive(DateTimeOffset now) => ActiveUntil is { } until && now < until;
+
+    public static string ComputeDayKey(DateTimeOffset localDateTime) =>
+        localDateTime.ToString("yyyy-MM-dd");
+}
+
+public enum BlockedEventKind
+{
+    ProcessTerminated,
+    KeywordMatch,
+    TamperAttempt
+}
+
+public sealed record BlockedEventRecord(
+    Guid Id,
+    DateTimeOffset Timestamp,
+    BlockedEventKind Kind,
+    string Target,
+    string Reason);
+
+public sealed class EnforcementStats
+{
+    public const int MaxRecentEvents = 100;
+
+    public int TotalProcessBlocks { get; set; }
+    public int TotalKeywordBlocks { get; set; }
+    public int TotalTamperBlocks { get; set; }
+    public List<BlockedEventRecord> RecentBlockedEvents { get; init; } = [];
+
+    public void Record(BlockedEventRecord record)
+    {
+        switch (record.Kind)
+        {
+            case BlockedEventKind.ProcessTerminated:
+                TotalProcessBlocks++;
+                break;
+            case BlockedEventKind.KeywordMatch:
+                TotalKeywordBlocks++;
+                break;
+            case BlockedEventKind.TamperAttempt:
+                TotalTamperBlocks++;
+                break;
+        }
+
+        RecentBlockedEvents.Add(record);
+        if (RecentBlockedEvents.Count > MaxRecentEvents)
+        {
+            RecentBlockedEvents.RemoveRange(0, RecentBlockedEvents.Count - MaxRecentEvents);
+        }
+    }
+}
+
+/// <summary>
+/// Secret-free JSON backup envelope matching CoreGuard for macOS (BackupModels.swift).
+/// Intentionally excludes passcodes and recovery lockbox secrets.
+/// </summary>
+public sealed record CoreGuardBackupPayload
+{
+    public const int CurrentSchemaVersion = 1;
+
+    public int SchemaVersion { get; init; } = CurrentSchemaVersion;
+    public required DateTimeOffset ExportedAt { get; init; }
+    public required PolicyConfiguration Configuration { get; init; }
+    public required CooldownSettings Cooldown { get; init; }
+}

@@ -1,0 +1,532 @@
+namespace CoreGuard.Core.Models;
+
+public enum FirewallMode
+{
+    Standard = 0,
+    StrictAntiBypass = 1,
+    AllowlistOnly = 2,
+    InternetBlackout = 3
+}
+
+public enum YouTubeRestrictionMode
+{
+    Unrestricted = 0,
+    Moderate = 1,
+    Strict = 2
+}
+
+public enum KeywordBlockingScope
+{
+    BrowsersOnly = 0,
+    BrowsersAndApps = 1,
+    BrowsersAndWindowContent = 2
+}
+
+public enum RemoteSearchEngineFeedMode
+{
+    Off = 0,
+    HighPriorityOnly = 1,
+    AllDomains = 2
+}
+
+public enum ManagedBrowserKind
+{
+    Chrome,
+    Edge,
+    Brave,
+    Firefox
+}
+
+public enum NewAppGuardMode
+{
+    Off = 0,
+    DelayBeforeLaunch = 1,
+    LockCompletely = 2
+}
+
+public enum MixedServiceScope
+{
+    Off = 0,
+    AppAndWeb = 1,
+    AppOnly = 2,
+    WebOnly = 3
+}
+
+public enum CliSelfProtectionLevel
+{
+    Balanced = 0,
+    Strict = 1
+}
+
+public enum SettingsControlLockMode
+{
+    Block,
+    LockOn,
+    LockOff,
+    LockValue,
+    TrapClose
+}
+
+public enum FolderProtectionMode
+{
+    PreventFolderDeleteAllowAppWrites = 0,
+    PreserveContentsAppendFriendly = 1,
+    StrictImmutableVault = 2
+}
+
+public sealed record DnsPolicy
+{
+    public bool Enabled { get; init; }
+    public DnsProvider Provider { get; init; } = DnsProvider.CleanBrowsingFamily;
+    public bool WfpPortBlockEnabled { get; init; }
+    public bool CaptivePortalBypassAllowed { get; init; } = true;
+    public FirewallMode FirewallMode { get; init; } = FirewallMode.Standard;
+    public bool BlockQuicAndDohBypassIps { get; init; }
+    public bool DisableSmartMultiHomedNameResolution { get; init; } = true;
+    public bool EnforceSafeSearchAtDns { get; init; } = true;
+    public HashSet<string> AllowedDomains { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public bool HasActiveRestrictions =>
+        Enabled || WfpPortBlockEnabled || FirewallMode != FirewallMode.Standard || BlockQuicAndDohBypassIps;
+}
+
+public sealed record WebFilterPolicy
+{
+    public HashSet<string> BlockedDomains { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> AllowedWebPatterns { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> BlockedKeywords { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> IgnoredKeywords { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public bool AllowlistExemptsKeywords { get; init; } = true;
+    public bool AutoTrustSafeWindowsApps { get; init; } = true;
+    public HashSet<string> TrustedScannerAppIdentifiers { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public bool SafeSearchEnforced { get; init; }
+    public bool HostsProtectionEnabled { get; init; }
+    public HashSet<BlocklistCategoryPack> EnabledCategoryPacks { get; init; } = [];
+    public KeywordBlockingScope KeywordScope { get; init; } = KeywordBlockingScope.BrowsersAndApps;
+    public SearchEngineEnforcementMode SearchEngineMode { get; init; } = SearchEngineEnforcementMode.Unrestricted;
+    public HashSet<string> ApprovedSearchEngineIds { get; init; } =
+        new(SearchEngineCatalog.DefaultApprovedEngineIds, StringComparer.OrdinalIgnoreCase);
+    public List<MixedServiceBlock> MixedServiceBlocks { get; init; } = [];
+
+    public bool HasActiveRestrictions =>
+        BlockedDomains.Count > 0 ||
+        BlockedKeywords.Count > 0 ||
+        SafeSearchEnforced ||
+        HostsProtectionEnabled ||
+        EnabledCategoryPacks.Count > 0 ||
+        SearchEngineMode != SearchEngineEnforcementMode.Unrestricted ||
+        MixedServiceBlocks.Any(b => b.BlocksWeb);
+
+    public HashSet<string> EffectiveBlockedDomains()
+    {
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var d in BlockedDomains)
+        {
+            var cleaned = d.Trim().ToLowerInvariant();
+            if (!string.IsNullOrEmpty(cleaned))
+            {
+                result.Add(cleaned);
+            }
+        }
+
+        foreach (var pack in EnabledCategoryPacks)
+        {
+            result.UnionWith(BlocklistCategoryPackCatalog.GetDomains(pack));
+        }
+
+        foreach (var block in MixedServiceBlocks)
+        {
+            if (block.BlocksWeb)
+            {
+                result.UnionWith(MixedServiceCatalog.GetDomains(block.Service));
+            }
+        }
+
+        result.UnionWith(SearchEngineCatalog.BlockedSearchDomains(SearchEngineMode, ApprovedSearchEngineIds));
+        return result;
+    }
+
+    /// <summary>
+    /// Computes hosts-file enforceable domains while sparing domains that have a sub-path Website Exception
+    /// (e.g., reddit.com/r/dotnet spares reddit.com from hosts so browser URLAllowlist handles it).
+    /// </summary>
+    public HashSet<string> EffectiveHostBlockedDomains()
+    {
+        var exceptionHosts = AllowedWebPatterns
+            .Select(ExtractHost)
+            .Where(h => !string.IsNullOrEmpty(h))
+            .Select(h => h!)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in EffectiveBlockedDomains())
+        {
+            var cleaned = raw.Trim().ToLowerInvariant();
+            if (string.IsNullOrEmpty(cleaned) ||
+                cleaned == "*" ||
+                cleaned.Contains('/') ||
+                cleaned.Contains('*'))
+            {
+                continue;
+            }
+
+            if (IsHostSparedByExceptions(cleaned, exceptionHosts))
+            {
+                continue;
+            }
+
+            result.Add(cleaned);
+        }
+
+        return result;
+    }
+
+    public static bool IsHostSparedByExceptions(string domain, IReadOnlySet<string> exceptionHosts)
+    {
+        if (exceptionHosts.Contains(domain))
+        {
+            return true;
+        }
+
+        foreach (var ex in exceptionHosts)
+        {
+            if (ex.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase) ||
+                domain.EndsWith("." + ex, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static string NormalizeWebPattern(string raw)
+    {
+        var s = raw.Trim().ToLowerInvariant();
+        if (s.StartsWith("https://", StringComparison.Ordinal))
+        {
+            s = s["https://".Length..];
+        }
+        else if (s.StartsWith("http://", StringComparison.Ordinal))
+        {
+            s = s["http://".Length..];
+        }
+
+        if (s.StartsWith("*.", StringComparison.Ordinal))
+        {
+            s = s[2..];
+        }
+
+        while (s.Length > 1 && s.EndsWith('/'))
+        {
+            s = s[..^1];
+        }
+
+        return s;
+    }
+
+    public static string? ExtractHost(string rawPattern)
+    {
+        var normalized = NormalizeWebPattern(rawPattern);
+        if (string.IsNullOrEmpty(normalized))
+        {
+            return null;
+        }
+
+        var slashIdx = normalized.IndexOf('/');
+        if (slashIdx >= 0)
+        {
+            normalized = normalized[..slashIdx];
+        }
+
+        var colonIdx = normalized.IndexOf(':');
+        if (colonIdx >= 0)
+        {
+            normalized = normalized[..colonIdx];
+        }
+
+        return string.IsNullOrWhiteSpace(normalized) ? null : normalized;
+    }
+}
+
+public sealed record RemoteBlocklistsPolicy
+{
+    public bool Enabled { get; init; }
+    public string BaseUrl { get; init; } = CoreGuardConstants.DefaultRemoteListsBaseUrl;
+    public bool AutoSyncEnabled { get; init; } = true;
+    public int AutoSyncIntervalHours { get; init; } = 6;
+    public bool SyncAdultFeeds { get; init; } = true;
+    public bool SyncProxyFeeds { get; init; } = true;
+    public bool SyncAiNsfwFeeds { get; init; } = true;
+    public bool SyncAnonViewerFeeds { get; init; } = true;
+    public RemoteSearchEngineFeedMode SearchEngineFeedMode { get; init; } = RemoteSearchEngineFeedMode.HighPriorityOnly;
+    public bool SyncUnmanagedProxyBrowsers { get; init; } = true;
+    public bool SyncHageziDohBypassIps { get; init; } = true;
+
+    public bool HasActiveRestrictions =>
+        Enabled && (SyncAdultFeeds || SyncProxyFeeds || SyncAiNsfwFeeds || SyncAnonViewerFeeds ||
+                    SearchEngineFeedMode != RemoteSearchEngineFeedMode.Off || SyncUnmanagedProxyBrowsers);
+}
+
+public sealed record BrowserHardeningPolicy
+{
+    public static IReadOnlySet<string> DefaultUnmanagedBrowsers { get; } = new HashSet<string>(
+        [
+            "opera", "opera gx", "operagx", "vivaldi", "tor", "tor browser", "yandex", "yandex browser",
+            "zen", "zen browser", "arc", "duckduckgo", "librewolf", "mullvad browser", "waterfox",
+            "floorp", "thorium", "ungoogled-chromium", "chromium", "pale moon", "basilisk",
+            "seamonkey", "maxthon", "uc browser", "qq browser", "360 browser", "cent browser",
+            "slimjet", "iron", "srware iron", "comodo dragon", "icedragon", "epic privacy browser",
+            "whale", "naver whale", "midori", "falkon", "qutebrowser", "min", "beaker", "sidekick",
+            "wavebox", "shift", "station", "rambox", "ferdium", "ghost browser", "avast secure browser",
+            "avg secure browser"
+        ],
+        StringComparer.OrdinalIgnoreCase);
+
+    public bool ManagedBrowsersEnabled { get; init; }
+    public bool DisableIncognito { get; init; }
+    public bool DisableHistoryDeletion { get; init; }
+    public bool DisableGuestAndProfileCreation { get; init; }
+    public bool DisableDeveloperTools { get; init; }
+    public bool TextOnlyNoImagesMode { get; init; }
+    public HashSet<string> ForcedExtensions { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public bool ForceBrowserDoH { get; init; }
+    public bool BlockUnmanagedBrowsers { get; init; }
+    public bool AutoDetectHeuristicBrowsers { get; init; }
+    public bool BlockEmbeddedWebViewApps { get; init; }
+    public HashSet<string> BlockedBrowserNames { get; init; } =
+        new(DefaultUnmanagedBrowsers, StringComparer.OrdinalIgnoreCase);
+    public bool BlockInternalBrowserEscapeRoutes { get; init; }
+    public bool BlockInstallerDownloads { get; init; }
+    public YouTubeRestrictionMode YouTubeMode { get; init; } = YouTubeRestrictionMode.Unrestricted;
+    public bool LockSafeSearchUrlParameters { get; init; }
+    public HashSet<ManagedBrowserKind> AllowedManagedBrowsers { get; init; } =
+    [
+        ManagedBrowserKind.Chrome,
+        ManagedBrowserKind.Edge,
+        ManagedBrowserKind.Brave,
+        ManagedBrowserKind.Firefox
+    ];
+    public bool BlockUnapprovedExtensions { get; init; }
+    public bool ProtectForcedExtensionSettingsOnDisk { get; init; }
+
+    public bool HasActiveRestrictions =>
+        ManagedBrowsersEnabled || DisableIncognito || DisableHistoryDeletion ||
+        DisableGuestAndProfileCreation || DisableDeveloperTools || TextOnlyNoImagesMode ||
+        ForcedExtensions.Count > 0 || ForceBrowserDoH || BlockUnmanagedBrowsers ||
+        BlockEmbeddedWebViewApps || BlockInternalBrowserEscapeRoutes || BlockInstallerDownloads ||
+        YouTubeMode != YouTubeRestrictionMode.Unrestricted || LockSafeSearchUrlParameters ||
+        BlockUnapprovedExtensions || AllowedManagedBrowsers.Count < 4;
+}
+
+public sealed record AppBlockerPolicy
+{
+    public bool FocusModeEnabled { get; init; }
+    public HashSet<string> AlwaysBlockedAppIdentifiers { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> BlockedAppIdentifiers { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public DateTimeOffset? LockedUntil { get; init; }
+    public DailyScheduleWindow DailySchedule { get; init; } = new();
+    public NewAppGuardMode NewAppGuard { get; init; } = NewAppGuardMode.Off;
+    public HashSet<string> ApprovedAppIdentifiers { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public DailyAllowanceConfig DailyAllowance { get; init; } = new();
+    public TemporaryAllowanceLease ActiveAllowanceLease { get; init; } = new();
+
+    public bool IsLocked(DateTimeOffset now) => LockedUntil is { } until && now < until;
+
+    public bool IsAllowanceTemporarilyActive(IEnumerable<string> candidateIdentifiers, DateTimeOffset now)
+    {
+        if (!DailyAllowance.Enabled || !ActiveAllowanceLease.IsActive(now) || IsLocked(now))
+        {
+            return false;
+        }
+
+        return candidateIdentifiers.Any(c => DailyAllowance.EligibleAppIdentifiers.Contains(c));
+    }
+
+    public bool HasActiveRestrictions =>
+        FocusModeEnabled || AlwaysBlockedAppIdentifiers.Count > 0 || BlockedAppIdentifiers.Count > 0 ||
+        LockedUntil is not null || DailySchedule.Enabled || NewAppGuard != NewAppGuardMode.Off;
+}
+
+public sealed record ShieldProtectionPolicy
+{
+    public static IReadOnlySet<string> DefaultBlockedSettingsItems { get; } = new HashSet<string>(
+        [
+            "lock_on:set time automatically",
+            "date & time",
+            "proxy",
+            "vpn",
+            "other users",
+            "recovery"
+        ],
+        StringComparer.OrdinalIgnoreCase);
+
+    public bool ServiceDaclHardeningEnabled { get; init; }
+    public bool SafeModeRegistrationEnabled { get; init; }
+    public bool SystemTimeAndAuthProtectionEnabled { get; init; }
+    public CliSelfProtectionLevel CliSelfProtectionLevel { get; init; } = CliSelfProtectionLevel.Balanced;
+    public bool BlockShellsAndAdminToolsWhenLocked { get; init; }
+    public bool LockEnforcementFilesImmutable { get; init; }
+    public bool BlockVpnAndProxyAppsWhenLocked { get; init; }
+    public bool ProtectSensitiveSettingsPanesWhenLocked { get; init; }
+    public bool DemoteAdminWhileLocked { get; init; }
+    public TimeSpan? AdminPrivilegeCustomDelay { get; init; }
+    public DateTimeOffset? TemporaryAdminWindowUntil { get; init; }
+    public HashSet<string> BlockedSettingsItems { get; init; } =
+        new(DefaultBlockedSettingsItems, StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, TimeSpan> SettingsRuleCustomDelays { get; init; } =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    public bool HasActiveRestrictions =>
+        ServiceDaclHardeningEnabled || SafeModeRegistrationEnabled || SystemTimeAndAuthProtectionEnabled ||
+        BlockShellsAndAdminToolsWhenLocked || LockEnforcementFilesImmutable ||
+        BlockVpnAndProxyAppsWhenLocked || ProtectSensitiveSettingsPanesWhenLocked || DemoteAdminWhileLocked;
+
+    public TimeSpan EffectiveMinimumDelayForSettingsRule(string ruleKey, TimeSpan baseCriticalDelay)
+    {
+        var effective = baseCriticalDelay;
+        if (SettingsRuleCustomDelays.TryGetValue(ruleKey, out var custom) && custom > effective)
+        {
+            effective = custom;
+        }
+
+        return CooldownSettings.Clamp(effective);
+    }
+
+    public TimeSpan MaximumActiveSettingsRuleCustomDelay()
+    {
+        if (SettingsRuleCustomDelays.Count == 0)
+        {
+            return TimeSpan.Zero;
+        }
+
+        return CooldownSettings.Clamp(SettingsRuleCustomDelays.Values.Max());
+    }
+}
+
+public sealed record ProtectedAppEntry
+{
+    public required string Id { get; init; }
+    public required string DisplayName { get; init; }
+    public required string ExecutablePath { get; init; }
+    public bool ProtectExecutableImmutable { get; init; } = true;
+    public DateTimeOffset? UpdateWindowUntil { get; init; }
+    public string? PinnedAuthenticodeThumbprint { get; init; }
+    public string? LastUpdateVerificationWarning { get; init; }
+}
+
+public sealed record ProtectedFolderEntry
+{
+    public required string Path { get; init; }
+    public required string DisplayName { get; init; }
+    public FolderProtectionMode Mode { get; init; } = FolderProtectionMode.PreventFolderDeleteAllowAppWrites;
+}
+
+public sealed record ResourceProtectionPolicy
+{
+    private static readonly HashSet<string> ForbiddenWindowsRoots = new(StringComparer.OrdinalIgnoreCase)
+    {
+        @"C:\",
+        @"C:\Windows",
+        @"C:\Windows\System32",
+        @"C:\Windows\SysWOW64",
+        @"C:\Program Files",
+        @"C:\Program Files (x86)",
+        @"C:\ProgramData",
+        @"C:\Users"
+    };
+
+    public List<ProtectedAppEntry> ProtectedApps { get; init; } = [];
+    public List<ProtectedFolderEntry> ProtectedFolders { get; init; } = [];
+
+    public bool HasActiveRestrictions => ProtectedApps.Count > 0 || ProtectedFolders.Count > 0;
+
+    /// <summary>
+    /// Rejects critical Windows OS roots, bare drive roots, and bare user profile roots (C:\Users\&lt;name&gt;)
+    /// so locking NTFS ACLs can never brick Windows boot or user login.
+    /// </summary>
+    public static bool IsSafeProtectableFolderPath(string rawPath)
+    {
+        var trimmed = rawPath.Trim().Replace('/', '\\');
+        if (trimmed.Length < 4 || trimmed[1] != ':' || trimmed[2] != '\\')
+        {
+            return false;
+        }
+
+        var normalized = trimmed.TrimEnd('\\');
+        if (normalized.Length == 2) // e.g. "C:"
+        {
+            return false;
+        }
+
+        if (ForbiddenWindowsRoots.Contains(normalized) || ForbiddenWindowsRoots.Contains(normalized + @"\"))
+        {
+            return false;
+        }
+
+        if (normalized.StartsWith(@"C:\Windows\", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        // Reject bare C:\Users\<username>
+        var segments = normalized.Split('\\', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 3 &&
+            string.Equals(segments[1], "Users", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return true;
+    }
+}
+
+public sealed record PolicyConfiguration
+{
+    private static readonly HashSet<string> CoreProtectedSystemAndSelfTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "coreguard", "coreguardapp", "coreguardservice", "coreguardagent",
+        "explorer", "csrss", "smss", "wininit", "winlogon", "services", "lsass",
+        "svchost", "dwm", "conhost", "sihost", "ctfmon", "fontdrvhost", "runtimebroker",
+        "searchhost", "startmenuexperiencehost", "shellexperiencehost", "msmpeng"
+    };
+
+    public DnsPolicy Dns { get; init; } = new();
+    public WebFilterPolicy WebFilter { get; init; } = new();
+    public RemoteBlocklistsPolicy RemoteLists { get; init; } = new();
+    public BrowserHardeningPolicy BrowserHardening { get; init; } = new();
+    public AppBlockerPolicy AppBlocker { get; init; } = new();
+    public ShieldProtectionPolicy Shields { get; init; } = new();
+    public ResourceProtectionPolicy ResourceProtection { get; init; } = new();
+
+    public bool HasActiveRestrictions =>
+        Dns.HasActiveRestrictions ||
+        WebFilter.HasActiveRestrictions ||
+        RemoteLists.HasActiveRestrictions ||
+        BrowserHardening.HasActiveRestrictions ||
+        AppBlocker.HasActiveRestrictions ||
+        Shields.HasActiveRestrictions ||
+        ResourceProtection.HasActiveRestrictions;
+
+    public static string CanonicalAppToken(string candidate)
+    {
+        var lower = candidate.Trim().ToLowerInvariant();
+        if (lower.EndsWith(".exe", StringComparison.Ordinal))
+        {
+            lower = lower[..^4];
+        }
+        else if (lower.EndsWith(".app", StringComparison.Ordinal))
+        {
+            lower = lower[..^4];
+        }
+
+        var chars = lower.Where(char.IsLetterOrDigit).ToArray();
+        return new string(chars);
+    }
+
+    public static bool IsProtectedFromBlocking(string candidate)
+    {
+        var token = CanonicalAppToken(candidate);
+        return !string.IsNullOrEmpty(token) && CoreProtectedSystemAndSelfTokens.Contains(token);
+    }
+}

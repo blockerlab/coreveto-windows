@@ -1,0 +1,38 @@
+# CoreGuard for Windows — Milestone Plan
+
+Use this phased plan to build from a fully tested cross-platform core up to a hardened Windows 11 release.
+
+## Milestone 1 — `CoreGuard.Core` Parity & Tests *(Runs natively on macOS / Linux / Windows)*
+- [x] Solution skeleton (`CoreGuard.sln`, `Directory.Build.props`, `Directory.Packages.props`).
+- [x] Full `PolicyEngine`, asymmetric two-tier cooldowns, `PasscodeDigest`, `MonotonicClockAnchor`, and `coredpc` 14-feed catalog.
+- [x] Full port of `PolicyConfiguration` sections (`DNS`, `WebFilter`, `RemoteLists`, `BrowserHardening`, `AppBlocker`, `FocusSchedules`, `Shields`, `ResourceProtection`).
+- [x] `KeywordMatcher`, `SearchEngineCatalog`, `RuleEvaluator`, `BrowserExtensionParser`, `DailyAllowance`, `CoreGuardBackupPayload`, `ProfileRecoveryCardCrypto` (AES-256-GCM), and `ReleaseSignature` (Ed25519 + monotonic semver).
+- [x] Cross-platform xUnit test suite covering all `CoreGuard.Core` subsystems.
+
+## Milestone 2 — `CoreGuard.Service` Baseline, IPC, Browser Policies & Loopback DNS
+- [ ] Hardened Named Pipe server (`\\.\pipe\CoreGuard.IPC`) with ACLs + `GetNamedPipeClientProcessId` binary verification and matching client in `CoreGuard.App`.
+- [ ] Atomic `state.json` persistence in `C:\ProgramData\CoreGuard` with `SYSTEM`-only NTFS ACLs.
+- [ ] `BrowserPolicyWriter`: Chrome / Edge / Brave `HKLM\SOFTWARE\Policies\*` (respecting 1,000-entry `URLBlocklist` cap, `ExtensionSettings` JSON, Store-hosted uBlock Origin Lite / Plucky Lite) + Firefox `distribution\policies.json`.
+- [ ] `HostsFileManager` (`C:\Windows\System32\drivers\etc\hosts`) + `DnsFlushResolverCache`.
+- [ ] Built-in C# loopback DoH/DoT DNS server (`127.0.0.1:53` & `[::1]:53`) with `coredpc` feed matching, SafeSearch VIP/CNAME enforcement, and live block logging.
+- [ ] Disable `Smart Multi-Homed Name Resolution` (`DisableSmartNameResolution = 1`).
+
+## Milestone 3 — WFP Firewall, Process Enforcer & WPF-UI Dashboard
+- [ ] WFP Engine via `Microsoft.Windows.CsWin32`: Provider + high-weight Sublayer (`0xFFFF`), `FWPM_FILTER_FLAG_BOOTTIME` + `FWPM_FILTER_FLAG_PERSISTENT`, IPv4 + IPv6, `ALE_APP_ID` scoping, HaGeZi DoH bypass IP sync.
+- [ ] Captive Portal NCSI Detector (`www.msftconnecttest.com/connecttest.txt`, 300s grace) + loopback/DHCP exemptions.
+- [ ] Process Enforcer + PE metadata/Authenticode inspector (unmanaged browsers, VPN/proxy clients, scheduled app blocker, Smart Quarantine).
+- [ ] Build all 12 Fluent tabs in `CoreGuard.App` (Dashboard, Cooldown & Anti-Tampering, Settings & Locks, Element Picker, DNS & Firewall, Web & Keyword Filter, Browser Hardening, App Blocker, Focus & Schedules, App & Folder Protector, Recovery & Backups, Audit Log).
+
+## Milestone 4 — `CoreGuard.Agent`, Settings Guard & Hybrid Clock Defense
+- [ ] Session 0 -> Session 1+ agent lifecycle watchdog + 30s heartbeat.
+- [ ] `SettingsPageVisibility` native registry hardening.
+- [ ] COM UI Automation (`Interop.UIAutomationClient`) window/URL/keyword scanner and interactive **Element Picker**.
+- [ ] `SetWindowsHookEx` (`WH_MOUSE_LL` / `WH_KEYBOARD_LL`) Settings input interceptor + System Tray & Toast alerts.
+- [ ] Hybrid Clock-Tamper Defense (`GetTickCount64` + boot ID + high-water mark + HTTPS `Date`/NTS verification).
+
+## Milestone 5 — Hardening, Admin Demotion & Signed Installer *(Test ONLY on snapshotted Win11 VM)*
+- [ ] Service DACL hardening (`SetServiceObjectSecurity`) + `sc failure` recovery + `SYSTEM` Scheduled Task watchdog + Safe Mode `SafeBoot` registration.
+- [ ] `ReadDirectoryChangesW` & `RegNotifyChangeKeyValue` tamper watchers (~150ms self-heal).
+- [ ] NTFS App & Folder Protector (Deny-Delete/Write + original owner restore + Authenticode publisher pinning).
+- [ ] Temporary Standard-User Demotion (`S-1-5-32-544`), elevated shell termination, timed admin windows (`15m/30m`), and recovery failsafes (tested with Win11 Administrator Protection ON & OFF).
+- [ ] Inno Setup 1-click `.exe` installer, Ed25519 `ReleaseSignature.json` anti-downgrade updater, and SignPath Foundation open-source code signing.

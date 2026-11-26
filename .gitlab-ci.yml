@@ -1,0 +1,44 @@
+stages:
+  - audit
+  - test
+  - build
+
+variables:
+  COREGUARD_WINDOWS_RUNNER_TAG: "windows-coreguard"
+  DOTNET_NOLOGO: "true"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+
+source_security_audit:
+  stage: audit
+  image: alpine:3.20
+  rules:
+    - if: '$CI_COMMIT_TAG'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  before_script:
+    - apk add --no-cache bash grep coreutils
+  script:
+    - bash ./scripts/audit-source.sh
+
+core_unit_tests:
+  stage: test
+  image: mcr.microsoft.com/dotnet/sdk:10.0
+  rules:
+    - if: '$CI_COMMIT_TAG'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  script:
+    - dotnet test tests/CoreGuard.Core.Tests/CoreGuard.Core.Tests.csproj -c Release --verbosity normal
+
+windows_full_build:
+  stage: build
+  tags:
+    - $COREGUARD_WINDOWS_RUNNER_TAG
+  rules:
+    - if: '$COREGUARD_ENABLE_WINDOWS_CI == "true"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+      allow_failure: true
+  script:
+    - dotnet build CoreGuard.sln -c Release
+    - dotnet test tests/CoreGuard.Core.Tests/CoreGuard.Core.Tests.csproj -c Release --no-build
