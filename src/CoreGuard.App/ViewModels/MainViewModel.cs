@@ -35,6 +35,8 @@ public sealed partial class MainViewModel : ObservableObject
     public IReadOnlyList<FirewallMode> FirewallModes { get; } = Enum.GetValues<FirewallMode>();
     public IReadOnlyList<YouTubeRestrictionMode> YouTubeModes { get; } = Enum.GetValues<YouTubeRestrictionMode>();
     public IReadOnlyList<NewAppGuardMode> NewAppGuardModes { get; } = Enum.GetValues<NewAppGuardMode>();
+    public IReadOnlyList<CommandPromptLockMode> CommandPromptLockModes { get; } = Enum.GetValues<CommandPromptLockMode>();
+    public IReadOnlyList<AppLockerEnforcementMode> AppLockerModes { get; } = Enum.GetValues<AppLockerEnforcementMode>();
     public IReadOnlyList<RemoteBlocklistFeed> RemoteFeeds => RemoteBlocklistCatalog.AllFeeds;
     public IReadOnlyList<BlocklistCategoryPack> CategoryPacks { get; } = Enum.GetValues<BlocklistCategoryPack>();
     public IReadOnlyList<MixedService> MixedServices { get; } = Enum.GetValues<MixedService>();
@@ -93,6 +95,40 @@ public sealed partial class MainViewModel : ObservableObject
 
     [ObservableProperty]
     private bool _demoteAdminWhileLocked;
+
+    // Optional & customizable OS Tamper Locks + AppLocker
+    [ObservableProperty]
+    private bool _disableTaskManager;
+
+    [ObservableProperty]
+    private bool _disableRegistryTools;
+
+    [ObservableProperty]
+    private CommandPromptLockMode _selectedCommandPromptLock = CommandPromptLockMode.Off;
+
+    [ObservableProperty]
+    private bool _hideRunDialog;
+
+    [ObservableProperty]
+    private string _exemptShellTokensInput = string.Empty;
+
+    [ObservableProperty]
+    private AppLockerEnforcementMode _selectedAppLockerMode = AppLockerEnforcementMode.Off;
+
+    [ObservableProperty]
+    private bool _appLockerBlockUnmanagedBrowsers = true;
+
+    [ObservableProperty]
+    private bool _appLockerBlockAlwaysBlockedApps = true;
+
+    [ObservableProperty]
+    private bool _appLockerBlockShells;
+
+    [ObservableProperty]
+    private string _appLockerCustomDenyPathsInput = string.Empty;
+
+    [ObservableProperty]
+    private string _appLockerCustomAllowPathsInput = string.Empty;
 
     [ObservableProperty]
     private string _overridePasscodeInput = string.Empty;
@@ -326,6 +362,46 @@ public sealed partial class MainViewModel : ObservableObject
         SendMutationAsync(IpcCommandType.SetDemoteAdminWhileLocked, DemoteAdminWhileLocked, cancellationToken);
 
     [RelayCommand]
+    private Task ApplyOsTamperLocksAsync(CancellationToken cancellationToken)
+    {
+        var exempt = ExemptShellTokensInput
+            .Split([',', ';', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var opts = new OsTamperLockOptions
+        {
+            DisableTaskManager = DisableTaskManager,
+            DisableRegistryTools = DisableRegistryTools,
+            CommandPromptLock = SelectedCommandPromptLock,
+            HideRunDialog = HideRunDialog,
+            ExemptShellAndAdminTokens = exempt
+        };
+        return SendMutationAsync(IpcCommandType.SetOsTamperLocks, opts, cancellationToken);
+    }
+
+    [RelayCommand]
+    private Task ApplyAppLockerOptionsAsync(CancellationToken cancellationToken)
+    {
+        var denyPaths = AppLockerCustomDenyPathsInput
+            .Split([',', ';', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var allowPaths = AppLockerCustomAllowPathsInput
+            .Split([',', ';', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var opts = new AppLockerOptions
+        {
+            Mode = SelectedAppLockerMode,
+            BlockUnmanagedBrowsers = AppLockerBlockUnmanagedBrowsers,
+            BlockAlwaysBlockedApps = AppLockerBlockAlwaysBlockedApps,
+            BlockShellsAndAdminTools = AppLockerBlockShells,
+            CustomDenyPaths = denyPaths,
+            CustomAllowPaths = allowPaths
+        };
+        return SendMutationAsync(IpcCommandType.SetAppLockerOptions, opts, cancellationToken);
+    }
+
+    [RelayCommand]
     private Task RequestTemporaryAdminWindowAsync(CancellationToken cancellationToken) =>
         SendMutationAsync(IpcCommandType.RequestTemporaryAdminWindow, 15, cancellationToken);
 
@@ -385,6 +461,21 @@ public sealed partial class MainViewModel : ObservableObject
         CriticalDelayHours = snapshot.Cooldown.CriticalMinimumDelay.TotalHours;
         PermitDirectTightening = snapshot.Cooldown.PermitDirectTightening;
         DemoteAdminWhileLocked = snapshot.Configuration.Shields.DemoteAdminWhileLocked;
+
+        var osLocks = snapshot.Configuration.Shields.OsTamperLocks;
+        DisableTaskManager = osLocks.DisableTaskManager;
+        DisableRegistryTools = osLocks.DisableRegistryTools;
+        SelectedCommandPromptLock = osLocks.CommandPromptLock;
+        HideRunDialog = osLocks.HideRunDialog;
+        ExemptShellTokensInput = string.Join(", ", osLocks.ExemptShellAndAdminTokens);
+
+        var appLocker = snapshot.Configuration.Shields.AppLocker;
+        SelectedAppLockerMode = appLocker.Mode;
+        AppLockerBlockUnmanagedBrowsers = appLocker.BlockUnmanagedBrowsers;
+        AppLockerBlockAlwaysBlockedApps = appLocker.BlockAlwaysBlockedApps;
+        AppLockerBlockShells = appLocker.BlockShellsAndAdminTools;
+        AppLockerCustomDenyPathsInput = string.Join(", ", appLocker.CustomDenyPaths);
+        AppLockerCustomAllowPathsInput = string.Join(", ", appLocker.CustomAllowPaths);
 
         DnsEnforcementEnabled = snapshot.Configuration.Dns.Enabled;
         SelectedFirewallMode = snapshot.Configuration.Dns.FirewallMode;

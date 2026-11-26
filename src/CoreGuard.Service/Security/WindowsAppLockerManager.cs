@@ -1,0 +1,191 @@
+using System.Diagnostics;
+using System.Xml.Linq;
+using CoreGuard.Core.Models;
+using CoreGuard.Core.Security;
+using Microsoft.Extensions.Logging;
+using Microsoft.Win32;
+
+namespace CoreGuard.Service.Security;
+
+/// <summary>
+/// Optional kernel pre-launch AppLocker manager for Windows 10/11 Pro, Enterprise, and Education.
+/// Auto-detects Windows Home (Core*) editions and skips gracefully so WindowsProcessEnforcer handles enforcement.
+/// Preserves existing non-CoreGuard AppLocker rules when merging/cleaning up.
+/// </summary>
+public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> logger)
+{
+    private const string CurrentVersionKey = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    private string? _lastAppliedXml;
+    private bool? _editionSupported;
+
+    public bool IsEditionSupported()
+    {
+        if (_editionSupported is { } cached)
+        {
+            return cached;
+        }
+
+        try
+        {
+            using var key = Registry.LocalMachine.OpenSubKey(CurrentVersionKey, writable: false);
+            var editionId = (key?.GetValue("EditionID") as string ?? string.Empty).Trim();
+            // Windows Home editions report EditionID starting with "Core" (Core, CoreSingleLanguage, CoreCountrySpecific, CoreN).
+            _editionSupported = !string.IsNullOrEmpty(editionId) &&
+                                !editionId.StartsWith("Core", StringComparison.OrdinalIgnoreCase);
+            return _editionSupported.Value;
+        }
+        catch (Exception)
+        {
+            _editionSupported = false;
+            return false;
+        }
+    }
+
+    public void Reconcile(PolicyConfiguration config, bool isUninstallAuthorized)
+    {
+        if (!IsEditionSupported())
+        {
+            return;
+        }
+
+        var effectiveConfig = isUninstallAuthorized
+            ? config with { Shields = config.Shields with { AppLocker = new AppLockerOptions() } }
+            : config;
+
+        var desiredXml = AppLockerPolicyBuilder.BuildXml(effectiveConfig);
+        if (string.Equals(desiredXml, _lastAppliedXml, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (!effectiveConfig.Shields.AppLocker.IsEnabled && _lastAppliedXml is null)
+        {
+            // Never touch existing system AppLocker policies if CoreGuard AppLocker was never enabled.
+            _lastAppliedXml = desiredXml;
+            return;
+        }
+
+        try
+        {
+            EnsureAppIdServiceRunning();
+            var mergedXml = MergeWithExistingLocalPolicy(desiredXml);
+
+            var tmpFile = Path.Combine(Path.GetTempPath(), $"coreguard-applocker-{Guid.NewGuid():N}.xml");
+            File.WriteAllText(tmpFile, mergedXml);
+            try
+            {
+                var ps = $"Set-AppLockerPolicy -XmlPolicy '{tmpFile}'";
+                RunPowerShell(ps);
+                _lastAppliedXml = desiredXml;
+                logger.LogInformation("Reconciled Windows AppLocker policy (Mode={Mode}).",
+                    effectiveConfig.Shields.AppLocker.Mode);
+            }
+            finally
+            {
+                if (File.Exists(tmpFile))
+                {
+                    File.Delete(tmpFile);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is PlatformNotSupportedException or System.ComponentModel.Win32Exception)
+        {
+            logger.LogDebug(ex, "AppLocker PowerShell tooling unavailable on non-Windows host.");
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Failed to apply AppLocker policy; falling back to WindowsProcessEnforcer.");
+        }
+    }
+
+    private string MergeWithExistingLocalPolicy(string coreGuardXml)
+    {
+        var existingRaw = RunPowerShell("Get-AppLockerPolicy -Local -Xml");
+        var incomingDoc = XDocument.Parse(coreGuardXml);
+
+        if (string.IsNullOrWhiteSpace(existingRaw) || !existingRaw.Contains("<AppLockerPolicy", StringComparison.Ordinal))
+        {
+            return incomingDoc.ToString();
+        }
+
+        var existingDoc = XDocument.Parse(existingRaw);
+        var existingRoot = existingDoc.Root!;
+        var incomingRoot = incomingDoc.Root!;
+
+        // Remove any previous CoreGuard-owned rules before inserting current rules.
+        foreach (var el in existingRoot.Descendants()
+                     .Where(e => ((string?)e.Attribute("Name"))?.StartsWith(AppLockerPolicyBuilder.RuleNamePrefix, StringComparison.Ordinal) == true)
+                     .ToList())
+        {
+            el.Remove();
+        }
+
+        foreach (var inColl in incomingRoot.Elements("RuleCollection"))
+        {
+            var type = (string?)inColl.Attribute("Type");
+            var mode = (string?)inColl.Attribute("EnforcementMode");
+            var targetColl = existingRoot.Elements("RuleCollection")
+                .FirstOrDefault(c => string.Equals((string?)c.Attribute("Type"), type, StringComparison.OrdinalIgnoreCase));
+
+            if (targetColl is null)
+            {
+                existingRoot.Add(new XElement(inColl));
+            }
+            else
+            {
+                if (!string.IsNullOrEmpty(mode))
+                {
+                    targetColl.SetAttributeValue("EnforcementMode", mode);
+                }
+
+                foreach (var rule in inColl.Elements())
+                {
+                    targetColl.Add(new XElement(rule));
+                }
+            }
+        }
+
+        return existingDoc.ToString();
+    }
+
+    private static void EnsureAppIdServiceRunning()
+    {
+        RunProcess("sc.exe", "config AppIDSvc start= auto");
+        RunProcess("sc.exe", "start AppIDSvc");
+    }
+
+    private static string RunPowerShell(string script)
+    {
+        using var proc = Process.Start(new ProcessStartInfo
+        {
+            FileName = "powershell.exe",
+            Arguments = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"{script}\"",
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        });
+        if (proc is null)
+        {
+            return string.Empty;
+        }
+
+        var stdout = proc.StandardOutput.ReadToEnd();
+        proc.WaitForExit(15_000);
+        return stdout;
+    }
+
+    private static void RunProcess(string file, string args)
+    {
+        using var proc = Process.Start(new ProcessStartInfo
+        {
+            FileName = file,
+            Arguments = args,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        });
+        proc?.WaitForExit(5000);
+    }
+}

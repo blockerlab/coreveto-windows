@@ -20,7 +20,9 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
         @"SOFTWARE\Policies\Microsoft\Edge",
         @"SOFTWARE\Policies\BraveSoftware\Brave",
         @"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
-        @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer"
+        @"SOFTWARE\Policies\Microsoft\Windows\System",
+        @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer",
+        @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
     ];
 
     private readonly List<FileSystemWatcher> _fileWatchers = [];

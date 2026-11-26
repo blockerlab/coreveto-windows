@@ -1,4 +1,7 @@
+using System.Xml.Linq;
+using CoreGuard.Core.Engine;
 using CoreGuard.Core.Models;
+using CoreGuard.Core.Processes;
 using CoreGuard.Core.Security;
 using Xunit;
 
@@ -25,7 +28,6 @@ public sealed class Milestone5Tests
             Shields = new ShieldProtectionPolicy { DemoteAdminWhileLocked = true }
         };
 
-        // Active lock -> demotes ONLY interactive RID >= 1000 admin, leaving RID-500 untouched
         var demotePlan = AdminDemotionPlanner.BuildPlan(
             lockedConfig,
             isUninstallAuthorized: false,
@@ -37,7 +39,6 @@ public sealed class Milestone5Tests
         Assert.Empty(demotePlan.SidsToRestore);
         Assert.True(demotePlan.KillElevatedShells);
 
-        // Temporary Admin Window active -> restores demoted user SID immediately
         var tempWindowConfig = lockedConfig with
         {
             Shields = lockedConfig.Shields with { TemporaryAdminWindowUntil = BaseTime.AddMinutes(30) }
@@ -52,7 +53,6 @@ public sealed class Milestone5Tests
         Assert.Empty(tempRestorePlan.SidsToDemote);
         Assert.Equal([interactiveUser], tempRestorePlan.SidsToRestore);
 
-        // Uninstall authorized -> restores demoted user SID immediately even while DemoteAdminWhileLocked=true
         var uninstallRestorePlan = AdminDemotionPlanner.BuildPlan(
             lockedConfig,
             isUninstallAuthorized: true,
@@ -67,14 +67,109 @@ public sealed class Milestone5Tests
     [Fact]
     public void ServiceHardeningDefinitions_HardenedSddlStripsAdminStopDeleteWriteDac_StandardRestoresIt()
     {
-        // Hardened SDDL gives LocalSystem (SY) full control, restricts Builtin Administrators (BA) to CCLCSWRPLO
         Assert.Contains("(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)", ServiceHardeningDefinitions.HardenedServiceSddl);
         Assert.Contains("(A;;CCLCSWRPLO;;;BA)", ServiceHardeningDefinitions.HardenedServiceSddl);
         Assert.DoesNotContain("WP;;;BA", ServiceHardeningDefinitions.HardenedServiceSddl);
         Assert.DoesNotContain("SD;;;BA", ServiceHardeningDefinitions.HardenedServiceSddl);
         Assert.DoesNotContain("WD;;;BA", ServiceHardeningDefinitions.HardenedServiceSddl);
-
-        // Standard SDDL restores full control to BA on uninstall/unlock
         Assert.Contains("(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)", ServiceHardeningDefinitions.StandardServiceSddl);
+    }
+
+    [Fact]
+    public void AppLockerPolicyBuilder_GeneratesSafeBaselineAndCustomCustomizableRules()
+    {
+        var config = new PolicyConfiguration
+        {
+            BrowserHardening = new BrowserHardeningPolicy { BlockUnmanagedBrowsers = true },
+            AppBlocker = new AppBlockerPolicy
+            {
+                AlwaysBlockedAppIdentifiers = new HashSet<string>(["Steam.exe", "CoreGuard.App.exe"], StringComparer.OrdinalIgnoreCase)
+            },
+            Shields = new ShieldProtectionPolicy
+            {
+                BlockShellsAndAdminToolsWhenLocked = true,
+                OsTamperLocks = new OsTamperLockOptions
+                {
+                    ExemptShellAndAdminTokens = new HashSet<string>(["powershell"], StringComparer.OrdinalIgnoreCase)
+                },
+                AppLocker = new AppLockerOptions
+                {
+                    Mode = AppLockerEnforcementMode.Enforce,
+                    BlockUnmanagedBrowsers = true,
+                    BlockAlwaysBlockedApps = true,
+                    BlockShellsAndAdminTools = true,
+                    CustomAllowPaths = new HashSet<string>([@"%LOCALAPPDATA%\Programs\Microsoft VS Code\*"], StringComparer.OrdinalIgnoreCase),
+                    CustomDenyPaths = new HashSet<string>([@"%USERPROFILE%\Downloads\*.exe"], StringComparer.OrdinalIgnoreCase),
+                    CustomDenyHashes = [new AppLockerHashRule("abcd1234", "bad.exe", 4096)]
+                }
+            }
+        };
+
+        var xml = AppLockerPolicyBuilder.BuildXml(config);
+        var doc = XDocument.Parse(xml);
+        var exeColl = doc.Root!.Element("RuleCollection");
+        Assert.NotNull(exeColl);
+        Assert.Equal("EnforceRules", (string?)exeColl!.Attribute("EnforcementMode"));
+
+        var rules = exeColl.Elements().ToList();
+        // Safety rules always present
+        Assert.Contains(rules, r => (string?)r.Attribute("Name") == "CoreGuard: Allow Windows OS");
+        Assert.Contains(rules, r => (string?)r.Attribute("Name") == "CoreGuard: Allow Program Files");
+
+        // Custom allow & deny rules included
+        Assert.Contains(rules, r => (string?)r.Attribute("Action") == "Allow" && ((string?)r.Attribute("Name"))!.Contains("VS Code"));
+        Assert.Contains(rules, r => (string?)r.Attribute("Action") == "Deny" && ((string?)r.Attribute("Name"))!.Contains("Steam.exe"));
+        Assert.Contains(rules, r => (string?)r.Attribute("Action") == "Deny" && ((string?)r.Attribute("Name"))!.Contains("Downloads"));
+        Assert.Contains(rules, r => r.Name == "FileHashRule");
+
+        // Self-protection: CoreGuard.App.exe must never receive a Deny rule
+        Assert.DoesNotContain(rules, r => ((string?)r.Attribute("Name"))!.Contains("CoreGuard.App.exe"));
+
+        // Exempt shell ("powershell") is NOT denied, while "regedit.exe" IS denied
+        Assert.DoesNotContain(rules, r => ((string?)r.Attribute("Name"))!.Contains("powershell.exe"));
+        Assert.Contains(rules, r => ((string?)r.Attribute("Name"))!.Contains("regedit.exe"));
+    }
+
+    [Fact]
+    public void OsTamperLocks_RespectCooldownAsymmetry_AndShellExemptionsInProcessEvaluator()
+    {
+        var engine = new PolicyEngine();
+
+        var tightened = new OsTamperLockOptions
+        {
+            DisableTaskManager = true,
+            DisableRegistryTools = true,
+            CommandPromptLock = CommandPromptLockMode.BlockAll,
+            ExemptShellAndAdminTokens = new HashSet<string>(["pwsh"], StringComparer.OrdinalIgnoreCase)
+        };
+
+        // Initial setup (when no restrictions are active yet) applies immediately
+        Assert.True(engine.SetOsTamperLocks(tightened, BaseTime).AppliedImmediately);
+
+        // Process evaluator respects custom shell exemption ("pwsh" allowed while "regedit" killed)
+        engine.Configuration = engine.Configuration with
+        {
+            Shields = engine.Configuration.Shields with
+            {
+                ServiceDaclHardeningEnabled = true,
+                BlockShellsAndAdminToolsWhenLocked = true
+            }
+        };
+        Assert.False(ProcessPolicyEvaluator.Evaluate(new(50, "pwsh", @"C:\Program Files\PowerShell\7\pwsh.exe"), engine.Configuration, BaseTime).ShouldTerminate);
+        Assert.True(ProcessPolicyEvaluator.Evaluate(new(51, "regedit", @"C:\Windows\regedit.exe"), engine.Configuration, BaseTime).ShouldTerminate);
+
+        // Relaxing DisableTaskManager or adding a new exemption while locked queues at Critical delay
+        var relaxed = tightened with { DisableTaskManager = false };
+        var res = engine.SetOsTamperLocks(relaxed, BaseTime.AddMinutes(1));
+        Assert.False(res.AppliedImmediately);
+        Assert.Equal(PolicyChangeSeverity.Critical, res.QueuedChange!.Severity);
+
+        var addedExemption = tightened with
+        {
+            ExemptShellAndAdminTokens = new HashSet<string>(["pwsh", "cmd"], StringComparer.OrdinalIgnoreCase)
+        };
+        var exRes = engine.SetOsTamperLocks(addedExemption, BaseTime.AddMinutes(2));
+        Assert.False(exRes.AppliedImmediately);
+        Assert.Equal(PolicyChangeSeverity.Critical, exRes.QueuedChange!.Severity);
     }
 }

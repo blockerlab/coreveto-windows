@@ -34,6 +34,7 @@ builder.Services.AddSingleton(_ =>
 builder.Services.AddSingleton<StateStore>();
 builder.Services.AddSingleton<NamedPipeIpcServer>();
 builder.Services.AddSingleton<ILocalDnsServer, LocalDnsServer>();
+builder.Services.AddSingleton<WindowsInterfaceDnsManager>();
 builder.Services.AddSingleton<IWfpFirewallManager, WfpFirewallManager>();
 builder.Services.AddSingleton<CaptivePortalDetector>();
 builder.Services.AddSingleton<IBrowserPolicyWriter, WindowsBrowserPolicyWriter>();
@@ -41,6 +42,8 @@ builder.Services.AddSingleton<WindowsHostsFileManager>();
 builder.Services.AddSingleton<RemoteBlocklistSyncManager>();
 builder.Services.AddSingleton<WindowsProcessEnforcer>();
 builder.Services.AddSingleton<WindowsSettingsVisibilityWriter>();
+builder.Services.AddSingleton<WindowsOsPolicyHardener>();
+builder.Services.AddSingleton<WindowsAppLockerManager>();
 builder.Services.AddSingleton<SessionAgentWatchdog>();
 builder.Services.AddSingleton<ServiceDaclHardener>();
 builder.Services.AddSingleton<WindowsAdminDemotionManager>();

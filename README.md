@@ -4,6 +4,15 @@ Open-source native Windows self-control, DNS/WFP firewall enforcement, browser h
 
 Licensed under the **Apache License 2.0**.
 
+## Supported Operating Systems
+
+- **Supported:** **Windows 10 (version 2004 / Build 19041 or newer)** and **Windows 11** (`x64` and `arm64`, Home / Pro / Education / Enterprise — non-"N" editions recommended).
+  - Core HKLM policies (`DisableTaskMgr`, `DisableRegistryTools`, `DisableCMD`, `SettingsPageVisibility`, Chrome/Edge/Brave policies), WFP firewall locks, loopback DNS (`127.0.0.1:53` & `[::1]:53`), and Admin Demotion work across **Home, Pro, and Enterprise**.
+  - Optional kernel pre-launch **AppLocker** enforcement is automatically enabled on **Pro / Enterprise / Education** and gracefully skipped on **Home** (where the 1s PE-inspecting `WindowsProcessEnforcer` handles enforcement).
+- **Not Supported (Windows 7 / 8 / 8.1 / Vista / XP):**
+  - **.NET 10 LTS** requires Windows 10+; Microsoft dropped Windows 7 and 8/8.1 support after .NET 6.
+  - Modern WFP `ALE_APP_ID`, `SettingsPageVisibility`, `SetInterfaceDnsSettings`, WPF-UI Fluent/Mica controls, and actively patched Chromium/Firefox policy engines also require Windows 10/11.
+
 ## Architecture at a Glance
 
 CoreGuard for Windows uses a strict **3-process + shared core** architecture on **.NET 10 (LTS)** so kernel-level network enforcement, interactive desktop guards, and the Fluent UI stay cleanly isolated across Windows' **Session 0** boundary:

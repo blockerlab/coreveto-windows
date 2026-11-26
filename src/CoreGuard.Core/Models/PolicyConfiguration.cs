@@ -74,10 +74,95 @@ public enum FolderProtectionMode
     StrictImmutableVault = 2
 }
 
+public enum CommandPromptLockMode
+{
+    Off = 0,
+    BlockInteractiveAllowScripts = 2,
+    BlockAll = 1
+}
+
+public enum AppLockerEnforcementMode
+{
+    Off = 0,
+    AuditOnly = 1,
+    Enforce = 2
+}
+
+public sealed record AppLockerHashRule(
+    string Sha256Hex,
+    string SourceFileName,
+    long SourceFileLength);
+
+public sealed record AppLockerOptions
+{
+    public AppLockerEnforcementMode Mode { get; init; } = AppLockerEnforcementMode.Off;
+    public bool BlockUnmanagedBrowsers { get; init; } = true;
+    public bool BlockAlwaysBlockedApps { get; init; } = true;
+    public bool BlockShellsAndAdminTools { get; init; }
+    public bool QuarantineUserDirectories { get; init; }
+    public HashSet<string> CustomDenyPaths { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> CustomAllowPaths { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public List<AppLockerHashRule> CustomDenyHashes { get; init; } = [];
+    public HashSet<string> CustomAllowPublisherNames { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public bool IsEnabled => Mode != AppLockerEnforcementMode.Off;
+
+    public bool Equals(AppLockerOptions? other)
+    {
+        if (other is null) return false;
+        if (ReferenceEquals(this, other)) return true;
+        return Mode == other.Mode &&
+               BlockUnmanagedBrowsers == other.BlockUnmanagedBrowsers &&
+               BlockAlwaysBlockedApps == other.BlockAlwaysBlockedApps &&
+               BlockShellsAndAdminTools == other.BlockShellsAndAdminTools &&
+               QuarantineUserDirectories == other.QuarantineUserDirectories &&
+               CustomDenyPaths.SetEquals(other.CustomDenyPaths) &&
+               CustomAllowPaths.SetEquals(other.CustomAllowPaths) &&
+               CustomDenyHashes.SequenceEqual(other.CustomDenyHashes) &&
+               CustomAllowPublisherNames.SetEquals(other.CustomAllowPublisherNames);
+    }
+
+    public override int GetHashCode() => HashCode.Combine(Mode, BlockUnmanagedBrowsers, BlockAlwaysBlockedApps, BlockShellsAndAdminTools, QuarantineUserDirectories);
+}
+
+public sealed record OsTamperLockOptions
+{
+    public bool DisableTaskManager { get; init; }
+    public bool DisableRegistryTools { get; init; }
+    public CommandPromptLockMode CommandPromptLock { get; init; } = CommandPromptLockMode.Off;
+    public bool HideRunDialog { get; init; }
+    public bool DisableControlPanelAndSettings { get; init; }
+    public HashSet<string> ExemptShellAndAdminTokens { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> CustomBlockedProcessTokens { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public bool HasAnyLock =>
+        DisableTaskManager ||
+        DisableRegistryTools ||
+        CommandPromptLock != CommandPromptLockMode.Off ||
+        HideRunDialog ||
+        DisableControlPanelAndSettings;
+
+    public bool Equals(OsTamperLockOptions? other)
+    {
+        if (other is null) return false;
+        if (ReferenceEquals(this, other)) return true;
+        return DisableTaskManager == other.DisableTaskManager &&
+               DisableRegistryTools == other.DisableRegistryTools &&
+               CommandPromptLock == other.CommandPromptLock &&
+               HideRunDialog == other.HideRunDialog &&
+               DisableControlPanelAndSettings == other.DisableControlPanelAndSettings &&
+               ExemptShellAndAdminTokens.SetEquals(other.ExemptShellAndAdminTokens) &&
+               CustomBlockedProcessTokens.SetEquals(other.CustomBlockedProcessTokens);
+    }
+
+    public override int GetHashCode() => HashCode.Combine(DisableTaskManager, DisableRegistryTools, CommandPromptLock, HideRunDialog, DisableControlPanelAndSettings);
+}
+
 public sealed record DnsPolicy
 {
     public bool Enabled { get; init; }
     public DnsProvider Provider { get; init; } = DnsProvider.CleanBrowsingFamily;
+    public bool AutoBindInterfaceDns { get; init; } = true;
     public bool WfpPortBlockEnabled { get; init; }
     public bool CaptivePortalBypassAllowed { get; init; } = true;
     public FirewallMode FirewallMode { get; init; } = FirewallMode.Standard;
@@ -377,6 +462,8 @@ public sealed record ShieldProtectionPolicy
     public bool BlockVpnAndProxyAppsWhenLocked { get; init; }
     public bool ProtectSensitiveSettingsPanesWhenLocked { get; init; }
     public bool DemoteAdminWhileLocked { get; init; }
+    public OsTamperLockOptions OsTamperLocks { get; init; } = new();
+    public AppLockerOptions AppLocker { get; init; } = new();
     public TimeSpan? AdminPrivilegeCustomDelay { get; init; }
     public DateTimeOffset? TemporaryAdminWindowUntil { get; init; }
     public HashSet<string> BlockedSettingsItems { get; init; } =
@@ -387,7 +474,8 @@ public sealed record ShieldProtectionPolicy
     public bool HasActiveRestrictions =>
         ServiceDaclHardeningEnabled || SafeModeRegistrationEnabled || SystemTimeAndAuthProtectionEnabled ||
         BlockShellsAndAdminToolsWhenLocked || LockEnforcementFilesImmutable ||
-        BlockVpnAndProxyAppsWhenLocked || ProtectSensitiveSettingsPanesWhenLocked || DemoteAdminWhileLocked;
+        BlockVpnAndProxyAppsWhenLocked || ProtectSensitiveSettingsPanesWhenLocked || DemoteAdminWhileLocked ||
+        OsTamperLocks.HasAnyLock || AppLocker.IsEnabled;
 
     public TimeSpan EffectiveMinimumDelayForSettingsRule(string ruleKey, TimeSpan baseCriticalDelay)
     {

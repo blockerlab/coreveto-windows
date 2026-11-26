@@ -22,6 +22,7 @@ public sealed class CoreGuardEnforcementWorker(
     StateStore stateStore,
     NamedPipeIpcServer ipcServer,
     ILocalDnsServer localDnsServer,
+    WindowsInterfaceDnsManager interfaceDnsManager,
     IWfpFirewallManager wfpFirewallManager,
     CaptivePortalDetector captivePortalDetector,
     IBrowserPolicyWriter browserPolicyWriter,
@@ -29,6 +30,8 @@ public sealed class CoreGuardEnforcementWorker(
     RemoteBlocklistSyncManager remoteSyncManager,
     WindowsProcessEnforcer processEnforcer,
     WindowsSettingsVisibilityWriter settingsVisibilityWriter,
+    WindowsOsPolicyHardener osPolicyHardener,
+    WindowsAppLockerManager appLockerManager,
     SessionAgentWatchdog agentWatchdog,
     ServiceDaclHardener serviceDaclHardener,
     WindowsAdminDemotionManager adminDemotionManager,
@@ -171,11 +174,14 @@ public sealed class CoreGuardEnforcementWorker(
 
             // Milestone 5 anti-tamper & safety reconciliation (automatically restores on uninstall authorization).
             serviceDaclHardener.Reconcile(config.Shields, isUninstallAuthorized);
+            osPolicyHardener.Reconcile(config.Shields.OsTamperLocks, isUninstallAuthorized);
+            appLockerManager.Reconcile(config, isUninstallAuthorized);
             await adminDemotionManager.ReconcileAsync(now, cancellationToken);
             ntfsResourceProtector.Reconcile(config.ResourceProtection, now, isUninstallAuthorized);
 
             if (isUninstallAuthorized)
             {
+                interfaceDnsManager.Reconcile(config.Dns, captivePortalGraceActive: false, isUninstallAuthorized: true);
                 await wfpFirewallManager.ClearAllFiltersAsync(cancellationToken);
                 stateStore.WfpActive = false;
                 if (localDnsServer.IsRunning)
@@ -189,6 +195,8 @@ public sealed class CoreGuardEnforcementWorker(
 
             var captiveState = await captivePortalDetector.CheckIfDueAsync(
                 config.Dns.CaptivePortalBypassAllowed, now, cancellationToken);
+
+            interfaceDnsManager.Reconcile(config.Dns, captiveState.GraceActive, isUninstallAuthorized: false);
 
             var remoteSnapshot = await remoteSyncManager.SyncIfDueAsync(
                 config.RemoteLists, forceRefresh: false, cancellationToken);

@@ -123,11 +123,41 @@
                                     <CheckBox Content="Temporary Standard-User Demotion (SID S-1-5-32-544) while locked" IsChecked="{Binding DemoteAdminWhileLocked}" Margin="0,0,0,8" />
                                     <TextBlock Text="{Binding StandardDelayMinutes, StringFormat='Standard Delay: {0:F0} min'}" />
                                     <TextBlock Text="{Binding CriticalDelayHours, StringFormat='Critical Minimum Floor: {0:F1} hr'}" Margin="0,2,0,10" />
-                                    <StackPanel Orientation="Horizontal">
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
                                         <ui:Button Content="Apply Admin Demotion" Command="{Binding ApplyAdminDemotionCommand}" Margin="0,0,8,0" />
                                         <ui:Button Content="Request 15m Admin Window" Command="{Binding RequestTemporaryAdminWindowCommand}" Margin="0,0,8,0" />
                                         <ui:Button Content="Request Uninstall" Command="{Binding RequestUninstallCommand}" />
                                     </StackPanel>
+                                </StackPanel>
+                            </ui:Card>
+
+                            <ui:Card Padding="16" Margin="0,0,0,16">
+                                <StackPanel>
+                                    <TextBlock Text="Optional OS Tamper Locks (Home / Pro / Enterprise)" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,8" />
+                                    <CheckBox Content="Disable Task Manager (DisableTaskMgr = 1)" IsChecked="{Binding DisableTaskManager}" Margin="0,0,0,4" />
+                                    <CheckBox Content="Disable Registry Editor (DisableRegistryTools = 1)" IsChecked="{Binding DisableRegistryTools}" Margin="0,0,0,4" />
+                                    <CheckBox Content="Hide Win+R Run Dialog (NoRun = 1)" IsChecked="{Binding HideRunDialog}" Margin="0,0,0,8" />
+                                    <TextBlock Text="Command Prompt Lock (DisableCMD)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                    <ComboBox ItemsSource="{Binding CommandPromptLockModes}" SelectedItem="{Binding SelectedCommandPromptLock}" Margin="0,0,0,8" />
+                                    <TextBlock Text="Exempt Shell / Dev Tools (comma-separated, e.g. powershell, wt)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                    <TextBox Text="{Binding ExemptShellTokensInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10" />
+                                    <ui:Button Content="Apply Optional OS Locks" Command="{Binding ApplyOsTamperLocksCommand}" />
+                                </StackPanel>
+                            </ui:Card>
+
+                            <ui:Card Padding="16" Margin="0,0,0,16">
+                                <StackPanel>
+                                    <TextBlock Text="Optional Kernel Pre-Launch AppLocker (Pro / Enterprise)" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,8" />
+                                    <TextBlock Text="AppLocker Mode (auto-skipped gracefully on Windows Home)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                    <ComboBox ItemsSource="{Binding AppLockerModes}" SelectedItem="{Binding SelectedAppLockerMode}" Margin="0,0,0,8" />
+                                    <CheckBox Content="Block Unmanaged Browsers at Kernel Launch" IsChecked="{Binding AppLockerBlockUnmanagedBrowsers}" Margin="0,0,0,4" />
+                                    <CheckBox Content="Block Always-Blocked Apps at Kernel Launch" IsChecked="{Binding AppLockerBlockAlwaysBlockedApps}" Margin="0,0,0,4" />
+                                    <CheckBox Content="Block Shells / Admin Tools via AppLocker" IsChecked="{Binding AppLockerBlockShells}" Margin="0,0,0,8" />
+                                    <TextBlock Text="Custom Deny Paths (comma-separated, e.g. *\tor.exe, %USERPROFILE%\Downloads\*.exe)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                    <TextBox Text="{Binding AppLockerCustomDenyPathsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,8" />
+                                    <TextBlock Text="Custom Allow Paths (comma-separated override exceptions)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                    <TextBox Text="{Binding AppLockerCustomAllowPathsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10" />
+                                    <ui:Button Content="Apply AppLocker Options" Command="{Binding ApplyAppLockerOptionsCommand}" />
                                 </StackPanel>
                             </ui:Card>
 

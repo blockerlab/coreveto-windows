@@ -102,11 +102,24 @@ public static class ProcessPolicyEvaluator
             .Where(t => !string.IsNullOrEmpty(t))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        // 1. Shields: Admin tools / Shells when locked or hardened.
+        // 1. Shields: Admin tools / Shells when locked or hardened (respecting user-configured exemptions & additions).
         var shieldsLocked = config.AppBlocker.IsLocked(localNow) || config.Shields.ServiceDaclHardeningEnabled;
         if (config.Shields.BlockShellsAndAdminToolsWhenLocked && shieldsLocked)
         {
-            var shellHit = canonicalTokens.FirstOrDefault(AdminAndShellTokens.Contains);
+            var exempt = config.Shields.OsTamperLocks.ExemptShellAndAdminTokens
+                .Select(PolicyConfiguration.CanonicalAppToken)
+                .Where(t => !string.IsNullOrEmpty(t))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            var customShells = config.Shields.OsTamperLocks.CustomBlockedProcessTokens
+                .Select(PolicyConfiguration.CanonicalAppToken)
+                .Where(t => !string.IsNullOrEmpty(t));
+
+            var effectiveShellTokens = new HashSet<string>(AdminAndShellTokens, StringComparer.OrdinalIgnoreCase);
+            effectiveShellTokens.UnionWith(customShells);
+            effectiveShellTokens.ExceptWith(exempt);
+
+            var shellHit = canonicalTokens.FirstOrDefault(effectiveShellTokens.Contains);
             if (shellHit is not null)
             {
                 return new ProcessEnforcementDecision(

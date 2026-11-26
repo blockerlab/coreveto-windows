@@ -21,7 +21,9 @@ public enum IpcCommandType
     SetDemoteAdminWhileLocked,
     ProtectFolder,
     RequestUninstall,
-    ImportBackup
+    ImportBackup,
+    SetOsTamperLocks,
+    SetAppLockerOptions
 }
 
 public sealed record SubmitGenericChangeDto(

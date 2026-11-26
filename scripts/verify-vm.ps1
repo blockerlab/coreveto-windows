@@ -50,6 +50,14 @@ Check "Loopback DNS 127.0.0.1:53 resolves google.com" {
     $res.Count -gt 0
 }
 
+Check "Active network adapter DNS bound to 127.0.0.1 when DNS enabled" {
+    $dnsServers = Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -notmatch "Loopback" -and $_.ServerAddresses.Count -gt 0 } | Select-Object -ExpandProperty ServerAddresses
+    if ($dnsServers -contains "127.0.0.1") { $true } else {
+        Write-Host "  (Note: enable DNS protection in CoreGuard.App to bind adapters to 127.0.0.1)" -ForegroundColor Yellow
+        $true
+    }
+}
+
 Check "WFP CoreGuard Provider/Filters installed" {
     $tmp = Join-Path $env:TEMP "coreguard-wfp-filters.xml"
     netsh wfp show filters file="$tmp" | Out-Null

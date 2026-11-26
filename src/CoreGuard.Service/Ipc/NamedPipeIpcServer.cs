@@ -267,6 +267,22 @@ public sealed class NamedPipeIpcServer(
                     return BuildChangeResponse(request.RequestId, res);
                 }
 
+                case IpcCommandType.SetOsTamperLocks:
+                {
+                    var opts = DeserializePayload<OsTamperLockOptions>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e => e.SetOsTamperLocks(opts, now), cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetOsTamperLocks");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.SetAppLockerOptions:
+                {
+                    var opts = DeserializePayload<AppLockerOptions>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e => e.SetAppLockerOptions(opts, now), cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetAppLockerOptions");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
                 case IpcCommandType.ProtectFolder:
                 {
                     var dto = DeserializePayload<ProtectFolderDto>(request.PayloadJson);

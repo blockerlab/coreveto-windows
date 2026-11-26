@@ -315,6 +315,76 @@ public sealed class PolicyEngine
             minDelay);
     }
 
+    public ChangeSubmissionResult SetOsTamperLocks(OsTamperLockOptions next, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var current = Configuration.Shields.OsTamperLocks;
+
+        var isLoosening =
+            (current.DisableTaskManager && !next.DisableTaskManager) ||
+            (current.DisableRegistryTools && !next.DisableRegistryTools) ||
+            (current.CommandPromptLock != CommandPromptLockMode.Off &&
+             (next.CommandPromptLock == CommandPromptLockMode.Off ||
+              (current.CommandPromptLock == CommandPromptLockMode.BlockAll &&
+               next.CommandPromptLock == CommandPromptLockMode.BlockInteractiveAllowScripts))) ||
+            (current.HideRunDialog && !next.HideRunDialog) ||
+            (current.DisableControlPanelAndSettings && !next.DisableControlPanelAndSettings) ||
+            next.ExemptShellAndAdminTokens.Any(t => !current.ExemptShellAndAdminTokens.Contains(t)) ||
+            current.CustomBlockedProcessTokens.Any(t => !next.CustomBlockedProcessTokens.Contains(t));
+
+        if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
+        {
+            Configuration = Configuration with
+            {
+                Shields = Configuration.Shields with { OsTamperLocks = next }
+            };
+            CancelPendingByKey("shields.osTamperLocks", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, "Updated optional OS Tamper Locks");
+            return new ChangeSubmissionResult(true, null, "Optional OS Tamper Locks updated immediately.");
+        }
+
+        return QueuePending(
+            "shields.osTamperLocks",
+            "Relax optional OS Tamper Locks (TaskMgr/Regedit/CMD)",
+            PolicyChangeSeverity.Critical,
+            JsonSerializer.Serialize(next, PolicyEngineJson.Options),
+            now);
+    }
+
+    public ChangeSubmissionResult SetAppLockerOptions(AppLockerOptions next, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var current = Configuration.Shields.AppLocker;
+
+        var isLoosening =
+            next.Mode < current.Mode ||
+            (current.BlockUnmanagedBrowsers && !next.BlockUnmanagedBrowsers) ||
+            (current.BlockAlwaysBlockedApps && !next.BlockAlwaysBlockedApps) ||
+            (current.BlockShellsAndAdminTools && !next.BlockShellsAndAdminTools) ||
+            (current.QuarantineUserDirectories && !next.QuarantineUserDirectories) ||
+            current.CustomDenyPaths.Any(p => !next.CustomDenyPaths.Contains(p)) ||
+            next.CustomAllowPaths.Any(p => !current.CustomAllowPaths.Contains(p)) ||
+            next.CustomAllowPublisherNames.Any(p => !current.CustomAllowPublisherNames.Contains(p));
+
+        if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
+        {
+            Configuration = Configuration with
+            {
+                Shields = Configuration.Shields with { AppLocker = next }
+            };
+            CancelPendingByKey("shields.appLocker", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Updated AppLocker pre-launch mode ({next.Mode})");
+            return new ChangeSubmissionResult(true, null, $"AppLocker updated ({next.Mode}).");
+        }
+
+        return QueuePending(
+            "shields.appLocker",
+            $"Relax AppLocker policy (mode: {next.Mode})",
+            PolicyChangeSeverity.Critical,
+            JsonSerializer.Serialize(next, PolicyEngineJson.Options),
+            now);
+    }
+
     public ChangeSubmissionResult RequestTemporaryAdminWindow(int durationMinutes, DateTimeOffset now)
     {
         PruneExpiredPendingChanges(now);
@@ -346,7 +416,7 @@ public sealed class PolicyEngine
             f => string.Equals(f.Path, normalized, StringComparison.OrdinalIgnoreCase));
 
         var isLoosening = existing is not null && mode < existing.Mode;
-        if (!isLoosening && Cooldown.PermitDirectTightening)
+        if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
         {
             var next = Configuration.ResourceProtection.ProtectedFolders
                 .Where(f => !string.Equals(f.Path, normalized, StringComparison.OrdinalIgnoreCase))
@@ -382,7 +452,7 @@ public sealed class PolicyEngine
              (normalized.DailyBudgetMinutes > current.DailyBudgetMinutes ||
               normalized.EligibleAppIdentifiers.Any(id => !current.EligibleAppIdentifiers.Contains(id))));
 
-        if (!isLoosening && Cooldown.PermitDirectTightening)
+        if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
         {
             var nextLease = normalized.Enabled
                 ? Configuration.AppBlocker.ActiveAllowanceLease
@@ -913,6 +983,26 @@ public sealed class PolicyEngine
                 {
                     Shields = Configuration.Shields with { DemoteAdminWhileLocked = demote }
                 };
+                break;
+
+            case "shields.osTamperLocks":
+                if (JsonSerializer.Deserialize<OsTamperLockOptions>(pending.PayloadJson, PolicyEngineJson.Options) is { } osLocks)
+                {
+                    Configuration = Configuration with
+                    {
+                        Shields = Configuration.Shields with { OsTamperLocks = osLocks }
+                    };
+                }
+                break;
+
+            case "shields.appLocker":
+                if (JsonSerializer.Deserialize<AppLockerOptions>(pending.PayloadJson, PolicyEngineJson.Options) is { } appLocker)
+                {
+                    Configuration = Configuration with
+                    {
+                        Shields = Configuration.Shields with { AppLocker = appLocker }
+                    };
+                }
                 break;
 
             case "shields.tempAdminWindow":
