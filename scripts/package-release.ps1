@@ -1,7 +1,8 @@
 param(
     [string]$Version = "0.1.0",
     [int]$BuildNumber = 1,
-    [string]$Runtime = "win-x64"
+    [string]$Runtime = "win-x64",
+    [string]$KeyFile = $env:COREGUARD_RELEASE_KEY_FILE
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,17 +26,29 @@ $AgentSha   = (Get-FileHash (Join-Path $PublishRoot "Agent\CoreGuard.Agent.exe")
 $AppSha     = (Get-FileHash (Join-Path $PublishRoot "App\CoreGuard.App.exe")         -Algorithm SHA256).Hash.ToLowerInvariant()
 
 $Manifest = [ordered]@{
-    version            = $Version
-    buildNumber        = $BuildNumber
-    appBinarySha256    = $AppSha
+    version             = $Version
+    buildNumber         = $BuildNumber
+    appBinarySha256     = $AppSha
     serviceBinarySha256 = $ServiceSha
-    agentBinarySha256  = $AgentSha
-    publishedAtIso8601 = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-    gitlabProject      = "blockerguy/coreguard-windows"
+    agentBinarySha256   = $AgentSha
+    publishedAtIso8601  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    gitlabProject       = "blockerguy/coreguard-windows"
 }
 
 $ManifestPath = Join-Path $DistDir "ReleaseManifest.json"
 $Manifest | ConvertTo-Json -Depth 4 | Set-Content -Path $ManifestPath -Encoding UTF8
+
+# Sign ReleaseSignature.json via cross-platform Ed25519 CoreGuard.ReleaseSigner when a private key is provided
+if (-not [string]::IsNullOrWhiteSpace($KeyFile) -and (Test-Path $KeyFile)) {
+    Write-Host "==> Signing ReleaseSignature.json with Ed25519 key..."
+    $SigPath = Join-Path $DistDir "ReleaseSignature.json"
+    dotnet run --project tools\CoreGuard.ReleaseSigner\CoreGuard.ReleaseSigner.csproj -c Release -- `
+        --sign-manifest $ManifestPath `
+        --key-file $KeyFile `
+        --out $SigPath
+} else {
+    Write-Host "==> Skipping Ed25519 signing (set COREGUARD_RELEASE_KEY_FILE or -KeyFile to sign)."
+}
 
 # Compile 1-click GUI installer if Inno Setup 6 ISCC.exe is installed
 $Iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue

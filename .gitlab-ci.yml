@@ -54,9 +54,23 @@ windows_release_package:
       when: manual
       allow_failure: true
   script:
-    - pwsh -File ./scripts/package-release.ps1 -Version ($env:CI_COMMIT_TAG -replace '^v','')
+    - |
+      $ver = $env:CI_COMMIT_TAG -replace '^v',''
+      $keyTmp = $null
+      try {
+        if ($env:COREGUARD_RELEASE_ED25519_KEY) {
+          $keyTmp = [System.IO.Path]::GetTempFileName()
+          Set-Content -Path $keyTmp -Value $env:COREGUARD_RELEASE_ED25519_KEY -NoNewline
+          pwsh -File ./scripts/package-release.ps1 -Version $ver -KeyFile $keyTmp
+        } else {
+          pwsh -File ./scripts/package-release.ps1 -Version $ver
+        }
+      } finally {
+        if ($keyTmp -and (Test-Path $keyTmp)) { Remove-Item -Force $keyTmp }
+      }
   artifacts:
     paths:
       - dist/CoreGuard-Windows-Setup-*.exe
       - dist/ReleaseManifest.json
+      - dist/ReleaseSignature.json
       - dist/SHA256SUMS.txt

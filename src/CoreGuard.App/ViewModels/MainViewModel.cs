@@ -98,6 +98,12 @@ public sealed partial class MainViewModel : ObservableObject
     private string _overridePasscodeInput = string.Empty;
 
     [ObservableProperty]
+    private string _newPasscodeInput = string.Empty;
+
+    [ObservableProperty]
+    private PendingChange? _selectedPendingChange;
+
+    [ObservableProperty]
     private string _actionFeedbackMessage = string.Empty;
 
     // DNS & Firewall
@@ -291,6 +297,79 @@ public sealed partial class MainViewModel : ObservableObject
                 new IpcRequest(Guid.NewGuid(), IpcCommandType.CancelPendingChange, JsonSerializer.Serialize(changeId, PolicyEngineJson.Options)),
                 cancellationToken);
             ActionFeedbackMessage = resp.Message ?? (resp.Ok ? "Cancelled." : "Cancel failed.");
+            await RefreshStatusAsync(cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            ActionFeedbackMessage = $"IPC error: {ex.Message}";
+        }
+    }
+
+    [RelayCommand]
+    private async Task ApplyDnsAndFirewallAsync(CancellationToken cancellationToken)
+    {
+        await SendMutationAsync(IpcCommandType.SetDnsEnabled, DnsEnforcementEnabled, cancellationToken);
+        await SendMutationAsync(IpcCommandType.SetDnsProvider, SelectedDnsProvider, cancellationToken);
+        await SendMutationAsync(IpcCommandType.SetFirewallMode, SelectedFirewallMode, cancellationToken);
+    }
+
+    [RelayCommand]
+    private Task LockFocusOneHourAsync(CancellationToken cancellationToken) =>
+        SendMutationAsync(IpcCommandType.LockFocusSession, DateTimeOffset.UtcNow.AddHours(1), cancellationToken);
+
+    [RelayCommand]
+    private Task LockFocusFourHoursAsync(CancellationToken cancellationToken) =>
+        SendMutationAsync(IpcCommandType.LockFocusSession, DateTimeOffset.UtcNow.AddHours(4), cancellationToken);
+
+    [RelayCommand]
+    private Task ApplyAdminDemotionAsync(CancellationToken cancellationToken) =>
+        SendMutationAsync(IpcCommandType.SetDemoteAdminWhileLocked, DemoteAdminWhileLocked, cancellationToken);
+
+    [RelayCommand]
+    private Task RequestTemporaryAdminWindowAsync(CancellationToken cancellationToken) =>
+        SendMutationAsync(IpcCommandType.RequestTemporaryAdminWindow, 15, cancellationToken);
+
+    [RelayCommand]
+    private Task RequestUninstallAsync(CancellationToken cancellationToken) =>
+        SendMutationAsync(IpcCommandType.RequestUninstall, true, cancellationToken);
+
+    [RelayCommand]
+    private Task ProtectFolderAsync(CancellationToken cancellationToken) =>
+        SendMutationAsync(
+            IpcCommandType.ProtectFolder,
+            new ProtectFolderDto(FolderPathInput, System.IO.Path.GetFileName(FolderPathInput.TrimEnd('\\')) ?? "Protected Folder", FolderProtectionMode.StrictImmutableVault),
+            cancellationToken);
+
+    [RelayCommand]
+    private Task SetEmergencyPasscodeAsync(CancellationToken cancellationToken) =>
+        SendMutationAsync(
+            IpcCommandType.SetPasscode,
+            new SetPasscodeDto(NewPasscodeInput, string.IsNullOrWhiteSpace(OverridePasscodeInput) ? null : OverridePasscodeInput),
+            cancellationToken);
+
+    [RelayCommand]
+    private async Task OverrideSelectedPendingAsync(CancellationToken cancellationToken)
+    {
+        if (SelectedPendingChange is null)
+        {
+            ActionFeedbackMessage = "Select a pending change to override.";
+            return;
+        }
+
+        await SendMutationAsync(
+            IpcCommandType.OverridePendingChange,
+            new OverridePendingChangeDto(SelectedPendingChange.Id, OverridePasscodeInput),
+            cancellationToken);
+    }
+
+    private async Task SendMutationAsync<T>(IpcCommandType command, T payload, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var resp = await _ipcClient.SendAsync(
+                new IpcRequest(Guid.NewGuid(), command, JsonSerializer.Serialize(payload, PolicyEngineJson.Options)),
+                cancellationToken);
+            ActionFeedbackMessage = resp.Message ?? (resp.Ok ? "Applied." : "Failed.");
             await RefreshStatusAsync(cancellationToken);
         }
         catch (Exception ex)

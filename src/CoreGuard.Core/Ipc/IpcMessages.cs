@@ -12,8 +12,30 @@ public enum IpcCommandType
     OverridePendingChange,
     AgentHeartbeat,
     ReportBlockedEvent,
-    RequestTemporaryAdminWindow
+    RequestTemporaryAdminWindow,
+    SetDnsEnabled,
+    SetFirewallMode,
+    SetDnsProvider,
+    LockFocusSession,
+    SetPasscode,
+    SetDemoteAdminWhileLocked,
+    ProtectFolder,
+    RequestUninstall,
+    ImportBackup
 }
+
+public sealed record SubmitGenericChangeDto(
+    string DeduplicationKey,
+    string Summary,
+    ChangeDirection Direction,
+    PolicyChangeSeverity Severity,
+    string PayloadJson);
+
+public sealed record OverridePendingChangeDto(Guid ChangeId, string Passcode);
+
+public sealed record SetPasscodeDto(string NewPasscode, string? CurrentPasscode);
+
+public sealed record ProtectFolderDto(string FolderPath, string DisplayName, FolderProtectionMode Mode);
 
 public sealed record IpcRequest(
     Guid RequestId,

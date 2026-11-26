@@ -6,6 +6,8 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{A1B2C3D4-111
 EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{A1B2C3D4-2222-4A00-8000-000000000002}"
 EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tools", "tools", "{A1B2C3D4-3333-4A00-8000-000000000003}"
+EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "CoreGuard.Core", "src\CoreGuard.Core\CoreGuard.Core.csproj", "{B1000001-C0DE-4B00-9000-000000000001}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "CoreGuard.Service", "src\CoreGuard.Service\CoreGuard.Service.csproj", "{B1000002-C0DE-4B00-9000-000000000002}"
@@ -15,6 +17,8 @@ EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "CoreGuard.App", "src\CoreGuard.App\CoreGuard.App.csproj", "{B1000004-C0DE-4B00-9000-000000000004}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "CoreGuard.Core.Tests", "tests\CoreGuard.Core.Tests\CoreGuard.Core.Tests.csproj", "{B2000001-7E57-4B00-9000-000000000001}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "CoreGuard.ReleaseSigner", "tools\CoreGuard.ReleaseSigner\CoreGuard.ReleaseSigner.csproj", "{B3000001-516E-4B00-9000-000000000001}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -42,6 +46,10 @@ Global
 		{B2000001-7E57-4B00-9000-000000000001}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{B2000001-7E57-4B00-9000-000000000001}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{B2000001-7E57-4B00-9000-000000000001}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B3000001-516E-4B00-9000-000000000001}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B3000001-516E-4B00-9000-000000000001}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B3000001-516E-4B00-9000-000000000001}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B3000001-516E-4B00-9000-000000000001}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -52,5 +60,6 @@ Global
 		{B1000003-C0DE-4B00-9000-000000000003} = {A1B2C3D4-1111-4A00-8000-000000000001}
 		{B1000004-C0DE-4B00-9000-000000000004} = {A1B2C3D4-1111-4A00-8000-000000000001}
 		{B2000001-7E57-4B00-9000-000000000001} = {A1B2C3D4-2222-4A00-8000-000000000002}
+		{B3000001-516E-4B00-9000-000000000001} = {A1B2C3D4-3333-4A00-8000-000000000003}
 	EndGlobalSection
 EndGlobal

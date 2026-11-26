@@ -30,6 +30,8 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
     public Task WaitForTamperSignalAsync(TimeSpan timeout, CancellationToken cancellationToken) =>
         _signal.WaitAsync(timeout, cancellationToken);
 
+    public void RequestImmediateReconcile(string reason) => RaiseDebouncedSignal(reason);
+
     public void Start(CancellationToken stoppingToken)
     {
         TryWatchFile(Path.GetDirectoryName(CoreGuardConstants.Paths.HostsFile)!, "hosts");

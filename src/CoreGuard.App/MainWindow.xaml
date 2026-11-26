@@ -122,14 +122,19 @@
                                     <CheckBox Content="Permit Immediate Tightening (Pluckeye / CoreDPC asymmetry)" IsChecked="{Binding PermitDirectTightening}" Margin="0,0,0,6" />
                                     <CheckBox Content="Temporary Standard-User Demotion (SID S-1-5-32-544) while locked" IsChecked="{Binding DemoteAdminWhileLocked}" Margin="0,0,0,8" />
                                     <TextBlock Text="{Binding StandardDelayMinutes, StringFormat='Standard Delay: {0:F0} min'}" />
-                                    <TextBlock Text="{Binding CriticalDelayHours, StringFormat='Critical Minimum Floor: {0:F1} hr'}" Margin="0,2,0,0" />
+                                    <TextBlock Text="{Binding CriticalDelayHours, StringFormat='Critical Minimum Floor: {0:F1} hr'}" Margin="0,2,0,10" />
+                                    <StackPanel Orientation="Horizontal">
+                                        <ui:Button Content="Apply Admin Demotion" Command="{Binding ApplyAdminDemotionCommand}" Margin="0,0,8,0" />
+                                        <ui:Button Content="Request 15m Admin Window" Command="{Binding RequestTemporaryAdminWindowCommand}" Margin="0,0,8,0" />
+                                        <ui:Button Content="Request Uninstall" Command="{Binding RequestUninstallCommand}" />
+                                    </StackPanel>
                                 </StackPanel>
                             </ui:Card>
 
                             <ui:Card Padding="16">
                                 <StackPanel>
                                     <TextBlock Text="Pending Cooldown Changes" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,8" />
-                                    <ListBox ItemsSource="{Binding PendingChanges}" MaxHeight="260">
+                                    <ListBox ItemsSource="{Binding PendingChanges}" SelectedItem="{Binding SelectedPendingChange, Mode=TwoWay}" MaxHeight="220" Margin="0,0,0,8">
                                         <ListBox.ItemTemplate>
                                             <DataTemplate>
                                                 <StackPanel Margin="4">
@@ -139,7 +144,15 @@
                                             </DataTemplate>
                                         </ListBox.ItemTemplate>
                                     </ListBox>
-                                    <TextBlock Text="{Binding ActionFeedbackMessage}" Opacity="0.8" Margin="0,8,0,0" />
+                                    <Grid Margin="0,0,0,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox Grid.Column="0" Text="{Binding OverridePasscodeInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="1" Content="Override Selected with Passcode" Command="{Binding OverrideSelectedPendingCommand}" />
+                                    </Grid>
+                                    <TextBlock Text="{Binding ActionFeedbackMessage}" Opacity="0.85" TextWrapping="Wrap" />
                                 </StackPanel>
                             </ui:Card>
                         </StackPanel>
@@ -189,7 +202,8 @@
                                     <ComboBox ItemsSource="{Binding FirewallModes}" SelectedItem="{Binding SelectedFirewallMode}" Margin="0,0,0,12" />
 
                                     <CheckBox Content="Disable Smart Multi-Homed Name Resolution (SMHNR leak protection)" IsChecked="{Binding DisableSmhnr}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Allow 5-minute NCSI Captive Portal sign-in grace" IsChecked="{Binding CaptivePortalBypassAllowed}" />
+                                    <CheckBox Content="Allow 5-minute NCSI Captive Portal sign-in grace" IsChecked="{Binding CaptivePortalBypassAllowed}" Margin="0,0,0,12" />
+                                    <ui:Button Content="Apply DNS &amp; Firewall Settings" Command="{Binding ApplyDnsAndFirewallCommand}" />
                                 </StackPanel>
                             </ui:Card>
 
@@ -293,7 +307,11 @@
                             <ui:Card Padding="16">
                                 <StackPanel>
                                     <TextBlock Text="{Binding CommitmentLockStatusText}" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,6" />
-                                    <TextBlock Text="{Binding DailyAllowanceBudgetMinutes, StringFormat='Daily Allowance Budget: {0} min/day (disabled during Commitment Lock)'}" Opacity="0.85" />
+                                    <TextBlock Text="{Binding DailyAllowanceBudgetMinutes, StringFormat='Daily Allowance Budget: {0} min/day (disabled during Commitment Lock)'}" Opacity="0.85" Margin="0,0,0,12" />
+                                    <StackPanel Orientation="Horizontal">
+                                        <ui:Button Content="Lock Focus (1 Hour)" Command="{Binding LockFocusOneHourCommand}" Margin="0,0,8,0" />
+                                        <ui:Button Content="Lock Focus (4 Hours)" Command="{Binding LockFocusFourHoursCommand}" />
+                                    </StackPanel>
                                 </StackPanel>
                             </ui:Card>
                         </StackPanel>
@@ -309,7 +327,8 @@
                                 <StackPanel>
                                     <TextBlock Text="Folder Path Safety Validator" FontWeight="SemiBold" Margin="0,0,0,6" />
                                     <TextBox Text="{Binding FolderPathInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,6" />
-                                    <TextBlock Text="{Binding FolderValidationMessage}" TextWrapping="Wrap" Opacity="0.85" />
+                                    <TextBlock Text="{Binding FolderValidationMessage}" TextWrapping="Wrap" Opacity="0.85" Margin="0,0,0,10" />
+                                    <ui:Button Content="Lock Folder (Strict Immutable Vault)" Command="{Binding ProtectFolderCommand}" />
                                 </StackPanel>
                             </ui:Card>
                         </StackPanel>

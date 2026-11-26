@@ -8,19 +8,11 @@ using CoreGuard.Core.Engine;
 using CoreGuard.Core.Ipc;
 using CoreGuard.Core.Models;
 using CoreGuard.Service.Storage;
+using CoreGuard.Service.Workers;
 using Microsoft.Extensions.Logging;
 using Windows.Win32;
 
 namespace CoreGuard.Service.Ipc;
-
-public sealed record SubmitGenericChangeDto(
-    string DeduplicationKey,
-    string Summary,
-    ChangeDirection Direction,
-    PolicyChangeSeverity Severity,
-    string PayloadJson);
-
-public sealed record OverridePendingChangeDto(Guid ChangeId, string Passcode);
 
 /// <summary>
 /// Hardened Named Pipe IPC server (\\.\pipe\CoreGuard.IPC) secured with explicit PipeSecurity ACLs
@@ -28,6 +20,7 @@ public sealed record OverridePendingChangeDto(Guid ChangeId, string Passcode);
 /// </summary>
 public sealed class NamedPipeIpcServer(
     StateStore stateStore,
+    TamperWatcherService tamperWatcher,
     ILogger<NamedPipeIpcServer> logger)
 {
     private static readonly string[] AllowedClientBinaries = ["CoreGuard.App.exe", "CoreGuard.Agent.exe"];
@@ -161,7 +154,6 @@ public sealed class NamedPipeIpcServer(
                 return false;
             }
 
-            // Require client executable to reside under the same CoreGuard installation root as the Service.
             var serviceRoot = Directory.GetParent(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar))?.FullName;
             if (!string.IsNullOrEmpty(serviceRoot) &&
                 !exePath.StartsWith(serviceRoot, StringComparison.OrdinalIgnoreCase))
@@ -223,18 +215,91 @@ public sealed class NamedPipeIpcServer(
                         engine => engine.SubmitChange(
                             dto.DeduplicationKey, dto.Summary, dto.Direction, dto.Severity, dto.PayloadJson, now),
                         cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SubmitPolicyChange");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.SetDnsEnabled:
+                {
+                    var enabled = DeserializePayload<bool>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e => e.SetDnsEnabled(enabled, now), cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetDnsEnabled");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.SetFirewallMode:
+                {
+                    var mode = DeserializePayload<FirewallMode>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e => e.SetFirewallMode(mode, now), cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetFirewallMode");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.SetDnsProvider:
+                {
+                    var provider = DeserializePayload<DnsProvider>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e => e.SetDnsProvider(provider, now), cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetDnsProvider");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.LockFocusSession:
+                {
+                    var until = DeserializePayload<DateTimeOffset>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e => e.LockFocusSession(until, now), cancellationToken);
+                    tamperWatcher.RequestImmediateReconcile("IPC LockFocusSession");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.SetPasscode:
+                {
+                    var dto = DeserializePayload<SetPasscodeDto>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(
+                        e => e.SetPasscode(dto.NewPasscode, dto.CurrentPasscode, now), cancellationToken);
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.SetDemoteAdminWhileLocked:
+                {
+                    var enabled = DeserializePayload<bool>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e => e.SetDemoteAdminWhileLocked(enabled, now), cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetDemoteAdminWhileLocked");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.ProtectFolder:
+                {
+                    var dto = DeserializePayload<ProtectFolderDto>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(
+                        e => e.ProtectFolder(dto.FolderPath, dto.DisplayName, dto.Mode, now), cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC ProtectFolder");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.RequestUninstall:
+                {
+                    var res = await stateStore.MutateAsync(e => e.RequestUninstall(now), cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC RequestUninstall");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.ImportBackup:
+                {
+                    var backup = DeserializePayload<CoreGuardBackupPayload>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e => e.ImportBackup(backup, now), cancellationToken);
+                    if (res.AppliedCount > 0) tamperWatcher.RequestImmediateReconcile("IPC ImportBackup");
                     return new IpcResponse(
                         request.RequestId,
                         Ok: true,
-                        Message: res.Message,
+                        Message: $"Backup imported ({res.AppliedCount} tightened immediately, {res.QueuedCount} queued).",
                         PayloadJson: JsonSerializer.Serialize(res, PolicyEngineJson.Options));
                 }
 
                 case IpcCommandType.ConfirmPendingChange:
                 {
                     var changeId = DeserializePayload<Guid>(request.PayloadJson);
-                    var res = await stateStore.MutateAsync(
-                        engine => engine.ConfirmPendingChange(changeId, now), cancellationToken);
+                    var res = await stateStore.MutateAsync(e => e.ConfirmPendingChange(changeId, now), cancellationToken);
+                    if (res.Succeeded) tamperWatcher.RequestImmediateReconcile("IPC ConfirmPendingChange");
                     return new IpcResponse(
                         request.RequestId,
                         Ok: res.Succeeded,
@@ -245,8 +310,7 @@ public sealed class NamedPipeIpcServer(
                 case IpcCommandType.CancelPendingChange:
                 {
                     var changeId = DeserializePayload<Guid>(request.PayloadJson);
-                    var cancelled = await stateStore.MutateAsync(
-                        engine => engine.CancelPendingChange(changeId, now), cancellationToken);
+                    var cancelled = await stateStore.MutateAsync(e => e.CancelPendingChange(changeId, now), cancellationToken);
                     return new IpcResponse(
                         request.RequestId,
                         Ok: cancelled,
@@ -257,8 +321,8 @@ public sealed class NamedPipeIpcServer(
                 {
                     var dto = DeserializePayload<OverridePendingChangeDto>(request.PayloadJson);
                     var res = await stateStore.MutateAsync(
-                        engine => engine.OverridePendingChangeWithPasscode(dto.ChangeId, dto.Passcode, now),
-                        cancellationToken);
+                        e => e.OverridePendingChangeWithPasscode(dto.ChangeId, dto.Passcode, now), cancellationToken);
+                    if (res.Succeeded) tamperWatcher.RequestImmediateReconcile("IPC OverridePendingChange");
                     return new IpcResponse(
                         request.RequestId,
                         Ok: res.Succeeded,
@@ -281,12 +345,8 @@ public sealed class NamedPipeIpcServer(
                 {
                     var durationMinutes = DeserializePayload<int>(request.PayloadJson);
                     var res = await stateStore.MutateAsync(
-                        engine => engine.RequestTemporaryAdminWindow(durationMinutes, now), cancellationToken);
-                    return new IpcResponse(
-                        request.RequestId,
-                        Ok: true,
-                        Message: res.Message,
-                        PayloadJson: JsonSerializer.Serialize(res, PolicyEngineJson.Options));
+                        e => e.RequestTemporaryAdminWindow(durationMinutes, now), cancellationToken);
+                    return BuildChangeResponse(request.RequestId, res);
                 }
 
                 default:
@@ -298,6 +358,13 @@ public sealed class NamedPipeIpcServer(
             return new IpcResponse(request.RequestId, Ok: false, Message: ex.Message);
         }
     }
+
+    private static IpcResponse BuildChangeResponse(Guid requestId, ChangeSubmissionResult res) =>
+        new(
+            requestId,
+            Ok: true,
+            Message: res.Message,
+            PayloadJson: JsonSerializer.Serialize(res, PolicyEngineJson.Options));
 
     private static T DeserializePayload<T>(string? payloadJson)
     {
