@@ -1,13 +1,12 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    1-click CoreGuard installer for a snapshotted Windows 11 VM (no Inno Setup or .NET SDK needed).
+    1-click CoreGuard installer/upgrader for a snapshotted Windows 11 VM (no Inno Setup or .NET SDK needed).
 .DESCRIPTION
     Run from the mounted UTM Shared Directory (e.g. Z:\install-local-vm.ps1).
-    Uses <45 MB .zip packages when present (to bypass Windows WebDAV 50 MB cap and 1,000-file drops),
-    copies self-contained Service, Agent, and App binaries to C:\Program Files\CoreGuard,
-    registers CoreGuardService with crash recovery + SYSTEM watchdog Scheduled Task, starts the service,
-    and launches the CoreGuard Fluent UI.
+    Stops running CoreGuard processes/service cleanly, extracts <45 MB .zip packages (to bypass Windows WebDAV
+    50 MB cap and 1,000-file drops) into C:\Program Files\CoreGuard, registers CoreGuardService + watchdog task,
+    waits until CoreGuardService reaches Running, and launches the CoreGuard Fluent UI.
 #>
 $ErrorActionPreference = "Stop"
 $SourceRoot = $PSScriptRoot
@@ -17,10 +16,25 @@ $WatchdogTask = "CoreGuardServiceWatchdog"
 
 Write-Host "==> Installing CoreGuard from $SourceRoot to $InstallRoot..." -ForegroundColor Cyan
 
-if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
+# Close running UI/Agent processes so binary updates never hit file-in-use locks.
+foreach ($procName in @("CoreGuard.App", "CoreGuard.Agent")) {
+    $running = Get-Process -Name $procName -ErrorAction SilentlyContinue
+    if ($running) {
+        Write-Host "Closing running $procName..."
+        $running | Stop-Process -Force -ErrorAction SilentlyContinue
+    }
+}
+
+$existingSvc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+if ($existingSvc -and $existingSvc.Status -ne "Stopped") {
     Write-Host "Stopping existing $ServiceName..."
     sc.exe stop $ServiceName | Out-Null
-    Start-Sleep -Seconds 2
+    $deadline = (Get-Date).AddSeconds(15)
+    while ((Get-Date) -lt $deadline) {
+        $st = (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue).Status
+        if ($st -eq "Stopped") { break }
+        Start-Sleep -Milliseconds 500
+    }
 }
 
 New-Item -ItemType Directory -Force -Path "$InstallRoot\App", "$InstallRoot\Agent", "$InstallRoot\Service" | Out-Null
@@ -48,8 +62,10 @@ try {
     Install-Component "Agent" "$InstallRoot\Agent"
     Install-Component "Service" "$InstallRoot\Service"
 
-    if (Test-Path "$SourceRoot\verify-vm.ps1") {
-        Copy-Item -Force "$SourceRoot\verify-vm.ps1" "$InstallRoot\verify-vm.ps1"
+    foreach ($helper in @("verify-vm.ps1", "audit-live-vm.ps1")) {
+        if (Test-Path "$SourceRoot\$helper") {
+            Copy-Item -Force "$SourceRoot\$helper" "$InstallRoot\$helper"
+        }
     }
 } finally {
     if (Test-Path $StageDir) {
@@ -68,9 +84,25 @@ sc.exe description $ServiceName "CoreGuard kernel-level WFP firewall, DNS, brows
 sc.exe failure $ServiceName reset= 86400 actions= restart/1000/restart/1000/restart/5000 | Out-Null
 sc.exe start $ServiceName | Out-Null
 
+Write-Host "Waiting for $ServiceName to reach Running..." -ForegroundColor Gray
+$startDeadline = (Get-Date).AddSeconds(30)
+$isRunning = $false
+while ((Get-Date) -lt $startDeadline) {
+    $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($svc -and $svc.Status -eq "Running") {
+        $isRunning = $true
+        break
+    }
+    Start-Sleep -Milliseconds 500
+}
+
 schtasks.exe /Create /F /RU SYSTEM /SC MINUTE /MO 5 /TN $WatchdogTask /TR "sc start $ServiceName" | Out-Null
 
-Write-Host "==> CoreGuardService started. Launching CoreGuard.App..." -ForegroundColor Green
+if ($isRunning) {
+    Write-Host "==> CoreGuardService is Running. Launching CoreGuard.App..." -ForegroundColor Green
+} else {
+    Write-Host "==> Warning: CoreGuardService did not reach Running within 30s (still starting). Launching CoreGuard.App..." -ForegroundColor Yellow
+}
 Start-Process "$InstallRoot\App\CoreGuard.App.exe"
 
 Write-Host ""

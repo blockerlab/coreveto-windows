@@ -29,7 +29,7 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
     private readonly SemaphoreSlim _signal = new(0, 1);
     private long _lastSignalTickMs;
 
-    public Task WaitForTamperSignalAsync(TimeSpan timeout, CancellationToken cancellationToken) =>
+    public Task<bool> WaitForTamperSignalAsync(TimeSpan timeout, CancellationToken cancellationToken) =>
         _signal.WaitAsync(timeout, cancellationToken);
 
     public void RequestImmediateReconcile(string reason) => RaiseDebouncedSignal(reason);

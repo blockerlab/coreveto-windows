@@ -81,7 +81,7 @@ public sealed class SessionAgentWatchdog(
                     userToken,
                     TOKEN_ACCESS_MASK.TOKEN_ALL_ACCESS,
                     null,
-                    SECURITY_IMPERSONATION_LEVEL.SecurityIdentification,
+                    SECURITY_IMPERSONATION_LEVEL.SecurityImpersonation,
                     TOKEN_TYPE.TokenPrimary,
                     &primaryToken))
             {

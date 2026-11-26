@@ -10,6 +10,7 @@ namespace CoreGuard.Service.Browsers;
 /// <summary>
 /// Writes live HKLM enterprise policies for Chrome, Edge, and Brave, atomic distribution\policies.json
 /// for Mozilla Firefox, and disables Smart Multi-Homed Name Resolution (SMHNR) when DNS lock is active.
+/// Compares existing registry values before writing/deleting so TamperWatcherService never enters a self-heal loop.
 /// </summary>
 public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWriter> logger) : IBrowserPolicyWriter
 {
@@ -39,15 +40,6 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
         "ExtensionSettings"
     ];
 
-    private static readonly string[] ManagedListSubKeys =
-    [
-        "URLBlocklist",
-        "URLAllowlist",
-        "ImagesAllowedForUrls",
-        "ExtensionInstallForcelist",
-        "ExtensionInstallBlocklist"
-    ];
-
     private static readonly string[] FirefoxInstallDirs =
     [
         @"C:\Program Files\Mozilla Firefox",
@@ -69,14 +61,21 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
     {
         try
         {
-            using var key = Registry.LocalMachine.CreateSubKey(DnsClientPolicyPath, writable: true);
-            if (dns.Enabled && dns.DisableSmartMultiHomedNameResolution)
+            var shouldSet = dns.Enabled && dns.DisableSmartMultiHomedNameResolution;
+            using var existingKey = Registry.LocalMachine.OpenSubKey(DnsClientPolicyPath, writable: false);
+            var currentVal = existingKey?.GetValue("DisableSmartNameResolution") as int?;
+
+            if (shouldSet)
             {
+                if (currentVal == 1) return;
+                using var key = Registry.LocalMachine.CreateSubKey(DnsClientPolicyPath, writable: true);
                 key.SetValue("DisableSmartNameResolution", 1, RegistryValueKind.DWord);
             }
             else
             {
-                key.DeleteValue("DisableSmartNameResolution", throwOnMissingValue: false);
+                if (currentVal is null) return;
+                using var key = Registry.LocalMachine.OpenSubKey(DnsClientPolicyPath, writable: true);
+                key?.DeleteValue("DisableSmartNameResolution", throwOnMissingValue: false);
             }
         }
         catch (Exception ex)
@@ -93,11 +92,15 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
 
             foreach (var name in ManagedDwordNames)
             {
+                var current = baseKey.GetValue(name) as int?;
                 if (plan.DwordPolicies.TryGetValue(name, out var value))
                 {
-                    baseKey.SetValue(name, value, RegistryValueKind.DWord);
+                    if (current != value)
+                    {
+                        baseKey.SetValue(name, value, RegistryValueKind.DWord);
+                    }
                 }
-                else
+                else if (current is not null)
                 {
                     baseKey.DeleteValue(name, throwOnMissingValue: false);
                 }
@@ -105,32 +108,35 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
 
             foreach (var name in ManagedStringNames)
             {
+                var current = baseKey.GetValue(name) as string;
+                string? desired = null;
                 if (name == "ExtensionSettings")
                 {
-                    if (!string.IsNullOrEmpty(plan.ExtensionSettingsJson))
-                    {
-                        baseKey.SetValue(name, plan.ExtensionSettingsJson, RegistryValueKind.String);
-                    }
-                    else
-                    {
-                        baseKey.DeleteValue(name, throwOnMissingValue: false);
-                    }
+                    desired = string.IsNullOrEmpty(plan.ExtensionSettingsJson) ? null : plan.ExtensionSettingsJson;
                 }
                 else if (plan.StringPolicies.TryGetValue(name, out var value))
                 {
-                    baseKey.SetValue(name, value, RegistryValueKind.String);
+                    desired = value;
                 }
-                else
+
+                if (desired is not null)
+                {
+                    if (!string.Equals(current, desired, StringComparison.Ordinal))
+                    {
+                        baseKey.SetValue(name, desired, RegistryValueKind.String);
+                    }
+                }
+                else if (current is not null)
                 {
                     baseKey.DeleteValue(name, throwOnMissingValue: false);
                 }
             }
 
-            WriteIndexedList(baseKey, "URLBlocklist", plan.UrlBlocklist);
-            WriteIndexedList(baseKey, "URLAllowlist", plan.UrlAllowlist);
-            WriteIndexedList(baseKey, "ImagesAllowedForUrls", plan.ImagesAllowedForUrls);
-            WriteIndexedList(baseKey, "ExtensionInstallForcelist", plan.ExtensionInstallForcelist);
-            WriteIndexedList(baseKey, "ExtensionInstallBlocklist", plan.ExtensionInstallBlocklist);
+            WriteIndexedListIfChanged(baseKey, "URLBlocklist", plan.UrlBlocklist);
+            WriteIndexedListIfChanged(baseKey, "URLAllowlist", plan.UrlAllowlist);
+            WriteIndexedListIfChanged(baseKey, "ImagesAllowedForUrls", plan.ImagesAllowedForUrls);
+            WriteIndexedListIfChanged(baseKey, "ExtensionInstallForcelist", plan.ExtensionInstallForcelist);
+            WriteIndexedListIfChanged(baseKey, "ExtensionInstallBlocklist", plan.ExtensionInstallBlocklist);
         }
         catch (Exception ex)
         {
@@ -138,8 +144,36 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
         }
     }
 
-    private static void WriteIndexedList(RegistryKey baseKey, string subKeyName, IReadOnlyList<string> values)
+    private static void WriteIndexedListIfChanged(RegistryKey baseKey, string subKeyName, IReadOnlyList<string> values)
     {
+        using (var existing = baseKey.OpenSubKey(subKeyName, writable: false))
+        {
+            if (values.Count == 0)
+            {
+                if (existing is null)
+                {
+                    return;
+                }
+            }
+            else if (existing is not null && existing.ValueCount == values.Count)
+            {
+                var allMatch = true;
+                for (var i = 0; i < values.Count; i++)
+                {
+                    if (!string.Equals(existing.GetValue((i + 1).ToString()) as string, values[i], StringComparison.Ordinal))
+                    {
+                        allMatch = false;
+                        break;
+                    }
+                }
+
+                if (allMatch)
+                {
+                    return;
+                }
+            }
+        }
+
         baseKey.DeleteSubKeyTree(subKeyName, throwOnMissingSubKey: false);
         if (values.Count == 0)
         {

@@ -26,6 +26,12 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
     private bool? _lastHardenedState;
     private bool? _lastSafeBootState;
 
+    public void InvalidateCache()
+    {
+        _lastHardenedState = null;
+        _lastSafeBootState = null;
+    }
+
     public void Reconcile(ShieldProtectionPolicy shields, bool isUninstallAuthorized)
     {
         var shouldHarden = shields.ServiceDaclHardeningEnabled && !isUninstallAuthorized;

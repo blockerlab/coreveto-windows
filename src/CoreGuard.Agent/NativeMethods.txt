@@ -14,6 +14,8 @@ WM_CLOSE
 
 // Active window inspection & native COM UI Automation (5-10x faster than System.Windows.Automation)
 GetForegroundWindow
+WindowFromPoint
+GetAncestor
 GetWindowThreadProcessId
 GetWindowText
 Windows.Win32.UI.Accessibility.IUIAutomation

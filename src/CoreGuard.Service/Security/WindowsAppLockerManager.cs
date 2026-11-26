@@ -18,6 +18,8 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
     private string? _lastAppliedXml;
     private bool? _editionSupported;
 
+    public void InvalidateCache() => _lastAppliedXml = null;
+
     public bool IsEditionSupported()
     {
         if (_editionSupported is { } cached)
@@ -74,8 +76,12 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
             File.WriteAllText(tmpFile, mergedXml);
             try
             {
-                var ps = $"Set-AppLockerPolicy -XmlPolicy '{tmpFile}'";
-                RunPowerShell(ps);
+                var (ok, _, stderr) = RunPowerShell($"Set-AppLockerPolicy -XmlPolicy '{tmpFile}'");
+                if (!ok)
+                {
+                    throw new InvalidOperationException($"Set-AppLockerPolicy failed: {stderr.Trim()}");
+                }
+
                 _lastAppliedXml = desiredXml;
                 logger.LogInformation("Reconciled Windows AppLocker policy (Mode={Mode}).",
                     effectiveConfig.Shields.AppLocker.Mode);
@@ -100,7 +106,12 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
 
     private string MergeWithExistingLocalPolicy(string coreGuardXml)
     {
-        var existingRaw = RunPowerShell("Get-AppLockerPolicy -Local -Xml");
+        var (ok, existingRaw, stderr) = RunPowerShell("Get-AppLockerPolicy -Local -Xml");
+        if (!ok)
+        {
+            throw new InvalidOperationException($"Get-AppLockerPolicy failed (aborting merge to protect existing rules): {stderr.Trim()}");
+        }
+
         var incomingDoc = XDocument.Parse(coreGuardXml);
 
         if (string.IsNullOrWhiteSpace(existingRaw) || !existingRaw.Contains("<AppLockerPolicy", StringComparison.Ordinal))
@@ -154,7 +165,7 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
         RunProcess("sc.exe", "start AppIDSvc");
     }
 
-    private static string RunPowerShell(string script)
+    private static (bool Success, string Stdout, string Stderr) RunPowerShell(string script)
     {
         using var proc = Process.Start(new ProcessStartInfo
         {
@@ -167,12 +178,23 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
         });
         if (proc is null)
         {
-            return string.Empty;
+            return (false, string.Empty, "Failed to launch powershell.exe.");
         }
 
-        var stdout = proc.StandardOutput.ReadToEnd();
-        proc.WaitForExit(15_000);
-        return stdout;
+        // Drain both stdout and stderr concurrently to prevent pipe buffer deadlocks.
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+
+        if (!proc.WaitForExit(15_000))
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { /* ignore */ }
+            return (false, string.Empty, "PowerShell AppLocker command timed out after 15s.");
+        }
+
+        Task.WaitAll([stdoutTask, stderrTask], millisecondsTimeout: 2_000);
+        var stdout = stdoutTask.IsCompletedSuccessfully ? stdoutTask.Result : string.Empty;
+        var stderr = stderrTask.IsCompletedSuccessfully ? stderrTask.Result : string.Empty;
+        return (proc.ExitCode == 0, stdout, stderr);
     }
 
     private static void RunProcess(string file, string args)
@@ -186,6 +208,10 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
             RedirectStandardError = true,
             CreateNoWindow = true
         });
-        proc?.WaitForExit(5000);
+        if (proc is null) return;
+        var o = proc.StandardOutput.ReadToEndAsync();
+        var e = proc.StandardError.ReadToEndAsync();
+        proc.WaitForExit(5000);
+        Task.WaitAll([o, e], millisecondsTimeout: 1000);
     }
 }

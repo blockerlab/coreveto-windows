@@ -21,6 +21,12 @@ public sealed class WindowsOsPolicyHardener(ILogger<WindowsOsPolicyHardener> log
     private OsTamperLockOptions? _lastApplied;
     private bool? _lastUninstallState;
 
+    public void InvalidateCache()
+    {
+        _lastApplied = null;
+        _lastUninstallState = null;
+    }
+
     public void Reconcile(OsTamperLockOptions options, bool isUninstallAuthorized)
     {
         var effective = isUninstallAuthorized ? new OsTamperLockOptions() : options;
@@ -64,14 +70,22 @@ public sealed class WindowsOsPolicyHardener(ILogger<WindowsOsPolicyHardener> log
 
     private static void SetOptionalDword(string subKeyPath, string valueName, int? value)
     {
-        using var key = Registry.LocalMachine.CreateSubKey(subKeyPath, writable: true);
+        using var existing = Registry.LocalMachine.OpenSubKey(subKeyPath, writable: false);
+        var current = existing?.GetValue(valueName) as int?;
+        if (current == value)
+        {
+            return;
+        }
+
         if (value is { } v)
         {
+            using var key = Registry.LocalMachine.CreateSubKey(subKeyPath, writable: true);
             key.SetValue(valueName, v, RegistryValueKind.DWord);
         }
         else
         {
-            key.DeleteValue(valueName, throwOnMissingValue: false);
+            using var key = Registry.LocalMachine.OpenSubKey(subKeyPath, writable: true);
+            key?.DeleteValue(valueName, throwOnMissingValue: false);
         }
     }
 }

@@ -25,6 +25,7 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
     private const uint RpcCAuthnWinnt = 10;
     private const uint FwpmProviderFlagPersistent = 0x00000001;
     private const uint FwpmSubLayerFlagPersistent = 0x00000001;
+    private const uint FwpFilterEnumFlagIncludeBoottime = 0x00000001;
     private const byte IpProtoTcp = 6;
     private const byte IpProtoUdp = 17;
 
@@ -42,6 +43,8 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
     private string? _lastPlanFingerprint;
 
     public bool IsActive { get; private set; }
+
+    public void InvalidateCache() => _lastPlanFingerprint = null;
 
     public async Task ReconcileAsync(
         DnsPolicy dnsPolicy,
@@ -332,7 +335,7 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
             providerKey = &provKey,
             layerKey = layerKey,
             enumType = FWP_FILTER_ENUM_TYPE.FWP_FILTER_ENUM_OVERLAPPING,
-            flags = 0,
+            flags = FwpFilterEnumFlagIncludeBoottime,
             numFilterConditions = 0,
             actionMask = 0xFFFFFFFF
         };

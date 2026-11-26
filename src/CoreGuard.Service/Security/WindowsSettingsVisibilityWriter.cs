@@ -17,6 +17,12 @@ public sealed class WindowsSettingsVisibilityWriter(ILogger<WindowsSettingsVisib
     private string? _lastAppliedValue;
     private bool _hasAppliedOnce;
 
+    public void InvalidateCache()
+    {
+        _hasAppliedOnce = false;
+        _lastAppliedValue = null;
+    }
+
     public void Reconcile(PolicyConfiguration config)
     {
         var desired = SettingsGuardRules.BuildSettingsPageVisibilityValue(config);
@@ -27,19 +33,27 @@ public sealed class WindowsSettingsVisibilityWriter(ILogger<WindowsSettingsVisib
 
         try
         {
-            using var key = Registry.LocalMachine.CreateSubKey(ExplorerPoliciesPath, writable: true);
+            using var existingKey = Registry.LocalMachine.OpenSubKey(ExplorerPoliciesPath, writable: false);
+            var current = existingKey?.GetValue(ValueName) as string;
+
             if (string.IsNullOrEmpty(desired))
             {
-                key.DeleteValue(ValueName, throwOnMissingValue: false);
+                if (current is not null)
+                {
+                    using var key = Registry.LocalMachine.OpenSubKey(ExplorerPoliciesPath, writable: true);
+                    key?.DeleteValue(ValueName, throwOnMissingValue: false);
+                    logger.LogInformation("Cleared Windows SettingsPageVisibility.");
+                }
             }
-            else
+            else if (!string.Equals(current, desired, StringComparison.Ordinal))
             {
+                using var key = Registry.LocalMachine.CreateSubKey(ExplorerPoliciesPath, writable: true);
                 key.SetValue(ValueName, desired, RegistryValueKind.String);
+                logger.LogInformation("Updated Windows SettingsPageVisibility: {Value}.", desired);
             }
 
             _lastAppliedValue = desired;
             _hasAppliedOnce = true;
-            logger.LogInformation("Updated Windows SettingsPageVisibility: {Value}.", desired ?? "<cleared>");
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException)
         {

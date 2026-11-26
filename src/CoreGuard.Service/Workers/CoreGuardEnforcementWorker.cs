@@ -59,13 +59,11 @@ public sealed class CoreGuardEnforcementWorker(
         {
             while (!stoppingToken.IsCancellationRequested)
             {
-                // Wake up either every 1s OR immediately (~150ms debounced) on a file/registry tamper event.
-                var tamperTriggered = false;
+                // Wake up either every 1s OR immediately (~150ms debounced) on an IPC mutation or file/registry tamper event.
+                bool tamperTriggered;
                 try
                 {
-                    var waitTask = tamperWatcher.WaitForTamperSignalAsync(FastLoopInterval, stoppingToken);
-                    await waitTask;
-                    tamperTriggered = true;
+                    tamperTriggered = await tamperWatcher.WaitForTamperSignalAsync(FastLoopInterval, stoppingToken);
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
@@ -80,7 +78,7 @@ public sealed class CoreGuardEnforcementWorker(
                 if (tamperTriggered || now - lastReconcileUtc >= ReconcileInterval)
                 {
                     lastReconcileUtc = now;
-                    await ReconcileAllAsync(now, localNow, stoppingToken);
+                    await ReconcileAllAsync(now, localNow, forceSelfHeal: tamperTriggered, stoppingToken);
                 }
             }
         }
@@ -125,22 +123,48 @@ public sealed class CoreGuardEnforcementWorker(
     private async Task ReconcileAllAsync(
         DateTimeOffset now,
         DateTimeOffset localNow,
+        bool forceSelfHeal,
         CancellationToken cancellationToken)
     {
+        if (forceSelfHeal)
+        {
+            serviceDaclHardener.InvalidateCache();
+            osPolicyHardener.InvalidateCache();
+            appLockerManager.InvalidateCache();
+            settingsVisibilityWriter.InvalidateCache();
+            interfaceDnsManager.InvalidateCache();
+            if (wfpFirewallManager is WfpFirewallManager concreteWfp)
+            {
+                concreteWfp.InvalidateCache();
+            }
+        }
+
+        PolicyConfiguration config;
+        ClockTamperEvaluation clockEval;
+        bool isUninstallAuthorized;
+
         try
         {
             var tick64 = checked((long)PInvoke.GetTickCount64());
-            var (config, clockEval, isUninstallAuthorized) = await stateStore.MutateAsync(engine =>
+            (config, clockEval, isUninstallAuthorized) = await stateStore.MutateAsync(engine =>
             {
                 var eval = engine.DefendClockTamper(new SystemBootClockReading(_bootSessionId, tick64, now));
                 engine.PruneExpiredPendingChanges(now);
                 return (engine.Configuration, eval, engine.IsUninstallAuthorized);
             }, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogError(ex, "Failed to read/update StateStore during reconciliation.");
+            return;
+        }
 
-            // Hybrid cross-reboot clock-tamper verification via multi-source HTTPS Date headers.
-            if (clockEval.RequiresOnlineVerification && now - _lastOnlineClockCheckUtc > TimeSpan.FromMinutes(2))
+        // Hybrid cross-reboot clock-tamper verification via multi-source HTTPS Date headers.
+        if (clockEval.RequiresOnlineVerification && now - _lastOnlineClockCheckUtc > TimeSpan.FromMinutes(2))
+        {
+            _lastOnlineClockCheckUtc = now;
+            await RunIsolatedAsync("OnlineClockVerifier", async () =>
             {
-                _lastOnlineClockCheckUtc = now;
                 var onlineResult = await OnlineClockVerifier.ProbeAsync(httpClient, now, cancellationToken);
                 if (onlineResult.ClockTamperConfirmed && onlineResult.ConsensusUtc is { } realUtc)
                 {
@@ -170,79 +194,136 @@ public sealed class CoreGuardEnforcementWorker(
                         return true;
                     }, cancellationToken);
                 }
-            }
+            }, cancellationToken);
+        }
 
-            // Milestone 5 anti-tamper & safety reconciliation (automatically restores on uninstall authorization).
-            serviceDaclHardener.Reconcile(config.Shields, isUninstallAuthorized);
-            osPolicyHardener.Reconcile(config.Shields.OsTamperLocks, isUninstallAuthorized);
-            appLockerManager.Reconcile(config, isUninstallAuthorized);
-            await adminDemotionManager.ReconcileAsync(now, cancellationToken);
-            ntfsResourceProtector.Reconcile(config.ResourceProtection, now, isUninstallAuthorized);
+        // Milestone 5 anti-tamper & safety reconciliation (each isolated so one failure never skips another).
+        RunIsolated("ServiceDaclHardener", () => serviceDaclHardener.Reconcile(config.Shields, isUninstallAuthorized));
+        RunIsolated("WindowsOsPolicyHardener", () => osPolicyHardener.Reconcile(config.Shields.OsTamperLocks, isUninstallAuthorized));
+        RunIsolated("WindowsAppLockerManager", () => appLockerManager.Reconcile(config, isUninstallAuthorized));
+        await RunIsolatedAsync("WindowsAdminDemotionManager", () => adminDemotionManager.ReconcileAsync(now, cancellationToken), cancellationToken);
+        RunIsolated("NtfsResourceProtector", () => ntfsResourceProtector.Reconcile(config.ResourceProtection, now, isUninstallAuthorized));
 
-            if (isUninstallAuthorized)
+        if (isUninstallAuthorized)
+        {
+            RunIsolated("WindowsInterfaceDnsManager(Uninstall)", () =>
+                interfaceDnsManager.Reconcile(config.Dns, captivePortalGraceActive: false, isUninstallAuthorized: true, localDnsActive: false));
+            await RunIsolatedAsync("WfpFirewallManager(Clear)", async () =>
             {
-                interfaceDnsManager.Reconcile(config.Dns, captivePortalGraceActive: false, isUninstallAuthorized: true);
                 await wfpFirewallManager.ClearAllFiltersAsync(cancellationToken);
                 stateStore.WfpActive = false;
+            }, cancellationToken);
+            await RunIsolatedAsync("LocalDnsServer(Stop)", async () =>
+            {
                 if (localDnsServer.IsRunning)
                 {
                     await localDnsServer.StopAsync(cancellationToken);
-                    stateStore.LocalDnsActive = false;
                 }
 
-                return;
-            }
+                stateStore.LocalDnsActive = false;
+            }, cancellationToken);
+            return;
+        }
 
+        var captiveGraceActive = false;
+        await RunIsolatedAsync("CaptivePortalDetector", async () =>
+        {
             var captiveState = await captivePortalDetector.CheckIfDueAsync(
                 config.Dns.CaptivePortalBypassAllowed, now, cancellationToken);
+            captiveGraceActive = captiveState.GraceActive;
+        }, cancellationToken);
 
-            interfaceDnsManager.Reconcile(config.Dns, captiveState.GraceActive, isUninstallAuthorized: false);
-
-            var remoteSnapshot = await remoteSyncManager.SyncIfDueAsync(
+        var remoteSnapshot = remoteSyncManager.CurrentSnapshot;
+        await RunIsolatedAsync("RemoteBlocklistSyncManager", async () =>
+        {
+            remoteSnapshot = await remoteSyncManager.SyncIfDueAsync(
                 config.RemoteLists, forceRefresh: false, cancellationToken);
+        }, cancellationToken);
 
-            var scheduleBlackout = config.AppBlocker.DailySchedule.IsActive(localNow) &&
-                                   config.AppBlocker.DailySchedule.EnforcesInternetBlackout;
-
-            await wfpFirewallManager.ReconcileAsync(
-                config.Dns,
-                remoteSnapshot.DohBypassIps,
-                captiveState.GraceActive,
-                scheduleBlackout,
-                cancellationToken);
-            stateStore.WfpActive = wfpFirewallManager.IsActive;
-
+        // Start/update LocalDnsServer BEFORE binding network interfaces to 127.0.0.1 / ::1
+        // so a port-53 bind failure can never blackhole the host's DNS.
+        await RunIsolatedAsync("LocalDnsServer", async () =>
+        {
             if (config.Dns.Enabled)
             {
                 if (!localDnsServer.IsRunning)
                 {
                     await localDnsServer.StartAsync(config, remoteSnapshot.RuleBundle.Domains, cancellationToken);
                 }
-                else
-                {
-                    localDnsServer.ApplyPolicy(config, remoteSnapshot.RuleBundle.Domains, captiveState.GraceActive);
-                }
 
+                localDnsServer.ApplyPolicy(config, remoteSnapshot.RuleBundle.Domains, captiveGraceActive);
                 stateStore.LocalDnsActive = localDnsServer.IsRunning;
             }
-            else if (localDnsServer.IsRunning)
+            else
             {
-                await localDnsServer.StopAsync(cancellationToken);
+                if (localDnsServer.IsRunning)
+                {
+                    await localDnsServer.StopAsync(cancellationToken);
+                }
+
                 stateStore.LocalDnsActive = false;
             }
+        }, cancellationToken);
 
-            await browserPolicyWriter.ApplyAsync(config, cancellationToken);
-            await hostsFileManager.ReconcileAsync(config.WebFilter, remoteSnapshot.RuleBundle.Domains, cancellationToken);
-            settingsVisibilityWriter.Reconcile(config);
+        RunIsolated("WindowsInterfaceDnsManager", () =>
+            interfaceDnsManager.Reconcile(
+                config.Dns,
+                captiveGraceActive,
+                isUninstallAuthorized: false,
+                localDnsActive: localDnsServer.IsRunning));
 
+        await RunIsolatedAsync("WfpFirewallManager", async () =>
+        {
+            var scheduleBlackout = config.AppBlocker.DailySchedule.IsActive(localNow) &&
+                                   config.AppBlocker.DailySchedule.EnforcesInternetBlackout;
+
+            await wfpFirewallManager.ReconcileAsync(
+                config.Dns,
+                remoteSnapshot.DohBypassIps,
+                captiveGraceActive,
+                scheduleBlackout,
+                cancellationToken);
+            stateStore.WfpActive = wfpFirewallManager.IsActive;
+        }, cancellationToken);
+
+        await RunIsolatedAsync("WindowsBrowserPolicyWriter", () => browserPolicyWriter.ApplyAsync(config, cancellationToken), cancellationToken);
+        await RunIsolatedAsync("WindowsHostsFileManager", () => hostsFileManager.ReconcileAsync(config.WebFilter, remoteSnapshot.RuleBundle.Domains, cancellationToken), cancellationToken);
+        RunIsolated("WindowsSettingsVisibilityWriter", () => settingsVisibilityWriter.Reconcile(config));
+
+        RunIsolated("SessionAgentWatchdog", () =>
+        {
             var agentRequired = config.Shields.ProtectSensitiveSettingsPanesWhenLocked ||
                                 config.WebFilter.BlockedKeywords.Count > 0 ||
                                 config.RemoteLists.Enabled;
             agentWatchdog.EnsureAgentRunningIfNeeded(now, agentRequired);
+        });
+    }
+
+    private void RunIsolated(string component, Action action)
+    {
+        try
+        {
+            action();
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            logger.LogError(ex, "Reconciliation pass failed; will retry on next 15s tick.");
+            logger.LogWarning(ex, "Reconcile step '{Component}' failed; continuing remaining subsystems.", component);
+        }
+    }
+
+    private async Task RunIsolatedAsync(string component, Func<Task> action, CancellationToken ct)
+    {
+        try
+        {
+            await action();
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Reconcile step '{Component}' failed; continuing remaining subsystems.", component);
         }
     }
 }

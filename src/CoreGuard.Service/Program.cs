@@ -1,4 +1,3 @@
-using System.Net;
 using CoreGuard.Core;
 using CoreGuard.Service.Browsers;
 using CoreGuard.Service.Ipc;
@@ -17,15 +16,11 @@ builder.Services.AddWindowsService(options =>
     options.ServiceName = CoreGuardConstants.ServiceName;
 });
 
-builder.Services.AddSingleton(_ =>
+builder.Services.AddSingleton<DohBootstrapResolver>();
+builder.Services.AddSingleton(sp =>
 {
-    var handler = new SocketsHttpHandler
-    {
-        PooledConnectionLifetime = TimeSpan.FromMinutes(10),
-        AutomaticDecompression = DecompressionMethods.All,
-        EnableMultipleHttp2Connections = true
-    };
-    return new HttpClient(handler)
+    var bootstrapResolver = sp.GetRequiredService<DohBootstrapResolver>();
+    return new HttpClient(bootstrapResolver.CreateSocketsHttpHandler())
     {
         Timeout = TimeSpan.FromSeconds(20)
     };

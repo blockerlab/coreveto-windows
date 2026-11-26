@@ -42,9 +42,10 @@ internal static class Program
         _ = Task.Run(() => RunBackgroundLoopsAsync(ipc, scanner, cts.Token), cts.Token);
 
         // Win32 STA message loop required for WH_MOUSE_LL / WH_KEYBOARD_LL hooks.
+        // GetMessage returns >0 for normal messages, 0 for WM_QUIT, and -1 on error.
         try
         {
-            while (!cts.IsCancellationRequested && PInvoke.GetMessage(out MSG msg, default, 0, 0))
+            while (!cts.IsCancellationRequested && PInvoke.GetMessage(out MSG msg, default, 0, 0).Value > 0)
             {
                 PInvoke.TranslateMessage(in msg);
                 PInvoke.DispatchMessage(in msg);

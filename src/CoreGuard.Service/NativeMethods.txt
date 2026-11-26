@@ -3,6 +3,8 @@ GetTickCount64
 
 // Named Pipe IPC caller verification
 GetNamedPipeClientProcessId
+OpenProcess
+QueryFullProcessImageName
 
 // Windows Filtering Platform (user-mode fwpuclnt.dll, zero kernel driver required)
 Windows.Win32.NetworkManagement.WindowsFilteringPlatform.FwpmEngineOpen0

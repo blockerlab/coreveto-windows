@@ -10,16 +10,24 @@ namespace CoreGuard.Service.Network;
 /// Windows equivalent of macOS NetworkSetupManager.swift.
 /// Points active IPv4 &amp; IPv6 physical/VPN network interfaces to CoreGuard's LocalDnsServer
 /// (127.0.0.1 and ::1) using immutable numeric InterfaceIndex values (100% locale-independent),
-/// and automatically restores DHCP DNS when disabled, during captive portal grace, or on uninstall.
+/// and automatically restores DHCP DNS when disabled, if LocalDnsServer failed to bind,
+/// during captive portal grace, or on uninstall.
 /// </summary>
 public sealed class WindowsInterfaceDnsManager(ILogger<WindowsInterfaceDnsManager> logger)
 {
     private string? _lastAppliedStateKey;
 
-    public void Reconcile(DnsPolicy dnsPolicy, bool captivePortalGraceActive, bool isUninstallAuthorized)
+    public void InvalidateCache() => _lastAppliedStateKey = null;
+
+    public void Reconcile(
+        DnsPolicy dnsPolicy,
+        bool captivePortalGraceActive,
+        bool isUninstallAuthorized,
+        bool localDnsActive = true)
     {
         var shouldBindLoopback = dnsPolicy.Enabled &&
                                  dnsPolicy.AutoBindInterfaceDns &&
+                                 localDnsActive &&
                                  !captivePortalGraceActive &&
                                  !isUninstallAuthorized;
 
@@ -37,40 +45,48 @@ public sealed class WindowsInterfaceDnsManager(ILogger<WindowsInterfaceDnsManage
 
         try
         {
+            var allSucceeded = true;
             foreach (var nic in activeInterfaces)
             {
                 if (shouldBindLoopback)
                 {
                     if (nic.V4Index > 0)
                     {
-                        RunNetsh($"interface ipv4 set dnsservers name={nic.V4Index} source=static address=127.0.0.1 validate=no");
+                        allSucceeded &= RunNetsh($"interface ipv4 set dnsservers name={nic.V4Index} source=static address=127.0.0.1 validate=no");
                     }
 
                     if (nic.V6Index > 0)
                     {
-                        RunNetsh($"interface ipv6 set dnsservers name={nic.V6Index} source=static address=::1 validate=no");
+                        allSucceeded &= RunNetsh($"interface ipv6 set dnsservers name={nic.V6Index} source=static address=::1 validate=no");
                     }
                 }
                 else
                 {
                     if (nic.V4Index > 0)
                     {
-                        RunNetsh($"interface ipv4 set dnsservers name={nic.V4Index} source=dhcp");
+                        allSucceeded &= RunNetsh($"interface ipv4 set dnsservers name={nic.V4Index} source=dhcp");
                     }
 
                     if (nic.V6Index > 0)
                     {
-                        RunNetsh($"interface ipv6 set dnsservers name={nic.V6Index} source=dhcp");
+                        allSucceeded &= RunNetsh($"interface ipv6 set dnsservers name={nic.V6Index} source=dhcp");
                     }
                 }
             }
 
-            _lastAppliedStateKey = stateKey;
-            logger.LogInformation(
-                shouldBindLoopback
-                    ? "Bound {Count} active network interface(s) to CoreGuard loopback DNS (127.0.0.1 / ::1)."
-                    : "Restored DHCP DNS on {Count} active network interface(s).",
-                activeInterfaces.Count);
+            if (allSucceeded)
+            {
+                _lastAppliedStateKey = stateKey;
+                logger.LogInformation(
+                    shouldBindLoopback
+                        ? "Bound {Count} active network interface(s) to CoreGuard loopback DNS (127.0.0.1 / ::1)."
+                        : "Restored DHCP DNS on {Count} active network interface(s).",
+                    activeInterfaces.Count);
+            }
+            else
+            {
+                logger.LogWarning("One or more netsh DNS updates returned a non-zero exit code; will retry on next reconcile.");
+            }
         }
         catch (Exception ex) when (ex is PlatformNotSupportedException or System.ComponentModel.Win32Exception)
         {
@@ -95,13 +111,29 @@ public sealed class WindowsInterfaceDnsManager(ILogger<WindowsInterfaceDnsManage
                     continue;
                 }
 
-                var props = nic.GetIPProperties();
-                var v4 = nic.Supports(NetworkInterfaceComponent.IPv4)
-                    ? props.GetIPv4Properties()?.Index ?? 0
-                    : 0;
-                var v6 = nic.Supports(NetworkInterfaceComponent.IPv6) && Socket.OSSupportsIPv6
-                    ? props.GetIPv6Properties()?.Index ?? 0
-                    : 0;
+                IPInterfaceProperties props;
+                try
+                {
+                    props = nic.GetIPProperties();
+                }
+                catch (Exception)
+                {
+                    continue;
+                }
+
+                var v4 = 0;
+                if (nic.Supports(NetworkInterfaceComponent.IPv4))
+                {
+                    try { v4 = props.GetIPv4Properties()?.Index ?? 0; }
+                    catch (NetworkInformationException) { v4 = 0; }
+                }
+
+                var v6 = 0;
+                if (nic.Supports(NetworkInterfaceComponent.IPv6) && Socket.OSSupportsIPv6)
+                {
+                    try { v6 = props.GetIPv6Properties()?.Index ?? 0; }
+                    catch (NetworkInformationException) { v6 = 0; }
+                }
 
                 if (v4 > 0 || v6 > 0)
                 {
@@ -117,7 +149,7 @@ public sealed class WindowsInterfaceDnsManager(ILogger<WindowsInterfaceDnsManage
         return list;
     }
 
-    private static void RunNetsh(string arguments)
+    private bool RunNetsh(string arguments)
     {
         using var proc = Process.Start(new ProcessStartInfo
         {
@@ -128,6 +160,28 @@ public sealed class WindowsInterfaceDnsManager(ILogger<WindowsInterfaceDnsManage
             RedirectStandardError = true,
             CreateNoWindow = true
         });
-        proc?.WaitForExit(5000);
+        if (proc is null)
+        {
+            return false;
+        }
+
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+        if (!proc.WaitForExit(5000))
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { /* ignore */ }
+            logger.LogWarning("netsh {Args} timed out.", arguments);
+            return false;
+        }
+
+        Task.WaitAll([stdoutTask, stderrTask], millisecondsTimeout: 1000);
+        if (proc.ExitCode != 0)
+        {
+            logger.LogDebug("netsh {Args} exited with {Code}: {Err}",
+                arguments, proc.ExitCode, stderrTask.IsCompletedSuccessfully ? stderrTask.Result.Trim() : string.Empty);
+            return false;
+        }
+
+        return true;
     }
 }

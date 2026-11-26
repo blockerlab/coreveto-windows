@@ -158,7 +158,7 @@ public static class AppLockerPolicyBuilder
             }
         }
 
-        if (opts.BlockShellsAndAdminTools && config.Shields.BlockShellsAndAdminToolsWhenLocked)
+        if (opts.BlockShellsAndAdminTools)
         {
             var exempt = config.Shields.OsTamperLocks.ExemptShellAndAdminTokens
                 .Select(PolicyConfiguration.CanonicalAppToken)

@@ -33,10 +33,21 @@ public sealed class StateStore(ILogger<StateStore> logger)
 
             if (File.Exists(StateFilePath))
             {
-                var json = await File.ReadAllTextAsync(StateFilePath, cancellationToken);
-                _engine = PolicyEngineJson.DeserializeState(json);
-                logger.LogInformation("Loaded CoreGuard state ({PendingCount} pending change(s), {AuditCount} audit entries).",
-                    _engine.PendingChanges.Count, _engine.AuditLog.Count);
+                try
+                {
+                    var json = await File.ReadAllTextAsync(StateFilePath, cancellationToken);
+                    _engine = PolicyEngineJson.DeserializeState(json);
+                    logger.LogInformation("Loaded CoreGuard state ({PendingCount} pending change(s), {AuditCount} audit entries).",
+                        _engine.PendingChanges.Count, _engine.AuditLog.Count);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    var backupPath = $"{StateFilePath}.corrupt.{DateTimeOffset.UtcNow:yyyyMMddHHmmss}";
+                    try { File.Move(StateFilePath, backupPath, overwrite: true); } catch { /* ignore */ }
+                    logger.LogError(ex, "Corrupt CoreGuard state.json backed up to {Backup}; initializing clean state.", backupPath);
+                    _engine = new PolicyEngine();
+                    await PersistLockedAsync(cancellationToken);
+                }
             }
             else
             {
@@ -125,7 +136,7 @@ public sealed class StateStore(ILogger<StateStore> logger)
 
             dirInfo.SetAccessControl(security);
         }
-        catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException)
+        catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException or IOException or PrivilegeNotHeldException)
         {
             logger.LogDebug(ex, "Skipping SYSTEM NTFS directory ACL hardening (requires elevated LocalSystem on Windows).");
         }
@@ -147,7 +158,7 @@ public sealed class StateStore(ILogger<StateStore> logger)
 
             fileInfo.SetAccessControl(security);
         }
-        catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException)
+        catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException or IOException or PrivilegeNotHeldException)
         {
             logger.LogDebug(ex, "Skipping SYSTEM NTFS file ACL hardening (requires elevated LocalSystem on Windows).");
         }

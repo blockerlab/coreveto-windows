@@ -11,12 +11,13 @@ using CoreGuard.Service.Storage;
 using CoreGuard.Service.Workers;
 using Microsoft.Extensions.Logging;
 using Windows.Win32;
+using Windows.Win32.System.Threading;
 
 namespace CoreGuard.Service.Ipc;
 
 /// <summary>
 /// Hardened Named Pipe IPC server (\\.\pipe\CoreGuard.IPC) secured with explicit PipeSecurity ACLs
-/// and Win32 GetNamedPipeClientProcessId executable path verification.
+/// and Win32 GetNamedPipeClientProcessId + QueryFullProcessImageName executable path verification.
 /// </summary>
 public sealed class NamedPipeIpcServer(
     StateStore stateStore,
@@ -132,8 +133,13 @@ public sealed class NamedPipeIpcServer(
 
         try
         {
-            using var proc = Process.GetProcessById((int)clientPid);
-            var exePath = proc.MainModule?.FileName;
+            var exePath = TryQueryProcessImagePath(clientPid);
+            if (string.IsNullOrWhiteSpace(exePath))
+            {
+                using var proc = Process.GetProcessById((int)clientPid);
+                exePath = proc.MainModule?.FileName;
+            }
+
             if (string.IsNullOrWhiteSpace(exePath))
             {
                 rejectReason = "Unable to resolve client executable path.";
@@ -155,11 +161,16 @@ public sealed class NamedPipeIpcServer(
             }
 
             var serviceRoot = Directory.GetParent(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar))?.FullName;
-            if (!string.IsNullOrEmpty(serviceRoot) &&
-                !exePath.StartsWith(serviceRoot, StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrEmpty(serviceRoot))
             {
-                rejectReason = $"Client outside CoreGuard install root ({serviceRoot}): {exePath}";
-                return false;
+                var rootWithSep = serviceRoot.EndsWith(Path.DirectorySeparatorChar)
+                    ? serviceRoot
+                    : serviceRoot + Path.DirectorySeparatorChar;
+                if (!exePath.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
+                {
+                    rejectReason = $"Client outside CoreGuard install root ({rootWithSep}): {exePath}";
+                    return false;
+                }
             }
 
             return true;
@@ -169,6 +180,24 @@ public sealed class NamedPipeIpcServer(
             rejectReason = $"Failed to inspect client process {clientPid}: {ex.Message}";
             return false;
         }
+    }
+
+    private static string? TryQueryProcessImagePath(uint pid)
+    {
+        using var handle = PInvoke.OpenProcess_SafeHandle(PROCESS_ACCESS_RIGHTS.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (handle.IsInvalid)
+        {
+            return null;
+        }
+
+        Span<char> buffer = stackalloc char[1024];
+        uint size = (uint)buffer.Length;
+        if (PInvoke.QueryFullProcessImageName(handle, PROCESS_NAME_FORMAT.PROCESS_NAME_WIN32, buffer, ref size) && size > 0)
+        {
+            return new string(buffer[..(int)size]);
+        }
+
+        return null;
     }
 
     private async Task<IpcResponse> DispatchAsync(IpcRequest request, CancellationToken cancellationToken)
@@ -219,6 +248,16 @@ public sealed class NamedPipeIpcServer(
                     return BuildChangeResponse(request.RequestId, res);
                 }
 
+                case IpcCommandType.SetCooldownSettings:
+                {
+                    var next = DeserializePayload<CooldownSettings>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(
+                        e => e.SetCooldownSettings(next.StandardDelay, next.CriticalMinimumDelay, next.PermitDirectTightening, now),
+                        cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetCooldownSettings");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
                 case IpcCommandType.SetDnsEnabled:
                 {
                     var enabled = DeserializePayload<bool>(request.PayloadJson);
@@ -241,6 +280,80 @@ public sealed class NamedPipeIpcServer(
                     var res = await stateStore.MutateAsync(e => e.SetDnsProvider(provider, now), cancellationToken);
                     if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetDnsProvider");
                     return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.SetDnsOptions:
+                {
+                    var dto = DeserializePayload<DnsOptionsDto>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(
+                        e => e.SetDnsOptions(
+                            dto.DisableSmartMultiHomedNameResolution,
+                            dto.CaptivePortalBypassAllowed,
+                            dto.AutoBindInterfaceDns,
+                            dto.EnforceSafeSearchAtDns,
+                            dto.RemoteListsEnabled,
+                            now),
+                        cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetDnsOptions");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.SetBrowserHardening:
+                {
+                    var policy = DeserializePayload<BrowserHardeningPolicy>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e => e.SetBrowserHardening(policy, now), cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetBrowserHardening");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.SetWebFilter:
+                {
+                    var policy = DeserializePayload<WebFilterPolicy>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e => e.SetWebFilter(policy, now), cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetWebFilter");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.SetAppBlocker:
+                {
+                    var dto = DeserializePayload<AppBlockerUpdateDto>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e => e.SetAppBlocker(dto, now), cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetAppBlocker");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.SetShieldsCore:
+                {
+                    var dto = DeserializePayload<ShieldsCoreUpdateDto>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e => e.SetShieldsCore(dto, now), cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetShieldsCore");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.SetDailyAllowance:
+                {
+                    var cfg = DeserializePayload<DailyAllowanceConfig>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e => e.SetDailyAllowance(cfg, now), cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetDailyAllowance");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.StartAllowanceBreak:
+                {
+                    var minutes = DeserializePayload<int>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e => e.StartAllowanceBreak(minutes, DateTimeOffset.Now), cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC StartAllowanceBreak");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.EndAllowanceBreakEarly:
+                {
+                    var ended = await stateStore.MutateAsync(e => e.EndAllowanceBreakEarly(DateTimeOffset.Now), cancellationToken);
+                    if (ended) tamperWatcher.RequestImmediateReconcile("IPC EndAllowanceBreakEarly");
+                    return new IpcResponse(
+                        request.RequestId,
+                        Ok: ended,
+                        Message: ended ? "Ended allowance break early." : "No active allowance break to end.");
                 }
 
                 case IpcCommandType.LockFocusSession:

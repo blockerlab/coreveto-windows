@@ -11,14 +11,16 @@ namespace CoreGuard.Service.Network;
 
 /// <summary>
 /// Dual-stack (127.0.0.1 &amp; [::1], UDP + TCP) loopback DNS server with RFC 8484 DoH upstream forwarding,
-/// in-memory SafeSearch CNAME/VIP resolution, and zero-restart blocklist reloads.
+/// direct-IP DoH bootstrap resolution (preventing 127.0.0.1 DNS deadlocks), in-memory SafeSearch CNAME/VIP
+/// resolution, and zero-restart blocklist reloads.
 /// </summary>
-public sealed class LocalDnsServer(
-    HttpClient httpClient,
-    ILogger<LocalDnsServer> logger) : ILocalDnsServer
+public sealed class LocalDnsServer : ILocalDnsServer
 {
     private sealed record CachedTargetIps(IReadOnlyList<IPAddress> Addresses, DateTimeOffset ExpiresUtc);
 
+    private readonly HttpClient _httpClient;
+    private readonly DohBootstrapResolver? _bootstrapResolver;
+    private readonly ILogger<LocalDnsServer> _logger;
     private readonly DnsFilterEngine _filterEngine = new();
     private readonly ConcurrentDictionary<string, CachedTargetIps> _safeSearchTargetCache = new(StringComparer.OrdinalIgnoreCase);
 
@@ -31,8 +33,19 @@ public sealed class LocalDnsServer(
 
     private volatile string _upstreamDohUrl = DnsProvider.CleanBrowsingFamily.ServerUrl;
 
+    public LocalDnsServer(
+        HttpClient httpClient,
+        ILogger<LocalDnsServer> logger,
+        DohBootstrapResolver? bootstrapResolver = null)
+    {
+        _httpClient = httpClient;
+        _logger = logger;
+        _bootstrapResolver = bootstrapResolver;
+    }
+
     public int ListenPort { get; init; } = 53;
-    public bool IsRunning => _runCts is { IsCancellationRequested: false };
+    public bool IsRunning => _runCts is { IsCancellationRequested: false } &&
+                             (_udpV4 is not null || _udpV6 is not null || _tcpV4 is not null || _tcpV6 is not null);
     public Action<string, string>? OnQueryBlocked { get; set; }
 
     public Task StartAsync(
@@ -46,22 +59,33 @@ public sealed class LocalDnsServer(
             return Task.CompletedTask;
         }
 
-        _runCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var token = _runCts.Token;
+        var runCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var token = runCts.Token;
         var tasks = new List<Task>();
 
         try
         {
             _udpV4 = new UdpClient(new IPEndPoint(IPAddress.Loopback, ListenPort));
             tasks.Add(RunUdpLoopAsync(_udpV4, "127.0.0.1", token));
+        }
+        catch (Exception ex)
+        {
+            _udpV4?.Dispose();
+            _udpV4 = null;
+            _logger.LogError(ex, "Failed to bind IPv4 UDP loopback DNS on 127.0.0.1:{Port}.", ListenPort);
+        }
 
+        try
+        {
             _tcpV4 = new TcpListener(IPAddress.Loopback, ListenPort);
             _tcpV4.Start();
             tasks.Add(RunTcpLoopAsync(_tcpV4, "127.0.0.1", token));
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Failed to bind IPv4 loopback DNS on 127.0.0.1:{Port}.", ListenPort);
+            _tcpV4?.Stop();
+            _tcpV4 = null;
+            _logger.LogWarning(ex, "Failed to bind IPv4 TCP loopback DNS on 127.0.0.1:{Port}.", ListenPort);
         }
 
         if (Socket.OSSupportsIPv6)
@@ -70,20 +94,42 @@ public sealed class LocalDnsServer(
             {
                 _udpV6 = new UdpClient(new IPEndPoint(IPAddress.IPv6Loopback, ListenPort));
                 tasks.Add(RunUdpLoopAsync(_udpV6, "[::1]", token));
+            }
+            catch (Exception ex)
+            {
+                _udpV6?.Dispose();
+                _udpV6 = null;
+                _logger.LogWarning(ex, "Failed to bind IPv6 UDP loopback DNS on [::1]:{Port}.", ListenPort);
+            }
 
+            try
+            {
                 _tcpV6 = new TcpListener(IPAddress.IPv6Loopback, ListenPort);
                 _tcpV6.Start();
                 tasks.Add(RunTcpLoopAsync(_tcpV6, "[::1]", token));
             }
             catch (Exception ex)
             {
-                logger.LogWarning(ex, "Failed to bind IPv6 loopback DNS on [::1]:{Port}.", ListenPort);
+                _tcpV6?.Stop();
+                _tcpV6 = null;
+                _logger.LogWarning(ex, "Failed to bind IPv6 TCP loopback DNS on [::1]:{Port}.", ListenPort);
             }
         }
 
+        if (tasks.Count == 0)
+        {
+            runCts.Cancel();
+            runCts.Dispose();
+            _runCts = null;
+            _logger.LogError("LocalDnsServer could not bind ANY loopback socket on port {Port}. DNS enforcement will remain inactive to prevent blackholing traffic.", ListenPort);
+            return Task.CompletedTask;
+        }
+
+        _runCts = runCts;
         _loopTask = Task.WhenAll(tasks);
-        logger.LogInformation("LocalDnsServer started on loopback port {Port} -> upstream DoH {Upstream}.",
-            ListenPort, _upstreamDohUrl);
+        _logger.LogInformation(
+            "LocalDnsServer started on loopback port {Port} (UDP4={U4}, TCP4={T4}, UDP6={U6}, TCP6={T6}) -> upstream DoH {Upstream}.",
+            ListenPort, _udpV4 is not null, _tcpV4 is not null, _udpV6 is not null, _tcpV6 is not null, _upstreamDohUrl);
         return Task.CompletedTask;
     }
 
@@ -97,6 +143,7 @@ public sealed class LocalDnsServer(
             _upstreamDohUrl = config.Dns.Provider.ServerUrl;
         }
 
+        _bootstrapResolver?.SetActiveProvider(config.Dns.Provider);
         _filterEngine.UpdateSnapshot(config, remoteDomains, captivePortalGraceActive);
     }
 
@@ -159,7 +206,7 @@ public sealed class LocalDnsServer(
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
-                        logger.LogDebug(ex, "Error processing UDP DNS query on {Label}.", label);
+                        _logger.LogDebug(ex, "Error processing UDP DNS query on {Label}.", label);
                     }
                 }, ct);
             }
@@ -173,7 +220,7 @@ public sealed class LocalDnsServer(
             }
             catch (Exception ex)
             {
-                logger.LogDebug(ex, "UDP DNS receive error on {Label}.", label);
+                _logger.LogDebug(ex, "UDP DNS receive error on {Label}.", label);
             }
         }
     }
@@ -197,7 +244,7 @@ public sealed class LocalDnsServer(
             }
             catch (Exception ex)
             {
-                logger.LogDebug(ex, "TCP DNS accept error on {Label}.", label);
+                _logger.LogDebug(ex, "TCP DNS accept error on {Label}.", label);
             }
         }
     }
@@ -316,7 +363,7 @@ public sealed class LocalDnsServer(
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
 
-            using var resp = await httpClient.SendAsync(req, timeoutCts.Token);
+            using var resp = await _httpClient.SendAsync(req, timeoutCts.Token);
             if (!resp.IsSuccessStatusCode)
             {
                 return DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.ServerFailure);
@@ -327,9 +374,14 @@ public sealed class LocalDnsServer(
                 ? DnsWireCodec.RewriteTransactionId(bytes, query.TransactionId)
                 : DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.ServerFailure);
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            _logger.LogDebug("DoH upstream timed out for {QName}.", query.Question.Name);
+            return DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.ServerFailure);
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            logger.LogDebug(ex, "DoH upstream forward failed for {QName}.", query.Question.Name);
+            _logger.LogDebug(ex, "DoH upstream forward failed for {QName}.", query.Question.Name);
             return DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.ServerFailure);
         }
     }

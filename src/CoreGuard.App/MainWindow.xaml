@@ -2,424 +2,663 @@
                  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                  xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+                 xmlns:conv="clr-namespace:CoreGuard.App.Converters"
                  Title="CoreGuard for Windows"
                  Width="1180"
-                 Height="780"
+                 Height="800"
                  MinWidth="960"
                  MinHeight="640"
+                 Background="{StaticResource CoreGuardWindowBackground}"
+                 Foreground="{StaticResource CoreGuardTextPrimary}"
                  ExtendsContentIntoTitleBar="True"
-                 WindowBackdropType="Mica"
+                 WindowBackdropType="None"
                  WindowCornerPreference="Round"
                  WindowStartupLocation="CenterScreen">
-    <Grid>
+    <Window.Resources>
+        <conv:LocalDateTimeConverter x:Key="LocalDateTime" />
+    </Window.Resources>
+
+    <Grid Background="{StaticResource CoreGuardWindowBackground}">
         <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
+            <RowDefinition Height="42" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <ui:TitleBar Grid.Row="0" Title="CoreGuard for Windows" />
+        <!-- Solid Dark Fluent Title Bar (zero Mica/VM bleed-through) -->
+        <Border Grid.Row="0"
+                Background="{StaticResource CoreGuardSidebarBackground}"
+                BorderBrush="{StaticResource CoreGuardBorderBrush}"
+                BorderThickness="0,0,0,1">
+            <ui:TitleBar Title="CoreGuard for Windows"
+                         Height="42"
+                         Foreground="{StaticResource CoreGuardTextPrimary}" />
+        </Border>
 
         <Grid Grid.Row="1">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="260" />
+                <ColumnDefinition Width="250" />
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
 
             <!-- Left 12-Tab Navigation Rail -->
             <Border Grid.Column="0"
+                    Background="{StaticResource CoreGuardSidebarBackground}"
                     Padding="12"
-                    BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
+                    BorderBrush="{StaticResource CoreGuardBorderBrush}"
                     BorderThickness="0,0,1,0">
                 <DockPanel>
-                    <ui:Card DockPanel.Dock="Bottom" Padding="10" Margin="0,12,0,0">
+                    <Border DockPanel.Dock="Bottom"
+                            Style="{StaticResource CoreGuardCardStyle}"
+                            Padding="12"
+                            Margin="0,12,0,0">
                         <StackPanel>
-                            <TextBlock Text="{Binding ServiceStatusBadge}" FontWeight="SemiBold" FontSize="12" />
-                            <TextBlock Text="{Binding CommitmentLockStatusText}" FontSize="11" Opacity="0.75" Margin="0,2,0,8" />
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Ellipse Width="8" Height="8" Margin="0,0,8,0">
+                                    <Ellipse.Style>
+                                        <Style TargetType="Ellipse">
+                                            <Setter Property="Fill" Value="{StaticResource CoreGuardWarningBrush}" />
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsServiceConnected}" Value="True">
+                                                    <Setter Property="Fill" Value="{StaticResource CoreGuardSuccessBrush}" />
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Ellipse.Style>
+                                </Ellipse>
+                                <TextBlock Text="{Binding ServiceStatusBadge}"
+                                           FontWeight="SemiBold"
+                                           FontSize="12"
+                                           Foreground="{StaticResource CoreGuardTextPrimary}"
+                                           TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                            <TextBlock Text="{Binding CommitmentLockStatusText}"
+                                       FontSize="11"
+                                       Foreground="{StaticResource CoreGuardTextSecondary}"
+                                       Margin="0,4,0,10"
+                                       TextWrapping="Wrap" />
                             <ui:Button Content="Refresh Service Status"
+                                       Appearance="Secondary"
                                        Command="{Binding RefreshStatusCommand}"
                                        HorizontalAlignment="Stretch" />
                         </StackPanel>
-                    </ui:Card>
+                    </Border>
 
                     <ListBox ItemsSource="{Binding NavigationTabs}"
                              SelectedIndex="{Binding SelectedTabIndex, Mode=TwoWay}"
+                             ItemContainerStyle="{StaticResource SidebarNavItemStyle}"
                              Background="Transparent"
-                             BorderThickness="0" />
+                             BorderThickness="0"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled" />
                 </DockPanel>
             </Border>
 
-            <!-- Right 12-Tab Content Surface -->
-            <TabControl Grid.Column="1"
-                        SelectedIndex="{Binding SelectedTabIndex}"
-                        Background="Transparent"
-                        BorderThickness="0">
-                <TabControl.ItemContainerStyle>
-                    <Style TargetType="TabItem">
-                        <Setter Property="Visibility" Value="Collapsed" />
-                    </Style>
-                </TabControl.ItemContainerStyle>
+            <!-- Right Content Area: Global Feedback Banner + Frameless 12-Tab Surface -->
+            <Grid Grid.Column="1" Background="{StaticResource CoreGuardWindowBackground}">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
 
-                <!-- 0: Dashboard -->
-                <TabItem Header="Dashboard">
-                    <ScrollViewer Padding="24">
-                        <StackPanel MaxWidth="820">
-                            <TextBlock Text="Dashboard" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,6" />
-                            <TextBlock Text="{Binding ServiceStatusSummary}" Opacity="0.8" TextWrapping="Wrap" Margin="0,0,0,16" />
+                <!-- Global Action Feedback Bar (visible across all 12 tabs) -->
+                <Border Grid.Row="0"
+                        Background="{StaticResource CoreGuardSurfaceElevated}"
+                        BorderBrush="{StaticResource CoreGuardBorderBrush}"
+                        BorderThickness="0,0,0,1"
+                        Padding="20,10">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0"
+                                   Text="STATUS:"
+                                   FontSize="11"
+                                   FontWeight="Bold"
+                                   Foreground="{StaticResource CoreGuardAccentBrush}"
+                                   VerticalAlignment="Center"
+                                   Margin="0,0,10,0" />
+                        <TextBlock Grid.Column="1"
+                                   Text="{Binding ActionFeedbackMessage}"
+                                   FontSize="12.5"
+                                   Foreground="{StaticResource CoreGuardTextPrimary}"
+                                   TextWrapping="Wrap"
+                                   VerticalAlignment="Center" />
+                    </Grid>
+                </Border>
 
-                            <UniformGrid Columns="3" Margin="0,0,0,16">
-                                <ui:Card Padding="14" Margin="0,0,8,0">
+                <TabControl Grid.Row="1"
+                            SelectedIndex="{Binding SelectedTabIndex}"
+                            Style="{StaticResource FramelessTabControlStyle}">
+
+                    <!-- 0: Dashboard -->
+                    <TabItem Header="Dashboard">
+                        <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto">
+                            <StackPanel MaxWidth="860" HorizontalAlignment="Left">
+                                <TextBlock Text="Dashboard" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,4" />
+                                <TextBlock Text="{Binding ServiceStatusSummary}" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" Margin="0,0,0,18" />
+
+                                <UniformGrid Columns="3" Margin="0,0,0,16">
+                                    <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,8,0">
+                                        <StackPanel>
+                                            <TextBlock Text="WFP Kernel Firewall" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                            <TextBlock Text="{Binding WfpStatusText}" Foreground="{StaticResource CoreGuardTextSecondary}" Margin="0,6,0,0" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                    </Border>
+                                    <Border Style="{StaticResource CoreGuardCardStyle}" Margin="4,0,4,0">
+                                        <StackPanel>
+                                            <TextBlock Text="Loopback DoH DNS" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                            <TextBlock Text="{Binding DnsStatusText}" Foreground="{StaticResource CoreGuardTextSecondary}" Margin="0,6,0,0" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                    </Border>
+                                    <Border Style="{StaticResource CoreGuardCardStyle}" Margin="8,0,0,0">
+                                        <StackPanel>
+                                            <TextBlock Text="Session 1+ Agent" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                            <TextBlock Text="{Binding AgentStatusText}" Foreground="{StaticResource CoreGuardTextSecondary}" Margin="0,6,0,0" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                    </Border>
+                                </UniformGrid>
+
+                                <UniformGrid Columns="3" Margin="0,0,0,16">
+                                    <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,8,0">
+                                        <StackPanel>
+                                            <TextBlock Text="Processes Blocked" Foreground="{StaticResource CoreGuardTextSecondary}" FontSize="12" />
+                                            <TextBlock Text="{Binding TotalProcessBlocks}" FontSize="28" FontWeight="Bold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,4,0,0" />
+                                        </StackPanel>
+                                    </Border>
+                                    <Border Style="{StaticResource CoreGuardCardStyle}" Margin="4,0,4,0">
+                                        <StackPanel>
+                                            <TextBlock Text="Keyword Blocks" Foreground="{StaticResource CoreGuardTextSecondary}" FontSize="12" />
+                                            <TextBlock Text="{Binding TotalKeywordBlocks}" FontSize="28" FontWeight="Bold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,4,0,0" />
+                                        </StackPanel>
+                                    </Border>
+                                    <Border Style="{StaticResource CoreGuardCardStyle}" Margin="8,0,0,0">
+                                        <StackPanel>
+                                            <TextBlock Text="Tamper Attempts Defended" Foreground="{StaticResource CoreGuardTextSecondary}" FontSize="12" />
+                                            <TextBlock Text="{Binding TotalTamperBlocks}" FontSize="28" FontWeight="Bold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,4,0,0" />
+                                        </StackPanel>
+                                    </Border>
+                                </UniformGrid>
+
+                                <Border Style="{StaticResource CoreGuardCardStyle}">
                                     <StackPanel>
-                                        <TextBlock Text="WFP Kernel Firewall" FontWeight="SemiBold" />
-                                        <TextBlock Text="{Binding WfpStatusText}" Opacity="0.8" Margin="0,4,0,0" />
+                                        <TextBlock Text="Quick Start" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,6" />
+                                        <TextBlock Text="All protections start OFF on a fresh installation so nothing locks you out unexpectedly. Open DNS &amp; Firewall, Browser Hardening, or Cooldown &amp; Anti-Tampering to enable the protections you want."
+                                                   Foreground="{StaticResource CoreGuardTextSecondary}"
+                                                   TextWrapping="Wrap" />
                                     </StackPanel>
-                                </ui:Card>
-                                <ui:Card Padding="14" Margin="4,0,4,0">
+                                </Border>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </TabItem>
+
+                    <!-- 1: Cooldown & Anti-Tampering -->
+                    <TabItem Header="Cooldown &amp; Anti-Tampering">
+                        <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto">
+                            <StackPanel MaxWidth="860" HorizontalAlignment="Left">
+                                <TextBlock Text="Cooldown &amp; Anti-Tampering" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
+
+                                <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                     <StackPanel>
-                                        <TextBlock Text="Loopback DoH DNS" FontWeight="SemiBold" />
-                                        <TextBlock Text="{Binding DnsStatusText}" Opacity="0.8" Margin="0,4,0,0" TextWrapping="Wrap" />
+                                        <TextBlock Text="Asymmetric Two-Tier Cooldown &amp; Admin Privilege Guard" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,10" />
+                                        <CheckBox Content="Permit Immediate Tightening (Pluckeye / CoreDPC asymmetry)" IsChecked="{Binding PermitDirectTightening}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Temporary Standard-User Demotion (SID S-1-5-32-544) while locked" IsChecked="{Binding DemoteAdminWhileLocked}" Margin="0,0,0,10" />
+                                        <UniformGrid Columns="2" Margin="0,0,0,12">
+                                            <StackPanel Margin="0,0,8,0">
+                                                <TextBlock Text="Standard Delay (minutes)" FontSize="12" Foreground="{StaticResource CoreGuardTextSecondary}" Margin="0,0,0,4" />
+                                                <ui:TextBox Text="{Binding StandardDelayMinutes, UpdateSourceTrigger=PropertyChanged}" />
+                                            </StackPanel>
+                                            <StackPanel Margin="8,0,0,0">
+                                                <TextBlock Text="Critical Minimum Floor (hours)" FontSize="12" Foreground="{StaticResource CoreGuardTextSecondary}" Margin="0,0,0,4" />
+                                                <ui:TextBox Text="{Binding CriticalDelayHours, UpdateSourceTrigger=PropertyChanged}" />
+                                            </StackPanel>
+                                        </UniformGrid>
+                                        <WrapPanel>
+                                            <ui:Button Content="Save Cooldown Settings" Appearance="Primary" Command="{Binding ApplyCooldownSettingsCommand}" Margin="0,0,8,8" />
+                                            <ui:Button Content="Apply Admin Demotion" Appearance="Secondary" Command="{Binding ApplyAdminDemotionCommand}" Margin="0,0,8,8" />
+                                            <ui:Button Content="Request 15m Admin Window" Appearance="Secondary" Command="{Binding RequestTemporaryAdminWindowCommand}" Margin="0,0,8,8" />
+                                            <ui:Button Content="Request Uninstall" Appearance="Danger" Command="{Binding RequestUninstallCommand}" Margin="0,0,8,8" />
+                                        </WrapPanel>
                                     </StackPanel>
-                                </ui:Card>
-                                <ui:Card Padding="14" Margin="8,0,0,0">
+                                </Border>
+
+                                <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                     <StackPanel>
-                                        <TextBlock Text="Session 1+ Agent" FontWeight="SemiBold" />
-                                        <TextBlock Text="{Binding AgentStatusText}" Opacity="0.8" Margin="0,4,0,0" />
+                                        <TextBlock Text="Emergency Override Passcode" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,4" />
+                                        <TextBlock Text="{Binding PasscodeStatusText}" FontSize="12" Foreground="{StaticResource CoreGuardTextSecondary}" Margin="0,0,0,10" />
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <ui:TextBox Grid.Column="0"
+                                                        PlaceholderText="Enter new passcode (min 4 chars; if replacing, enter current passcode in Override box below)"
+                                                        Text="{Binding NewPasscodeInput, UpdateSourceTrigger=PropertyChanged}"
+                                                        Margin="0,0,8,0" />
+                                            <ui:Button Grid.Column="1" Content="Set Passcode" Appearance="Primary" Command="{Binding SetEmergencyPasscodeCommand}" />
+                                        </Grid>
                                     </StackPanel>
-                                </ui:Card>
-                            </UniformGrid>
+                                </Border>
 
-                            <UniformGrid Columns="3">
-                                <ui:Card Padding="14" Margin="0,0,8,0">
+                                <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                     <StackPanel>
-                                        <TextBlock Text="Processes Blocked" Opacity="0.75" FontSize="12" />
-                                        <TextBlock Text="{Binding TotalProcessBlocks}" FontSize="24" FontWeight="Bold" />
+                                        <TextBlock Text="Optional OS Tamper Locks (Home / Pro / Enterprise)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,10" />
+                                        <CheckBox Content="Disable Task Manager (DisableTaskMgr = 1)" IsChecked="{Binding DisableTaskManager}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Disable Registry Editor (DisableRegistryTools = 1)" IsChecked="{Binding DisableRegistryTools}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Hide Win+R Run Dialog (NoRun = 1)" IsChecked="{Binding HideRunDialog}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Disable Control Panel &amp; Settings (NoControlPanel = 1)" IsChecked="{Binding DisableControlPanelAndSettings}" Margin="0,0,0,10" />
+                                        <TextBlock Text="Command Prompt Lock (DisableCMD)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ComboBox ItemsSource="{Binding CommandPromptLockModes}" SelectedItem="{Binding SelectedCommandPromptLock}" Margin="0,0,0,10" />
+                                        <TextBlock Text="Exempt Shell / Dev Tools (comma-separated, e.g. powershell, wt)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ui:TextBox PlaceholderText="powershell, pwsh, wt" Text="{Binding ExemptShellTokensInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12" />
+                                        <ui:Button Content="Apply Optional OS Locks" Appearance="Primary" Command="{Binding ApplyOsTamperLocksCommand}" />
                                     </StackPanel>
-                                </ui:Card>
-                                <ui:Card Padding="14" Margin="4,0,4,0">
+                                </Border>
+
+                                <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                     <StackPanel>
-                                        <TextBlock Text="Keyword Blocks" Opacity="0.75" FontSize="12" />
-                                        <TextBlock Text="{Binding TotalKeywordBlocks}" FontSize="24" FontWeight="Bold" />
+                                        <TextBlock Text="Optional Kernel Pre-Launch AppLocker (Pro / Enterprise)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,10" />
+                                        <TextBlock Text="AppLocker Mode (auto-skipped gracefully on Windows Home)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ComboBox ItemsSource="{Binding AppLockerModes}" SelectedItem="{Binding SelectedAppLockerMode}" Margin="0,0,0,10" />
+                                        <CheckBox Content="Block Unmanaged Browsers at Kernel Launch" IsChecked="{Binding AppLockerBlockUnmanagedBrowsers}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Block Always-Blocked Apps at Kernel Launch" IsChecked="{Binding AppLockerBlockAlwaysBlockedApps}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Block Shells / Admin Tools via AppLocker" IsChecked="{Binding AppLockerBlockShells}" Margin="0,0,0,10" />
+                                        <TextBlock Text="Custom Deny Paths (comma-separated)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ui:TextBox PlaceholderText="*\tor.exe, %USERPROFILE%\Downloads\*.exe" Text="{Binding AppLockerCustomDenyPathsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10" />
+                                        <TextBlock Text="Custom Allow Paths (comma-separated exceptions)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ui:TextBox PlaceholderText="C:\Tools\Allowed\*" Text="{Binding AppLockerCustomAllowPathsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12" />
+                                        <ui:Button Content="Apply AppLocker Options" Appearance="Primary" Command="{Binding ApplyAppLockerOptionsCommand}" />
                                     </StackPanel>
-                                </ui:Card>
-                                <ui:Card Padding="14" Margin="8,0,0,0">
+                                </Border>
+
+                                <Border Style="{StaticResource CoreGuardCardStyle}">
                                     <StackPanel>
-                                        <TextBlock Text="Tamper Attempts Defended" Opacity="0.75" FontSize="12" />
-                                        <TextBlock Text="{Binding TotalTamperBlocks}" FontSize="24" FontWeight="Bold" />
+                                        <TextBlock Text="Pending Cooldown Changes" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,10" />
+                                        <ListBox ItemsSource="{Binding PendingChanges}"
+                                                 SelectedItem="{Binding SelectedPendingChange, Mode=TwoWay}"
+                                                 MinHeight="80"
+                                                 MaxHeight="220"
+                                                 Background="{StaticResource CoreGuardWindowBackground}"
+                                                 BorderBrush="{StaticResource CoreGuardBorderBrush}"
+                                                 BorderThickness="1"
+                                                 Margin="0,0,0,10">
+                                            <ListBox.ItemTemplate>
+                                                <DataTemplate>
+                                                    <StackPanel Margin="6,4">
+                                                        <TextBlock Text="{Binding Summary}" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                                        <TextBlock Text="{Binding ReadyAt, Converter={StaticResource LocalDateTime}, StringFormat='Ready At (Local): {0}'}"
+                                                                   FontSize="12"
+                                                                   Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ListBox.ItemTemplate>
+                                        </ListBox>
+                                        <ui:TextBox PlaceholderText="Emergency passcode (for Override Selected)"
+                                                    Text="{Binding OverridePasscodeInput, UpdateSourceTrigger=PropertyChanged}"
+                                                    Margin="0,0,0,10" />
+                                        <WrapPanel>
+                                            <ui:Button Content="Confirm Ready Change" Appearance="Primary" Command="{Binding ConfirmSelectedPendingCommand}" Margin="0,0,8,8" />
+                                            <ui:Button Content="Cancel Selected" Appearance="Secondary" Command="{Binding CancelSelectedPendingCommand}" Margin="0,0,8,8" />
+                                            <ui:Button Content="Override with Passcode" Appearance="Secondary" Command="{Binding OverrideSelectedPendingCommand}" Margin="0,0,8,8" />
+                                        </WrapPanel>
                                     </StackPanel>
-                                </ui:Card>
-                            </UniformGrid>
-                        </StackPanel>
-                    </ScrollViewer>
-                </TabItem>
+                                </Border>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </TabItem>
 
-                <!-- 1: Cooldown & Anti-Tampering -->
-                <TabItem Header="Cooldown &amp; Anti-Tampering">
-                    <ScrollViewer Padding="24">
-                        <StackPanel MaxWidth="820">
-                            <TextBlock Text="Cooldown &amp; Anti-Tampering" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
-                            <ui:Card Padding="16" Margin="0,0,0,16">
-                                <StackPanel>
-                                    <TextBlock Text="Asymmetric Two-Tier Cooldown" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,8" />
-                                    <CheckBox Content="Permit Immediate Tightening (Pluckeye / CoreDPC asymmetry)" IsChecked="{Binding PermitDirectTightening}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Temporary Standard-User Demotion (SID S-1-5-32-544) while locked" IsChecked="{Binding DemoteAdminWhileLocked}" Margin="0,0,0,8" />
-                                    <TextBlock Text="{Binding StandardDelayMinutes, StringFormat='Standard Delay: {0:F0} min'}" />
-                                    <TextBlock Text="{Binding CriticalDelayHours, StringFormat='Critical Minimum Floor: {0:F1} hr'}" Margin="0,2,0,10" />
-                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
-                                        <ui:Button Content="Apply Admin Demotion" Command="{Binding ApplyAdminDemotionCommand}" Margin="0,0,8,0" />
-                                        <ui:Button Content="Request 15m Admin Window" Command="{Binding RequestTemporaryAdminWindowCommand}" Margin="0,0,8,0" />
-                                        <ui:Button Content="Request Uninstall" Command="{Binding RequestUninstallCommand}" />
-                                    </StackPanel>
-                                </StackPanel>
-                            </ui:Card>
+                    <!-- 2: Settings & System Locks -->
+                    <TabItem Header="Settings &amp; System Locks">
+                        <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto">
+                            <StackPanel MaxWidth="860" HorizontalAlignment="Left">
+                                <TextBlock Text="Settings &amp; System Locks" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
 
-                            <ui:Card Padding="16" Margin="0,0,0,16">
-                                <StackPanel>
-                                    <TextBlock Text="Optional OS Tamper Locks (Home / Pro / Enterprise)" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,8" />
-                                    <CheckBox Content="Disable Task Manager (DisableTaskMgr = 1)" IsChecked="{Binding DisableTaskManager}" Margin="0,0,0,4" />
-                                    <CheckBox Content="Disable Registry Editor (DisableRegistryTools = 1)" IsChecked="{Binding DisableRegistryTools}" Margin="0,0,0,4" />
-                                    <CheckBox Content="Hide Win+R Run Dialog (NoRun = 1)" IsChecked="{Binding HideRunDialog}" Margin="0,0,0,8" />
-                                    <TextBlock Text="Command Prompt Lock (DisableCMD)" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ComboBox ItemsSource="{Binding CommandPromptLockModes}" SelectedItem="{Binding SelectedCommandPromptLock}" Margin="0,0,0,8" />
-                                    <TextBlock Text="Exempt Shell / Dev Tools (comma-separated, e.g. powershell, wt)" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <TextBox Text="{Binding ExemptShellTokensInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10" />
-                                    <ui:Button Content="Apply Optional OS Locks" Command="{Binding ApplyOsTamperLocksCommand}" />
-                                </StackPanel>
-                            </ui:Card>
-
-                            <ui:Card Padding="16" Margin="0,0,0,16">
-                                <StackPanel>
-                                    <TextBlock Text="Optional Kernel Pre-Launch AppLocker (Pro / Enterprise)" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,8" />
-                                    <TextBlock Text="AppLocker Mode (auto-skipped gracefully on Windows Home)" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ComboBox ItemsSource="{Binding AppLockerModes}" SelectedItem="{Binding SelectedAppLockerMode}" Margin="0,0,0,8" />
-                                    <CheckBox Content="Block Unmanaged Browsers at Kernel Launch" IsChecked="{Binding AppLockerBlockUnmanagedBrowsers}" Margin="0,0,0,4" />
-                                    <CheckBox Content="Block Always-Blocked Apps at Kernel Launch" IsChecked="{Binding AppLockerBlockAlwaysBlockedApps}" Margin="0,0,0,4" />
-                                    <CheckBox Content="Block Shells / Admin Tools via AppLocker" IsChecked="{Binding AppLockerBlockShells}" Margin="0,0,0,8" />
-                                    <TextBlock Text="Custom Deny Paths (comma-separated, e.g. *\tor.exe, %USERPROFILE%\Downloads\*.exe)" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <TextBox Text="{Binding AppLockerCustomDenyPathsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,8" />
-                                    <TextBlock Text="Custom Allow Paths (comma-separated override exceptions)" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <TextBox Text="{Binding AppLockerCustomAllowPathsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10" />
-                                    <ui:Button Content="Apply AppLocker Options" Command="{Binding ApplyAppLockerOptionsCommand}" />
-                                </StackPanel>
-                            </ui:Card>
-
-                            <ui:Card Padding="16">
-                                <StackPanel>
-                                    <TextBlock Text="Pending Cooldown Changes" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,8" />
-                                    <ListBox ItemsSource="{Binding PendingChanges}" SelectedItem="{Binding SelectedPendingChange, Mode=TwoWay}" MaxHeight="220" Margin="0,0,0,8">
-                                        <ListBox.ItemTemplate>
-                                            <DataTemplate>
-                                                <StackPanel Margin="4">
-                                                    <TextBlock Text="{Binding Summary}" FontWeight="SemiBold" />
-                                                    <TextBlock Text="{Binding ReadyAt, StringFormat='Ready At: {0:g}'}" FontSize="12" Opacity="0.75" />
-                                                </StackPanel>
-                                            </DataTemplate>
-                                        </ListBox.ItemTemplate>
-                                    </ListBox>
-                                    <Grid Margin="0,0,0,8">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <TextBox Grid.Column="0" Text="{Binding OverridePasscodeInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0" />
-                                        <ui:Button Grid.Column="1" Content="Override Selected with Passcode" Command="{Binding OverrideSelectedPendingCommand}" />
-                                    </Grid>
-                                    <TextBlock Text="{Binding ActionFeedbackMessage}" Opacity="0.85" TextWrapping="Wrap" />
-                                </StackPanel>
-                            </ui:Card>
-                        </StackPanel>
-                    </ScrollViewer>
-                </TabItem>
-
-                <!-- 2: Settings & System Locks -->
-                <TabItem Header="Settings &amp; System Locks">
-                    <ScrollViewer Padding="24">
-                        <StackPanel MaxWidth="820">
-                            <TextBlock Text="Settings &amp; System Locks" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
-                            <ui:Card Padding="16">
-                                <StackPanel>
-                                    <TextBlock Text="Protected Windows Settings Pages (SettingsPageVisibility + COM UIA)" FontWeight="SemiBold" Margin="0,0,0,8" />
-                                    <ListBox ItemsSource="{Binding BlockedSettingsItems}" MaxHeight="280" />
-                                </StackPanel>
-                            </ui:Card>
-                        </StackPanel>
-                    </ScrollViewer>
-                </TabItem>
-
-                <!-- 3: Element Picker -->
-                <TabItem Header="Element Picker">
-                    <ScrollViewer Padding="24">
-                        <StackPanel MaxWidth="820">
-                            <TextBlock Text="Element Picker" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
-                            <ui:Card Padding="16">
-                                <TextBlock Text="Hosted inside Session 1+ CoreGuard.Agent via COM UI Automation (Interop.UIAutomationClient) and WH_MOUSE_LL hooks (Milestone 4)."
-                                           TextWrapping="Wrap" Opacity="0.85" />
-                            </ui:Card>
-                        </StackPanel>
-                    </ScrollViewer>
-                </TabItem>
-
-                <!-- 4: DNS & Firewall -->
-                <TabItem Header="DNS &amp; Firewall">
-                    <ScrollViewer Padding="24">
-                        <StackPanel MaxWidth="820">
-                            <TextBlock Text="DNS &amp; WFP Firewall" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
-                            <ui:Card Padding="16" Margin="0,0,0,16">
-                                <StackPanel>
-                                    <CheckBox Content="Enable Loopback DoH DNS Server (127.0.0.1:53 &amp; [::1]:53)" IsChecked="{Binding DnsEnforcementEnabled}" Margin="0,0,0,8" />
-                                    <TextBlock Text="Upstream Filtering DNS Preset" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ComboBox ItemsSource="{Binding DnsPresets}" DisplayMemberPath="DisplayName" SelectedItem="{Binding SelectedDnsProvider}" Margin="0,0,0,12" />
-
-                                    <TextBlock Text="WFP Firewall Mode (Boot-Time + Persistent IPv4/IPv6)" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ComboBox ItemsSource="{Binding FirewallModes}" SelectedItem="{Binding SelectedFirewallMode}" Margin="0,0,0,12" />
-
-                                    <CheckBox Content="Disable Smart Multi-Homed Name Resolution (SMHNR leak protection)" IsChecked="{Binding DisableSmhnr}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Allow 5-minute NCSI Captive Portal sign-in grace" IsChecked="{Binding CaptivePortalBypassAllowed}" Margin="0,0,0,12" />
-                                    <ui:Button Content="Apply DNS &amp; Firewall Settings" Command="{Binding ApplyDnsAndFirewallCommand}" />
-                                </StackPanel>
-                            </ui:Card>
-
-                            <ui:Card Padding="16">
-                                <StackPanel>
-                                    <TextBlock Text="Shared CoreDPC Remote Blocklist Feeds (14 Live Lists)" FontWeight="SemiBold" Margin="0,0,0,8" />
-                                    <ListBox ItemsSource="{Binding RemoteFeeds}" DisplayMemberPath="FileName" MaxHeight="220" />
-                                </StackPanel>
-                            </ui:Card>
-                        </StackPanel>
-                    </ScrollViewer>
-                </TabItem>
-
-                <!-- 5: Web & Keyword Filter -->
-                <TabItem Header="Web &amp; Keyword Filter">
-                    <ScrollViewer Padding="24">
-                        <StackPanel MaxWidth="820">
-                            <TextBlock Text="Web &amp; Keyword Filter" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
-                            <ui:Card Padding="16" Margin="0,0,0,16">
-                                <StackPanel>
-                                    <TextBlock Text="Live URL Rule Evaluator" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,8" />
-                                    <Grid Margin="0,0,0,8">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <TextBox Grid.Column="0" Text="{Binding UrlTestInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0" />
-                                        <ui:Button Grid.Column="1" Content="Test URL" Command="{Binding TestUrlCommand}" />
-                                    </Grid>
-                                    <TextBlock Text="{Binding UrlTestResultSummary}" TextWrapping="Wrap" Opacity="0.9" />
-                                </StackPanel>
-                            </ui:Card>
-
-                            <UniformGrid Columns="2">
-                                <ui:Card Padding="14" Margin="0,0,8,0">
+                                <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                     <StackPanel>
-                                        <TextBlock Text="Category Packs (6)" FontWeight="SemiBold" Margin="0,0,0,6" />
-                                        <ListBox ItemsSource="{Binding CategoryPacks}" MaxHeight="180" />
+                                        <TextBlock Text="Core Service &amp; System Shields" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,10" />
+                                        <CheckBox Content="Harden CoreGuardService DACL (blocks 'sc stop' / Services.msc tampering)" IsChecked="{Binding ServiceDaclHardeningEnabled}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Register CoreGuardService in Windows Safe Mode (SafeBoot\Minimal &amp; Network)" IsChecked="{Binding SafeModeRegistrationEnabled}" Margin="0,0,0,6" />
+                                        <CheckBox Content="System Clock &amp; Auth Tamper Protection" IsChecked="{Binding SystemTimeAndAuthProtectionEnabled}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Protect Sensitive Windows Settings Pages (SettingsPageVisibility + Session 1+ Agent)" IsChecked="{Binding ProtectSensitiveSettingsPanesWhenLocked}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Block VPN &amp; Proxy Apps When Locked" IsChecked="{Binding BlockVpnAndProxyAppsWhenLocked}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Block Shells &amp; Admin Tools When Locked (Process Enforcer)" IsChecked="{Binding BlockShellsAndAdminToolsWhenLocked}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Lock Enforcement Files Immutable (SYSTEM-only ACL on Firefox policies &amp; hosts)" IsChecked="{Binding LockEnforcementFilesImmutable}" Margin="0,0,0,12" />
+
+                                        <TextBlock Text="Protected Settings Pages / Rules (comma-separated)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ui:TextBox PlaceholderText="date &amp; time, proxy, vpn, other users, recovery"
+                                                    Text="{Binding BlockedSettingsItemsInput, UpdateSourceTrigger=PropertyChanged}"
+                                                    Margin="0,0,0,12" />
+                                        <ui:Button Content="Apply System Shields &amp; Settings Locks" Appearance="Primary" Command="{Binding ApplyShieldsCoreCommand}" />
                                     </StackPanel>
-                                </ui:Card>
-                                <ui:Card Padding="14" Margin="8,0,0,0">
+                                </Border>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </TabItem>
+
+                    <!-- 3: Element Picker -->
+                    <TabItem Header="Element Picker">
+                        <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto">
+                            <StackPanel MaxWidth="860" HorizontalAlignment="Left">
+                                <TextBlock Text="Element Picker &amp; Session 1+ Agent" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
+                                <Border Style="{StaticResource CoreGuardCardStyle}">
                                     <StackPanel>
-                                        <TextBlock Text="Mixed Services (8)" FontWeight="SemiBold" Margin="0,0,0,6" />
-                                        <ListBox ItemsSource="{Binding MixedServices}" MaxHeight="180" />
+                                        <TextBlock Text="{Binding AgentStatusText, StringFormat='Session 1+ Agent Status: {0}'}" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,8" />
+                                        <TextBlock Text="CoreGuard.Agent runs inside your interactive desktop session (Session 1+) using thread-isolated native COM UI Automation (IUIAutomation) and fast Win32 pre-filtered WH_MOUSE_LL / WH_KEYBOARD_LL hooks. Enable 'Protect Sensitive Windows Settings Pages' in Settings &amp; System Locks or add Blocked Keywords in Web &amp; Keyword Filter to automatically spawn the Session 1+ Agent."
+                                                   TextWrapping="Wrap"
+                                                   Foreground="{StaticResource CoreGuardTextSecondary}" />
                                     </StackPanel>
-                                </ui:Card>
-                            </UniformGrid>
-                        </StackPanel>
-                    </ScrollViewer>
-                </TabItem>
+                                </Border>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </TabItem>
 
-                <!-- 6: Browser Hardening -->
-                <TabItem Header="Browser Hardening">
-                    <ScrollViewer Padding="24">
-                        <StackPanel MaxWidth="820">
-                            <TextBlock Text="Browser Hardening (Chrome / Edge / Brave / Firefox)" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
-                            <ui:Card Padding="16" Margin="0,0,0,16">
-                                <StackPanel>
-                                    <CheckBox Content="Disable Incognito / InPrivate / Private Browsing" IsChecked="{Binding DisableIncognito}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Block Internal Escape Routes (chrome://extensions, about:config, flags)" IsChecked="{Binding BlockInternalEscapeRoutes}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Block Unmanaged Browsers (PE metadata + WFP + Process Enforcer)" IsChecked="{Binding BlockUnmanagedBrowsers}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Pluckeye Text-Only No-Images Mode (DefaultImagesSetting = 2)" IsChecked="{Binding TextOnlyNoImagesMode}" Margin="0,0,0,10" />
-                                    <TextBlock Text="YouTube Restricted Mode" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ComboBox ItemsSource="{Binding YouTubeModes}" SelectedItem="{Binding SelectedYouTubeMode}" />
-                                </StackPanel>
-                            </ui:Card>
+                    <!-- 4: DNS & Firewall -->
+                    <TabItem Header="DNS &amp; Firewall">
+                        <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto">
+                            <StackPanel MaxWidth="860" HorizontalAlignment="Left">
+                                <TextBlock Text="DNS &amp; WFP Firewall" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
+                                <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
+                                    <StackPanel>
+                                        <CheckBox Content="Enable Loopback DoH DNS Server (127.0.0.1:53 &amp; [::1]:53)" IsChecked="{Binding DnsEnforcementEnabled}" Margin="0,0,0,10" />
+                                        <TextBlock Text="Upstream Filtering DNS Preset (Direct-IP DoH Bootstrap)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ComboBox ItemsSource="{Binding DnsPresets}" DisplayMemberPath="DisplayName" SelectedItem="{Binding SelectedDnsProvider}" Margin="0,0,0,12" />
 
-                            <ui:Card Padding="16">
-                                <StackPanel>
-                                    <TextBlock Text="Store-Hosted Extension Parser" FontWeight="SemiBold" Margin="0,0,0,6" />
-                                    <TextBox Text="{Binding ExtensionRuleInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,6" />
-                                    <TextBlock Text="{Binding ExtensionParsePreview}" TextWrapping="Wrap" Opacity="0.85" />
-                                </StackPanel>
-                            </ui:Card>
-                        </StackPanel>
-                    </ScrollViewer>
-                </TabItem>
+                                        <TextBlock Text="WFP Firewall Mode (Boot-Time + Persistent IPv4/IPv6)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ComboBox ItemsSource="{Binding FirewallModes}" SelectedItem="{Binding SelectedFirewallMode}" Margin="0,0,0,12" />
 
-                <!-- 7: App Blocker -->
-                <TabItem Header="App Blocker">
-                    <ScrollViewer Padding="24">
-                        <StackPanel MaxWidth="820">
-                            <TextBlock Text="App Blocker &amp; Smart Quarantine" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
-                            <ui:Card Padding="16">
-                                <StackPanel>
-                                    <TextBlock Text="New App Guard (Smart Quarantine)" FontWeight="SemiBold" Margin="0,0,0,6" />
-                                    <ComboBox ItemsSource="{Binding NewAppGuardModes}" SelectedItem="{Binding SelectedNewAppGuard}" Margin="0,0,0,10" />
-                                    <TextBlock Text="WindowsProcessEnforcer inspects PE VersionInfo (OriginalFileName, ProductName) every 1s so renamed .exe files cannot bypass rules."
-                                               TextWrapping="Wrap" Opacity="0.8" />
-                                </StackPanel>
-                            </ui:Card>
-                        </StackPanel>
-                    </ScrollViewer>
-                </TabItem>
-
-                <!-- 8: Focus & Schedules -->
-                <TabItem Header="Focus &amp; Schedules">
-                    <ScrollViewer Padding="24">
-                        <StackPanel MaxWidth="820">
-                            <TextBlock Text="Focus, Commitment Lock &amp; Daily Allowance" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
-                            <ui:Card Padding="16">
-                                <StackPanel>
-                                    <TextBlock Text="{Binding CommitmentLockStatusText}" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,6" />
-                                    <TextBlock Text="{Binding DailyAllowanceBudgetMinutes, StringFormat='Daily Allowance Budget: {0} min/day (disabled during Commitment Lock)'}" Opacity="0.85" Margin="0,0,0,12" />
-                                    <StackPanel Orientation="Horizontal">
-                                        <ui:Button Content="Lock Focus (1 Hour)" Command="{Binding LockFocusOneHourCommand}" Margin="0,0,8,0" />
-                                        <ui:Button Content="Lock Focus (4 Hours)" Command="{Binding LockFocusFourHoursCommand}" />
+                                        <CheckBox Content="Auto-Bind Active Network Adapters to 127.0.0.1 / ::1" IsChecked="{Binding AutoBindInterfaceDns}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Enforce SafeSearch CNAME/VIP Rewrites at Loopback DNS" IsChecked="{Binding EnforceSafeSearchAtDns}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Disable Smart Multi-Homed Name Resolution (SMHNR leak protection)" IsChecked="{Binding DisableSmhnr}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Allow 5-minute NCSI Captive Portal sign-in grace" IsChecked="{Binding CaptivePortalBypassAllowed}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Enable Shared CoreDPC Remote Blocklist Feeds (14 Live Lists + HaGeZi DoH IPs)" IsChecked="{Binding RemoteListsEnabled}" Margin="0,0,0,14" />
+                                        <ui:Button Content="Apply DNS &amp; Firewall Settings" Appearance="Primary" Command="{Binding ApplyDnsAndFirewallCommand}" />
                                     </StackPanel>
-                                </StackPanel>
-                            </ui:Card>
-                        </StackPanel>
-                    </ScrollViewer>
-                </TabItem>
+                                </Border>
 
-                <!-- 9: App & Folder Protector -->
-                <TabItem Header="App &amp; Folder Protector">
-                    <ScrollViewer Padding="24">
-                        <StackPanel MaxWidth="820">
-                            <TextBlock Text="App &amp; Folder Protector (NTFS ACLs)" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
-                            <ui:Card Padding="16">
-                                <StackPanel>
-                                    <TextBlock Text="Folder Path Safety Validator" FontWeight="SemiBold" Margin="0,0,0,6" />
-                                    <TextBox Text="{Binding FolderPathInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,6" />
-                                    <TextBlock Text="{Binding FolderValidationMessage}" TextWrapping="Wrap" Opacity="0.85" Margin="0,0,0,10" />
-                                    <ui:Button Content="Lock Folder (Strict Immutable Vault)" Command="{Binding ProtectFolderCommand}" />
-                                </StackPanel>
-                            </ui:Card>
-                        </StackPanel>
-                    </ScrollViewer>
-                </TabItem>
+                                <Border Style="{StaticResource CoreGuardCardStyle}">
+                                    <StackPanel>
+                                        <TextBlock Text="Shared CoreDPC Remote Blocklist Feeds (14 Live Lists)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,8" />
+                                        <ListBox ItemsSource="{Binding RemoteFeeds}"
+                                                 DisplayMemberPath="FileName"
+                                                 MaxHeight="220"
+                                                 Background="{StaticResource CoreGuardWindowBackground}"
+                                                 BorderBrush="{StaticResource CoreGuardBorderBrush}"
+                                                 BorderThickness="1" />
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </TabItem>
 
-                <!-- 10: Recovery & Backups -->
-                <TabItem Header="Recovery &amp; Backups">
-                    <ScrollViewer Padding="24">
-                        <StackPanel MaxWidth="820">
-                            <TextBlock Text="Recovery Cards &amp; Secret-Free Backups" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
-                            <ui:Card Padding="16">
-                                <StackPanel>
-                                    <ui:Button Content="Generate Secret-Free JSON Backup Preview" Command="{Binding GenerateBackupPreviewCommand}" Margin="0,0,0,10" />
-                                    <TextBox Text="{Binding BackupPreviewJson}" IsReadOnly="True" AcceptsReturn="True" Height="260" VerticalScrollBarVisibility="Auto" FontFamily="Consolas" />
-                                </StackPanel>
-                            </ui:Card>
-                        </StackPanel>
-                    </ScrollViewer>
-                </TabItem>
+                    <!-- 5: Web & Keyword Filter -->
+                    <TabItem Header="Web &amp; Keyword Filter">
+                        <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto">
+                            <StackPanel MaxWidth="860" HorizontalAlignment="Left">
+                                <TextBlock Text="Web &amp; Keyword Filter" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
 
-                <!-- 11: Audit Log -->
-                <TabItem Header="Audit Log">
-                    <ScrollViewer Padding="24">
-                        <StackPanel MaxWidth="820">
-                            <TextBlock Text="Audit Log &amp; Recent Blocked Events" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
-                            <ui:Card Padding="16" Margin="0,0,0,16">
-                                <StackPanel>
-                                    <TextBlock Text="Policy Audit Log (up to 1,000 entries)" FontWeight="SemiBold" Margin="0,0,0,8" />
-                                    <ListBox ItemsSource="{Binding AuditEntries}" MaxHeight="240">
-                                        <ListBox.ItemTemplate>
-                                            <DataTemplate>
-                                                <StackPanel Margin="4">
-                                                    <TextBlock Text="{Binding Summary}" FontWeight="SemiBold" />
-                                                    <TextBlock Text="{Binding Timestamp, StringFormat='{}{0:g}'}" FontSize="11" Opacity="0.7" />
-                                                </StackPanel>
-                                            </DataTemplate>
-                                        </ListBox.ItemTemplate>
-                                    </ListBox>
-                                </StackPanel>
-                            </ui:Card>
+                                <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
+                                    <StackPanel>
+                                        <TextBlock Text="Persistent Web, Hosts &amp; Keyword Rules" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,10" />
+                                        <CheckBox Content="Enforce SafeSearch (Google, Bing, DuckDuckGo, Brave, YouTube)" IsChecked="{Binding SafeSearchEnforced}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Enable Windows Hosts File Blocking (C:\Windows\System32\drivers\etc\hosts)" IsChecked="{Binding HostsProtectionEnabled}" Margin="0,0,0,10" />
 
-                            <ui:Card Padding="16">
-                                <StackPanel>
-                                    <TextBlock Text="Recent Blocked Events" FontWeight="SemiBold" Margin="0,0,0,8" />
-                                    <ListBox ItemsSource="{Binding RecentBlockedEvents}" MaxHeight="220">
-                                        <ListBox.ItemTemplate>
-                                            <DataTemplate>
-                                                <StackPanel Margin="4">
-                                                    <TextBlock Text="{Binding Target}" FontWeight="SemiBold" />
-                                                    <TextBlock Text="{Binding Reason}" FontSize="12" Opacity="0.8" />
-                                                </StackPanel>
-                                            </DataTemplate>
-                                        </ListBox.ItemTemplate>
-                                    </ListBox>
-                                </StackPanel>
-                            </ui:Card>
-                        </StackPanel>
-                    </ScrollViewer>
-                </TabItem>
-            </TabControl>
+                                        <TextBlock Text="Blocked Domains (comma-separated, e.g. example.com, reddit.com)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ui:TextBox PlaceholderText="example.com, tiktok.com" Text="{Binding BlockedDomainsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10" />
+
+                                        <TextBlock Text="Website Allowlist Exceptions (comma-separated, e.g. reddit.com/r/dotnet)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ui:TextBox PlaceholderText="reddit.com/r/dotnet" Text="{Binding AllowedWebPatternsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10" />
+
+                                        <TextBlock Text="Blocked Keywords (comma-separated; scanned in Session 1+ Agent)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ui:TextBox PlaceholderText="keyword1, keyword2" Text="{Binding BlockedKeywordsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12" />
+
+                                        <ui:Button Content="Apply Web &amp; Keyword Filter" Appearance="Primary" Command="{Binding ApplyWebFilterCommand}" />
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
+                                    <StackPanel>
+                                        <TextBlock Text="Live URL Rule Evaluator" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,8" />
+                                        <Grid Margin="0,0,0,8">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <ui:TextBox Grid.Column="0" Text="{Binding UrlTestInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0" />
+                                            <ui:Button Grid.Column="1" Content="Test URL" Appearance="Secondary" Command="{Binding TestUrlCommand}" />
+                                        </Grid>
+                                        <TextBlock Text="{Binding UrlTestResultSummary}" TextWrapping="Wrap" Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                    </StackPanel>
+                                </Border>
+
+                                <UniformGrid Columns="2">
+                                    <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,8,0">
+                                        <StackPanel>
+                                            <TextBlock Text="Category Packs (6)" FontWeight="SemiBold" Margin="0,0,0,6" />
+                                            <ListBox ItemsSource="{Binding CategoryPacks}" MaxHeight="160" Background="{StaticResource CoreGuardWindowBackground}" BorderBrush="{StaticResource CoreGuardBorderBrush}" BorderThickness="1" />
+                                        </StackPanel>
+                                    </Border>
+                                    <Border Style="{StaticResource CoreGuardCardStyle}" Margin="8,0,0,0">
+                                        <StackPanel>
+                                            <TextBlock Text="Mixed Services (8)" FontWeight="SemiBold" Margin="0,0,0,6" />
+                                            <ListBox ItemsSource="{Binding MixedServices}" MaxHeight="160" Background="{StaticResource CoreGuardWindowBackground}" BorderBrush="{StaticResource CoreGuardBorderBrush}" BorderThickness="1" />
+                                        </StackPanel>
+                                    </Border>
+                                </UniformGrid>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </TabItem>
+
+                    <!-- 6: Browser Hardening -->
+                    <TabItem Header="Browser Hardening">
+                        <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto">
+                            <StackPanel MaxWidth="860" HorizontalAlignment="Left">
+                                <TextBlock Text="Browser Hardening (Chrome / Edge / Brave / Firefox)" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
+                                <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
+                                    <StackPanel>
+                                        <CheckBox Content="Enable Managed Browser Enterprise Policies (HKLM + Firefox policies.json)" IsChecked="{Binding ManagedBrowsersEnabled}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Disable Incognito / InPrivate / Private Browsing" IsChecked="{Binding DisableIncognito}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Disable Browser History Deletion" IsChecked="{Binding DisableHistoryDeletion}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Disable Guest Mode &amp; New Profile Creation" IsChecked="{Binding DisableGuestAndProfileCreation}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Disable Browser Developer Tools" IsChecked="{Binding DisableDeveloperTools}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Block Internal Escape Routes (chrome://extensions, about:config, flags)" IsChecked="{Binding BlockInternalEscapeRoutes}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Block Unmanaged Browsers (PE metadata + AppLocker + Process Enforcer)" IsChecked="{Binding BlockUnmanagedBrowsers}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Force Browser DNS-over-HTTPS Template to Active CoreGuard Provider" IsChecked="{Binding ForceBrowserDoH}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Pluckeye Text-Only No-Images Mode (DefaultImagesSetting = 2)" IsChecked="{Binding TextOnlyNoImagesMode}" Margin="0,0,0,10" />
+
+                                        <TextBlock Text="YouTube Restricted Mode" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ComboBox ItemsSource="{Binding YouTubeModes}" SelectedItem="{Binding SelectedYouTubeMode}" Margin="0,0,0,12" />
+
+                                        <TextBlock Text="Forced Store Extensions (comma-separated normalized IDs)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ui:TextBox PlaceholderText="ddkjiahejlhfcafbddmgiahcphecmpfh" Text="{Binding ForcedExtensionsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12" />
+
+                                        <ui:Button Content="Apply Browser Hardening" Appearance="Primary" Command="{Binding ApplyBrowserHardeningCommand}" />
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource CoreGuardCardStyle}">
+                                    <StackPanel>
+                                        <TextBlock Text="Store-Hosted Extension Parser" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,8" />
+                                        <Grid Margin="0,0,0,8">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <ui:TextBox Grid.Column="0" PlaceholderText="Paste Chrome Web Store / Edge Add-ons / Firefox AMO URL or 'uBlock Origin Lite'" Text="{Binding ExtensionRuleInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0" />
+                                            <ui:Button Grid.Column="1" Content="Add Extension" Appearance="Secondary" Command="{Binding AddParsedExtensionCommand}" />
+                                        </Grid>
+                                        <TextBlock Text="{Binding ExtensionParsePreview}" TextWrapping="Wrap" Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </TabItem>
+
+                    <!-- 7: App Blocker -->
+                    <TabItem Header="App Blocker">
+                        <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto">
+                            <StackPanel MaxWidth="860" HorizontalAlignment="Left">
+                                <TextBlock Text="App Blocker &amp; Smart Quarantine" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
+                                <Border Style="{StaticResource CoreGuardCardStyle}">
+                                    <StackPanel>
+                                        <CheckBox Content="Enable Focus Mode App Blocking" IsChecked="{Binding FocusModeEnabled}" Margin="0,0,0,10" />
+                                        <TextBlock Text="New App Guard (Smart Quarantine)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ComboBox ItemsSource="{Binding NewAppGuardModes}" SelectedItem="{Binding SelectedNewAppGuard}" Margin="0,0,0,12" />
+
+                                        <TextBlock Text="Always-Blocked Apps (comma-separated exe or PE product names, e.g. discord, steam)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ui:TextBox PlaceholderText="discord, steam, telegram" Text="{Binding AlwaysBlockedAppsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10" />
+
+                                        <TextBlock Text="Focus-Session Blocked Apps (comma-separated)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ui:TextBox PlaceholderText="spotify, slack" Text="{Binding FocusBlockedAppsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10" />
+
+                                        <TextBlock Text="Approved Apps (exempt from Smart Quarantine)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ui:TextBox PlaceholderText="code, devenv, notepad" Text="{Binding ApprovedAppsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12" />
+
+                                        <ui:Button Content="Apply App Blocker Settings" Appearance="Primary" Command="{Binding ApplyAppBlockerCommand}" Margin="0,0,0,12" />
+                                        <TextBlock Text="WindowsProcessEnforcer inspects PE VersionInfo (OriginalFileName, ProductName) every 1s so renamed .exe files cannot bypass rules."
+                                                   TextWrapping="Wrap" Foreground="{StaticResource CoreGuardTextSecondary}" FontSize="12" />
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </TabItem>
+
+                    <!-- 8: Focus & Schedules -->
+                    <TabItem Header="Focus &amp; Schedules">
+                        <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto">
+                            <StackPanel MaxWidth="860" HorizontalAlignment="Left">
+                                <TextBlock Text="Focus, Commitment Lock &amp; Daily Allowance" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
+                                <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
+                                    <StackPanel>
+                                        <TextBlock Text="{Binding CommitmentLockStatusText}" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,10" />
+                                        <WrapPanel>
+                                            <ui:Button Content="Lock Focus (1 Hour)" Appearance="Primary" Command="{Binding LockFocusOneHourCommand}" Margin="0,0,8,8" />
+                                            <ui:Button Content="Lock Focus (4 Hours)" Appearance="Primary" Command="{Binding LockFocusFourHoursCommand}" Margin="0,0,8,8" />
+                                        </WrapPanel>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource CoreGuardCardStyle}">
+                                    <StackPanel>
+                                        <TextBlock Text="Daily Allowance Budget (disabled during Commitment Lock)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,10" />
+                                        <CheckBox Content="Enable Daily Allowance Breaks" IsChecked="{Binding DailyAllowanceEnabled}" Margin="0,0,0,10" />
+                                        <TextBlock Text="Daily Budget (minutes)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ui:TextBox Text="{Binding DailyAllowanceBudgetMinutes, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10" />
+                                        <TextBlock Text="Eligible Apps (comma-separated)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ui:TextBox PlaceholderText="discord, youtube" Text="{Binding DailyAllowanceEligibleAppsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12" />
+                                        <WrapPanel>
+                                            <ui:Button Content="Save Daily Allowance" Appearance="Primary" Command="{Binding ApplyDailyAllowanceCommand}" Margin="0,0,8,8" />
+                                            <ui:Button Content="Start 10m Break" Appearance="Secondary" Command="{Binding StartAllowanceBreakTenMinCommand}" Margin="0,0,8,8" />
+                                            <ui:Button Content="End Break Early" Appearance="Secondary" Command="{Binding EndAllowanceBreakEarlyCommand}" Margin="0,0,8,8" />
+                                        </WrapPanel>
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </TabItem>
+
+                    <!-- 9: App & Folder Protector -->
+                    <TabItem Header="App &amp; Folder Protector">
+                        <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto">
+                            <StackPanel MaxWidth="860" HorizontalAlignment="Left">
+                                <TextBlock Text="App &amp; Folder Protector (NTFS ACLs)" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
+                                <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
+                                    <StackPanel>
+                                        <TextBlock Text="Folder Path Safety Validator" FontWeight="SemiBold" Margin="0,0,0,6" />
+                                        <ui:TextBox PlaceholderText="C:\Users\Public\ProtectedVault" Text="{Binding FolderPathInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,6" />
+                                        <TextBlock Text="{Binding FolderValidationMessage}" TextWrapping="Wrap" Foreground="{StaticResource CoreGuardTextSecondary}" FontSize="12" Margin="0,0,0,10" />
+                                        <TextBlock Text="Protection Mode" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ComboBox ItemsSource="{Binding FolderProtectionModes}" SelectedItem="{Binding SelectedFolderProtectionMode}" Margin="0,0,0,12" />
+                                        <ui:Button Content="Lock Folder with NTFS ACLs" Appearance="Primary" Command="{Binding ProtectFolderCommand}" />
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource CoreGuardCardStyle}">
+                                    <StackPanel>
+                                        <TextBlock Text="Protected Folders" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,8" />
+                                        <ListBox ItemsSource="{Binding ProtectedFolders}" MaxHeight="200" Background="{StaticResource CoreGuardWindowBackground}" BorderBrush="{StaticResource CoreGuardBorderBrush}" BorderThickness="1">
+                                            <ListBox.ItemTemplate>
+                                                <DataTemplate>
+                                                    <StackPanel Margin="6,4">
+                                                        <TextBlock Text="{Binding Path}" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                                        <TextBlock Text="{Binding Mode}" FontSize="12" Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ListBox.ItemTemplate>
+                                        </ListBox>
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </TabItem>
+
+                    <!-- 10: Recovery & Backups -->
+                    <TabItem Header="Recovery &amp; Backups">
+                        <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto">
+                            <StackPanel MaxWidth="860" HorizontalAlignment="Left">
+                                <TextBlock Text="Recovery Cards &amp; Secret-Free Backups" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
+                                <Border Style="{StaticResource CoreGuardCardStyle}">
+                                    <StackPanel>
+                                        <WrapPanel Margin="0,0,0,10">
+                                            <ui:Button Content="Generate Secret-Free JSON Backup" Appearance="Primary" Command="{Binding GenerateBackupPreviewCommand}" Margin="0,0,8,8" />
+                                            <ui:Button Content="Import JSON Backup (Tightens Immediately)" Appearance="Secondary" Command="{Binding ImportBackupJsonCommand}" Margin="0,0,8,8" />
+                                        </WrapPanel>
+                                        <TextBox Text="{Binding BackupPreviewJson, UpdateSourceTrigger=PropertyChanged}"
+                                                 AcceptsReturn="True"
+                                                 Height="320"
+                                                 VerticalScrollBarVisibility="Auto"
+                                                 HorizontalScrollBarVisibility="Auto"
+                                                 Background="{StaticResource CoreGuardWindowBackground}"
+                                                 Foreground="{StaticResource CoreGuardTextPrimary}"
+                                                 BorderBrush="{StaticResource CoreGuardBorderBrush}"
+                                                 FontFamily="Consolas"
+                                                 FontSize="12" />
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </TabItem>
+
+                    <!-- 11: Audit Log -->
+                    <TabItem Header="Audit Log">
+                        <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto">
+                            <StackPanel MaxWidth="860" HorizontalAlignment="Left">
+                                <TextBlock Text="Audit Log &amp; Recent Blocked Events" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
+                                <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
+                                    <StackPanel>
+                                        <TextBlock Text="Policy Audit Log (up to 1,000 entries)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,8" />
+                                        <ListBox ItemsSource="{Binding AuditEntries}" MaxHeight="260" Background="{StaticResource CoreGuardWindowBackground}" BorderBrush="{StaticResource CoreGuardBorderBrush}" BorderThickness="1">
+                                            <ListBox.ItemTemplate>
+                                                <DataTemplate>
+                                                    <StackPanel Margin="6,4">
+                                                        <TextBlock Text="{Binding Summary}" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
+                                                        <TextBlock Text="{Binding Timestamp, Converter={StaticResource LocalDateTime}}" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ListBox.ItemTemplate>
+                                        </ListBox>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource CoreGuardCardStyle}">
+                                    <StackPanel>
+                                        <TextBlock Text="Recent Blocked Events" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,8" />
+                                        <ListBox ItemsSource="{Binding RecentBlockedEvents}" MaxHeight="240" Background="{StaticResource CoreGuardWindowBackground}" BorderBrush="{StaticResource CoreGuardBorderBrush}" BorderThickness="1">
+                                            <ListBox.ItemTemplate>
+                                                <DataTemplate>
+                                                    <StackPanel Margin="6,4">
+                                                        <TextBlock Text="{Binding Target}" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                                        <TextBlock Text="{Binding Reason}" FontSize="12" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" />
+                                                        <TextBlock Text="{Binding Timestamp, Converter={StaticResource LocalDateTime}}" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ListBox.ItemTemplate>
+                                        </ListBox>
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </TabItem>
+                </TabControl>
+            </Grid>
         </Grid>
     </Grid>
 </ui:FluentWindow>

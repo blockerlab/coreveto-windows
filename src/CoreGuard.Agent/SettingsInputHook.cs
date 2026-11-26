@@ -1,4 +1,3 @@
-using System.Runtime.InteropServices;
 using CoreGuard.Core.Models;
 using CoreGuard.Core.Security;
 using Windows.Win32;
@@ -10,7 +9,8 @@ namespace CoreGuard.Agent;
 /// <summary>
 /// 0ms pre-click / pre-keystroke Settings Guard using Win32 WH_MOUSE_LL and WH_KEYBOARD_LL hooks
 /// (Windows equivalent of CoreGuard macOS CGEventTap SettingsInputInterceptor.swift).
-/// Must be installed and pumped on a Session 1+ STA thread.
+/// Pre-filters by Win32 window process before invoking COM UIA so everyday clicks add <0.05ms
+/// and never risk Windows LowLevelHooksTimeout (~300ms) unhooking.
 /// </summary>
 public sealed class SettingsInputHook : IDisposable
 {
@@ -57,7 +57,7 @@ public sealed class SettingsInputHook : IDisposable
             if (config is not null && config.Shields.ProtectSensitiveSettingsPanesWhenLocked)
             {
                 var hookStruct = *(MSLLHOOKSTRUCT*)lParam.Value;
-                if (ShouldSwallowAtPoint(hookStruct.pt.X, hookStruct.pt.Y, config))
+                if (ShouldSwallowAtPoint(hookStruct.pt.X, hookStruct.pt.Y, useForegroundWindow: false, config))
                 {
                     return new LRESULT(1);
                 }
@@ -78,7 +78,7 @@ public sealed class SettingsInputHook : IDisposable
                 if (config is not null &&
                     config.Shields.ProtectSensitiveSettingsPanesWhenLocked &&
                     PInvoke.GetCursorPos(out var pt) &&
-                    ShouldSwallowAtPoint(pt.X, pt.Y, config))
+                    ShouldSwallowAtPoint(pt.X, pt.Y, useForegroundWindow: true, config))
                 {
                     return new LRESULT(1);
                 }
@@ -88,18 +88,16 @@ public sealed class SettingsInputHook : IDisposable
         return PInvoke.CallNextHookEx(_keyboardHook, code, wParam, lParam);
     }
 
-    private unsafe bool ShouldSwallowAtPoint(int x, int y, PolicyConfiguration config)
+    private bool ShouldSwallowAtPoint(int x, int y, bool useForegroundWindow, PolicyConfiguration config)
     {
-        var element = _scanner.InspectScreenPoint(x, y);
-        if (element is null)
+        // Fast Win32 check first (~0.02ms, zero COM): skip all non-Settings/MMC apps immediately.
+        if (!_scanner.TryResolveSettingsWindow(x, y, useForegroundWindow, out var targetHwnd, out var processName, out var windowTitle))
         {
             return false;
         }
 
-        // Only inspect Windows Settings / Control Panel / MMC windows to keep everyday clicks 0-overhead.
-        if (!string.Equals(element.ProcessName, "SystemSettings", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(element.ProcessName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(element.ProcessName, "mmc", StringComparison.OrdinalIgnoreCase))
+        var element = _scanner.InspectSettingsPoint(x, y, processName, windowTitle);
+        if (element is null)
         {
             return false;
         }
@@ -114,13 +112,9 @@ public sealed class SettingsInputHook : IDisposable
             return false;
         }
 
-        if (decision.CloseWindow)
+        if (decision.CloseWindow && targetHwnd != 0)
         {
-            var hwnd = PInvoke.GetForegroundWindow();
-            if (!hwnd.IsNull)
-            {
-                _scanner.CloseWindow((nint)hwnd.Value);
-            }
+            _scanner.CloseWindow(targetHwnd);
         }
 
         _onTamperBlocked(new BlockedEventRecord(

@@ -9,6 +9,87 @@
                 <ui:ThemesDictionary Theme="Dark" />
                 <ui:ControlsDictionary />
             </ResourceDictionary.MergedDictionaries>
+
+            <!-- Explicit solid dark Fluent surfaces & crisp contrast (never relies on VM Mica composition) -->
+            <SolidColorBrush x:Key="CoreGuardWindowBackground" Color="#11141B" />
+            <SolidColorBrush x:Key="CoreGuardSidebarBackground" Color="#161A23" />
+            <SolidColorBrush x:Key="CoreGuardSurfaceBackground" Color="#1C212C" />
+            <SolidColorBrush x:Key="CoreGuardSurfaceElevated" Color="#242B39" />
+            <SolidColorBrush x:Key="CoreGuardBorderBrush" Color="#2E3647" />
+            <SolidColorBrush x:Key="CoreGuardTextPrimary" Color="#F3F5F9" />
+            <SolidColorBrush x:Key="CoreGuardTextSecondary" Color="#A6B0C3" />
+            <SolidColorBrush x:Key="CoreGuardAccentBrush" Color="#4F8CFF" />
+            <SolidColorBrush x:Key="CoreGuardSuccessBrush" Color="#2ECC71" />
+            <SolidColorBrush x:Key="CoreGuardWarningBrush" Color="#F5A623" />
+            <SolidColorBrush x:Key="CoreGuardDangerBrush" Color="#E74C3C" />
+
+            <!-- Clean frameless TabControl template so classic WPF chrome never renders -->
+            <Style x:Key="FramelessTabControlStyle" TargetType="TabControl">
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="BorderThickness" Value="0" />
+                <Setter Property="Padding" Value="0" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="TabControl">
+                            <ContentPresenter ContentSource="SelectedContent" />
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- Fluent sidebar nav item style -->
+            <Style x:Key="SidebarNavItemStyle" TargetType="ListBoxItem">
+                <Setter Property="Foreground" Value="{StaticResource CoreGuardTextSecondary}" />
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="Padding" Value="12,9" />
+                <Setter Property="Margin" Value="0,2" />
+                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                <Setter Property="FontSize" Value="13" />
+                <Setter Property="Cursor" Value="Hand" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="ListBoxItem">
+                            <Border x:Name="Pill"
+                                    Background="{TemplateBinding Background}"
+                                    CornerRadius="6"
+                                    Padding="{TemplateBinding Padding}">
+                                <Grid>
+                                    <Border x:Name="Indicator"
+                                            Width="3"
+                                            Height="16"
+                                            HorizontalAlignment="Left"
+                                            Margin="-10,0,0,0"
+                                            CornerRadius="2"
+                                            Background="{StaticResource CoreGuardAccentBrush}"
+                                            Visibility="Collapsed" />
+                                    <ContentPresenter VerticalAlignment="Center" />
+                                </Grid>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="Pill" Property="Background" Value="#202634" />
+                                    <Setter Property="Foreground" Value="{StaticResource CoreGuardTextPrimary}" />
+                                </Trigger>
+                                <Trigger Property="IsSelected" Value="True">
+                                    <Setter TargetName="Pill" Property="Background" Value="#252E42" />
+                                    <Setter TargetName="Indicator" Property="Visibility" Value="Visible" />
+                                    <Setter Property="Foreground" Value="{StaticResource CoreGuardTextPrimary}" />
+                                    <Setter Property="FontWeight" Value="SemiBold" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- Reusable styled card border (avoids WPF-UI Card alignment quirks and guarantees solid dark fill) -->
+            <Style x:Key="CoreGuardCardStyle" TargetType="Border">
+                <Setter Property="Background" Value="{StaticResource CoreGuardSurfaceBackground}" />
+                <Setter Property="BorderBrush" Value="{StaticResource CoreGuardBorderBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="CornerRadius" Value="10" />
+                <Setter Property="Padding" Value="16" />
+            </Style>
         </ResourceDictionary>
     </Application.Resources>
 </Application>

@@ -23,7 +23,16 @@ public enum IpcCommandType
     RequestUninstall,
     ImportBackup,
     SetOsTamperLocks,
-    SetAppLockerOptions
+    SetAppLockerOptions,
+    SetCooldownSettings,
+    SetDnsOptions,
+    SetBrowserHardening,
+    SetWebFilter,
+    SetAppBlocker,
+    SetShieldsCore,
+    SetDailyAllowance,
+    StartAllowanceBreak,
+    EndAllowanceBreakEarly
 }
 
 public sealed record SubmitGenericChangeDto(
@@ -38,6 +47,30 @@ public sealed record OverridePendingChangeDto(Guid ChangeId, string Passcode);
 public sealed record SetPasscodeDto(string NewPasscode, string? CurrentPasscode);
 
 public sealed record ProtectFolderDto(string FolderPath, string DisplayName, FolderProtectionMode Mode);
+
+public sealed record DnsOptionsDto(
+    bool DisableSmartMultiHomedNameResolution,
+    bool CaptivePortalBypassAllowed,
+    bool AutoBindInterfaceDns,
+    bool EnforceSafeSearchAtDns,
+    bool RemoteListsEnabled);
+
+public sealed record AppBlockerUpdateDto(
+    NewAppGuardMode NewAppGuard,
+    IReadOnlyList<string> AlwaysBlockedAppIdentifiers,
+    IReadOnlyList<string> BlockedAppIdentifiers,
+    IReadOnlyList<string> ApprovedAppIdentifiers,
+    bool FocusModeEnabled);
+
+public sealed record ShieldsCoreUpdateDto(
+    bool ServiceDaclHardeningEnabled,
+    bool SafeModeRegistrationEnabled,
+    bool SystemTimeAndAuthProtectionEnabled,
+    bool BlockShellsAndAdminToolsWhenLocked,
+    bool LockEnforcementFilesImmutable,
+    bool BlockVpnAndProxyAppsWhenLocked,
+    bool ProtectSensitiveSettingsPanesWhenLocked,
+    IReadOnlyList<string> BlockedSettingsItems);
 
 public sealed record IpcRequest(
     Guid RequestId,

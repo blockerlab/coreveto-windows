@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -45,33 +46,52 @@ public static class IpcFraming
 
     public static async Task<T?> ReadFrameAsync<T>(Stream stream, CancellationToken cancellationToken)
     {
-        using var ms = new MemoryStream();
-        var single = new byte[1];
+        using var ms = new MemoryStream(capacity: 4096);
+        var buffer = ArrayPool<byte>.Shared.Rent(4096);
 
-        while (true)
+        try
         {
-            var read = await stream.ReadAsync(single.AsMemory(0, 1), cancellationToken);
-            if (read == 0)
+            while (true)
             {
-                if (ms.Length == 0)
+                var read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken);
+                if (read == 0)
                 {
-                    return default;
+                    if (ms.Length == 0)
+                    {
+                        return default;
+                    }
+
+                    break;
                 }
 
-                break;
-            }
+                var newlineIdx = Array.IndexOf(buffer, (byte)'\n', 0, read);
+                var bytesToTake = newlineIdx >= 0 ? newlineIdx : read;
 
-            if (single[0] == (byte)'\n')
-            {
-                break;
-            }
+                if (ms.Length + bytesToTake > MaxFrameBytes)
+                {
+                    throw new InvalidDataException($"Incoming IPC frame exceeded {MaxFrameBytes} byte limit.");
+                }
 
-            if (ms.Length >= MaxFrameBytes)
-            {
-                throw new InvalidDataException($"Incoming IPC frame exceeded {MaxFrameBytes} byte limit.");
-            }
+                if (bytesToTake > 0)
+                {
+                    ms.Write(buffer, 0, bytesToTake);
+                }
 
-            ms.WriteByte(single[0]);
+                if (newlineIdx >= 0)
+                {
+                    var extraBytes = read - newlineIdx - 1;
+                    if (extraBytes > 0 && stream.CanSeek)
+                    {
+                        stream.Seek(-extraBytes, SeekOrigin.Current);
+                    }
+
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
 
         if (ms.Length == 0)

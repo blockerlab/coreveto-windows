@@ -286,6 +286,217 @@ public sealed class PolicyEngine
             now);
     }
 
+    public ChangeSubmissionResult SetDnsOptions(
+        bool disableSmhnr,
+        bool captivePortalBypassAllowed,
+        bool autoBindInterfaceDns,
+        bool enforceSafeSearchAtDns,
+        bool remoteListsEnabled,
+        DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var currentDns = Configuration.Dns;
+        var currentRemote = Configuration.RemoteLists;
+
+        var isLoosening =
+            (currentDns.DisableSmartMultiHomedNameResolution && !disableSmhnr) ||
+            (!currentDns.CaptivePortalBypassAllowed && captivePortalBypassAllowed) ||
+            (currentDns.AutoBindInterfaceDns && !autoBindInterfaceDns) ||
+            (currentDns.EnforceSafeSearchAtDns && !enforceSafeSearchAtDns) ||
+            (currentRemote.Enabled && !remoteListsEnabled);
+
+        var nextDns = currentDns with
+        {
+            DisableSmartMultiHomedNameResolution = disableSmhnr,
+            CaptivePortalBypassAllowed = captivePortalBypassAllowed,
+            AutoBindInterfaceDns = autoBindInterfaceDns,
+            EnforceSafeSearchAtDns = enforceSafeSearchAtDns
+        };
+        var nextRemote = currentRemote with { Enabled = remoteListsEnabled };
+
+        if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
+        {
+            Configuration = Configuration with { Dns = nextDns, RemoteLists = nextRemote };
+            CancelPendingByKey("dns.options", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, "Updated DNS & remote blocklist options");
+            return new ChangeSubmissionResult(true, null, "DNS & remote blocklist options applied.");
+        }
+
+        var payload = JsonSerializer.Serialize(
+            new Ipc.DnsOptionsDto(disableSmhnr, captivePortalBypassAllowed, autoBindInterfaceDns, enforceSafeSearchAtDns, remoteListsEnabled),
+            PolicyEngineJson.Options);
+        return QueuePending(
+            "dns.options",
+            "Relax DNS or remote blocklist protection options",
+            PolicyChangeSeverity.Critical,
+            payload,
+            now);
+    }
+
+    public ChangeSubmissionResult SetBrowserHardening(BrowserHardeningPolicy next, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var current = Configuration.BrowserHardening;
+
+        var isLoosening =
+            (current.ManagedBrowsersEnabled && !next.ManagedBrowsersEnabled) ||
+            (current.DisableIncognito && !next.DisableIncognito) ||
+            (current.DisableHistoryDeletion && !next.DisableHistoryDeletion) ||
+            (current.DisableGuestAndProfileCreation && !next.DisableGuestAndProfileCreation) ||
+            (current.DisableDeveloperTools && !next.DisableDeveloperTools) ||
+            (current.TextOnlyNoImagesMode && !next.TextOnlyNoImagesMode) ||
+            (current.ForceBrowserDoH && !next.ForceBrowserDoH) ||
+            (current.BlockUnmanagedBrowsers && !next.BlockUnmanagedBrowsers) ||
+            (current.BlockInternalBrowserEscapeRoutes && !next.BlockInternalBrowserEscapeRoutes) ||
+            (current.BlockInstallerDownloads && !next.BlockInstallerDownloads) ||
+            (current.LockSafeSearchUrlParameters && !next.LockSafeSearchUrlParameters) ||
+            (current.BlockUnapprovedExtensions && !next.BlockUnapprovedExtensions) ||
+            next.YouTubeMode < current.YouTubeMode ||
+            current.ForcedExtensions.Any(e => !next.ForcedExtensions.Contains(e));
+
+        if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
+        {
+            Configuration = Configuration with { BrowserHardening = next };
+            CancelPendingByKey("browser.hardening", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, "Updated Browser Hardening policy");
+            return new ChangeSubmissionResult(true, null, "Browser Hardening applied immediately.");
+        }
+
+        return QueuePending(
+            "browser.hardening",
+            "Relax Browser Hardening policy",
+            PolicyChangeSeverity.Critical,
+            JsonSerializer.Serialize(next, PolicyEngineJson.Options),
+            now);
+    }
+
+    public ChangeSubmissionResult SetWebFilter(WebFilterPolicy next, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var current = Configuration.WebFilter;
+
+        var isLoosening =
+            (current.SafeSearchEnforced && !next.SafeSearchEnforced) ||
+            (current.HostsProtectionEnabled && !next.HostsProtectionEnabled) ||
+            current.BlockedDomains.Any(d => !next.BlockedDomains.Contains(d)) ||
+            current.BlockedKeywords.Any(k => !next.BlockedKeywords.Contains(k)) ||
+            next.AllowedWebPatterns.Any(a => !current.AllowedWebPatterns.Contains(a)) ||
+            current.EnabledCategoryPacks.Any(p => !next.EnabledCategoryPacks.Contains(p));
+
+        if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
+        {
+            Configuration = Configuration with { WebFilter = next };
+            CancelPendingByKey("web.filter", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, "Updated Web & Keyword Filter rules");
+            return new ChangeSubmissionResult(true, null, "Web & Keyword Filter applied immediately.");
+        }
+
+        return QueuePending(
+            "web.filter",
+            "Relax Web & Keyword Filter rules",
+            PolicyChangeSeverity.Standard,
+            JsonSerializer.Serialize(next, PolicyEngineJson.Options),
+            now);
+    }
+
+    public ChangeSubmissionResult SetAppBlocker(Ipc.AppBlockerUpdateDto dto, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var current = Configuration.AppBlocker;
+        var nextAlways = dto.AlwaysBlockedAppIdentifiers
+            .Select(s => s.Trim())
+            .Where(s => !string.IsNullOrEmpty(s))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var nextBlocked = dto.BlockedAppIdentifiers
+            .Select(s => s.Trim())
+            .Where(s => !string.IsNullOrEmpty(s))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var nextApproved = dto.ApprovedAppIdentifiers
+            .Select(s => s.Trim())
+            .Where(s => !string.IsNullOrEmpty(s))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var isLoosening =
+            dto.NewAppGuard < current.NewAppGuard ||
+            (current.FocusModeEnabled && !dto.FocusModeEnabled) ||
+            current.AlwaysBlockedAppIdentifiers.Any(a => !nextAlways.Contains(a)) ||
+            current.BlockedAppIdentifiers.Any(a => !nextBlocked.Contains(a)) ||
+            (current.NewAppGuard != NewAppGuardMode.Off && nextApproved.Any(a => !current.ApprovedAppIdentifiers.Contains(a)));
+
+        if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
+        {
+            Configuration = Configuration with
+            {
+                AppBlocker = current with
+                {
+                    NewAppGuard = dto.NewAppGuard,
+                    AlwaysBlockedAppIdentifiers = nextAlways,
+                    BlockedAppIdentifiers = nextBlocked,
+                    ApprovedAppIdentifiers = nextApproved,
+                    FocusModeEnabled = dto.FocusModeEnabled
+                }
+            };
+            CancelPendingByKey("appBlocker.rules", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Updated App Blocker (NewAppGuard={dto.NewAppGuard})");
+            return new ChangeSubmissionResult(true, null, "App Blocker settings applied immediately.");
+        }
+
+        return QueuePending(
+            "appBlocker.rules",
+            "Relax App Blocker / Smart Quarantine rules",
+            PolicyChangeSeverity.Standard,
+            JsonSerializer.Serialize(dto, PolicyEngineJson.Options),
+            now);
+    }
+
+    public ChangeSubmissionResult SetShieldsCore(Ipc.ShieldsCoreUpdateDto dto, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var current = Configuration.Shields;
+        var nextItems = dto.BlockedSettingsItems
+            .Select(s => s.Trim())
+            .Where(s => !string.IsNullOrEmpty(s))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var isLoosening =
+            (current.ServiceDaclHardeningEnabled && !dto.ServiceDaclHardeningEnabled) ||
+            (current.SafeModeRegistrationEnabled && !dto.SafeModeRegistrationEnabled) ||
+            (current.SystemTimeAndAuthProtectionEnabled && !dto.SystemTimeAndAuthProtectionEnabled) ||
+            (current.BlockShellsAndAdminToolsWhenLocked && !dto.BlockShellsAndAdminToolsWhenLocked) ||
+            (current.LockEnforcementFilesImmutable && !dto.LockEnforcementFilesImmutable) ||
+            (current.BlockVpnAndProxyAppsWhenLocked && !dto.BlockVpnAndProxyAppsWhenLocked) ||
+            (current.ProtectSensitiveSettingsPanesWhenLocked && !dto.ProtectSensitiveSettingsPanesWhenLocked) ||
+            (current.ProtectSensitiveSettingsPanesWhenLocked && current.BlockedSettingsItems.Any(i => !nextItems.Contains(i)));
+
+        if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
+        {
+            Configuration = Configuration with
+            {
+                Shields = current with
+                {
+                    ServiceDaclHardeningEnabled = dto.ServiceDaclHardeningEnabled,
+                    SafeModeRegistrationEnabled = dto.SafeModeRegistrationEnabled,
+                    SystemTimeAndAuthProtectionEnabled = dto.SystemTimeAndAuthProtectionEnabled,
+                    BlockShellsAndAdminToolsWhenLocked = dto.BlockShellsAndAdminToolsWhenLocked,
+                    LockEnforcementFilesImmutable = dto.LockEnforcementFilesImmutable,
+                    BlockVpnAndProxyAppsWhenLocked = dto.BlockVpnAndProxyAppsWhenLocked,
+                    ProtectSensitiveSettingsPanesWhenLocked = dto.ProtectSensitiveSettingsPanesWhenLocked,
+                    BlockedSettingsItems = nextItems
+                }
+            };
+            CancelPendingByKey("shields.core", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, "Updated System Shields & Settings Guard");
+            return new ChangeSubmissionResult(true, null, "System Shields & Settings Guard applied immediately.");
+        }
+
+        return QueuePending(
+            "shields.core",
+            "Relax System Shields or Settings Guard rules",
+            PolicyChangeSeverity.Critical,
+            JsonSerializer.Serialize(dto, PolicyEngineJson.Options),
+            now);
+    }
+
     public ChangeSubmissionResult SetDemoteAdminWhileLocked(bool enabled, DateTimeOffset now)
     {
         PruneExpiredPendingChanges(now);
@@ -974,6 +1185,77 @@ public sealed class PolicyEngine
                 if (JsonSerializer.Deserialize<DnsProvider>(pending.PayloadJson, PolicyEngineJson.Options) is { } provider)
                 {
                     Configuration = Configuration with { Dns = Configuration.Dns with { Provider = provider } };
+                }
+                break;
+
+            case "dns.options":
+                if (JsonSerializer.Deserialize<Ipc.DnsOptionsDto>(pending.PayloadJson, PolicyEngineJson.Options) is { } dnsOpts)
+                {
+                    Configuration = Configuration with
+                    {
+                        Dns = Configuration.Dns with
+                        {
+                            DisableSmartMultiHomedNameResolution = dnsOpts.DisableSmartMultiHomedNameResolution,
+                            CaptivePortalBypassAllowed = dnsOpts.CaptivePortalBypassAllowed,
+                            AutoBindInterfaceDns = dnsOpts.AutoBindInterfaceDns,
+                            EnforceSafeSearchAtDns = dnsOpts.EnforceSafeSearchAtDns
+                        },
+                        RemoteLists = Configuration.RemoteLists with
+                        {
+                            Enabled = dnsOpts.RemoteListsEnabled
+                        }
+                    };
+                }
+                break;
+
+            case "browser.hardening":
+                if (JsonSerializer.Deserialize<BrowserHardeningPolicy>(pending.PayloadJson, PolicyEngineJson.Options) is { } browserPolicy)
+                {
+                    Configuration = Configuration with { BrowserHardening = browserPolicy };
+                }
+                break;
+
+            case "web.filter":
+                if (JsonSerializer.Deserialize<WebFilterPolicy>(pending.PayloadJson, PolicyEngineJson.Options) is { } webFilter)
+                {
+                    Configuration = Configuration with { WebFilter = webFilter };
+                }
+                break;
+
+            case "appBlocker.rules":
+                if (JsonSerializer.Deserialize<Ipc.AppBlockerUpdateDto>(pending.PayloadJson, PolicyEngineJson.Options) is { } appDto)
+                {
+                    Configuration = Configuration with
+                    {
+                        AppBlocker = Configuration.AppBlocker with
+                        {
+                            NewAppGuard = appDto.NewAppGuard,
+                            AlwaysBlockedAppIdentifiers = appDto.AlwaysBlockedAppIdentifiers.ToHashSet(StringComparer.OrdinalIgnoreCase),
+                            BlockedAppIdentifiers = appDto.BlockedAppIdentifiers.ToHashSet(StringComparer.OrdinalIgnoreCase),
+                            ApprovedAppIdentifiers = appDto.ApprovedAppIdentifiers.ToHashSet(StringComparer.OrdinalIgnoreCase),
+                            FocusModeEnabled = appDto.FocusModeEnabled
+                        }
+                    };
+                }
+                break;
+
+            case "shields.core":
+                if (JsonSerializer.Deserialize<Ipc.ShieldsCoreUpdateDto>(pending.PayloadJson, PolicyEngineJson.Options) is { } shieldDto)
+                {
+                    Configuration = Configuration with
+                    {
+                        Shields = Configuration.Shields with
+                        {
+                            ServiceDaclHardeningEnabled = shieldDto.ServiceDaclHardeningEnabled,
+                            SafeModeRegistrationEnabled = shieldDto.SafeModeRegistrationEnabled,
+                            SystemTimeAndAuthProtectionEnabled = shieldDto.SystemTimeAndAuthProtectionEnabled,
+                            BlockShellsAndAdminToolsWhenLocked = shieldDto.BlockShellsAndAdminToolsWhenLocked,
+                            LockEnforcementFilesImmutable = shieldDto.LockEnforcementFilesImmutable,
+                            BlockVpnAndProxyAppsWhenLocked = shieldDto.BlockVpnAndProxyAppsWhenLocked,
+                            ProtectSensitiveSettingsPanesWhenLocked = shieldDto.ProtectSensitiveSettingsPanesWhenLocked,
+                            BlockedSettingsItems = shieldDto.BlockedSettingsItems.ToHashSet(StringComparer.OrdinalIgnoreCase)
+                        }
+                    };
                 }
                 break;
 
