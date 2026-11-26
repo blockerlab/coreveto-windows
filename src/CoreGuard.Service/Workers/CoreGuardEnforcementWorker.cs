@@ -2,6 +2,7 @@ using CoreGuard.Core.Models;
 using CoreGuard.Service.Browsers;
 using CoreGuard.Service.Ipc;
 using CoreGuard.Service.Network;
+using CoreGuard.Service.Processes;
 using CoreGuard.Service.Storage;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -18,9 +19,12 @@ public sealed class CoreGuardEnforcementWorker(
     StateStore stateStore,
     NamedPipeIpcServer ipcServer,
     ILocalDnsServer localDnsServer,
+    IWfpFirewallManager wfpFirewallManager,
+    CaptivePortalDetector captivePortalDetector,
     IBrowserPolicyWriter browserPolicyWriter,
     WindowsHostsFileManager hostsFileManager,
     RemoteBlocklistSyncManager remoteSyncManager,
+    WindowsProcessEnforcer processEnforcer,
     ILogger<CoreGuardEnforcementWorker> logger) : BackgroundService
 {
     private static readonly TimeSpan FastLoopInterval = TimeSpan.FromSeconds(1);
@@ -42,13 +46,14 @@ public sealed class CoreGuardEnforcementWorker(
             while (await timer.WaitForNextTickAsync(stoppingToken))
             {
                 var now = DateTimeOffset.UtcNow;
+                var localNow = DateTimeOffset.Now;
 
-                // M3: Fast 1s loop for blocked processes, unmanaged browsers, VPN apps, and Smart Quarantine.
+                await EnforceProcessesTickAsync(localNow, stoppingToken);
 
                 if (now - lastReconcileUtc >= ReconcileInterval)
                 {
                     lastReconcileUtc = now;
-                    await ReconcileAllAsync(now, stoppingToken);
+                    await ReconcileAllAsync(now, localNow, stoppingToken);
                 }
             }
         }
@@ -61,7 +66,39 @@ public sealed class CoreGuardEnforcementWorker(
         await ipcTask;
     }
 
-    private async Task ReconcileAllAsync(DateTimeOffset now, CancellationToken cancellationToken)
+    private async Task EnforceProcessesTickAsync(DateTimeOffset localNow, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var config = await stateStore.ReadAsync(e => e.Configuration, cancellationToken);
+            var blockedEvents = processEnforcer.EnforceOnce(
+                config,
+                localNow,
+                remoteSyncManager.CurrentSnapshot.UnmanagedBrowserTokens);
+
+            if (blockedEvents.Count > 0)
+            {
+                await stateStore.MutateAsync(engine =>
+                {
+                    foreach (var evt in blockedEvents)
+                    {
+                        engine.Stats.Record(evt);
+                    }
+
+                    return true;
+                }, cancellationToken);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogDebug(ex, "1s process enforcement tick failed.");
+        }
+    }
+
+    private async Task ReconcileAllAsync(
+        DateTimeOffset now,
+        DateTimeOffset localNow,
+        CancellationToken cancellationToken)
     {
         try
         {
@@ -73,8 +110,22 @@ public sealed class CoreGuardEnforcementWorker(
                 return engine.Configuration;
             }, cancellationToken);
 
+            var captiveState = await captivePortalDetector.CheckIfDueAsync(
+                config.Dns.CaptivePortalBypassAllowed, now, cancellationToken);
+
             var remoteSnapshot = await remoteSyncManager.SyncIfDueAsync(
                 config.RemoteLists, forceRefresh: false, cancellationToken);
+
+            var scheduleBlackout = config.AppBlocker.DailySchedule.IsActive(localNow) &&
+                                   config.AppBlocker.DailySchedule.EnforcesInternetBlackout;
+
+            await wfpFirewallManager.ReconcileAsync(
+                config.Dns,
+                remoteSnapshot.DohBypassIps,
+                captiveState.GraceActive,
+                scheduleBlackout,
+                cancellationToken);
+            stateStore.WfpActive = wfpFirewallManager.IsActive;
 
             if (config.Dns.Enabled)
             {
@@ -84,7 +135,7 @@ public sealed class CoreGuardEnforcementWorker(
                 }
                 else
                 {
-                    localDnsServer.ApplyPolicy(config, remoteSnapshot.RuleBundle.Domains);
+                    localDnsServer.ApplyPolicy(config, remoteSnapshot.RuleBundle.Domains, captiveState.GraceActive);
                 }
 
                 stateStore.LocalDnsActive = localDnsServer.IsRunning;

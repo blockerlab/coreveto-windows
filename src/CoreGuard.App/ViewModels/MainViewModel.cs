@@ -1,14 +1,19 @@
 using System.Collections.ObjectModel;
+using System.Text.Json;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using CoreGuard.App.Services;
 using CoreGuard.Core;
+using CoreGuard.Core.Engine;
+using CoreGuard.Core.Ipc;
+using CoreGuard.Core.Models;
 
 namespace CoreGuard.App.ViewModels;
 
 public sealed partial class MainViewModel : ObservableObject
 {
     private readonly NamedPipeIpcClient _ipcClient = new();
+    private PolicyEngine _localPolicy = new();
 
     public ObservableCollection<string> NavigationTabs { get; } =
     [
@@ -26,15 +31,161 @@ public sealed partial class MainViewModel : ObservableObject
         "Audit Log"
     ];
 
+    public IReadOnlyList<DnsProvider> DnsPresets => DnsProvider.BuiltInPresets;
+    public IReadOnlyList<FirewallMode> FirewallModes { get; } = Enum.GetValues<FirewallMode>();
+    public IReadOnlyList<YouTubeRestrictionMode> YouTubeModes { get; } = Enum.GetValues<YouTubeRestrictionMode>();
+    public IReadOnlyList<NewAppGuardMode> NewAppGuardModes { get; } = Enum.GetValues<NewAppGuardMode>();
+    public IReadOnlyList<RemoteBlocklistFeed> RemoteFeeds => RemoteBlocklistCatalog.AllFeeds;
+    public IReadOnlyList<BlocklistCategoryPack> CategoryPacks { get; } = Enum.GetValues<BlocklistCategoryPack>();
+    public IReadOnlyList<MixedService> MixedServices { get; } = Enum.GetValues<MixedService>();
+
+    public ObservableCollection<PendingChange> PendingChanges { get; } = [];
+    public ObservableCollection<AuditEntry> AuditEntries { get; } = [];
+    public ObservableCollection<BlockedEventRecord> RecentBlockedEvents { get; } = [];
+    public ObservableCollection<string> BlockedSettingsItems { get; } = new(ShieldProtectionPolicy.DefaultBlockedSettingsItems);
+
+    [ObservableProperty]
+    private int _selectedTabIndex;
+
     [ObservableProperty]
     private string _selectedTab = "Dashboard";
+
+    [ObservableProperty]
+    private bool _isServiceConnected;
+
+    [ObservableProperty]
+    private string _serviceStatusBadge = "Service Offline (Local Preview)";
 
     [ObservableProperty]
     private string _serviceStatusSummary =
         $"IPC Target: \\\\.\\pipe\\{CoreGuardConstants.IpcPipeName} | Shared Blocklists: {CoreGuardConstants.DefaultRemoteListsBaseUrl}";
 
     [ObservableProperty]
-    private bool _isServiceConnected;
+    private string _wfpStatusText = "Inactive";
+
+    [ObservableProperty]
+    private string _dnsStatusText = "Inactive";
+
+    [ObservableProperty]
+    private string _agentStatusText = "Idle";
+
+    [ObservableProperty]
+    private string _commitmentLockStatusText = "Unlocked";
+
+    [ObservableProperty]
+    private int _totalProcessBlocks;
+
+    [ObservableProperty]
+    private int _totalKeywordBlocks;
+
+    [ObservableProperty]
+    private int _totalTamperBlocks;
+
+    // Cooldown & Override state
+    [ObservableProperty]
+    private double _standardDelayMinutes = 15;
+
+    [ObservableProperty]
+    private double _criticalDelayHours = 4;
+
+    [ObservableProperty]
+    private bool _permitDirectTightening = true;
+
+    [ObservableProperty]
+    private bool _demoteAdminWhileLocked;
+
+    [ObservableProperty]
+    private string _overridePasscodeInput = string.Empty;
+
+    [ObservableProperty]
+    private string _actionFeedbackMessage = string.Empty;
+
+    // DNS & Firewall
+    [ObservableProperty]
+    private DnsProvider _selectedDnsProvider = DnsProvider.CleanBrowsingFamily;
+
+    [ObservableProperty]
+    private FirewallMode _selectedFirewallMode = FirewallMode.StrictAntiBypass;
+
+    [ObservableProperty]
+    private bool _dnsEnforcementEnabled = true;
+
+    [ObservableProperty]
+    private bool _disableSmhnr = true;
+
+    [ObservableProperty]
+    private bool _captivePortalBypassAllowed = true;
+
+    // Web & Live URL Tester
+    [ObservableProperty]
+    private string _urlTestInput = "https://www.google.com/search?q=test&safe=off";
+
+    [ObservableProperty]
+    private string _urlTestResultSummary = "Click 'Test URL' to evaluate across Firewall, Hosts, Browser, SafeSearch, and Keyword rules.";
+
+    // Browser Hardening
+    [ObservableProperty]
+    private bool _disableIncognito = true;
+
+    [ObservableProperty]
+    private bool _blockInternalEscapeRoutes = true;
+
+    [ObservableProperty]
+    private bool _blockUnmanagedBrowsers = true;
+
+    [ObservableProperty]
+    private bool _textOnlyNoImagesMode;
+
+    [ObservableProperty]
+    private YouTubeRestrictionMode _selectedYouTubeMode = YouTubeRestrictionMode.Moderate;
+
+    [ObservableProperty]
+    private string _extensionRuleInput = string.Empty;
+
+    [ObservableProperty]
+    private string _extensionParsePreview = "Paste a Chrome Web Store URL, Edge Add-ons URL, Firefox ID, or preset ('uBlock Origin Lite', 'Plucky Lite').";
+
+    // App Blocker & Schedules
+    [ObservableProperty]
+    private NewAppGuardMode _selectedNewAppGuard = NewAppGuardMode.Off;
+
+    [ObservableProperty]
+    private int _dailyAllowanceBudgetMinutes = 15;
+
+    // Folder Protector validation preview
+    [ObservableProperty]
+    private string _folderPathInput = @"C:\Users\Public\ProtectedVault";
+
+    [ObservableProperty]
+    private string _folderValidationMessage = "Enter a non-system Windows folder path to lock with SYSTEM NTFS ACLs.";
+
+    // Recovery & Backups
+    [ObservableProperty]
+    private string _backupPreviewJson = string.Empty;
+
+    partial void OnSelectedTabIndexChanged(int value)
+    {
+        if (value >= 0 && value < NavigationTabs.Count)
+        {
+            SelectedTab = NavigationTabs[value];
+        }
+    }
+
+    partial void OnExtensionRuleInputChanged(string value)
+    {
+        var parsed = BrowserExtensionParser.Parse(value);
+        ExtensionParsePreview = parsed is null
+            ? "Paste a Chrome Web Store URL, Edge Add-ons URL, Firefox ID, or preset."
+            : $"Store: {parsed.Store} | Normalized: {parsed.NormalizedRule}";
+    }
+
+    partial void OnFolderPathInputChanged(string value)
+    {
+        var safe = ResourceProtectionPolicy.IsSafeProtectableFolderPath(value);
+        FolderValidationMessage = safe
+            ? "Valid protectable path (safe for NTFS protection)."
+            : "Blocked for safety: OS roots, C:\\Windows\\*, and bare C:\\Users\\<name> cannot be locked.";
+    }
 
     [RelayCommand]
     private async Task RefreshStatusAsync(CancellationToken cancellationToken)
@@ -45,20 +196,150 @@ public sealed partial class MainViewModel : ObservableObject
             if (status is null)
             {
                 IsServiceConnected = false;
+                ServiceStatusBadge = "Service Offline";
                 ServiceStatusSummary = "CoreGuard.Service returned an empty status payload.";
                 return;
             }
 
             IsServiceConnected = status.ServiceHealthy;
+            ServiceStatusBadge = status.ServiceHealthy ? $"Connected (v{status.Version})" : "Degraded";
+            WfpStatusText = status.WfpActive ? "Active (IPv4+IPv6)" : "Inactive";
+            DnsStatusText = status.LocalDnsActive ? "Listening (127.0.0.1:53 & [::1]:53)" : "Off";
+            AgentStatusText = status.AgentConnected ? "Connected (Session 1+)" : "Idle";
+            CommitmentLockStatusText = status.LockedUntil is { } until && until > DateTimeOffset.UtcNow
+                ? $"Locked until {until.ToLocalTime():g}"
+                : "Unlocked";
+
             ServiceStatusSummary =
-                $"CoreGuard v{status.Version} | DNS: {(status.LocalDnsActive ? "Active" : "Off")} | " +
-                $"WFP: {(status.WfpActive ? "Active" : "Off")} | Agent: {(status.AgentConnected ? "Connected" : "Idle")} | " +
-                $"Pending Changes: {status.PendingChangeCount}";
+                $"CoreGuard v{status.Version} | DNS: {DnsStatusText} | WFP: {WfpStatusText} | Pending: {status.PendingChangeCount}";
+
+            var snapshot = await _ipcClient.GetPolicySnapshotAsync(cancellationToken);
+            if (snapshot is not null)
+            {
+                ApplyPolicySnapshot(snapshot);
+            }
         }
         catch (Exception ex)
         {
             IsServiceConnected = false;
+            ServiceStatusBadge = "Service Offline (Local Preview)";
             ServiceStatusSummary = $"CoreGuard.Service unreachable ({ex.Message}).";
+        }
+    }
+
+    [RelayCommand]
+    private void TestUrl()
+    {
+        var effectiveConfig = _localPolicy.Configuration with
+        {
+            Dns = _localPolicy.Configuration.Dns with
+            {
+                Enabled = DnsEnforcementEnabled,
+                Provider = SelectedDnsProvider,
+                FirewallMode = SelectedFirewallMode
+            },
+            WebFilter = _localPolicy.Configuration.WebFilter with
+            {
+                SafeSearchEnforced = true
+            },
+            BrowserHardening = _localPolicy.Configuration.BrowserHardening with
+            {
+                ManagedBrowsersEnabled = true,
+                LockSafeSearchUrlParameters = true,
+                BlockInstallerDownloads = true,
+                YouTubeMode = SelectedYouTubeMode
+            }
+        };
+
+        var result = RuleEvaluator.EvaluateUrl(UrlTestInput, effectiveConfig, DateTimeOffset.Now);
+        UrlTestResultSummary = result.IsBlocked
+            ? $"BLOCKED — {result.Summary}"
+            : $"ALLOWED — {result.Summary}";
+    }
+
+    [RelayCommand]
+    private void GenerateBackupPreview()
+    {
+        var backup = _localPolicy.ExportBackup(DateTimeOffset.UtcNow);
+        BackupPreviewJson = PolicyEngineJson.SerializeBackup(backup);
+        ActionFeedbackMessage = "Generated secret-free JSON backup preview (passcodes & lockbox excluded).";
+    }
+
+    [RelayCommand]
+    private async Task ConfirmPendingChangeAsync(Guid changeId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var resp = await _ipcClient.SendAsync(
+                new IpcRequest(Guid.NewGuid(), IpcCommandType.ConfirmPendingChange, JsonSerializer.Serialize(changeId, PolicyEngineJson.Options)),
+                cancellationToken);
+            ActionFeedbackMessage = resp.Message ?? (resp.Ok ? "Confirmed." : "Confirmation failed.");
+            await RefreshStatusAsync(cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            ActionFeedbackMessage = $"IPC error: {ex.Message}";
+        }
+    }
+
+    [RelayCommand]
+    private async Task CancelPendingChangeAsync(Guid changeId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var resp = await _ipcClient.SendAsync(
+                new IpcRequest(Guid.NewGuid(), IpcCommandType.CancelPendingChange, JsonSerializer.Serialize(changeId, PolicyEngineJson.Options)),
+                cancellationToken);
+            ActionFeedbackMessage = resp.Message ?? (resp.Ok ? "Cancelled." : "Cancel failed.");
+            await RefreshStatusAsync(cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            ActionFeedbackMessage = $"IPC error: {ex.Message}";
+        }
+    }
+
+    private void ApplyPolicySnapshot(PolicyEngine snapshot)
+    {
+        _localPolicy = snapshot;
+        StandardDelayMinutes = snapshot.Cooldown.StandardDelay.TotalMinutes;
+        CriticalDelayHours = snapshot.Cooldown.CriticalMinimumDelay.TotalHours;
+        PermitDirectTightening = snapshot.Cooldown.PermitDirectTightening;
+        DemoteAdminWhileLocked = snapshot.Configuration.Shields.DemoteAdminWhileLocked;
+
+        DnsEnforcementEnabled = snapshot.Configuration.Dns.Enabled;
+        SelectedFirewallMode = snapshot.Configuration.Dns.FirewallMode;
+        DisableSmhnr = snapshot.Configuration.Dns.DisableSmartMultiHomedNameResolution;
+        CaptivePortalBypassAllowed = snapshot.Configuration.Dns.CaptivePortalBypassAllowed;
+
+        DisableIncognito = snapshot.Configuration.BrowserHardening.DisableIncognito;
+        BlockInternalEscapeRoutes = snapshot.Configuration.BrowserHardening.BlockInternalBrowserEscapeRoutes;
+        BlockUnmanagedBrowsers = snapshot.Configuration.BrowserHardening.BlockUnmanagedBrowsers;
+        TextOnlyNoImagesMode = snapshot.Configuration.BrowserHardening.TextOnlyNoImagesMode;
+        SelectedYouTubeMode = snapshot.Configuration.BrowserHardening.YouTubeMode;
+        SelectedNewAppGuard = snapshot.Configuration.AppBlocker.NewAppGuard;
+        DailyAllowanceBudgetMinutes = snapshot.Configuration.AppBlocker.DailyAllowance.DailyBudgetMinutes;
+
+        TotalProcessBlocks = snapshot.Stats.TotalProcessBlocks;
+        TotalKeywordBlocks = snapshot.Stats.TotalKeywordBlocks;
+        TotalTamperBlocks = snapshot.Stats.TotalTamperBlocks;
+
+        PendingChanges.Clear();
+        foreach (var item in snapshot.PendingChanges)
+        {
+            PendingChanges.Add(item);
+        }
+
+        AuditEntries.Clear();
+        foreach (var entry in snapshot.AuditLog.AsEnumerable().Reverse())
+        {
+            AuditEntries.Add(entry);
+        }
+
+        RecentBlockedEvents.Clear();
+        foreach (var evt in snapshot.Stats.RecentBlockedEvents.AsEnumerable().Reverse())
+        {
+            RecentBlockedEvents.Add(evt);
         }
     }
 }

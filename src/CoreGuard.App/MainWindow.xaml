@@ -3,10 +3,10 @@
                  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                  xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
                  Title="CoreGuard for Windows"
-                 Width="1120"
-                 Height="740"
-                 MinWidth="900"
-                 MinHeight="600"
+                 Width="1180"
+                 Height="780"
+                 MinWidth="960"
+                 MinHeight="640"
                  ExtendsContentIntoTitleBar="True"
                  WindowBackdropType="Mica"
                  WindowCornerPreference="Round"
@@ -25,28 +25,352 @@
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
 
-            <Border Grid.Column="0" Padding="12" BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}" BorderThickness="0,0,1,0">
-                <ListBox ItemsSource="{Binding NavigationTabs}"
-                         SelectedItem="{Binding SelectedTab, Mode=TwoWay}"
-                         Background="Transparent"
-                         BorderThickness="0" />
-            </Border>
-
-            <ScrollViewer Grid.Column="1" Padding="24">
-                <StackPanel MaxWidth="780">
-                    <TextBlock Text="{Binding SelectedTab}" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,8" />
-                    <TextBlock Text="{Binding ServiceStatusSummary}" Opacity="0.8" Margin="0,0,0,20" TextWrapping="Wrap" />
-
-                    <ui:Card Padding="16">
+            <!-- Left 12-Tab Navigation Rail -->
+            <Border Grid.Column="0"
+                    Padding="12"
+                    BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
+                    BorderThickness="0,0,1,0">
+                <DockPanel>
+                    <ui:Card DockPanel.Dock="Bottom" Padding="10" Margin="0,12,0,0">
                         <StackPanel>
-                            <TextBlock Text="Milestone 1–3 Scaffold Ready" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,6" />
-                            <TextBlock Text="CoreGuard.App is a thin WPF + WPF-UI client communicating with CoreGuard.Service over \\.\pipe\CoreGuard.IPC. Follow docs/MILESTONES.md to connect live policy views."
-                                       Opacity="0.85"
-                                       TextWrapping="Wrap" />
+                            <TextBlock Text="{Binding ServiceStatusBadge}" FontWeight="SemiBold" FontSize="12" />
+                            <TextBlock Text="{Binding CommitmentLockStatusText}" FontSize="11" Opacity="0.75" Margin="0,2,0,8" />
+                            <ui:Button Content="Refresh Service Status"
+                                       Command="{Binding RefreshStatusCommand}"
+                                       HorizontalAlignment="Stretch" />
                         </StackPanel>
                     </ui:Card>
-                </StackPanel>
-            </ScrollViewer>
+
+                    <ListBox ItemsSource="{Binding NavigationTabs}"
+                             SelectedIndex="{Binding SelectedTabIndex, Mode=TwoWay}"
+                             Background="Transparent"
+                             BorderThickness="0" />
+                </DockPanel>
+            </Border>
+
+            <!-- Right 12-Tab Content Surface -->
+            <TabControl Grid.Column="1"
+                        SelectedIndex="{Binding SelectedTabIndex}"
+                        Background="Transparent"
+                        BorderThickness="0">
+                <TabControl.ItemContainerStyle>
+                    <Style TargetType="TabItem">
+                        <Setter Property="Visibility" Value="Collapsed" />
+                    </Style>
+                </TabControl.ItemContainerStyle>
+
+                <!-- 0: Dashboard -->
+                <TabItem Header="Dashboard">
+                    <ScrollViewer Padding="24">
+                        <StackPanel MaxWidth="820">
+                            <TextBlock Text="Dashboard" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,6" />
+                            <TextBlock Text="{Binding ServiceStatusSummary}" Opacity="0.8" TextWrapping="Wrap" Margin="0,0,0,16" />
+
+                            <UniformGrid Columns="3" Margin="0,0,0,16">
+                                <ui:Card Padding="14" Margin="0,0,8,0">
+                                    <StackPanel>
+                                        <TextBlock Text="WFP Kernel Firewall" FontWeight="SemiBold" />
+                                        <TextBlock Text="{Binding WfpStatusText}" Opacity="0.8" Margin="0,4,0,0" />
+                                    </StackPanel>
+                                </ui:Card>
+                                <ui:Card Padding="14" Margin="4,0,4,0">
+                                    <StackPanel>
+                                        <TextBlock Text="Loopback DoH DNS" FontWeight="SemiBold" />
+                                        <TextBlock Text="{Binding DnsStatusText}" Opacity="0.8" Margin="0,4,0,0" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </ui:Card>
+                                <ui:Card Padding="14" Margin="8,0,0,0">
+                                    <StackPanel>
+                                        <TextBlock Text="Session 1+ Agent" FontWeight="SemiBold" />
+                                        <TextBlock Text="{Binding AgentStatusText}" Opacity="0.8" Margin="0,4,0,0" />
+                                    </StackPanel>
+                                </ui:Card>
+                            </UniformGrid>
+
+                            <UniformGrid Columns="3">
+                                <ui:Card Padding="14" Margin="0,0,8,0">
+                                    <StackPanel>
+                                        <TextBlock Text="Processes Blocked" Opacity="0.75" FontSize="12" />
+                                        <TextBlock Text="{Binding TotalProcessBlocks}" FontSize="24" FontWeight="Bold" />
+                                    </StackPanel>
+                                </ui:Card>
+                                <ui:Card Padding="14" Margin="4,0,4,0">
+                                    <StackPanel>
+                                        <TextBlock Text="Keyword Blocks" Opacity="0.75" FontSize="12" />
+                                        <TextBlock Text="{Binding TotalKeywordBlocks}" FontSize="24" FontWeight="Bold" />
+                                    </StackPanel>
+                                </ui:Card>
+                                <ui:Card Padding="14" Margin="8,0,0,0">
+                                    <StackPanel>
+                                        <TextBlock Text="Tamper Attempts Defended" Opacity="0.75" FontSize="12" />
+                                        <TextBlock Text="{Binding TotalTamperBlocks}" FontSize="24" FontWeight="Bold" />
+                                    </StackPanel>
+                                </ui:Card>
+                            </UniformGrid>
+                        </StackPanel>
+                    </ScrollViewer>
+                </TabItem>
+
+                <!-- 1: Cooldown & Anti-Tampering -->
+                <TabItem Header="Cooldown &amp; Anti-Tampering">
+                    <ScrollViewer Padding="24">
+                        <StackPanel MaxWidth="820">
+                            <TextBlock Text="Cooldown &amp; Anti-Tampering" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
+                            <ui:Card Padding="16" Margin="0,0,0,16">
+                                <StackPanel>
+                                    <TextBlock Text="Asymmetric Two-Tier Cooldown" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,8" />
+                                    <CheckBox Content="Permit Immediate Tightening (Pluckeye / CoreDPC asymmetry)" IsChecked="{Binding PermitDirectTightening}" Margin="0,0,0,6" />
+                                    <CheckBox Content="Temporary Standard-User Demotion (SID S-1-5-32-544) while locked" IsChecked="{Binding DemoteAdminWhileLocked}" Margin="0,0,0,8" />
+                                    <TextBlock Text="{Binding StandardDelayMinutes, StringFormat='Standard Delay: {0:F0} min'}" />
+                                    <TextBlock Text="{Binding CriticalDelayHours, StringFormat='Critical Minimum Floor: {0:F1} hr'}" Margin="0,2,0,0" />
+                                </StackPanel>
+                            </ui:Card>
+
+                            <ui:Card Padding="16">
+                                <StackPanel>
+                                    <TextBlock Text="Pending Cooldown Changes" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,8" />
+                                    <ListBox ItemsSource="{Binding PendingChanges}" MaxHeight="260">
+                                        <ListBox.ItemTemplate>
+                                            <DataTemplate>
+                                                <StackPanel Margin="4">
+                                                    <TextBlock Text="{Binding Summary}" FontWeight="SemiBold" />
+                                                    <TextBlock Text="{Binding ReadyAt, StringFormat='Ready At: {0:g}'}" FontSize="12" Opacity="0.75" />
+                                                </StackPanel>
+                                            </DataTemplate>
+                                        </ListBox.ItemTemplate>
+                                    </ListBox>
+                                    <TextBlock Text="{Binding ActionFeedbackMessage}" Opacity="0.8" Margin="0,8,0,0" />
+                                </StackPanel>
+                            </ui:Card>
+                        </StackPanel>
+                    </ScrollViewer>
+                </TabItem>
+
+                <!-- 2: Settings & System Locks -->
+                <TabItem Header="Settings &amp; System Locks">
+                    <ScrollViewer Padding="24">
+                        <StackPanel MaxWidth="820">
+                            <TextBlock Text="Settings &amp; System Locks" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
+                            <ui:Card Padding="16">
+                                <StackPanel>
+                                    <TextBlock Text="Protected Windows Settings Pages (SettingsPageVisibility + COM UIA)" FontWeight="SemiBold" Margin="0,0,0,8" />
+                                    <ListBox ItemsSource="{Binding BlockedSettingsItems}" MaxHeight="280" />
+                                </StackPanel>
+                            </ui:Card>
+                        </StackPanel>
+                    </ScrollViewer>
+                </TabItem>
+
+                <!-- 3: Element Picker -->
+                <TabItem Header="Element Picker">
+                    <ScrollViewer Padding="24">
+                        <StackPanel MaxWidth="820">
+                            <TextBlock Text="Element Picker" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
+                            <ui:Card Padding="16">
+                                <TextBlock Text="Hosted inside Session 1+ CoreGuard.Agent via COM UI Automation (Interop.UIAutomationClient) and WH_MOUSE_LL hooks (Milestone 4)."
+                                           TextWrapping="Wrap" Opacity="0.85" />
+                            </ui:Card>
+                        </StackPanel>
+                    </ScrollViewer>
+                </TabItem>
+
+                <!-- 4: DNS & Firewall -->
+                <TabItem Header="DNS &amp; Firewall">
+                    <ScrollViewer Padding="24">
+                        <StackPanel MaxWidth="820">
+                            <TextBlock Text="DNS &amp; WFP Firewall" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
+                            <ui:Card Padding="16" Margin="0,0,0,16">
+                                <StackPanel>
+                                    <CheckBox Content="Enable Loopback DoH DNS Server (127.0.0.1:53 &amp; [::1]:53)" IsChecked="{Binding DnsEnforcementEnabled}" Margin="0,0,0,8" />
+                                    <TextBlock Text="Upstream Filtering DNS Preset" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                    <ComboBox ItemsSource="{Binding DnsPresets}" DisplayMemberPath="DisplayName" SelectedItem="{Binding SelectedDnsProvider}" Margin="0,0,0,12" />
+
+                                    <TextBlock Text="WFP Firewall Mode (Boot-Time + Persistent IPv4/IPv6)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                    <ComboBox ItemsSource="{Binding FirewallModes}" SelectedItem="{Binding SelectedFirewallMode}" Margin="0,0,0,12" />
+
+                                    <CheckBox Content="Disable Smart Multi-Homed Name Resolution (SMHNR leak protection)" IsChecked="{Binding DisableSmhnr}" Margin="0,0,0,6" />
+                                    <CheckBox Content="Allow 5-minute NCSI Captive Portal sign-in grace" IsChecked="{Binding CaptivePortalBypassAllowed}" />
+                                </StackPanel>
+                            </ui:Card>
+
+                            <ui:Card Padding="16">
+                                <StackPanel>
+                                    <TextBlock Text="Shared CoreDPC Remote Blocklist Feeds (14 Live Lists)" FontWeight="SemiBold" Margin="0,0,0,8" />
+                                    <ListBox ItemsSource="{Binding RemoteFeeds}" DisplayMemberPath="FileName" MaxHeight="220" />
+                                </StackPanel>
+                            </ui:Card>
+                        </StackPanel>
+                    </ScrollViewer>
+                </TabItem>
+
+                <!-- 5: Web & Keyword Filter -->
+                <TabItem Header="Web &amp; Keyword Filter">
+                    <ScrollViewer Padding="24">
+                        <StackPanel MaxWidth="820">
+                            <TextBlock Text="Web &amp; Keyword Filter" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
+                            <ui:Card Padding="16" Margin="0,0,0,16">
+                                <StackPanel>
+                                    <TextBlock Text="Live URL Rule Evaluator" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,8" />
+                                    <Grid Margin="0,0,0,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox Grid.Column="0" Text="{Binding UrlTestInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="1" Content="Test URL" Command="{Binding TestUrlCommand}" />
+                                    </Grid>
+                                    <TextBlock Text="{Binding UrlTestResultSummary}" TextWrapping="Wrap" Opacity="0.9" />
+                                </StackPanel>
+                            </ui:Card>
+
+                            <UniformGrid Columns="2">
+                                <ui:Card Padding="14" Margin="0,0,8,0">
+                                    <StackPanel>
+                                        <TextBlock Text="Category Packs (6)" FontWeight="SemiBold" Margin="0,0,0,6" />
+                                        <ListBox ItemsSource="{Binding CategoryPacks}" MaxHeight="180" />
+                                    </StackPanel>
+                                </ui:Card>
+                                <ui:Card Padding="14" Margin="8,0,0,0">
+                                    <StackPanel>
+                                        <TextBlock Text="Mixed Services (8)" FontWeight="SemiBold" Margin="0,0,0,6" />
+                                        <ListBox ItemsSource="{Binding MixedServices}" MaxHeight="180" />
+                                    </StackPanel>
+                                </ui:Card>
+                            </UniformGrid>
+                        </StackPanel>
+                    </ScrollViewer>
+                </TabItem>
+
+                <!-- 6: Browser Hardening -->
+                <TabItem Header="Browser Hardening">
+                    <ScrollViewer Padding="24">
+                        <StackPanel MaxWidth="820">
+                            <TextBlock Text="Browser Hardening (Chrome / Edge / Brave / Firefox)" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
+                            <ui:Card Padding="16" Margin="0,0,0,16">
+                                <StackPanel>
+                                    <CheckBox Content="Disable Incognito / InPrivate / Private Browsing" IsChecked="{Binding DisableIncognito}" Margin="0,0,0,6" />
+                                    <CheckBox Content="Block Internal Escape Routes (chrome://extensions, about:config, flags)" IsChecked="{Binding BlockInternalEscapeRoutes}" Margin="0,0,0,6" />
+                                    <CheckBox Content="Block Unmanaged Browsers (PE metadata + WFP + Process Enforcer)" IsChecked="{Binding BlockUnmanagedBrowsers}" Margin="0,0,0,6" />
+                                    <CheckBox Content="Pluckeye Text-Only No-Images Mode (DefaultImagesSetting = 2)" IsChecked="{Binding TextOnlyNoImagesMode}" Margin="0,0,0,10" />
+                                    <TextBlock Text="YouTube Restricted Mode" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                    <ComboBox ItemsSource="{Binding YouTubeModes}" SelectedItem="{Binding SelectedYouTubeMode}" />
+                                </StackPanel>
+                            </ui:Card>
+
+                            <ui:Card Padding="16">
+                                <StackPanel>
+                                    <TextBlock Text="Store-Hosted Extension Parser" FontWeight="SemiBold" Margin="0,0,0,6" />
+                                    <TextBox Text="{Binding ExtensionRuleInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,6" />
+                                    <TextBlock Text="{Binding ExtensionParsePreview}" TextWrapping="Wrap" Opacity="0.85" />
+                                </StackPanel>
+                            </ui:Card>
+                        </StackPanel>
+                    </ScrollViewer>
+                </TabItem>
+
+                <!-- 7: App Blocker -->
+                <TabItem Header="App Blocker">
+                    <ScrollViewer Padding="24">
+                        <StackPanel MaxWidth="820">
+                            <TextBlock Text="App Blocker &amp; Smart Quarantine" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
+                            <ui:Card Padding="16">
+                                <StackPanel>
+                                    <TextBlock Text="New App Guard (Smart Quarantine)" FontWeight="SemiBold" Margin="0,0,0,6" />
+                                    <ComboBox ItemsSource="{Binding NewAppGuardModes}" SelectedItem="{Binding SelectedNewAppGuard}" Margin="0,0,0,10" />
+                                    <TextBlock Text="WindowsProcessEnforcer inspects PE VersionInfo (OriginalFileName, ProductName) every 1s so renamed .exe files cannot bypass rules."
+                                               TextWrapping="Wrap" Opacity="0.8" />
+                                </StackPanel>
+                            </ui:Card>
+                        </StackPanel>
+                    </ScrollViewer>
+                </TabItem>
+
+                <!-- 8: Focus & Schedules -->
+                <TabItem Header="Focus &amp; Schedules">
+                    <ScrollViewer Padding="24">
+                        <StackPanel MaxWidth="820">
+                            <TextBlock Text="Focus, Commitment Lock &amp; Daily Allowance" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
+                            <ui:Card Padding="16">
+                                <StackPanel>
+                                    <TextBlock Text="{Binding CommitmentLockStatusText}" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,6" />
+                                    <TextBlock Text="{Binding DailyAllowanceBudgetMinutes, StringFormat='Daily Allowance Budget: {0} min/day (disabled during Commitment Lock)'}" Opacity="0.85" />
+                                </StackPanel>
+                            </ui:Card>
+                        </StackPanel>
+                    </ScrollViewer>
+                </TabItem>
+
+                <!-- 9: App & Folder Protector -->
+                <TabItem Header="App &amp; Folder Protector">
+                    <ScrollViewer Padding="24">
+                        <StackPanel MaxWidth="820">
+                            <TextBlock Text="App &amp; Folder Protector (NTFS ACLs)" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
+                            <ui:Card Padding="16">
+                                <StackPanel>
+                                    <TextBlock Text="Folder Path Safety Validator" FontWeight="SemiBold" Margin="0,0,0,6" />
+                                    <TextBox Text="{Binding FolderPathInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,6" />
+                                    <TextBlock Text="{Binding FolderValidationMessage}" TextWrapping="Wrap" Opacity="0.85" />
+                                </StackPanel>
+                            </ui:Card>
+                        </StackPanel>
+                    </ScrollViewer>
+                </TabItem>
+
+                <!-- 10: Recovery & Backups -->
+                <TabItem Header="Recovery &amp; Backups">
+                    <ScrollViewer Padding="24">
+                        <StackPanel MaxWidth="820">
+                            <TextBlock Text="Recovery Cards &amp; Secret-Free Backups" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
+                            <ui:Card Padding="16">
+                                <StackPanel>
+                                    <ui:Button Content="Generate Secret-Free JSON Backup Preview" Command="{Binding GenerateBackupPreviewCommand}" Margin="0,0,0,10" />
+                                    <TextBox Text="{Binding BackupPreviewJson}" IsReadOnly="True" AcceptsReturn="True" Height="260" VerticalScrollBarVisibility="Auto" FontFamily="Consolas" />
+                                </StackPanel>
+                            </ui:Card>
+                        </StackPanel>
+                    </ScrollViewer>
+                </TabItem>
+
+                <!-- 11: Audit Log -->
+                <TabItem Header="Audit Log">
+                    <ScrollViewer Padding="24">
+                        <StackPanel MaxWidth="820">
+                            <TextBlock Text="Audit Log &amp; Recent Blocked Events" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
+                            <ui:Card Padding="16" Margin="0,0,0,16">
+                                <StackPanel>
+                                    <TextBlock Text="Policy Audit Log (up to 1,000 entries)" FontWeight="SemiBold" Margin="0,0,0,8" />
+                                    <ListBox ItemsSource="{Binding AuditEntries}" MaxHeight="240">
+                                        <ListBox.ItemTemplate>
+                                            <DataTemplate>
+                                                <StackPanel Margin="4">
+                                                    <TextBlock Text="{Binding Summary}" FontWeight="SemiBold" />
+                                                    <TextBlock Text="{Binding Timestamp, StringFormat='{}{0:g}'}" FontSize="11" Opacity="0.7" />
+                                                </StackPanel>
+                                            </DataTemplate>
+                                        </ListBox.ItemTemplate>
+                                    </ListBox>
+                                </StackPanel>
+                            </ui:Card>
+
+                            <ui:Card Padding="16">
+                                <StackPanel>
+                                    <TextBlock Text="Recent Blocked Events" FontWeight="SemiBold" Margin="0,0,0,8" />
+                                    <ListBox ItemsSource="{Binding RecentBlockedEvents}" MaxHeight="220">
+                                        <ListBox.ItemTemplate>
+                                            <DataTemplate>
+                                                <StackPanel Margin="4">
+                                                    <TextBlock Text="{Binding Target}" FontWeight="SemiBold" />
+                                                    <TextBlock Text="{Binding Reason}" FontSize="12" Opacity="0.8" />
+                                                </StackPanel>
+                                            </DataTemplate>
+                                        </ListBox.ItemTemplate>
+                                    </ListBox>
+                                </StackPanel>
+                            </ui:Card>
+                        </StackPanel>
+                    </ScrollViewer>
+                </TabItem>
+            </TabControl>
         </Grid>
     </Grid>
 </ui:FluentWindow>

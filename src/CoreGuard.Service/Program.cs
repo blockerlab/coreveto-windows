@@ -3,6 +3,7 @@ using CoreGuard.Core;
 using CoreGuard.Service.Browsers;
 using CoreGuard.Service.Ipc;
 using CoreGuard.Service.Network;
+using CoreGuard.Service.Processes;
 using CoreGuard.Service.Storage;
 using CoreGuard.Service.Workers;
 using Microsoft.Extensions.DependencyInjection;
@@ -32,9 +33,12 @@ builder.Services.AddSingleton(_ =>
 builder.Services.AddSingleton<StateStore>();
 builder.Services.AddSingleton<NamedPipeIpcServer>();
 builder.Services.AddSingleton<ILocalDnsServer, LocalDnsServer>();
+builder.Services.AddSingleton<IWfpFirewallManager, WfpFirewallManager>();
+builder.Services.AddSingleton<CaptivePortalDetector>();
 builder.Services.AddSingleton<IBrowserPolicyWriter, WindowsBrowserPolicyWriter>();
 builder.Services.AddSingleton<WindowsHostsFileManager>();
 builder.Services.AddSingleton<RemoteBlocklistSyncManager>();
+builder.Services.AddSingleton<WindowsProcessEnforcer>();
 builder.Services.AddHostedService<CoreGuardEnforcementWorker>();
 
 var host = builder.Build();

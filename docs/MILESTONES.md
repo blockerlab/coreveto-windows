@@ -18,10 +18,10 @@ Use this phased plan to build from a fully tested cross-platform core up to a ha
 - [x] Disable `Smart Multi-Homed Name Resolution` (`DisableSmartNameResolution = 1`).
 
 ## Milestone 3 — WFP Firewall, Process Enforcer & WPF-UI Dashboard
-- [ ] WFP Engine via `Microsoft.Windows.CsWin32`: Provider + high-weight Sublayer (`0xFFFF`), `FWPM_FILTER_FLAG_BOOTTIME` + `FWPM_FILTER_FLAG_PERSISTENT`, IPv4 + IPv6, `ALE_APP_ID` scoping, HaGeZi DoH bypass IP sync.
-- [ ] Captive Portal NCSI Detector (`www.msftconnecttest.com/connecttest.txt`, 300s grace) + loopback/DHCP exemptions.
-- [ ] Process Enforcer + PE metadata/Authenticode inspector (unmanaged browsers, VPN/proxy clients, scheduled app blocker, Smart Quarantine).
-- [ ] Build all 12 Fluent tabs in `CoreGuard.App` (Dashboard, Cooldown & Anti-Tampering, Settings & Locks, Element Picker, DNS & Firewall, Web & Keyword Filter, Browser Hardening, App Blocker, Focus & Schedules, App & Folder Protector, Recovery & Backups, Audit Log).
+- [x] WFP Engine via `Microsoft.Windows.CsWin32`: Provider + high-weight Sublayer (`0xFFFF`), paired `FWPM_FILTER_FLAG_BOOTTIME` + `FWPM_FILTER_FLAG_PERSISTENT`, IPv4 + IPv6, `ALE_APP_ID` scoping, HaGeZi DoH bypass IP blocking with active-upstream self-block protection.
+- [x] Captive Portal NCSI Detector (`www.msftconnecttest.com/connecttest.txt`, 300s grace + 10m reprobe cooldown) + loopback/DHCP exemptions.
+- [x] Process Enforcer + PE VersionInfo metadata inspector (catches renamed unmanaged browsers, VPN/proxy clients, admin shells, scheduled apps, and Smart Quarantine while protecting Windows & CoreGuard processes).
+- [x] Interactive 12-tab Fluent WPF-UI dashboard in `CoreGuard.App` wired to `NamedPipeIpcClient`, live `RuleEvaluator`, `BrowserExtensionParser`, and folder safety validation.
 
 ## Milestone 4 — `CoreGuard.Agent`, Settings Guard & Hybrid Clock Defense
 - [ ] Session 0 -> Session 1+ agent lifecycle watchdog + 30s heartbeat.

@@ -340,7 +340,14 @@ public sealed record AppBlockerPolicy
             return false;
         }
 
-        return candidateIdentifiers.Any(c => DailyAllowance.EligibleAppIdentifiers.Contains(c));
+        var canonicalEligible = DailyAllowance.EligibleAppIdentifiers
+            .Select(PolicyConfiguration.CanonicalAppToken)
+            .Where(t => !string.IsNullOrEmpty(t))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        return candidateIdentifiers.Any(c =>
+            DailyAllowance.EligibleAppIdentifiers.Contains(c) ||
+            canonicalEligible.Contains(PolicyConfiguration.CanonicalAppToken(c)));
     }
 
     public bool HasActiveRestrictions =>
