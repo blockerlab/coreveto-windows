@@ -4,7 +4,8 @@
     1-click CoreGuard installer for a snapshotted Windows 11 VM (no Inno Setup or .NET SDK needed).
 .DESCRIPTION
     Run from the mounted UTM Shared Directory (e.g. Z:\install-local-vm.ps1).
-    Copies self-contained Service, Agent, and App binaries to C:\Program Files\CoreGuard,
+    Uses <45 MB .zip packages when present (to bypass Windows WebDAV 50 MB cap and 1,000-file drops),
+    copies self-contained Service, Agent, and App binaries to C:\Program Files\CoreGuard,
     registers CoreGuardService with crash recovery + SYSTEM watchdog Scheduled Task, starts the service,
     and launches the CoreGuard Fluent UI.
 #>
@@ -16,7 +17,6 @@ $WatchdogTask = "CoreGuardServiceWatchdog"
 
 Write-Host "==> Installing CoreGuard from $SourceRoot to $InstallRoot..." -ForegroundColor Cyan
 
-# Stop existing service if upgrading cleanly (when not hardened)
 if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
     Write-Host "Stopping existing $ServiceName..."
     sc.exe stop $ServiceName | Out-Null
@@ -24,9 +24,38 @@ if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
 }
 
 New-Item -ItemType Directory -Force -Path "$InstallRoot\App", "$InstallRoot\Agent", "$InstallRoot\Service" | Out-Null
-Copy-Item -Force -Recurse "$SourceRoot\App\*"     "$InstallRoot\App\"
-Copy-Item -Force -Recurse "$SourceRoot\Agent\*"   "$InstallRoot\Agent\"
-Copy-Item -Force -Recurse "$SourceRoot\Service\*" "$InstallRoot\Service\"
+
+$StageDir = Join-Path $env:TEMP ("CoreGuardStage_" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+
+try {
+    function Install-Component([string]$Name, [string]$DestDir) {
+        $Zips = Get-ChildItem -Path $SourceRoot -Filter "$Name*.zip" -File | Sort-Object Name
+        if ($Zips.Count -gt 0) {
+            foreach ($z in $Zips) {
+                $localZip = Join-Path $StageDir $z.Name
+                Write-Host "  Copying $($z.Name) ($([math]::Round($z.Length / 1MB, 1)) MB)..."
+                Copy-Item -Force -Path $z.FullName -Destination $localZip
+                Expand-Archive -Path $localZip -DestinationPath $DestDir -Force
+            }
+        } else {
+            Write-Host "  Copying $Name directory..."
+            Copy-Item -Force -Recurse "$SourceRoot\$Name\*" "$DestDir\"
+        }
+    }
+
+    Install-Component "App" "$InstallRoot\App"
+    Install-Component "Agent" "$InstallRoot\Agent"
+    Install-Component "Service" "$InstallRoot\Service"
+
+    if (Test-Path "$SourceRoot\verify-vm.ps1") {
+        Copy-Item -Force "$SourceRoot\verify-vm.ps1" "$InstallRoot\verify-vm.ps1"
+    }
+} finally {
+    if (Test-Path $StageDir) {
+        Remove-Item -Recurse -Force $StageDir -ErrorAction SilentlyContinue
+    }
+}
 
 $ServiceExe = "$InstallRoot\Service\CoreGuard.Service.exe"
 if (-not (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) {
@@ -45,4 +74,4 @@ Write-Host "==> CoreGuardService started. Launching CoreGuard.App..." -Foregroun
 Start-Process "$InstallRoot\App\CoreGuard.App.exe"
 
 Write-Host ""
-Write-Host "Next: run .\verify-vm.ps1 to execute automated live checks." -ForegroundColor Cyan
+Write-Host "Installed to $InstallRoot. Next: run .\verify-vm.ps1 (or `"$InstallRoot\verify-vm.ps1`")." -ForegroundColor Cyan
