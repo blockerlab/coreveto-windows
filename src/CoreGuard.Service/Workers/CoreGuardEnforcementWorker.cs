@@ -14,7 +14,8 @@ namespace CoreGuard.Service.Workers;
 
 /// <summary>
 /// Primary Session 0 LocalSystem background worker.
-/// Mirrors coreguardd's 1-second process enforcement loop and 15-second full reconciliation loop.
+/// Mirrors coreguardd's 1-second process enforcement loop, 15-second full reconciliation loop,
+/// and ~150ms tamper-watcher self-healing trigger.
 /// Never invoke UI Automation or interactive desktop APIs from this Session 0 service.
 /// </summary>
 public sealed class CoreGuardEnforcementWorker(
@@ -29,6 +30,10 @@ public sealed class CoreGuardEnforcementWorker(
     WindowsProcessEnforcer processEnforcer,
     WindowsSettingsVisibilityWriter settingsVisibilityWriter,
     SessionAgentWatchdog agentWatchdog,
+    ServiceDaclHardener serviceDaclHardener,
+    WindowsAdminDemotionManager adminDemotionManager,
+    NtfsResourceProtector ntfsResourceProtector,
+    TamperWatcherService tamperWatcher,
     HttpClient httpClient,
     ILogger<CoreGuardEnforcementWorker> logger) : BackgroundService
 {
@@ -42,21 +47,34 @@ public sealed class CoreGuardEnforcementWorker(
         logger.LogInformation("CoreGuard.Service starting in Session 0.");
 
         await stateStore.InitializeAsync(stoppingToken);
+        tamperWatcher.Start(stoppingToken);
 
         var ipcTask = ipcServer.RunAsync(stoppingToken);
         var lastReconcileUtc = DateTimeOffset.MinValue;
 
-        using var timer = new PeriodicTimer(FastLoopInterval);
         try
         {
-            while (await timer.WaitForNextTickAsync(stoppingToken))
+            while (!stoppingToken.IsCancellationRequested)
             {
+                // Wake up either every 1s OR immediately (~150ms debounced) on a file/registry tamper event.
+                var tamperTriggered = false;
+                try
+                {
+                    var waitTask = tamperWatcher.WaitForTamperSignalAsync(FastLoopInterval, stoppingToken);
+                    await waitTask;
+                    tamperTriggered = true;
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    break;
+                }
+
                 var now = DateTimeOffset.UtcNow;
                 var localNow = DateTimeOffset.Now;
 
                 await EnforceProcessesTickAsync(localNow, stoppingToken);
 
-                if (now - lastReconcileUtc >= ReconcileInterval)
+                if (tamperTriggered || now - lastReconcileUtc >= ReconcileInterval)
                 {
                     lastReconcileUtc = now;
                     await ReconcileAllAsync(now, localNow, stoppingToken);
@@ -109,11 +127,11 @@ public sealed class CoreGuardEnforcementWorker(
         try
         {
             var tick64 = checked((long)PInvoke.GetTickCount64());
-            var (config, clockEval) = await stateStore.MutateAsync(engine =>
+            var (config, clockEval, isUninstallAuthorized) = await stateStore.MutateAsync(engine =>
             {
                 var eval = engine.DefendClockTamper(new SystemBootClockReading(_bootSessionId, tick64, now));
                 engine.PruneExpiredPendingChanges(now);
-                return (engine.Configuration, eval);
+                return (engine.Configuration, eval, engine.IsUninstallAuthorized);
             }, cancellationToken);
 
             // Hybrid cross-reboot clock-tamper verification via multi-source HTTPS Date headers.
@@ -149,6 +167,24 @@ public sealed class CoreGuardEnforcementWorker(
                         return true;
                     }, cancellationToken);
                 }
+            }
+
+            // Milestone 5 anti-tamper & safety reconciliation (automatically restores on uninstall authorization).
+            serviceDaclHardener.Reconcile(config.Shields, isUninstallAuthorized);
+            await adminDemotionManager.ReconcileAsync(now, cancellationToken);
+            ntfsResourceProtector.Reconcile(config.ResourceProtection, now, isUninstallAuthorized);
+
+            if (isUninstallAuthorized)
+            {
+                await wfpFirewallManager.ClearAllFiltersAsync(cancellationToken);
+                stateStore.WfpActive = false;
+                if (localDnsServer.IsRunning)
+                {
+                    await localDnsServer.StopAsync(cancellationToken);
+                    stateStore.LocalDnsActive = false;
+                }
+
+                return;
             }
 
             var captiveState = await captivePortalDetector.CheckIfDueAsync(

@@ -28,13 +28,24 @@ Windows.Win32.NetworkManagement.WindowsFilteringPlatform.FWPM_CONDITION_IP_PROTO
 Windows.Win32.NetworkManagement.WindowsFilteringPlatform.FWPM_CONDITION_IP_REMOTE_ADDRESS
 Windows.Win32.NetworkManagement.WindowsFilteringPlatform.FWPM_CONDITION_ALE_APP_ID
 
-// Service DACL hardening
+// Service DACL hardening & SafeBoot protection
+OpenSCManager
+OpenService
+CloseServiceHandle
 SetServiceObjectSecurity
 QueryServiceObjectSecurity
+ConvertStringSecurityDescriptorToSecurityDescriptor
+LocalFree
 
 // Temporary Standard-User Demotion (always resolve local group via SID S-1-5-32-544)
+NetLocalGroupGetMembers
 NetLocalGroupAddMembers
 NetLocalGroupDelMembers
+NetApiBufferFree
+LOCALGROUP_MEMBERS_INFO_0
+
+// Real-time HKLM Registry tamper notification
+RegNotifyChangeKeyValue
 
 // Session 0 -> Session 1+ Agent lifecycle monitoring
 WTSGetActiveConsoleSessionId

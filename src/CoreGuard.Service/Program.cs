@@ -42,6 +42,11 @@ builder.Services.AddSingleton<RemoteBlocklistSyncManager>();
 builder.Services.AddSingleton<WindowsProcessEnforcer>();
 builder.Services.AddSingleton<WindowsSettingsVisibilityWriter>();
 builder.Services.AddSingleton<SessionAgentWatchdog>();
+builder.Services.AddSingleton<ServiceDaclHardener>();
+builder.Services.AddSingleton<WindowsAdminDemotionManager>();
+builder.Services.AddSingleton<IAdminDemotionManager>(sp => sp.GetRequiredService<WindowsAdminDemotionManager>());
+builder.Services.AddSingleton<NtfsResourceProtector>();
+builder.Services.AddSingleton<TamperWatcherService>();
 builder.Services.AddHostedService<CoreGuardEnforcementWorker>();
 
 var host = builder.Build();

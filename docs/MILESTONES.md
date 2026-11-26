@@ -31,8 +31,8 @@ Use this phased plan to build from a fully tested cross-platform core up to a ha
 - [x] Hybrid Clock-Tamper Defense (`GetTickCount64` + boot ID + high-water mark + multi-source HTTPS `Date` header consensus via `OnlineClockVerifier`).
 
 ## Milestone 5 — Hardening, Admin Demotion & Signed Installer *(Test ONLY on snapshotted Win11 VM)*
-- [ ] Service DACL hardening (`SetServiceObjectSecurity`) + `sc failure` recovery + `SYSTEM` Scheduled Task watchdog + Safe Mode `SafeBoot` registration.
-- [ ] `ReadDirectoryChangesW` & `RegNotifyChangeKeyValue` tamper watchers (~150ms self-heal).
-- [ ] NTFS App & Folder Protector (Deny-Delete/Write + original owner restore + Authenticode publisher pinning).
-- [ ] Temporary Standard-User Demotion (`S-1-5-32-544`), elevated shell termination, timed admin windows (`15m/30m`), and recovery failsafes (tested with Win11 Administrator Protection ON & OFF).
-- [ ] Inno Setup 1-click `.exe` installer, Ed25519 `ReleaseSignature.json` anti-downgrade updater, and SignPath Foundation open-source code signing.
+- [x] Service DACL hardening (`ServiceDaclHardener` via `SetServiceObjectSecurity`) + `sc failure` recovery + `SYSTEM` Scheduled Task watchdog + Safe Mode `SafeBoot` (`Minimal`/`Network`) registration.
+- [x] `TamperWatcherService` (`FileSystemWatcher` + `RegNotifyChangeKeyValue` ~150ms self-heal).
+- [x] `NtfsResourceProtector` (NTFS Deny-Delete/Write ACLs + safe-path validation + Authenticode thumbprint inspection + uninstall restoration).
+- [x] Temporary Standard-User Demotion (`WindowsAdminDemotionManager` + `AdminDemotionPlanner` resolving SID `S-1-5-32-544`, protecting built-in RID-500, auto-restoring on uninstall/override/temporary admin window).
+- [x] Inno Setup 6 1-click `.exe` installer (`installer/CoreGuard.iss`), Windows release builder (`scripts/package-release.ps1`), Ed25519 `ReleaseSignature` verification, and `.gitlab-ci.yml` release job (live Win11 VM + SignPath Foundation onboarding remaining for public v1.0 release).
