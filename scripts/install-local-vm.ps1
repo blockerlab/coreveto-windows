@@ -4,9 +4,9 @@
     1-click CoreGuard installer/upgrader for a snapshotted Windows 11 VM (no Inno Setup or .NET SDK needed).
 .DESCRIPTION
     Run from the mounted UTM Shared Directory (e.g. Z:\install-local-vm.ps1).
-    Stops running CoreGuard processes/service cleanly, extracts <45 MB .zip packages (to bypass Windows WebDAV
-    50 MB cap and 1,000-file drops) into C:\Program Files\CoreGuard, registers CoreGuardService + watchdog task,
-    waits until CoreGuardService reaches Running, and launches the CoreGuard Fluent UI.
+    Cleanly stops running CoreGuard processes/service (disabling auto-restart during upgrade so DLLs are never locked),
+    extracts <45 MB .zip packages (to bypass Windows WebDAV 50 MB cap and 1,000-file drops) into C:\Program Files\CoreGuard,
+    registers CoreGuardService with crash recovery + SYSTEM watchdog task, waits until Running, and launches CoreGuard.App.
 #>
 $ErrorActionPreference = "Stop"
 $SourceRoot = $PSScriptRoot
@@ -15,6 +15,11 @@ $ServiceName = "CoreGuardService"
 $WatchdogTask = "CoreGuardServiceWatchdog"
 
 Write-Host "==> Installing CoreGuard from $SourceRoot to $InstallRoot..." -ForegroundColor Cyan
+
+# Temporarily disable watchdog task & SCM failure auto-restart while replacing binaries.
+if (Get-ScheduledTask -TaskName $WatchdogTask -ErrorAction SilentlyContinue) {
+    Disable-ScheduledTask -TaskName $WatchdogTask -ErrorAction SilentlyContinue | Out-Null
+}
 
 # Close running UI/Agent processes so binary updates never hit file-in-use locks.
 foreach ($procName in @("CoreGuard.App", "CoreGuard.Agent")) {
@@ -26,15 +31,36 @@ foreach ($procName in @("CoreGuard.App", "CoreGuard.Agent")) {
 }
 
 $existingSvc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-if ($existingSvc -and $existingSvc.Status -ne "Stopped") {
-    Write-Host "Stopping existing $ServiceName..."
-    sc.exe stop $ServiceName | Out-Null
-    $deadline = (Get-Date).AddSeconds(15)
-    while ((Get-Date) -lt $deadline) {
-        $st = (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue).Status
-        if ($st -eq "Stopped") { break }
-        Start-Sleep -Milliseconds 500
+if ($existingSvc) {
+    sc.exe failure $ServiceName reset= 0 actions= "" 2>&1 | Out-Null
+    if ($existingSvc.Status -ne "Stopped") {
+        Write-Host "Stopping existing $ServiceName..."
+        try {
+            Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
+        } catch {
+            Write-Host "  Stop-Service notice: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+        $deadline = (Get-Date).AddSeconds(10)
+        while ((Get-Date) -lt $deadline) {
+            $svcNow = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+            $procNow = Get-Process -Name "CoreGuard.Service" -ErrorAction SilentlyContinue
+            if (($null -eq $svcNow -or $svcNow.Status -eq "Stopped") -and $null -eq $procNow) { break }
+            Start-Sleep -Milliseconds 400
+        }
     }
+}
+
+# Ensure CoreGuard.Service.exe process handle is completely released before extracting DLLs.
+$straySvc = Get-Process -Name "CoreGuard.Service" -ErrorAction SilentlyContinue
+if ($straySvc) {
+    Write-Host "Force-terminating lingering CoreGuard.Service process (PID $($straySvc.Id -join ', '))..." -ForegroundColor Yellow
+    $straySvc | Stop-Process -Force -ErrorAction SilentlyContinue
+    $killDeadline = (Get-Date).AddSeconds(10)
+    while ((Get-Date) -lt $killDeadline) {
+        if (-not (Get-Process -Name "CoreGuard.Service" -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 300
+    }
+    Start-Sleep -Milliseconds 500
 }
 
 New-Item -ItemType Directory -Force -Path "$InstallRoot\App", "$InstallRoot\Agent", "$InstallRoot\Service" | Out-Null
