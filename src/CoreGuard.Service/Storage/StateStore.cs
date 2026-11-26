@@ -1,0 +1,155 @@
+using System.Security.AccessControl;
+using System.Security.Principal;
+using CoreGuard.Core;
+using CoreGuard.Core.Engine;
+using CoreGuard.Core.Models;
+using Microsoft.Extensions.Logging;
+
+namespace CoreGuard.Service.Storage;
+
+/// <summary>
+/// Thread-safe, atomic state.json persistence store in C:\ProgramData\CoreGuard
+/// protected with SYSTEM-only write NTFS ACLs.
+/// </summary>
+public sealed class StateStore(ILogger<StateStore> logger)
+{
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private PolicyEngine _engine = new();
+
+    public DateTimeOffset? LastAgentHeartbeatUtc { get; private set; }
+    public bool WfpActive { get; set; }
+    public bool LocalDnsActive { get; set; }
+
+    public string StateDirectory { get; init; } = CoreGuardConstants.Paths.ProgramDataRoot;
+    public string StateFilePath => Path.Combine(StateDirectory, "state.json");
+
+    public async Task InitializeAsync(CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            Directory.CreateDirectory(StateDirectory);
+            TryHardenDirectoryAcl(StateDirectory);
+
+            if (File.Exists(StateFilePath))
+            {
+                var json = await File.ReadAllTextAsync(StateFilePath, cancellationToken);
+                _engine = PolicyEngineJson.DeserializeState(json);
+                logger.LogInformation("Loaded CoreGuard state ({PendingCount} pending change(s), {AuditCount} audit entries).",
+                    _engine.PendingChanges.Count, _engine.AuditLog.Count);
+            }
+            else
+            {
+                _engine = new PolicyEngine();
+                await PersistLockedAsync(cancellationToken);
+                logger.LogInformation("Initialized fresh CoreGuard state at {Path}.", StateFilePath);
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<T> ReadAsync<T>(Func<PolicyEngine, T> reader, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            return reader(_engine);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<T> MutateAsync<T>(Func<PolicyEngine, T> mutator, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            var result = mutator(_engine);
+            await PersistLockedAsync(cancellationToken);
+            return result;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public void RecordAgentHeartbeat(DateTimeOffset utcNow)
+    {
+        LastAgentHeartbeatUtc = utcNow;
+    }
+
+    public bool IsAgentConnected(DateTimeOffset utcNow) =>
+        LastAgentHeartbeatUtc is { } last && (utcNow - last) <= TimeSpan.FromSeconds(30);
+
+    private async Task PersistLockedAsync(CancellationToken cancellationToken)
+    {
+        Directory.CreateDirectory(StateDirectory);
+        var tmpPath = StateFilePath + ".tmp";
+        var json = PolicyEngineJson.SerializeState(_engine);
+
+        await File.WriteAllTextAsync(tmpPath, json, cancellationToken);
+        File.Move(tmpPath, StateFilePath, overwrite: true);
+        TryHardenFileAcl(StateFilePath);
+    }
+
+    private void TryHardenDirectoryAcl(string path)
+    {
+        try
+        {
+            var dirInfo = new DirectoryInfo(path);
+            var security = dirInfo.GetAccessControl();
+            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+
+            var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            var adminSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+
+            security.SetAccessRule(new FileSystemAccessRule(
+                systemSid,
+                FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+
+            security.SetAccessRule(new FileSystemAccessRule(
+                adminSid,
+                FileSystemRights.ReadAndExecute,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+
+            dirInfo.SetAccessControl(security);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            logger.LogDebug(ex, "Skipping SYSTEM NTFS directory ACL hardening (requires elevated LocalSystem on Windows).");
+        }
+    }
+
+    private void TryHardenFileAcl(string path)
+    {
+        try
+        {
+            var fileInfo = new FileInfo(path);
+            var security = fileInfo.GetAccessControl();
+            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+
+            var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            security.SetAccessRule(new FileSystemAccessRule(
+                systemSid,
+                FileSystemRights.FullControl,
+                AccessControlType.Allow));
+
+            fileInfo.SetAccessControl(security);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            logger.LogDebug(ex, "Skipping SYSTEM NTFS file ACL hardening (requires elevated LocalSystem on Windows).");
+        }
+    }
+}

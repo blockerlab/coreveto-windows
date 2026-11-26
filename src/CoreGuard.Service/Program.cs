@@ -1,5 +1,9 @@
+using System.Net;
 using CoreGuard.Core;
+using CoreGuard.Service.Browsers;
 using CoreGuard.Service.Ipc;
+using CoreGuard.Service.Network;
+using CoreGuard.Service.Storage;
 using CoreGuard.Service.Workers;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -11,7 +15,26 @@ builder.Services.AddWindowsService(options =>
     options.ServiceName = CoreGuardConstants.ServiceName;
 });
 
+builder.Services.AddSingleton(_ =>
+{
+    var handler = new SocketsHttpHandler
+    {
+        PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+        AutomaticDecompression = DecompressionMethods.All,
+        EnableMultipleHttp2Connections = true
+    };
+    return new HttpClient(handler)
+    {
+        Timeout = TimeSpan.FromSeconds(20)
+    };
+});
+
+builder.Services.AddSingleton<StateStore>();
 builder.Services.AddSingleton<NamedPipeIpcServer>();
+builder.Services.AddSingleton<ILocalDnsServer, LocalDnsServer>();
+builder.Services.AddSingleton<IBrowserPolicyWriter, WindowsBrowserPolicyWriter>();
+builder.Services.AddSingleton<WindowsHostsFileManager>();
+builder.Services.AddSingleton<RemoteBlocklistSyncManager>();
 builder.Services.AddHostedService<CoreGuardEnforcementWorker>();
 
 var host = builder.Build();

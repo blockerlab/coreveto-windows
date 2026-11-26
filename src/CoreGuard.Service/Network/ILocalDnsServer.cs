@@ -3,13 +3,14 @@ using CoreGuard.Core.Models;
 namespace CoreGuard.Service.Network;
 
 /// <summary>
-/// Built-in Apache-2.0-clean loopback DNS server listening on 127.0.0.1:53 and [::1]:53.
+/// Built-in Apache-2.0-clean loopback DNS server listening on 127.0.0.1:53 and [::1]:53 (UDP + TCP).
 /// Enforces bulk coredpc/HaGeZi blocklists, SafeSearch VIP/CNAME rewrites (including Firefox),
-/// and forwards permitted queries upstream via encrypted DoH/DoT.
+/// and forwards permitted queries upstream via RFC 8484 encrypted DoH.
 /// </summary>
-public interface ILocalDnsServer
+public interface ILocalDnsServer : IAsyncDisposable
 {
-    Task StartAsync(DnsPolicy policy, CancellationToken cancellationToken);
-    Task ReloadBlocklistsAsync(IReadOnlySet<string> blockedDomains, IReadOnlySet<string> allowedDomains, CancellationToken cancellationToken);
+    bool IsRunning { get; }
+    Task StartAsync(PolicyConfiguration config, IReadOnlySet<string>? remoteDomains, CancellationToken cancellationToken);
+    void ApplyPolicy(PolicyConfiguration config, IReadOnlySet<string>? remoteDomains, bool captivePortalGraceActive = false);
     Task StopAsync(CancellationToken cancellationToken);
 }
