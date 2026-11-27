@@ -315,4 +315,25 @@ public sealed class AuditFixRegressionTests
         Assert.True(AdminDemotionPlanner.IsEligibleUserAdminSid("S-1-12-1-1234567890-1234567890-1234567890-1234567890"));
         Assert.False(AdminDemotionPlanner.IsEligibleUserAdminSid("S-1-5-21-100-200-300-500"));
     }
+
+    [Fact]
+    public void AppLockerPolicyBuilder_OmitsProgramFilesX86OnNative32BitWindows()
+    {
+        var baseCfg = new PolicyConfiguration();
+        var config = baseCfg with
+        {
+            Shields = baseCfg.Shields with
+            {
+                AppLocker = new AppLockerOptions { Mode = AppLockerEnforcementMode.Enforce }
+            }
+        };
+
+        var xml64 = AppLockerPolicyBuilder.BuildXml(config, includeProgramFilesX86: true);
+        Assert.Contains(@"%PROGRAMFILES%\*", xml64, StringComparison.Ordinal);
+        Assert.Contains(@"%PROGRAMFILES(X86)%\*", xml64, StringComparison.Ordinal);
+
+        var xml32 = AppLockerPolicyBuilder.BuildXml(config, includeProgramFilesX86: false);
+        Assert.Contains(@"%PROGRAMFILES%\*", xml32, StringComparison.Ordinal);
+        Assert.DoesNotContain(@"%PROGRAMFILES(X86)%\*", xml32, StringComparison.Ordinal);
+    }
 }

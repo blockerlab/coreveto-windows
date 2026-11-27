@@ -6,12 +6,14 @@ Licensed under the **Apache License 2.0**.
 
 ## Supported Operating Systems
 
-- **Supported:** **Windows 10 (version 2004 / Build 19041 or newer)** and **Windows 11** (`x64` and `arm64`, Home / Pro / Education / Enterprise — non-"N" editions recommended).
-  - Core HKLM policies (`DisableTaskMgr`, `DisableRegistryTools`, `DisableCMD`, `SettingsPageVisibility`, Chrome/Edge/Brave policies), WFP firewall locks, loopback DNS (`127.0.0.1:53` & `[::1]:53`), and Admin Demotion work across **Home, Pro, and Enterprise**.
+- **Supported:** **Windows 10 (version 1607 / Build 14393 or newer, including LTSC 2016/2019/2021)**, **Windows 11**, and **Windows Server 2016–2025** (`win-x64`, `win-arm64`, and native 32-bit `win-x86` for 32-bit Windows 10; Home / Pro / Education / Enterprise — non-"N" editions recommended).
+  - **Encrypted DoH on all Windows 10 & 11 versions:** CoreGuard runs its own built-in RFC 8484 loopback DNS-over-HTTPS proxy (`127.0.0.1:53` & `[::1]:53`) instead of relying on Windows 11's native OS DoH, bringing full encrypted DoH, SafeSearch rewrites, and 100k+ in-memory domain filtering to Windows 10 1607+ as well as Windows 11.
+  - Core HKLM/HKU policies (`DisableTaskMgr`, `DisableRegistryTools`, `DisableCMD`, `SettingsPageVisibility` on 1703+, Chrome/Edge/Brave policies), WFP firewall locks, loopback DoH DNS, and Admin Demotion work across **Home, Pro, and Enterprise**.
   - Optional kernel pre-launch **AppLocker** enforcement is automatically enabled on **Pro / Enterprise / Education** and gracefully skipped on **Home** (where the 1s PE-inspecting `WindowsProcessEnforcer` handles enforcement).
+  - Native architecture required: install `win-x86` only on native 32-bit Windows 10 (never under WoW64 on 64-bit Windows); `CoreGuard.iss` enforces both `MinVersion=10.0.14393` and native architecture checks.
 - **Not Supported (Windows 7 / 8 / 8.1 / Vista / XP):**
-  - **.NET 10 LTS** requires Windows 10+; Microsoft dropped Windows 7 and 8/8.1 support after .NET 6.
-  - Modern WFP `ALE_APP_ID`, `SettingsPageVisibility`, `SetInterfaceDnsSettings`, WPF-UI Fluent/Mica controls, and actively patched Chromium/Firefox policy engines also require Windows 10/11.
+  - **.NET 10 LTS** requires Windows 10 1607+ (`10.0.14393`); Microsoft dropped Windows 7 and 8/8.1 support after .NET 6.
+  - Modern Schannel TLS 1.2/1.3 cipher suites, `SettingsPageVisibility`, actively patched Chromium/Firefox policy engines, and OS security updates also require Windows 10/11.
 
 ## Architecture at a Glance
 
@@ -20,9 +22,9 @@ CoreGuard for Windows uses a strict **3-process + shared core** architecture on 
 | Project | Target | Role |
 | :--- | :--- | :--- |
 | `src/CoreGuard.Core` | `net10.0` | Cross-platform policy engine, asymmetric two-tier cooldowns, salted SHA-256 passcode verifier, clock-tamper defense, shared `coredpc` 14-feed catalog, and Named Pipe IPC DTOs. |
-| `src/CoreGuard.Service` | `net10.0-windows10.0.19041.0` | Privileged `LocalSystem` Windows Service (Session 0): WFP boot-time & persistent filters (`CsWin32`), built-in loopback DoH/SafeSearch DNS server (`127.0.0.1:53` & `[::1]:53`), HKLM browser policies + Firefox `policies.json`, `hosts`, Process Enforcer, Admin Demotion (`S-1-5-32-544`), NTFS App/Folder protection, and Named Pipe IPC server. |
-| `src/CoreGuard.Agent` | `net10.0-windows10.0.19041.0` | Interactive user-session background agent (Session 1+): COM UI Automation (`Interop.UIAutomationClient`) window/keyword scanner, Element Picker, `WH_MOUSE_LL`/`WH_KEYBOARD_LL` Settings input guard, and system tray/toasts. Monitored by `CoreGuard.Service`. |
-| `src/CoreGuard.App` | `net10.0-windows10.0.19041.0` | WPF + WPF-UI (Windows 11 Fluent Design) dashboard talking to `CoreGuard.Service` over a hardened Named Pipe. |
+| `src/CoreGuard.Service` | `net10.0-windows` (`10.0.14393+`) | Privileged `LocalSystem` Windows Service (Session 0): WFP boot-time & persistent filters (`CsWin32`), built-in loopback DoH/SafeSearch DNS server (`127.0.0.1:53` & `[::1]:53`), HKLM browser policies + Firefox `policies.json`, `hosts`, Process Enforcer, Admin Demotion (`S-1-5-32-544`), NTFS App/Folder protection, and Named Pipe IPC server. |
+| `src/CoreGuard.Agent` | `net10.0-windows` (`10.0.14393+`) | Interactive user-session background agent (Session 1+): COM UI Automation (`Interop.UIAutomationClient`) window/keyword scanner, Element Picker, `WH_MOUSE_LL`/`WH_KEYBOARD_LL` Settings input guard, and system tray/toasts. Monitored by `CoreGuard.Service`. |
+| `src/CoreGuard.App` | `net10.0-windows` (`10.0.14393+`) | WPF + WPF-UI Fluent Design dashboard talking to `CoreGuard.Service` over a hardened Named Pipe. |
 | `tests/CoreGuard.Core.Tests` | `net10.0` | xUnit test suite covering `CoreGuard.Core`—runs natively on macOS, Linux, and Windows. |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/MILESTONES.md](docs/MILESTONES.md) for the full design and implementation roadmap.

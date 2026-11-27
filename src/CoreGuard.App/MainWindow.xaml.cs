@@ -11,6 +11,7 @@ namespace CoreGuard.App;
 
 public partial class MainWindow : Window
 {
+    private const int DwmwaUseImmersiveDarkModeBefore20H1 = 19;
     private const int DwmwaUseImmersiveDarkMode = 20;
     private const int DwmwaCaptionColor = 35;
     private const int DwmwaTextColor = 36;
@@ -79,7 +80,11 @@ public partial class MainWindow : Window
             }
 
             int useDark = 1;
-            _ = DwmSetWindowAttribute(hwnd, DwmwaUseImmersiveDarkMode, ref useDark, sizeof(int));
+            if (DwmSetWindowAttribute(hwnd, DwmwaUseImmersiveDarkMode, ref useDark, sizeof(int)) != 0)
+            {
+                // Fallback for Windows 10 1809–1909 (builds 17763–18363).
+                _ = DwmSetWindowAttribute(hwnd, DwmwaUseImmersiveDarkModeBefore20H1, ref useDark, sizeof(int));
+            }
 
             uint captionColor = DarkCaptionColorRef;
             _ = DwmSetWindowAttribute(hwnd, DwmwaCaptionColor, ref captionColor, sizeof(uint));

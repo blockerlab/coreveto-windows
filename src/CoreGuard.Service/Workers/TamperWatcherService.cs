@@ -38,6 +38,7 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
     {
         TryWatchFile(Path.GetDirectoryName(CoreGuardConstants.Paths.HostsFile)!, "hosts");
         TryWatchFile(@"C:\Program Files\Mozilla Firefox\distribution", "policies.json");
+        TryWatchFile(@"C:\Program Files (x86)\Mozilla Firefox\distribution", "policies.json");
 
         foreach (var subKey in WatchedHklmKeys)
         {

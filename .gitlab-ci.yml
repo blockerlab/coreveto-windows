@@ -71,7 +71,7 @@ windows_release_package:
       }
   artifacts:
     paths:
-      - dist/CoreGuard-Windows-Setup-*.exe
+      - dist/CoreGuard-Windows-*-Setup-*.exe
       - dist/ReleaseManifest.json
       - dist/ReleaseSignature.json
       - dist/SHA256SUMS.txt

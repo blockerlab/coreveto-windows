@@ -28,7 +28,7 @@ public static class AppLockerPolicyBuilder
         "regedit.exe", "taskmgr.exe", "procexp.exe", "procexp64.exe"
     ];
 
-    public static string BuildXml(PolicyConfiguration config)
+    public static string BuildXml(PolicyConfiguration config, bool includeProgramFilesX86 = true)
     {
         var opts = config.Shields.AppLocker;
         var doc = new XDocument(new XDeclaration("1.0", "utf-8", "yes"));
@@ -65,13 +65,16 @@ public static class AppLockerPolicyBuilder
             "Allow",
             @"%PROGRAMFILES%\*"));
 
-        exeCollection.Add(CreatePathRule(
-            "coreguard-allow-pf32",
-            $"{RuleNamePrefix}Allow Program Files (x86)",
-            "Everyone (All Users)",
-            "S-1-1-0",
-            "Allow",
-            @"%PROGRAMFILES(X86)%\*"));
+        if (includeProgramFilesX86)
+        {
+            exeCollection.Add(CreatePathRule(
+                "coreguard-allow-pf32",
+                $"{RuleNamePrefix}Allow Program Files (x86)",
+                "Everyone (All Users)",
+                "S-1-1-0",
+                "Allow",
+                @"%PROGRAMFILES(X86)%\*"));
+        }
 
         exeCollection.Add(CreatePathRule(
             "coreguard-allow-builtin-admins",

@@ -1,7 +1,8 @@
 ; CoreGuard for Windows — Production Inno Setup 6 Installer Script
 ; Compiles on Windows with Inno Setup 6:
-;   ISCC.exe /DMyAppVersion=1.0.0 /DMyAppArch=x64compatible installer\CoreGuard.iss
-;   ISCC.exe /DMyAppVersion=1.0.0 /DMyAppArch=arm64 /DMyAppRid=win-arm64 installer\CoreGuard.iss
+;   ISCC.exe /DMyAppVersion=1.0.0 /DMyAppRid=win-x64 installer\CoreGuard.iss
+;   ISCC.exe /DMyAppVersion=1.0.0 /DMyAppRid=win-arm64 installer\CoreGuard.iss
+;   ISCC.exe /DMyAppVersion=1.0.0 /DMyAppRid=win-x86 installer\CoreGuard.iss
 
 #ifndef MyAppVersion
   #define MyAppVersion "0.1.0"
@@ -14,6 +15,8 @@
 #ifndef MyAppArch
   #if MyAppRid == "win-arm64"
     #define MyAppArch "arm64"
+  #elif MyAppRid == "win-x86"
+    #define MyAppArch "x86compatible"
   #else
     #define MyAppArch "x64compatible"
   #endif
@@ -35,8 +38,12 @@ AppPublisherURL={#MyAppURL}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 PrivilegesRequired=admin
+; Minimum OS: Windows 10 1607 / LTSC 2016 / Server 2016 (build 14393, .NET 10 floor)
+MinVersion=10.0.14393
 ArchitecturesAllowed={#MyAppArch}
+#if MyAppRid != "win-x86"
 ArchitecturesInstallIn64BitMode={#MyAppArch}
+#endif
 OutputDir=Output
 OutputBaseFilename=CoreGuard-Windows-{#MyAppRid}-Setup-{#MyAppVersion}
 SetupIconFile=..\src\CoreGuard.App\Assets\CoreGuard.ico
@@ -79,6 +86,19 @@ Filename: "{sys}\sc.exe"; Parameters: "stop {#MyServiceName}"; Flags: runhidden 
 Filename: "{sys}\sc.exe"; Parameters: "delete {#MyServiceName}"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteCoreGuardService"
 
 [Code]
+#if MyAppRid == "win-x86"
+function InitializeSetup(): Boolean;
+begin
+  Result := True;
+  // Prevent running 32-bit CoreGuardService under WoW64 on 64-bit Windows (where HKLM/System32 redirection breaks enforcement).
+  if IsWin64 then
+  begin
+    MsgBox('This 32-bit (win-x86) installer is for native 32-bit Windows 10 only. Please install the native 64-bit (win-x64 or win-arm64) CoreGuard setup on 64-bit Windows.', mbCriticalError, MB_OK);
+    Result := False;
+  end;
+end;
+#endif
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;

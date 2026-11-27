@@ -54,7 +54,9 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
             ? config with { Shields = config.Shields with { AppLocker = new AppLockerOptions() } }
             : config;
 
-        var desiredXml = AppLockerPolicyBuilder.BuildXml(effectiveConfig);
+        var desiredXml = AppLockerPolicyBuilder.BuildXml(
+            effectiveConfig,
+            includeProgramFilesX86: Environment.Is64BitOperatingSystem);
         if (string.Equals(desiredXml, _lastAppliedXml, StringComparison.Ordinal))
         {
             return;

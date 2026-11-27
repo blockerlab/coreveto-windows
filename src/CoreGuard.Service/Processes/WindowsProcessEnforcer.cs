@@ -3,6 +3,8 @@ using System.Diagnostics;
 using CoreGuard.Core.Models;
 using CoreGuard.Core.Processes;
 using Microsoft.Extensions.Logging;
+using Windows.Win32;
+using Windows.Win32.System.Threading;
 
 namespace CoreGuard.Service.Processes;
 
@@ -102,7 +104,7 @@ public sealed class WindowsProcessEnforcer(ILogger<WindowsProcessEnforcer> logge
 
         try
         {
-            exePath = proc.MainModule?.FileName;
+            exePath = TryQueryProcessImagePath(proc.Id) ?? proc.MainModule?.FileName;
             if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
             {
                 var vi = FileVersionInfo.GetVersionInfo(exePath);
@@ -125,5 +127,34 @@ public sealed class WindowsProcessEnforcer(ILogger<WindowsProcessEnforcer> logge
             productName,
             origFile,
             company);
+    }
+
+    private static string? TryQueryProcessImagePath(int pid)
+    {
+        try
+        {
+            using var handle = PInvoke.OpenProcess_SafeHandle(
+                PROCESS_ACCESS_RIGHTS.PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                (uint)pid);
+
+            if (handle is null || handle.IsInvalid)
+            {
+                return null;
+            }
+
+            Span<char> buffer = stackalloc char[1024];
+            uint length = (uint)buffer.Length;
+            if (PInvoke.QueryFullProcessImageName(handle, 0, buffer, ref length) && length > 0)
+            {
+                return new string(buffer[..(int)length]);
+            }
+        }
+        catch
+        {
+            // Fall back to Process.MainModule on non-Windows or inaccessible PIDs.
+        }
+
+        return null;
     }
 }

@@ -6,13 +6,19 @@
 param(
     [string]$Version = "0.1.0",
     [int]$BuildNumber = 1,
+    [ValidateSet("win-x64", "win-arm64", "win-x86")]
     [string]$Runtime = "win-x64",
     [string]$SigningPrivateKeyBase64 = $env:COREGUARD_RELEASE_ED25519_KEY,
+    [string]$KeyFile = "",
     [string]$SigningKeyId = "coreguard-win-2026-main",
     [switch]$RequireInstaller
 )
 
 $ErrorActionPreference = "Stop"
+
+if ([string]::IsNullOrWhiteSpace($SigningPrivateKeyBase64) -and -not [string]::IsNullOrWhiteSpace($KeyFile) -and (Test-Path $KeyFile)) {
+    $SigningPrivateKeyBase64 = (Get-Content -Path $KeyFile -Raw).Trim()
+}
 
 function Invoke-Checked([string]$Label, [scriptblock]$Command) {
     & $Command
@@ -57,7 +63,7 @@ $ManifestPath = Join-Path $DistRoot "ReleaseManifest.json"
 $Manifest = @{
     version = $Version
     buildNumber = $BuildNumber
-    minimumWindowsBuild = 19041
+    minimumWindowsBuild = 14393
     runtime = $Runtime
     publishedAtUtc = (Get-Date).ToUniversalTime().ToString("o")
 } | ConvertTo-Json -Depth 4
@@ -74,9 +80,11 @@ if (-not [string]::IsNullOrWhiteSpace($SigningPrivateKeyBase64)) {
 
 $Iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
 if (-not $Iscc) {
-    $DefaultIscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-    if (Test-Path $DefaultIscc) {
-        $Iscc = Get-Item $DefaultIscc
+    foreach ($candidate in @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe")) {
+        if (-not [string]::IsNullOrWhiteSpace($candidate) -and (Test-Path $candidate)) {
+            $Iscc = Get-Item $candidate
+            break
+        }
     }
 }
 
