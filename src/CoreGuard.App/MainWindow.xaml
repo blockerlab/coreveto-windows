@@ -200,6 +200,30 @@
 
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel>
+                                    <TextBlock Text="System Health &amp; Enforcement Capabilities" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,10" />
+                                    <UniformGrid Columns="4">
+                                        <StackPanel Margin="0,0,8,0">
+                                            <TextBlock Text="ETW Real-Time Guard" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                            <TextBlock Text="{Binding EtwStatusText}" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" Margin="0,3,0,0" />
+                                        </StackPanel>
+                                        <StackPanel Margin="4,0,8,0">
+                                            <TextBlock Text="AppLocker Engine" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                            <TextBlock Text="{Binding AppLockerHealthText}" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" Margin="0,3,0,0" />
+                                        </StackPanel>
+                                        <StackPanel Margin="4,0,8,0">
+                                            <TextBlock Text="Hosts File Protection" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                            <TextBlock Text="{Binding HostsLockStatusText}" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" Margin="0,3,0,0" />
+                                        </StackPanel>
+                                        <StackPanel Margin="4,0,0,0">
+                                            <TextBlock Text="Windows Edition" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                            <TextBlock Text="{Binding WindowsEditionText}" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" Margin="0,3,0,0" />
+                                        </StackPanel>
+                                    </UniformGrid>
+                                </StackPanel>
+                            </Border>
+
+                            <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
+                                <StackPanel>
                                     <TextBlock Text="Remote Blocklists &amp; Live Status" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,6" />
                                     <TextBlock Text="{Binding RemoteListsStatusText}" Foreground="{StaticResource CoreGuardTextSecondary}" Margin="0,0,0,6" />
                                     <TextBlock Text="All protections start OFF on a fresh installation so nothing locks you out unexpectedly. Closing this window minimizes CoreGuard to the system tray while CoreGuardService keeps running in Session 0."
@@ -313,9 +337,16 @@
                                                 <DataTemplate>
                                                     <StackPanel>
                                                         <TextBlock Text="{Binding Summary}" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
-                                                        <TextBlock Text="{Binding ReadyAt, Converter={StaticResource LocalDateTime}, StringFormat='Ready At (Local): {0}'}"
-                                                                   FontSize="12"
-                                                                   Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                                        <StackPanel Orientation="Horizontal">
+                                                            <TextBlock Text="{Binding CountdownText}"
+                                                                       FontSize="12"
+                                                                       FontWeight="SemiBold"
+                                                                       Foreground="{StaticResource CoreGuardWarningBrush}"
+                                                                       Margin="0,0,12,0" />
+                                                            <TextBlock Text="{Binding ReadyAt, Converter={StaticResource LocalDateTime}, StringFormat='Ready At (Local): {0}'}"
+                                                                       FontSize="12"
+                                                                       Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                                        </StackPanel>
                                                     </StackPanel>
                                                 </DataTemplate>
                                             </ListBox.ItemTemplate>
@@ -357,7 +388,11 @@
                                     <CheckBox Content="Protect Sensitive Windows Settings Pages (SettingsPageVisibility + Session 1+ Agent)" IsChecked="{Binding ProtectSensitiveSettingsPanesWhenLocked}" Margin="0,0,0,6" />
                                     <CheckBox Content="Block VPN &amp; Proxy Apps When Locked" IsChecked="{Binding BlockVpnAndProxyAppsWhenLocked}" Margin="0,0,0,6" />
                                     <CheckBox Content="Block Shells &amp; Admin Tools When Locked (Process Enforcer)" IsChecked="{Binding BlockShellsAndAdminToolsWhenLocked}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Lock Enforcement Files Immutable (SYSTEM-only ACL on Firefox policies)" IsChecked="{Binding LockEnforcementFilesImmutable}" Margin="0,0,0,12" />
+                                    <CheckBox Content="Block Virtualization, WSL &amp; Windows Sandbox When Locked (wsl, vmware, vbox, sandbox)" IsChecked="{Binding BlockVirtualizationAndWslWhenLocked}" Margin="0,0,0,6" />
+                                    <CheckBox Content="Lock Enforcement Files Immutable (SYSTEM-only ACL on Hosts &amp; Firefox Policies)" IsChecked="{Binding LockEnforcementFilesImmutable}" Margin="0,0,0,10" />
+
+                                    <TextBlock Text="CLI Self-Protection Strictness" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                    <ComboBox ItemsSource="{Binding CliSelfProtectionLevels}" SelectedItem="{Binding SelectedCliSelfProtectionLevel}" AutomationProperties.Name="CLI Self-Protection Level" Margin="0,0,0,10" />
 
                                     <TextBlock Text="Protected Settings Pages / Rules (comma-separated)" FontWeight="SemiBold" Margin="0,0,0,4" />
                                     <ui:TextBox PlaceholderText="lock_on:set time automatically, date &amp; time, proxy, vpn, other users, recovery"
@@ -444,12 +479,129 @@
                                     <CheckBox Content="Block QUIC (UDP 443) &amp; Unfiltered Public DoH IPs" IsChecked="{Binding BlockQuicAndDohBypassIps}" Margin="0,0,0,6" />
                                     <CheckBox Content="Disable Smart Multi-Homed Name Resolution (SMHNR leak protection)" IsChecked="{Binding DisableSmhnr}" Margin="0,0,0,6" />
                                     <CheckBox Content="Allow 5-minute NCSI Captive Portal sign-in grace" IsChecked="{Binding CaptivePortalBypassAllowed}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Enable Shared CoreDPC Remote Blocklist Feeds (14 Live Lists + HaGeZi DoH IPs)" IsChecked="{Binding RemoteListsEnabled}" Margin="0,0,0,14" />
+                                    <CheckBox Content="Enable Shared CoreDPC Remote Blocklist Feeds (14 Live Lists + HaGeZi DoH IPs)" IsChecked="{Binding RemoteListsEnabled}" Margin="0,0,0,10" />
+
+                                    <TextBlock Text="Allowed Domains (Exemptions &amp; AllowlistOnly Mode, comma-separated)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                    <Grid Margin="0,0,0,12">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <ui:TextBox Grid.Column="0" PlaceholderText="wikipedia.org, github.com, microsoft.com" Text="{Binding DnsAllowedDomainsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="1" Content="Save Allowed Domains" Appearance="Secondary" Command="{Binding ApplyDnsAllowedDomainsCommand}" />
+                                    </Grid>
+
+                                    <TextBlock Text="YouTube Restricted Mode (Loopback DNS + Browser Policy)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                    <Grid Margin="0,0,0,14">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <ComboBox Grid.Column="0" ItemsSource="{Binding YouTubeModes}" SelectedItem="{Binding SelectedYouTubeMode}" AutomationProperties.Name="YouTube Restricted Mode (DNS Tab)" Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="1" Content="Apply YouTube Mode" Appearance="Secondary" Command="{Binding ApplyBrowserHardeningCommand}" />
+                                    </Grid>
 
                                     <WrapPanel>
                                         <ui:Button Content="Apply DNS &amp; Firewall Settings" Appearance="Primary" Command="{Binding ApplyDnsAndFirewallCommand}" Margin="0,0,8,8" />
                                         <ui:Button Content="Sync Blocklists Now" Appearance="Secondary" Command="{Binding ForceSyncRemoteListsCommand}" Margin="0,0,8,8" />
                                     </WrapPanel>
+                                </StackPanel>
+                            </Border>
+
+                            <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
+                                <StackPanel IsEnabled="{Binding CanSubmitActions}">
+                                    <TextBlock Text="Custom Locked DNS &amp; Hosts Overrides (Domain → Static IP or Target CNAME)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,4" />
+                                    <TextBlock Text="Pin domains (e.g. youtube.com or *.youtube.com) to restrict.youtube.com, restrictmoderate.youtube.com, or custom IPs. Removing or editing an active rule requires Critical cooldown."
+                                               FontSize="12" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" Margin="0,0,0,10" />
+
+                                    <WrapPanel Margin="0,0,0,10">
+                                        <ui:Button Content="+ YouTube Strict" Appearance="Secondary" Command="{Binding AddYouTubeStrictPresetCommand}" Margin="0,0,8,6" />
+                                        <ui:Button Content="+ YouTube Moderate" Appearance="Secondary" Command="{Binding AddYouTubeModeratePresetCommand}" Margin="0,0,8,6" />
+                                        <ui:Button Content="+ Google SafeSearch" Appearance="Secondary" Command="{Binding AddGoogleSafeSearchPresetCommand}" Margin="0,0,8,6" />
+                                    </WrapPanel>
+
+                                    <Grid Margin="0,0,0,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="1.2*" />
+                                            <ColumnDefinition Width="130" />
+                                            <ColumnDefinition Width="1.4*" />
+                                        </Grid.ColumnDefinitions>
+                                        <ui:TextBox Grid.Column="0" PlaceholderText="Domain (*.youtube.com)" Text="{Binding OverrideDomainInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0" />
+                                        <ComboBox Grid.Column="1" ItemsSource="{Binding DnsOverrideKinds}" SelectedItem="{Binding SelectedOverrideKind}" AutomationProperties.Name="DNS Override Kind" Margin="0,0,8,0" />
+                                        <ui:TextBox Grid.Column="2" PlaceholderText="CNAME target or IPs (e.g. restrict.youtube.com or 216.239.38.120)" Text="{Binding OverrideTargetInput, UpdateSourceTrigger=PropertyChanged}" />
+                                    </Grid>
+                                    <CheckBox Content="Mirror Static IP override into Windows hosts file (when domain is non-wildcard)" IsChecked="{Binding OverrideMirrorToHosts}" Margin="0,0,0,10" />
+                                    <WrapPanel Margin="0,0,0,10">
+                                        <ui:Button Content="Add &amp; Lock Override" Appearance="Primary" Command="{Binding AddCustomDnsOverrideCommand}" Margin="0,0,8,6" />
+                                        <ui:Button Content="Remove Selected Override (Cooldown)" Appearance="Secondary" Command="{Binding RemoveSelectedDnsOverrideCommand}" Margin="0,0,8,6" />
+                                    </WrapPanel>
+                                    <Grid>
+                                        <ListBox ItemsSource="{Binding CustomDnsOverrides}"
+                                                 SelectedItem="{Binding SelectedCustomDnsOverride, Mode=TwoWay}"
+                                                 ItemContainerStyle="{StaticResource CoreGuardListItemStyle}"
+                                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                                 MinHeight="68"
+                                                 MaxHeight="170"
+                                                 Background="{StaticResource CoreGuardWindowBackground}"
+                                                 BorderBrush="{StaticResource CoreGuardBorderBrush}"
+                                                 BorderThickness="1">
+                                            <ListBox.ItemTemplate>
+                                                <DataTemplate>
+                                                    <StackPanel>
+                                                        <TextBlock FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}">
+                                                            <Run Text="{Binding DomainPattern}" />
+                                                            <Run Text=" → " Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                                            <Run Text="{Binding Target}" />
+                                                        </TextBlock>
+                                                        <TextBlock FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}">
+                                                            <Run Text="{Binding Kind}" />
+                                                            <Run Text=" | MirrorToHosts=" />
+                                                            <Run Text="{Binding MirrorToHosts}" />
+                                                        </TextBlock>
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ListBox.ItemTemplate>
+                                        </ListBox>
+                                        <TextBlock Text="No custom DNS/hosts overrides configured."
+                                                   Visibility="{Binding CustomDnsOverrides.Count, Converter={StaticResource ZeroCountToVis}}"
+                                                   Foreground="{StaticResource CoreGuardTextSecondary}"
+                                                   HorizontalAlignment="Center"
+                                                   VerticalAlignment="Center"
+                                                   IsHitTestVisible="False" />
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+
+                            <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
+                                <StackPanel IsEnabled="{Binding CanSubmitActions}">
+                                    <TextBlock Text="Per-App WFP Network Blocker (Offline Firewall Lock)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,6" />
+                                    <Grid Margin="0,0,0,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <ui:TextBox Grid.Column="0" PlaceholderText="C:\Program Files\App\app.exe" Text="{Binding NetworkBlockedAppPathInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="1" Content="Browse..." Appearance="Secondary" Click="OnBrowseNetworkBlockedAppClick" Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="2" Content="Block App Network" Appearance="Primary" Command="{Binding AddNetworkBlockedAppCommand}" />
+                                    </Grid>
+                                    <Grid Margin="0,0,0,8">
+                                        <ListBox ItemsSource="{Binding NetworkBlockedApps}"
+                                                 SelectedItem="{Binding SelectedNetworkBlockedApp, Mode=TwoWay}"
+                                                 ItemContainerStyle="{StaticResource CoreGuardListItemStyle}"
+                                                 MinHeight="56"
+                                                 MaxHeight="140"
+                                                 Background="{StaticResource CoreGuardWindowBackground}"
+                                                 BorderBrush="{StaticResource CoreGuardBorderBrush}"
+                                                 BorderThickness="1" />
+                                        <TextBlock Text="No executables blocked at WFP network layer."
+                                                   Visibility="{Binding NetworkBlockedApps.Count, Converter={StaticResource ZeroCountToVis}}"
+                                                   Foreground="{StaticResource CoreGuardTextSecondary}"
+                                                   HorizontalAlignment="Center"
+                                                   VerticalAlignment="Center"
+                                                   IsHitTestVisible="False" />
+                                    </Grid>
+                                    <ui:Button Content="Unblock Selected App Network (Cooldown)" Appearance="Secondary" Command="{Binding RemoveSelectedNetworkBlockedAppCommand}" />
                                 </StackPanel>
                             </Border>
 
@@ -480,7 +632,8 @@
                                 <StackPanel IsEnabled="{Binding CanSubmitActions}">
                                     <TextBlock Text="Persistent Web, Hosts &amp; Keyword Rules" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,10" />
                                     <CheckBox Content="Enforce SafeSearch (Google, Bing, DuckDuckGo, Brave, YouTube)" IsChecked="{Binding SafeSearchEnforced}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Enable Windows Hosts File Blocking (capped safely for Dnscache speed)" IsChecked="{Binding HostsProtectionEnabled}" Margin="0,0,0,10" />
+                                    <CheckBox Content="Enable Windows Hosts File Blocking (capped safely for Dnscache speed)" IsChecked="{Binding HostsProtectionEnabled}" Margin="0,0,0,6" />
+                                    <CheckBox Content="Auto-Trust Safe Windows System Apps in Keyword Scanner (skips COM UIA)" IsChecked="{Binding AutoTrustSafeWindowsApps}" Margin="0,0,0,10" />
 
                                     <UniformGrid Columns="2" Margin="0,0,0,10">
                                         <StackPanel Margin="0,0,8,0">
@@ -503,7 +656,10 @@
                                     <ui:TextBox PlaceholderText="keyword1, keyword2" Text="{Binding BlockedKeywordsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10" />
 
                                     <TextBlock Text="Ignored Keywords (exemptions, comma-separated)" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ui:TextBox PlaceholderText="safe-term" Text="{Binding IgnoredKeywordsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12" />
+                                    <ui:TextBox PlaceholderText="safe-term" Text="{Binding IgnoredKeywordsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10" />
+
+                                    <TextBlock Text="Trusted Scanner Apps (skip keyword scanning, comma-separated)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                    <ui:TextBox PlaceholderText="code, devenv, keepassxc" Text="{Binding TrustedScannerAppsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12" />
 
                                     <UniformGrid Columns="2" Margin="0,0,0,12">
                                         <Border Background="{StaticResource CoreGuardWindowBackground}" BorderBrush="{StaticResource CoreGuardBorderBrush}" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,6,0">
@@ -574,7 +730,9 @@
                                     <CheckBox Content="Disable Guest Mode &amp; New Profile Creation" IsChecked="{Binding DisableGuestAndProfileCreation}" Margin="0,0,0,6" />
                                     <CheckBox Content="Disable Browser Developer Tools" IsChecked="{Binding DisableDeveloperTools}" Margin="0,0,0,6" />
                                     <CheckBox Content="Block Internal Escape Routes (chrome://extensions, about:config, flags)" IsChecked="{Binding BlockInternalEscapeRoutes}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Block Unmanaged Browsers &amp; Tor/Chromium Forks (PE + Path + AppLocker)" IsChecked="{Binding BlockUnmanagedBrowsers}" Margin="0,0,0,6" />
+                                    <CheckBox Content="Block Unmanaged Browsers &amp; Tor/Chromium Forks (PE + Path + Modules + AppLocker)" IsChecked="{Binding BlockUnmanagedBrowsers}" Margin="0,0,0,6" />
+                                    <CheckBox Content="Block Embedded WebView2 / Electron Apps Outside Windows System Paths" IsChecked="{Binding BlockEmbeddedWebViewApps}" Margin="0,0,0,6" />
+                                    <CheckBox Content="Protect Forced Extension Policy Files Immutable on Disk" IsChecked="{Binding ProtectForcedExtensionSettingsOnDisk}" Margin="0,0,0,6" />
                                     <CheckBox Content="Block Installer Downloads (.exe / .msi / .msix)" IsChecked="{Binding BlockInstallerDownloads}" Margin="0,0,0,6" />
                                     <CheckBox Content="Lock SafeSearch URL Parameters" IsChecked="{Binding LockSafeSearchUrlParameters}" Margin="0,0,0,6" />
                                     <CheckBox Content="Force Browser DNS-over-HTTPS Template to Active CoreGuard Provider" IsChecked="{Binding ForceBrowserDoH}" Margin="0,0,0,6" />
@@ -613,9 +771,10 @@
                     <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto">
                         <StackPanel MaxWidth="940" HorizontalAlignment="Stretch">
                             <TextBlock Text="App Blocker &amp; Smart Quarantine" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
-                            <Border Style="{StaticResource CoreGuardCardStyle}">
+                            <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel IsEnabled="{Binding CanSubmitActions}">
-                                    <CheckBox Content="Enable Focus Mode App Blocking" IsChecked="{Binding FocusModeEnabled}" Margin="0,0,0,10" />
+                                    <CheckBox Content="Enable Focus Mode App Blocking" IsChecked="{Binding FocusModeEnabled}" Margin="0,0,0,6" />
+                                    <CheckBox Content="Block Unsigned or Binary-Tampered Executables Outside C:\Windows\ (Works on Windows Home)" IsChecked="{Binding BlockUnsignedOrTamperedApps}" Margin="0,0,0,10" />
                                     <TextBlock Text="New App Guard (Smart Quarantine)" FontWeight="SemiBold" Margin="0,0,0,4" />
                                     <ComboBox ItemsSource="{Binding NewAppGuardModes}" SelectedItem="{Binding SelectedNewAppGuard}" AutomationProperties.Name="New App Guard Mode" Margin="0,0,0,12" />
 
@@ -629,8 +788,49 @@
                                     <ui:TextBox PlaceholderText="code, devenv, notepad" Text="{Binding ApprovedAppsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12" />
 
                                     <ui:Button Content="Apply App Blocker Settings" Appearance="Primary" Command="{Binding ApplyAppBlockerCommand}" Margin="0,0,0,12" />
-                                    <TextBlock Text="WindowsProcessEnforcer inspects authentic paths and PE VersionInfo every 1s (terminating entire process trees) so renamed .exe files or spoofed system names cannot bypass rules."
+                                    <TextBlock Text="Real-time Kernel ETW (&lt;5ms) + 1s sweeps inspect paths, PE VersionInfo, Authenticode signatures, and loaded browser DLLs (libcef/xul/WebView2)."
                                                TextWrapping="Wrap" Foreground="{StaticResource CoreGuardTextSecondary}" FontSize="12" />
+                                </StackPanel>
+                            </Border>
+
+                            <Border Style="{StaticResource CoreGuardCardStyle}">
+                                <StackPanel IsEnabled="{Binding CanSubmitActions}">
+                                    <TextBlock Text="Quarantined New Apps (DelayBeforeLaunch Approval Queue)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,8" />
+                                    <Grid Margin="0,0,0,10">
+                                        <ListBox ItemsSource="{Binding PendingNewAppApprovals}"
+                                                 SelectedItem="{Binding SelectedPendingNewApp, Mode=TwoWay}"
+                                                 ItemContainerStyle="{StaticResource CoreGuardListItemStyle}"
+                                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                                 MinHeight="72"
+                                                 MaxHeight="180"
+                                                 Background="{StaticResource CoreGuardWindowBackground}"
+                                                 BorderBrush="{StaticResource CoreGuardBorderBrush}"
+                                                 BorderThickness="1">
+                                            <ListBox.ItemTemplate>
+                                                <DataTemplate>
+                                                    <StackPanel>
+                                                        <TextBlock FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap">
+                                                            <Run Text="{Binding DisplayName, Mode=OneWay}" />
+                                                            <Run Text=" (" Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                                            <Run Text="{Binding CountdownText, Mode=OneWay}" Foreground="{StaticResource CoreGuardWarningBrush}" />
+                                                            <Run Text=")" Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                                        </TextBlock>
+                                                        <TextBlock Text="{Binding ExecutablePath, Mode=OneWay}" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" />
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ListBox.ItemTemplate>
+                                        </ListBox>
+                                        <TextBlock Text="No newly detected unapproved apps waiting."
+                                                   Visibility="{Binding PendingNewAppApprovals.Count, Converter={StaticResource ZeroCountToVis}}"
+                                                   Foreground="{StaticResource CoreGuardTextSecondary}"
+                                                   HorizontalAlignment="Center"
+                                                   VerticalAlignment="Center"
+                                                   IsHitTestVisible="False" />
+                                    </Grid>
+                                    <WrapPanel>
+                                        <ui:Button Content="Approve Ready App" Appearance="Primary" Command="{Binding ApprovePendingNewAppCommand}" Margin="0,0,8,6" />
+                                        <ui:Button Content="Dismiss" Appearance="Secondary" Command="{Binding DismissPendingNewAppCommand}" Margin="0,0,8,6" />
+                                    </WrapPanel>
                                 </StackPanel>
                             </Border>
                         </StackPanel>
@@ -732,7 +932,7 @@
                                 </StackPanel>
                             </Border>
 
-                            <Border Style="{StaticResource CoreGuardCardStyle}">
+                            <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel>
                                     <TextBlock Text="Protected Folders" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,8" />
                                     <Grid Margin="0,0,0,10">
@@ -741,7 +941,7 @@
                                                  ItemContainerStyle="{StaticResource CoreGuardListItemStyle}"
                                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                                                  MinHeight="72"
-                                                 MaxHeight="200"
+                                                 MaxHeight="180"
                                                  Background="{StaticResource CoreGuardWindowBackground}"
                                                  BorderBrush="{StaticResource CoreGuardBorderBrush}"
                                                  BorderThickness="1">
@@ -762,6 +962,54 @@
                                                    IsHitTestVisible="False" />
                                     </Grid>
                                     <ui:Button Content="Unprotect Selected Folder (Respects Cooldown)" Appearance="Secondary" Command="{Binding UnprotectSelectedFolderCommand}" />
+                                </StackPanel>
+                            </Border>
+
+                            <Border Style="{StaticResource CoreGuardCardStyle}">
+                                <StackPanel>
+                                    <TextBlock Text="Protected Executables (Immutable NTFS ACL + Authenticode Thumbprint Pinning)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,8" />
+                                    <Grid Margin="0,0,0,10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <ui:TextBox Grid.Column="0" PlaceholderText="C:\Program Files\MyApp\MyApp.exe" Text="{Binding ProtectedAppPathInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="1" Content="Browse..." Appearance="Secondary" Click="OnBrowseProtectedAppClick" Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="2" Content="Lock &amp; Pin App" Appearance="Primary" Command="{Binding ProtectAppCommand}" />
+                                    </Grid>
+                                    <Grid Margin="0,0,0,10">
+                                        <ListBox ItemsSource="{Binding ProtectedApps}"
+                                                 SelectedItem="{Binding SelectedProtectedApp, Mode=TwoWay}"
+                                                 ItemContainerStyle="{StaticResource CoreGuardListItemStyle}"
+                                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                                 MinHeight="72"
+                                                 MaxHeight="180"
+                                                 Background="{StaticResource CoreGuardWindowBackground}"
+                                                 BorderBrush="{StaticResource CoreGuardBorderBrush}"
+                                                 BorderThickness="1">
+                                            <ListBox.ItemTemplate>
+                                                <DataTemplate>
+                                                    <StackPanel>
+                                                        <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                                        <TextBlock Text="{Binding ExecutablePath}" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" />
+                                                        <TextBlock Text="{Binding PinnedAuthenticodeThumbprint, StringFormat='Pinned SHA-1: {0}'}" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                                        <TextBlock Text="{Binding LastUpdateVerificationWarning}" FontSize="11" Foreground="{StaticResource CoreGuardWarningBrush}" TextWrapping="Wrap" />
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ListBox.ItemTemplate>
+                                        </ListBox>
+                                        <TextBlock Text="No protected executables configured."
+                                                   Visibility="{Binding ProtectedApps.Count, Converter={StaticResource ZeroCountToVis}}"
+                                                   Foreground="{StaticResource CoreGuardTextSecondary}"
+                                                   HorizontalAlignment="Center"
+                                                   VerticalAlignment="Center"
+                                                   IsHitTestVisible="False" />
+                                    </Grid>
+                                    <WrapPanel>
+                                        <ui:Button Content="Request 15m Update Window (Cooldown)" Appearance="Secondary" Command="{Binding GrantAppUpdateWindowCommand}" Margin="0,0,8,6" />
+                                        <ui:Button Content="Unprotect Selected App (Cooldown)" Appearance="Secondary" Command="{Binding UnprotectSelectedAppCommand}" Margin="0,0,8,6" />
+                                    </WrapPanel>
                                 </StackPanel>
                             </Border>
                         </StackPanel>
@@ -791,7 +1039,7 @@
                                 </StackPanel>
                             </Border>
 
-                            <Border Style="{StaticResource CoreGuardCardStyle}">
+                            <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel>
                                     <TextBlock Text="Encrypted Profile Recovery Card (AES-256-GCM • 100k PBKDF2-SHA256)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,8" />
                                     <ui:PasswordBox x:Name="RecoveryPassphraseBox"
@@ -811,6 +1059,32 @@
                                                 FontSize="12" />
                                 </StackPanel>
                             </Border>
+
+                            <Border Style="{StaticResource CoreGuardCardStyle}">
+                                <StackPanel>
+                                    <TextBlock Text="Release Package Ed25519 Signature Verifier" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,8" />
+                                    <Grid Margin="0,0,0,6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <ui:TextBox Grid.Column="0" PlaceholderText="ReleaseSignature.json envelope path" Text="{Binding ReleaseEnvelopePathInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="1" Content="Browse..." Appearance="Secondary" Click="OnBrowseReleaseEnvelopeClick" />
+                                    </Grid>
+                                    <Grid Margin="0,0,0,6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <ui:TextBox Grid.Column="0" PlaceholderText="Optional release package (.zip / .exe) to check SHA-256" Text="{Binding ReleasePackagePathInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="1" Content="Browse..." Appearance="Secondary" Click="OnBrowseReleasePackageClick" />
+                                    </Grid>
+                                    <TextBlock Text="Trusted Ed25519 Public Key (Base64)" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" Margin="0,4,0,3" />
+                                    <ui:TextBox Text="{Binding ReleasePublicKeyInput, UpdateSourceTrigger=PropertyChanged}" FontFamily="Consolas" FontSize="11" Margin="0,0,0,10" />
+                                    <ui:Button Content="Verify Release Signature" Appearance="Primary" Command="{Binding VerifyReleasePackageCommand}" Margin="0,0,0,8" />
+                                    <TextBlock Text="{Binding ReleaseVerificationResultText}" TextWrapping="Wrap" Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                </StackPanel>
+                            </Border>
                         </StackPanel>
                     </ScrollViewer>
                 </TabItem>
@@ -822,10 +1096,25 @@
                             <TextBlock Text="Audit Log &amp; Recent Blocked Events" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
 
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="170" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <ui:TextBox Grid.Column="0" PlaceholderText="Search summary, target, or reason..." Text="{Binding AuditSearchText, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0" />
+                                    <ComboBox Grid.Column="1" ItemsSource="{Binding AuditEventFilterOptions}" SelectedItem="{Binding SelectedAuditEventFilter}" AutomationProperties.Name="Blocked Event Filter" Margin="0,0,8,0" />
+                                    <ui:Button Grid.Column="2" Content="Export JSON" Appearance="Secondary" Click="OnExportAuditJsonClick" Margin="0,0,8,0" />
+                                    <ui:Button Grid.Column="3" Content="Export CSV" Appearance="Secondary" Click="OnExportAuditCsvClick" />
+                                </Grid>
+                            </Border>
+
+                            <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel>
                                     <TextBlock Text="Policy Audit Log (up to 1,000 entries)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,8" />
                                     <Grid>
-                                        <ListBox ItemsSource="{Binding AuditEntries}"
+                                        <ListBox ItemsSource="{Binding FilteredAuditEntries}"
                                                  ItemContainerStyle="{StaticResource CoreGuardListItemStyle}"
                                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                                                  MinHeight="90"
@@ -843,8 +1132,8 @@
                                                 </DataTemplate>
                                             </ListBox.ItemTemplate>
                                         </ListBox>
-                                        <TextBlock Text="No audit entries recorded yet."
-                                                   Visibility="{Binding AuditEntries.Count, Converter={StaticResource ZeroCountToVis}}"
+                                        <TextBlock Text="No matching audit entries."
+                                                   Visibility="{Binding FilteredAuditEntries.Count, Converter={StaticResource ZeroCountToVis}}"
                                                    Foreground="{StaticResource CoreGuardTextSecondary}"
                                                    HorizontalAlignment="Center"
                                                    VerticalAlignment="Center"
@@ -857,7 +1146,7 @@
                                 <StackPanel>
                                     <TextBlock Text="Recent Blocked Events" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,8" />
                                     <Grid>
-                                        <ListBox ItemsSource="{Binding RecentBlockedEvents}"
+                                        <ListBox ItemsSource="{Binding FilteredBlockedEvents}"
                                                  ItemContainerStyle="{StaticResource CoreGuardListItemStyle}"
                                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                                                  MinHeight="90"
@@ -875,8 +1164,8 @@
                                                 </DataTemplate>
                                             </ListBox.ItemTemplate>
                                         </ListBox>
-                                        <TextBlock Text="No blocked events recorded yet."
-                                                   Visibility="{Binding RecentBlockedEvents.Count, Converter={StaticResource ZeroCountToVis}}"
+                                        <TextBlock Text="No matching blocked events."
+                                                   Visibility="{Binding FilteredBlockedEvents.Count, Converter={StaticResource ZeroCountToVis}}"
                                                    Foreground="{StaticResource CoreGuardTextSecondary}"
                                                    HorizontalAlignment="Center"
                                                    VerticalAlignment="Center"

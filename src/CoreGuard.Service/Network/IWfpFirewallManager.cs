@@ -1,3 +1,4 @@
+using System.Net;
 using CoreGuard.Core.Models;
 
 namespace CoreGuard.Service.Network;
@@ -15,7 +16,8 @@ public interface IWfpFirewallManager
         IReadOnlyCollection<string> dohBypassIps,
         bool captivePortalGraceActive,
         bool scheduleBlackoutActive,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        IReadOnlyCollection<IPAddress>? allowlistResolvedIps = null);
 
     Task ClearAllFiltersAsync(CancellationToken cancellationToken);
 }

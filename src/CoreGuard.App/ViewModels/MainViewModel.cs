@@ -1,16 +1,88 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
+using System.IO;
+using System.Text;
 using System.Text.Json;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using CoreGuard.App.Services;
 using CoreGuard.Core;
+using CoreGuard.Core.Dns;
 using CoreGuard.Core.Engine;
 using CoreGuard.Core.Ipc;
 using CoreGuard.Core.Models;
 using CoreGuard.Core.Security;
 
 namespace CoreGuard.App.ViewModels;
+
+public sealed partial class PendingChangeDisplayItem : ObservableObject
+{
+    public PendingChange Change { get; }
+    public Guid Id => Change.Id;
+    public string Summary => Change.Summary;
+    public DateTimeOffset ReadyAt => Change.ReadyAt;
+
+    [ObservableProperty]
+    private string _countdownText = string.Empty;
+
+    public PendingChangeDisplayItem(PendingChange change, DateTimeOffset nowUtc)
+    {
+        Change = change;
+        UpdateCountdown(nowUtc);
+    }
+
+    public void UpdateCountdown(DateTimeOffset nowUtc)
+    {
+        var rem = Change.ReadyAt - nowUtc;
+        CountdownText = rem <= TimeSpan.Zero
+            ? "Ready to confirm"
+            : FormatDuration(rem);
+    }
+
+    private static string FormatDuration(TimeSpan ts)
+    {
+        var totalSecs = Math.Max(1, (int)Math.Ceiling(ts.TotalSeconds));
+        var hours = totalSecs / 3600;
+        var mins = (totalSecs % 3600) / 60;
+        var secs = totalSecs % 60;
+        return hours > 0
+            ? $"Ready in {hours}h {mins:D2}m {secs:D2}s"
+            : $"Ready in {mins}m {secs:D2}s";
+    }
+}
+
+public sealed partial class PendingAppApprovalDisplayItem : ObservableObject
+{
+    public PendingAppApproval Approval { get; }
+    public string Token => Approval.Token;
+    public string DisplayName => Approval.DisplayName;
+    public string ExecutablePath => Approval.ExecutablePath;
+    public DateTimeOffset ReadyAtUtc => Approval.ReadyAtUtc;
+
+    [ObservableProperty]
+    private string _countdownText = string.Empty;
+
+    public PendingAppApprovalDisplayItem(PendingAppApproval approval, DateTimeOffset nowUtc)
+    {
+        Approval = approval;
+        UpdateCountdown(nowUtc);
+    }
+
+    public void UpdateCountdown(DateTimeOffset nowUtc)
+    {
+        var rem = Approval.ReadyAtUtc - nowUtc;
+        if (rem <= TimeSpan.Zero)
+        {
+            CountdownText = "Ready to approve";
+            return;
+        }
+
+        var totalSecs = Math.Max(1, (int)Math.Ceiling(rem.TotalSeconds));
+        var mins = totalSecs / 60;
+        var secs = totalSecs % 60;
+        CountdownText = $"Wait {mins}m {secs:D2}s";
+    }
+}
 
 public sealed partial class CategoryPackItem : ObservableObject
 {
@@ -69,10 +141,17 @@ public sealed partial class MainViewModel : ObservableObject
     ];
 
     public IReadOnlyList<DnsProvider> DnsPresets => DnsProvider.BuiltInPresets;
-    // AllowlistOnly is hidden until AllowedDomains editing is exposed in the UI to prevent accidental self-lockout.
-    public IReadOnlyList<FirewallMode> FirewallModes { get; } = Enum.GetValues<FirewallMode>()
-        .Where(m => m != FirewallMode.AllowlistOnly)
-        .ToArray();
+    public IReadOnlyList<FirewallMode> FirewallModes { get; } = Enum.GetValues<FirewallMode>();
+    public IReadOnlyList<DnsOverrideKind> DnsOverrideKinds { get; } = Enum.GetValues<DnsOverrideKind>();
+    public IReadOnlyList<CliSelfProtectionLevel> CliSelfProtectionLevels { get; } = Enum.GetValues<CliSelfProtectionLevel>();
+    public IReadOnlyList<string> AuditEventFilterOptions { get; } =
+    [
+        "All",
+        "ProcessTerminated",
+        "KeywordMatch",
+        "TamperAttempt",
+        "DnsBlocked"
+    ];
     public IReadOnlyList<YouTubeRestrictionMode> YouTubeModes { get; } = Enum.GetValues<YouTubeRestrictionMode>();
     public IReadOnlyList<NewAppGuardMode> NewAppGuardModes { get; } = Enum.GetValues<NewAppGuardMode>();
     public IReadOnlyList<CommandPromptLockMode> CommandPromptLockModes { get; } = Enum.GetValues<CommandPromptLockMode>();
@@ -89,10 +168,16 @@ public sealed partial class MainViewModel : ObservableObject
     public ObservableCollection<MixedServiceItem> MixedServiceItems { get; } =
         new(Enum.GetValues<MixedService>().Select(s => new MixedServiceItem(s)));
 
-    public ObservableCollection<PendingChange> PendingChanges { get; } = [];
+    public ObservableCollection<PendingChangeDisplayItem> PendingChanges { get; } = [];
     public ObservableCollection<AuditEntry> AuditEntries { get; } = [];
     public ObservableCollection<BlockedEventRecord> RecentBlockedEvents { get; } = [];
+    public ObservableCollection<AuditEntry> FilteredAuditEntries { get; } = [];
+    public ObservableCollection<BlockedEventRecord> FilteredBlockedEvents { get; } = [];
     public ObservableCollection<ProtectedFolderEntry> ProtectedFolders { get; } = [];
+    public ObservableCollection<ProtectedAppEntry> ProtectedApps { get; } = [];
+    public ObservableCollection<CustomDnsOverrideRule> CustomDnsOverrides { get; } = [];
+    public ObservableCollection<string> NetworkBlockedApps { get; } = [];
+    public ObservableCollection<PendingAppApprovalDisplayItem> PendingNewAppApprovals { get; } = [];
 
     [ObservableProperty]
     private int _selectedTabIndex;
@@ -140,6 +225,18 @@ public sealed partial class MainViewModel : ObservableObject
 
     [ObservableProperty]
     private int _totalTamperBlocks;
+
+    [ObservableProperty]
+    private string _etwStatusText = "Checking...";
+
+    [ObservableProperty]
+    private string _appLockerHealthText = "Checking...";
+
+    [ObservableProperty]
+    private string _hostsLockStatusText = "Auto-Heal Watcher";
+
+    [ObservableProperty]
+    private string _windowsEditionText = "Detecting...";
 
     [ObservableProperty]
     private string _actionFeedbackMessage = "Ready. Connect or modify any policy below.";
@@ -211,7 +308,7 @@ public sealed partial class MainViewModel : ObservableObject
 
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(ConfirmSelectedPendingCommand))]
-    private PendingChange? _selectedPendingChange;
+    private PendingChangeDisplayItem? _selectedPendingChange;
 
     // System Shields & Settings Guard (Tab 2)
     [ObservableProperty]
@@ -234,6 +331,12 @@ public sealed partial class MainViewModel : ObservableObject
 
     [ObservableProperty]
     private bool _protectSensitiveSettingsPanesWhenLocked;
+
+    [ObservableProperty]
+    private bool _blockVirtualizationAndWslWhenLocked;
+
+    [ObservableProperty]
+    private CliSelfProtectionLevel _selectedCliSelfProtectionLevel = CliSelfProtectionLevel.Balanced;
 
     [ObservableProperty]
     private string _blockedSettingsItemsInput = string.Join(", ", ShieldProtectionPolicy.DefaultBlockedSettingsItems);
@@ -291,6 +394,30 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty]
     private bool _remoteListsEnabled;
 
+    [ObservableProperty]
+    private string _dnsAllowedDomainsInput = string.Empty;
+
+    [ObservableProperty]
+    private string _overrideDomainInput = string.Empty;
+
+    [ObservableProperty]
+    private DnsOverrideKind _selectedOverrideKind = DnsOverrideKind.Cname;
+
+    [ObservableProperty]
+    private string _overrideTargetInput = string.Empty;
+
+    [ObservableProperty]
+    private bool _overrideMirrorToHosts = true;
+
+    [ObservableProperty]
+    private CustomDnsOverrideRule? _selectedCustomDnsOverride;
+
+    [ObservableProperty]
+    private string _networkBlockedAppPathInput = string.Empty;
+
+    [ObservableProperty]
+    private string? _selectedNetworkBlockedApp;
+
     // Web & Keyword Filter (Tab 5)
     [ObservableProperty]
     private string _urlTestInput = "https://www.google.com/search?q=test&safe=off";
@@ -315,6 +442,12 @@ public sealed partial class MainViewModel : ObservableObject
 
     [ObservableProperty]
     private bool _hostsProtectionEnabled;
+
+    [ObservableProperty]
+    private bool _autoTrustSafeWindowsApps = true;
+
+    [ObservableProperty]
+    private string _trustedScannerAppsInput = string.Empty;
 
     [ObservableProperty]
     private SearchEngineEnforcementMode _selectedSearchEngineMode = SearchEngineEnforcementMode.Unrestricted;
@@ -345,6 +478,12 @@ public sealed partial class MainViewModel : ObservableObject
     private bool _blockUnmanagedBrowsers;
 
     [ObservableProperty]
+    private bool _blockEmbeddedWebViewApps;
+
+    [ObservableProperty]
+    private bool _protectForcedExtensionSettingsOnDisk;
+
+    [ObservableProperty]
     private bool _textOnlyNoImagesMode;
 
     [ObservableProperty]
@@ -371,6 +510,13 @@ public sealed partial class MainViewModel : ObservableObject
     // App Blocker & Schedules (Tabs 7 & 8)
     [ObservableProperty]
     private NewAppGuardMode _selectedNewAppGuard = NewAppGuardMode.Off;
+
+    [ObservableProperty]
+    private bool _blockUnsignedOrTamperedApps;
+
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(ApprovePendingNewAppCommand))]
+    private PendingAppApprovalDisplayItem? _selectedPendingNewApp;
 
     [ObservableProperty]
     private bool _focusModeEnabled;
@@ -433,12 +579,41 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty]
     private ProtectedFolderEntry? _selectedProtectedFolder;
 
+    [ObservableProperty]
+    private string _protectedAppPathInput = string.Empty;
+
+    [ObservableProperty]
+    private ProtectedAppEntry? _selectedProtectedApp;
+
     // Recovery & Backups (Tab 10)
     [ObservableProperty]
     private string _backupPreviewJson = string.Empty;
 
     [ObservableProperty]
     private string _recoveryCardPayloadText = string.Empty;
+
+    [ObservableProperty]
+    private string _releasePackagePathInput = string.Empty;
+
+    [ObservableProperty]
+    private string _releaseEnvelopePathInput = string.Empty;
+
+    [ObservableProperty]
+    private string _releasePublicKeyInput = CoreGuardConstants.ReleaseSigningPublicKeyBase64;
+
+    [ObservableProperty]
+    private string _releaseVerificationResultText = "Select a ReleaseSignature.json envelope (and optional package file) to verify Ed25519 signature & SHA-256.";
+
+    // Audit Log Filters (Tab 11)
+    [ObservableProperty]
+    private string _auditSearchText = string.Empty;
+
+    [ObservableProperty]
+    private string _selectedAuditEventFilter = "All";
+
+    partial void OnAuditSearchTextChanged(string value) => RefreshAuditFilters();
+
+    partial void OnSelectedAuditEventFilterChanged(string value) => RefreshAuditFilters();
 
     partial void OnExtensionRuleInputChanged(string value)
     {
@@ -523,8 +698,21 @@ public sealed partial class MainViewModel : ObservableObject
                 ? $"Locked until {until.ToLocalTime():g} ({FormatRemaining(until - DateTimeOffset.UtcNow)})"
                 : "Unlocked";
 
+            EtwStatusText = status.EtwProcessMonitorActive
+                ? "Active (<5 ms Kernel ETW)"
+                : "1s Polling Fallback";
+            AppLockerHealthText = !status.AppLockerSupported
+                ? "Home Edition (Authenticode + ETW)"
+                : (status.AppLockerActive ? "Active (Enforced)" : "Supported (Disabled)");
+            HostsLockStatusText = status.HostsFileLockedImmutable
+                ? "Immutable (SYSTEM-only ACL)"
+                : "Auto-Heal Watcher";
+            WindowsEditionText = string.IsNullOrWhiteSpace(status.WindowsEdition)
+                ? "Windows"
+                : status.WindowsEdition;
+
             ServiceStatusSummary =
-                $"CoreGuard v{status.Version} | DNS: {DnsStatusText} | WFP: {WfpStatusText} | Pending: {status.PendingChangeCount}";
+                $"CoreGuard v{status.Version} | DNS: {DnsStatusText} | WFP: {WfpStatusText} | ETW: {(status.EtwProcessMonitorActive ? "On" : "Poll")} | Pending: {status.PendingChangeCount}";
 
             var snapshot = await _ipcClient.GetPolicySnapshotAsync(cancellationToken);
             if (snapshot is not null)
@@ -777,6 +965,26 @@ public sealed partial class MainViewModel : ObservableObject
     private bool CanConfirmSelectedPending() =>
         SelectedPendingChange is { } pending && pending.ReadyAt <= DateTimeOffset.UtcNow;
 
+    private bool CanApproveSelectedPendingNewApp() =>
+        SelectedPendingNewApp is { } pending && pending.ReadyAtUtc <= DateTimeOffset.UtcNow;
+
+    public void TickPendingCountdowns()
+    {
+        var now = DateTimeOffset.UtcNow;
+        foreach (var item in PendingChanges)
+        {
+            item.UpdateCountdown(now);
+        }
+
+        foreach (var app in PendingNewAppApprovals)
+        {
+            app.UpdateCountdown(now);
+        }
+
+        ConfirmSelectedPendingCommand.NotifyCanExecuteChanged();
+        ApprovePendingNewAppCommand.NotifyCanExecuteChanged();
+    }
+
     [RelayCommand(CanExecute = nameof(CanConfirmSelectedPending))]
     private async Task ConfirmSelectedPendingAsync(CancellationToken cancellationToken)
     {
@@ -812,6 +1020,15 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
+        var nextAllowedDomains = SplitTokens(DnsAllowedDomainsInput).OrderBy(s => s, StringComparer.OrdinalIgnoreCase).ToList();
+        if (SelectedFirewallMode == FirewallMode.AllowlistOnly &&
+            _localPolicy.Configuration.Dns.FirewallMode != FirewallMode.AllowlistOnly &&
+            nextAllowedDomains.Count == 0 &&
+            !Confirm("Confirm Empty Allowlist-Only Mode", "Your Allowed Domains list is empty. Enabling AllowlistOnly will block all non-LAN outbound web traffic until allowed domains are approved. Continue?"))
+        {
+            return;
+        }
+
         await _ipcGate.WaitAsync(cancellationToken);
         IsBusy = true;
         var messages = new List<string>();
@@ -823,6 +1040,21 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 SetFeedback(err ?? "Invalid DNS provider.", "Error");
                 return;
+            }
+
+            if (!nextAllowedDomains.ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals(_localPolicy.Configuration.Dns.AllowedDomains))
+            {
+                var allowResp = await SendSingleAsync(IpcCommandType.SetDnsAllowedDomains, nextAllowedDomains, cancellationToken);
+                if (!allowResp.Ok)
+                {
+                    SetFeedback(allowResp.Message ?? "Failed to update DNS allowed domains.", "Error");
+                    return;
+                }
+                if (!string.IsNullOrWhiteSpace(allowResp.Message))
+                {
+                    messages.Add(allowResp.Message);
+                    if (allowResp.Message.Contains("queued", StringComparison.OrdinalIgnoreCase)) anyQueued = true;
+                }
             }
 
             // Order matters: set provider BEFORE enabling DNS so initial provider choice applies immediately without cooldown!
@@ -916,12 +1148,136 @@ public sealed partial class MainViewModel : ObservableObject
             IgnoredKeywords = SplitTokens(IgnoredKeywordsInput),
             SafeSearchEnforced = SafeSearchEnforced,
             HostsProtectionEnabled = HostsProtectionEnabled,
+            AutoTrustSafeWindowsApps = AutoTrustSafeWindowsApps,
+            TrustedScannerAppIdentifiers = SplitTokens(TrustedScannerAppsInput),
             EnabledCategoryPacks = enabledPacks,
             MixedServiceBlocks = mixedBlocks,
             SearchEngineMode = SelectedSearchEngineMode,
             KeywordScope = SelectedKeywordScope
         };
         return SendMutationAsync(IpcCommandType.SetWebFilter, next, cancellationToken);
+    }
+
+    [RelayCommand]
+    private Task ApplyDnsAllowedDomainsAsync(CancellationToken cancellationToken)
+    {
+        var list = SplitTokens(DnsAllowedDomainsInput).OrderBy(s => s, StringComparer.OrdinalIgnoreCase).ToList();
+        return SendMutationAsync(IpcCommandType.SetDnsAllowedDomains, list, cancellationToken);
+    }
+
+    [RelayCommand]
+    private Task AddCustomDnsOverrideAsync(CancellationToken cancellationToken)
+    {
+        var raw = new CustomDnsOverrideRule
+        {
+            DomainPattern = OverrideDomainInput,
+            Kind = SelectedOverrideKind,
+            Target = OverrideTargetInput,
+            MirrorToHosts = OverrideMirrorToHosts
+        };
+        if (!DnsOverrideValidator.TryNormalize(raw, out var normalized, out var err) || normalized is null)
+        {
+            SetFeedback(err ?? "Invalid custom DNS override.", "Warning");
+            return Task.CompletedTask;
+        }
+
+        var nextList = _localPolicy.Configuration.Dns.CustomOverrides
+            .Where(r => !string.Equals(r.DomainPattern, normalized.DomainPattern, StringComparison.OrdinalIgnoreCase))
+            .Append(normalized)
+            .OrderBy(r => r.DomainPattern, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        OverrideDomainInput = string.Empty;
+        OverrideTargetInput = string.Empty;
+        return SendMutationAsync(IpcCommandType.SetDnsCustomOverrides, nextList, cancellationToken);
+    }
+
+    [RelayCommand]
+    private Task AddYouTubeStrictPresetAsync(CancellationToken cancellationToken) =>
+        AddPresetOverridesAsync(
+            [
+                new CustomDnsOverrideRule { DomainPattern = "youtube.com", Kind = DnsOverrideKind.Cname, Target = SafeSearchDnsCatalog.YouTubeStrictTarget, MirrorToHosts = false },
+                new CustomDnsOverrideRule { DomainPattern = "*.youtube.com", Kind = DnsOverrideKind.Cname, Target = SafeSearchDnsCatalog.YouTubeStrictTarget, MirrorToHosts = false }
+            ],
+            cancellationToken);
+
+    [RelayCommand]
+    private Task AddYouTubeModeratePresetAsync(CancellationToken cancellationToken) =>
+        AddPresetOverridesAsync(
+            [
+                new CustomDnsOverrideRule { DomainPattern = "youtube.com", Kind = DnsOverrideKind.Cname, Target = SafeSearchDnsCatalog.YouTubeModerateTarget, MirrorToHosts = false },
+                new CustomDnsOverrideRule { DomainPattern = "*.youtube.com", Kind = DnsOverrideKind.Cname, Target = SafeSearchDnsCatalog.YouTubeModerateTarget, MirrorToHosts = false }
+            ],
+            cancellationToken);
+
+    [RelayCommand]
+    private Task AddGoogleSafeSearchPresetAsync(CancellationToken cancellationToken) =>
+        AddPresetOverridesAsync(
+            [
+                new CustomDnsOverrideRule { DomainPattern = "www.google.com", Kind = DnsOverrideKind.Cname, Target = SafeSearchDnsCatalog.GoogleSafeSearchTarget, MirrorToHosts = false }
+            ],
+            cancellationToken);
+
+    private Task AddPresetOverridesAsync(IReadOnlyList<CustomDnsOverrideRule> presets, CancellationToken cancellationToken)
+    {
+        var map = _localPolicy.Configuration.Dns.CustomOverrides
+            .ToDictionary(r => r.DomainPattern, StringComparer.OrdinalIgnoreCase);
+        foreach (var p in presets)
+        {
+            map[p.DomainPattern] = p;
+        }
+
+        var nextList = map.Values.OrderBy(r => r.DomainPattern, StringComparer.OrdinalIgnoreCase).ToList();
+        return SendMutationAsync(IpcCommandType.SetDnsCustomOverrides, nextList, cancellationToken);
+    }
+
+    [RelayCommand]
+    private Task RemoveSelectedDnsOverrideAsync(CancellationToken cancellationToken)
+    {
+        if (SelectedCustomDnsOverride is null)
+        {
+            SetFeedback("Select a custom DNS override in the list first.", "Warning");
+            return Task.CompletedTask;
+        }
+
+        var nextList = _localPolicy.Configuration.Dns.CustomOverrides
+            .Where(r => !string.Equals(r.DomainPattern, SelectedCustomDnsOverride.DomainPattern, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        return SendMutationAsync(IpcCommandType.SetDnsCustomOverrides, nextList, cancellationToken);
+    }
+
+    [RelayCommand]
+    private Task AddNetworkBlockedAppAsync(CancellationToken cancellationToken)
+    {
+        var rawPath = NetworkBlockedAppPathInput.Trim().Replace('/', '\\');
+        if (string.IsNullOrWhiteSpace(rawPath) || rawPath.Length < 4 || rawPath[1] != ':' || rawPath[2] != '\\')
+        {
+            SetFeedback("Enter or browse to a full rooted .exe path (e.g. C:\\Program Files\\App\\app.exe).", "Warning");
+            return Task.CompletedTask;
+        }
+
+        var next = _localPolicy.Configuration.Dns.NetworkBlockedAppPaths
+            .Append(rawPath)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        NetworkBlockedAppPathInput = string.Empty;
+        return SendMutationAsync(IpcCommandType.SetNetworkBlockedApps, next, cancellationToken);
+    }
+
+    [RelayCommand]
+    private Task RemoveSelectedNetworkBlockedAppAsync(CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(SelectedNetworkBlockedApp))
+        {
+            SetFeedback("Select a network-blocked app path first.", "Warning");
+            return Task.CompletedTask;
+        }
+
+        var next = _localPolicy.Configuration.Dns.NetworkBlockedAppPaths
+            .Where(p => !string.Equals(p, SelectedNetworkBlockedApp, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        return SendMutationAsync(IpcCommandType.SetNetworkBlockedApps, next, cancellationToken);
     }
 
     [RelayCommand]
@@ -937,6 +1293,8 @@ public sealed partial class MainViewModel : ObservableObject
             DisableDeveloperTools = DisableDeveloperTools,
             BlockInternalBrowserEscapeRoutes = BlockInternalEscapeRoutes,
             BlockUnmanagedBrowsers = BlockUnmanagedBrowsers,
+            BlockEmbeddedWebViewApps = BlockEmbeddedWebViewApps,
+            ProtectForcedExtensionSettingsOnDisk = ProtectForcedExtensionSettingsOnDisk,
             TextOnlyNoImagesMode = TextOnlyNoImagesMode,
             ForceBrowserDoH = ForceBrowserDoH,
             BlockInstallerDownloads = BlockInstallerDownloads,
@@ -948,15 +1306,47 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private Task ApplyAppBlockerAsync(CancellationToken cancellationToken)
+    private async Task ApplyAppBlockerAsync(CancellationToken cancellationToken)
     {
+        if (BlockUnsignedOrTamperedApps &&
+            !_localPolicy.Configuration.AppBlocker.BlockUnsignedOrTamperedApps &&
+            !Confirm("Confirm Block Unsigned Executables", "Enabling this terminates any unsigned or binary-edited executable running outside C:\\Windows\\. Continue?"))
+        {
+            return;
+        }
+
         var dto = new AppBlockerUpdateDto(
             NewAppGuard: SelectedNewAppGuard,
             AlwaysBlockedAppIdentifiers: [.. SplitTokens(AlwaysBlockedAppsInput)],
             BlockedAppIdentifiers: [.. SplitTokens(FocusBlockedAppsInput)],
             ApprovedAppIdentifiers: [.. SplitTokens(ApprovedAppsInput)],
-            FocusModeEnabled: FocusModeEnabled);
-        return SendMutationAsync(IpcCommandType.SetAppBlocker, dto, cancellationToken);
+            FocusModeEnabled: FocusModeEnabled,
+            BlockUnsignedOrTamperedApps: BlockUnsignedOrTamperedApps);
+        await SendMutationAsync(IpcCommandType.SetAppBlocker, dto, cancellationToken);
+    }
+
+    [RelayCommand(CanExecute = nameof(CanApproveSelectedPendingNewApp))]
+    private async Task ApprovePendingNewAppAsync(CancellationToken cancellationToken)
+    {
+        if (SelectedPendingNewApp is null)
+        {
+            SetFeedback("Select a quarantined new app entry first.", "Warning");
+            return;
+        }
+
+        await SendMutationAsync(IpcCommandType.ApprovePendingNewApp, SelectedPendingNewApp.Token, cancellationToken);
+    }
+
+    [RelayCommand]
+    private async Task DismissPendingNewAppAsync(CancellationToken cancellationToken)
+    {
+        if (SelectedPendingNewApp is null)
+        {
+            SetFeedback("Select a quarantined new app entry first.", "Warning");
+            return;
+        }
+
+        await SendMutationAsync(IpcCommandType.DismissPendingNewApp, SelectedPendingNewApp.Token, cancellationToken);
     }
 
     [RelayCommand]
@@ -977,7 +1367,9 @@ public sealed partial class MainViewModel : ObservableObject
             LockEnforcementFilesImmutable: LockEnforcementFilesImmutable,
             BlockVpnAndProxyAppsWhenLocked: BlockVpnAndProxyAppsWhenLocked,
             ProtectSensitiveSettingsPanesWhenLocked: ProtectSensitiveSettingsPanesWhenLocked,
-            BlockedSettingsItems: [.. SplitTokens(BlockedSettingsItemsInput)]);
+            BlockedSettingsItems: [.. SplitTokens(BlockedSettingsItemsInput)],
+            BlockVirtualizationAndWslWhenLocked: BlockVirtualizationAndWslWhenLocked,
+            CliSelfProtectionLevel: SelectedCliSelfProtectionLevel);
         await SendMutationAsync(IpcCommandType.SetShieldsCore, dto, cancellationToken);
     }
 
@@ -1191,6 +1583,165 @@ public sealed partial class MainViewModel : ObservableObject
         await SendMutationAsync(IpcCommandType.UnprotectFolder, SelectedProtectedFolder.Path, cancellationToken);
     }
 
+    [RelayCommand]
+    private async Task ProtectAppAsync(CancellationToken cancellationToken)
+    {
+        var raw = ProtectedAppPathInput.Trim().Replace('/', '\\');
+        if (string.IsNullOrWhiteSpace(raw) || raw.Length < 4 || raw[1] != ':' || raw[2] != '\\')
+        {
+            SetFeedback("Enter or browse to a valid rooted .exe path to lock & pin.", "Warning");
+            return;
+        }
+
+        var display = Path.GetFileNameWithoutExtension(raw);
+        if (string.IsNullOrWhiteSpace(display))
+        {
+            display = Path.GetFileName(raw);
+        }
+
+        await SendMutationAsync(
+            IpcCommandType.ProtectApp,
+            new ProtectAppDto(raw, display, ProtectExecutableImmutable: true),
+            cancellationToken);
+    }
+
+    [RelayCommand]
+    private async Task GrantAppUpdateWindowAsync(CancellationToken cancellationToken)
+    {
+        if (SelectedProtectedApp is null)
+        {
+            SetFeedback("Select a protected app first.", "Warning");
+            return;
+        }
+
+        await SendMutationAsync(
+            IpcCommandType.GrantAppUpdateWindow,
+            new GrantAppUpdateWindowDto(SelectedProtectedApp.Id, 15),
+            cancellationToken);
+    }
+
+    [RelayCommand]
+    private async Task UnprotectSelectedAppAsync(CancellationToken cancellationToken)
+    {
+        if (SelectedProtectedApp is null)
+        {
+            SetFeedback("Select a protected app first.", "Warning");
+            return;
+        }
+
+        await SendMutationAsync(IpcCommandType.UnprotectApp, SelectedProtectedApp.Id, cancellationToken);
+    }
+
+    [RelayCommand]
+    private void VerifyReleasePackage()
+    {
+        try
+        {
+            var envPath = ReleaseEnvelopePathInput.Trim();
+            if (string.IsNullOrWhiteSpace(envPath) || !File.Exists(envPath))
+            {
+                ReleaseVerificationResultText = "Select an existing ReleaseSignature.json envelope file first.";
+                SetFeedback(ReleaseVerificationResultText, "Warning");
+                return;
+            }
+
+            var envBytes = File.ReadAllBytes(envPath);
+            var keyB64 = string.IsNullOrWhiteSpace(ReleasePublicKeyInput)
+                ? CoreGuardConstants.ReleaseSigningPublicKeyBase64
+                : ReleasePublicKeyInput.Trim();
+            var manifest = ReleaseSignatureVerifier.VerifyEnvelopeBytes(envBytes, keyB64);
+
+            var pkgPath = ReleasePackagePathInput.Trim();
+            if (!string.IsNullOrWhiteSpace(pkgPath) && File.Exists(pkgPath))
+            {
+                var pkgName = Path.GetFileName(pkgPath);
+                var actualHex = ReleaseSignatureVerifier.ComputeFileSha256Hex(pkgPath);
+                string? matchedRole =
+                    string.Equals(actualHex, manifest.AppBinarySha256, StringComparison.OrdinalIgnoreCase) ? "CoreGuard.App" :
+                    string.Equals(actualHex, manifest.ServiceBinarySha256, StringComparison.OrdinalIgnoreCase) ? "CoreGuard.Service" :
+                    string.Equals(actualHex, manifest.AgentBinarySha256, StringComparison.OrdinalIgnoreCase) ? "CoreGuard.Agent" :
+                    null;
+
+                if (matchedRole is not null)
+                {
+                    ReleaseVerificationResultText = $"VERIFIED OK: Ed25519 + SHA-256 matched v{manifest.Version} ({matchedRole}).";
+                }
+                else
+                {
+                    ReleaseVerificationResultText = $"Envelope OK (v{manifest.Version} #{manifest.BuildNumber}); '{pkgName}' SHA-256 ({actualHex[..16]}...) is not listed in App/Service/Agent hashes.";
+                }
+            }
+            else
+            {
+                ReleaseVerificationResultText = $"Envelope VERIFIED OK: v{manifest.Version} (Build #{manifest.BuildNumber}, {manifest.GitlabProject}).";
+            }
+
+            SetFeedback(ReleaseVerificationResultText, "Success");
+        }
+        catch (Exception ex)
+        {
+            ReleaseVerificationResultText = $"Verification FAILED: {ex.Message}";
+            SetFeedback(ReleaseVerificationResultText, "Error");
+        }
+    }
+
+    public string BuildAuditExportJson()
+    {
+        var payload = new
+        {
+            ExportedUtc = DateTimeOffset.UtcNow,
+            AuditEntries = FilteredAuditEntries.ToList(),
+            BlockedEvents = FilteredBlockedEvents.ToList()
+        };
+        return JsonSerializer.Serialize(payload, PolicyEngineJson.Options);
+    }
+
+    public string BuildAuditExportCsv()
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("Category,TimestampUtc,Kind,TargetOrSummary,Details");
+        static string Csv(string? value)
+        {
+            if (string.IsNullOrEmpty(value)) return "\"\"";
+            return "\"" + value.Replace("\"", "\"\"").Replace("\r", " ").Replace("\n", " ") + "\"";
+        }
+
+        foreach (var a in FilteredAuditEntries)
+        {
+            sb.AppendLine($"Audit,{Csv(a.Timestamp.ToUniversalTime().ToString("O"))},{Csv(a.Kind.ToString())},{Csv(a.Summary)},{Csv(a.Details)}");
+        }
+
+        foreach (var b in FilteredBlockedEvents)
+        {
+            sb.AppendLine($"Blocked,{Csv(b.Timestamp.ToUniversalTime().ToString("O"))},{Csv(b.Kind.ToString())},{Csv(b.Target)},{Csv(b.Reason)}");
+        }
+
+        return sb.ToString();
+    }
+
+    private void RefreshAuditFilters()
+    {
+        var query = AuditSearchText.Trim();
+        var kindFilter = SelectedAuditEventFilter;
+
+        var auditMatches = AuditEntries
+            .Where(a => string.IsNullOrEmpty(query) ||
+                        a.Summary.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                        a.Kind.ToString().Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                        (a.Details?.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false))
+            .ToList();
+        SyncCollection(FilteredAuditEntries, auditMatches, a => a.Id);
+
+        var blockedMatches = RecentBlockedEvents
+            .Where(b => (kindFilter == "All" || string.Equals(b.Kind.ToString(), kindFilter, StringComparison.OrdinalIgnoreCase)) &&
+                        (string.IsNullOrEmpty(query) ||
+                         b.Target.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                         b.Reason.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                         b.Kind.ToString().Contains(query, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+        SyncCollection(FilteredBlockedEvents, blockedMatches, b => b.Id);
+    }
+
     public async Task<bool> SetEmergencyPasscodeAsync(string newPasscode, string? currentPasscode, CancellationToken cancellationToken)
     {
         var trimmedNew = (newPasscode ?? string.Empty).Trim();
@@ -1349,11 +1900,22 @@ public sealed partial class MainViewModel : ObservableObject
         TotalTamperBlocks = snapshot.Stats.TotalTamperBlocks;
 
         // Always update live read-only collections without UI flicker (preserving selection by Id/Path when possible).
+        var nowUtc = DateTimeOffset.UtcNow;
         var selectedPendingId = SelectedPendingChange?.Id;
-        SyncCollection(PendingChanges, snapshot.PendingChanges, p => p.Id);
+        var pendingDisplay = snapshot.PendingChanges.Select(p => new PendingChangeDisplayItem(p, nowUtc)).ToList();
+        SyncCollection(PendingChanges, pendingDisplay, p => p.Id);
         if (selectedPendingId is { } pid)
         {
             SelectedPendingChange = PendingChanges.FirstOrDefault(p => p.Id == pid);
+        }
+
+        var selectedPendingAppToken = SelectedPendingNewApp?.Token;
+        var pendingAppsDisplay = ab.PendingNewAppApprovals.Select(p => new PendingAppApprovalDisplayItem(p, nowUtc)).ToList();
+        SyncCollection(PendingNewAppApprovals, pendingAppsDisplay, p => p.Token, StringComparer.OrdinalIgnoreCase);
+        if (selectedPendingAppToken is not null)
+        {
+            SelectedPendingNewApp = PendingNewAppApprovals.FirstOrDefault(p =>
+                string.Equals(p.Token, selectedPendingAppToken, StringComparison.OrdinalIgnoreCase));
         }
 
         var selectedFolderPath = SelectedProtectedFolder?.Path;
@@ -1364,9 +1926,35 @@ public sealed partial class MainViewModel : ObservableObject
                 string.Equals(f.Path, selectedFolderPath, StringComparison.OrdinalIgnoreCase));
         }
 
+        var selectedAppId = SelectedProtectedApp?.Id;
+        SyncCollection(ProtectedApps, snapshot.Configuration.ResourceProtection.ProtectedApps, a => a.Id, StringComparer.OrdinalIgnoreCase);
+        if (selectedAppId is not null)
+        {
+            SelectedProtectedApp = ProtectedApps.FirstOrDefault(a =>
+                string.Equals(a.Id, selectedAppId, StringComparison.OrdinalIgnoreCase));
+        }
+
+        var selectedOverrideDomain = SelectedCustomDnsOverride?.DomainPattern;
+        SyncCollection(CustomDnsOverrides, snapshot.Configuration.Dns.CustomOverrides, r => r.DomainPattern, StringComparer.OrdinalIgnoreCase);
+        if (selectedOverrideDomain is not null)
+        {
+            SelectedCustomDnsOverride = CustomDnsOverrides.FirstOrDefault(r =>
+                string.Equals(r.DomainPattern, selectedOverrideDomain, StringComparison.OrdinalIgnoreCase));
+        }
+
+        var selectedNetApp = SelectedNetworkBlockedApp;
+        SyncCollection(NetworkBlockedApps, snapshot.Configuration.Dns.NetworkBlockedAppPaths.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList(), p => p, StringComparer.OrdinalIgnoreCase);
+        if (selectedNetApp is not null)
+        {
+            SelectedNetworkBlockedApp = NetworkBlockedApps.FirstOrDefault(p =>
+                string.Equals(p, selectedNetApp, StringComparison.OrdinalIgnoreCase));
+        }
+
         SyncCollection(AuditEntries, snapshot.AuditLog.AsEnumerable().Reverse().ToList(), e => e.Id);
         SyncCollection(RecentBlockedEvents, snapshot.Stats.RecentBlockedEvents.AsEnumerable().Reverse().ToList(), e => e.Id);
+        RefreshAuditFilters();
         ConfirmSelectedPendingCommand.NotifyCanExecuteChanged();
+        ApprovePendingNewAppCommand.NotifyCanExecuteChanged();
 
         // During background 5s auto-refresh, don't clobber unsaved form inputs the user is actively typing!
         if (!overwriteUserEdits)
@@ -1386,6 +1974,8 @@ public sealed partial class MainViewModel : ObservableObject
         LockEnforcementFilesImmutable = shields.LockEnforcementFilesImmutable;
         BlockVpnAndProxyAppsWhenLocked = shields.BlockVpnAndProxyAppsWhenLocked;
         ProtectSensitiveSettingsPanesWhenLocked = shields.ProtectSensitiveSettingsPanesWhenLocked;
+        BlockVirtualizationAndWslWhenLocked = shields.BlockVirtualizationAndWslWhenLocked;
+        SelectedCliSelfProtectionLevel = shields.CliSelfProtectionLevel;
         BlockedSettingsItemsInput = string.Join(", ", shields.BlockedSettingsItems.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
 
         var osLocks = shields.OsTamperLocks;
@@ -1426,6 +2016,7 @@ public sealed partial class MainViewModel : ObservableObject
         DisableSmhnr = dns.DisableSmartMultiHomedNameResolution;
         CaptivePortalBypassAllowed = dns.CaptivePortalBypassAllowed;
         RemoteListsEnabled = snapshot.Configuration.RemoteLists.Enabled;
+        DnsAllowedDomainsInput = string.Join(", ", dns.AllowedDomains.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
 
         var wf = snapshot.Configuration.WebFilter;
         BlockedDomainsInput = string.Join(", ", wf.BlockedDomains.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
@@ -1434,6 +2025,8 @@ public sealed partial class MainViewModel : ObservableObject
         IgnoredKeywordsInput = string.Join(", ", wf.IgnoredKeywords.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
         SafeSearchEnforced = wf.SafeSearchEnforced;
         HostsProtectionEnabled = wf.HostsProtectionEnabled;
+        AutoTrustSafeWindowsApps = wf.AutoTrustSafeWindowsApps;
+        TrustedScannerAppsInput = string.Join(", ", wf.TrustedScannerAppIdentifiers.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
         SelectedSearchEngineMode = wf.SearchEngineMode;
         SelectedKeywordScope = wf.KeywordScope;
 
@@ -1456,6 +2049,8 @@ public sealed partial class MainViewModel : ObservableObject
         DisableDeveloperTools = bh.DisableDeveloperTools;
         BlockInternalEscapeRoutes = bh.BlockInternalBrowserEscapeRoutes;
         BlockUnmanagedBrowsers = bh.BlockUnmanagedBrowsers;
+        BlockEmbeddedWebViewApps = bh.BlockEmbeddedWebViewApps;
+        ProtectForcedExtensionSettingsOnDisk = bh.ProtectForcedExtensionSettingsOnDisk;
         TextOnlyNoImagesMode = bh.TextOnlyNoImagesMode;
         ForceBrowserDoH = bh.ForceBrowserDoH;
         BlockInstallerDownloads = bh.BlockInstallerDownloads;
@@ -1464,6 +2059,7 @@ public sealed partial class MainViewModel : ObservableObject
         ForcedExtensionsInput = string.Join(", ", bh.ForcedExtensions.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
 
         SelectedNewAppGuard = ab.NewAppGuard;
+        BlockUnsignedOrTamperedApps = ab.BlockUnsignedOrTamperedApps;
         FocusModeEnabled = ab.FocusModeEnabled;
         AlwaysBlockedAppsInput = string.Join(", ", ab.AlwaysBlockedAppIdentifiers.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
         FocusBlockedAppsInput = string.Join(", ", ab.BlockedAppIdentifiers.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));

@@ -206,21 +206,24 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
             try
             {
                 Directory.CreateDirectory(distDir);
+                var lockOnDisk = config.Shields.LockEnforcementFilesImmutable ||
+                                 config.BrowserHardening.ProtectForcedExtensionSettingsOnDisk;
 
+                var contentMatches = false;
                 if (File.Exists(policiesPath))
                 {
                     var existing = await File.ReadAllTextAsync(policiesPath, cancellationToken);
-                    if (string.Equals(existing, json, StringComparison.Ordinal))
-                    {
-                        continue;
-                    }
+                    contentMatches = string.Equals(existing, json, StringComparison.Ordinal);
                 }
 
-                var tmp = policiesPath + ".tmp";
-                await File.WriteAllTextAsync(tmp, json, cancellationToken);
-                File.Move(tmp, policiesPath, overwrite: true);
+                if (!contentMatches)
+                {
+                    var tmp = policiesPath + ".tmp";
+                    await File.WriteAllTextAsync(tmp, json, cancellationToken);
+                    File.Move(tmp, policiesPath, overwrite: true);
+                }
 
-                if (config.Shields.LockEnforcementFilesImmutable)
+                if (lockOnDisk)
                 {
                     TryLockReadOnlyForNonSystem(policiesPath);
                 }

@@ -9,11 +9,17 @@ public sealed record ProcessInspectionInfo(
     string? FileDescription = null,
     string? ProductName = null,
     string? OriginalFileName = null,
-    string? CompanyName = null)
+    string? CompanyName = null,
+    bool? AuthenticodeValid = null,
+    string? AuthenticodeSigner = null,
+    string? AuthenticodeThumbprint = null,
+    string? PackageFamilyName = null,
+    bool HasEmbeddedBrowserEngine = false,
+    bool HasWebView2Engine = false)
 {
     public IReadOnlyList<string> CandidateTokens()
     {
-        var tokens = new List<string>(6);
+        var tokens = new List<string>(8);
         void AddIfPresent(string? s)
         {
             if (!string.IsNullOrWhiteSpace(s))
@@ -35,6 +41,8 @@ public sealed record ProcessInspectionInfo(
         AddIfPresent(OriginalFileName);
         AddIfPresent(ProductName);
         AddIfPresent(FileDescription);
+        AddIfPresent(PackageFamilyName);
+        AddIfPresent(AuthenticodeSigner);
         return tokens;
     }
 }
@@ -42,7 +50,8 @@ public sealed record ProcessInspectionInfo(
 public sealed record ProcessEnforcementDecision(
     bool ShouldTerminate,
     string? Reason,
-    BlockedEventKind EventKind = BlockedEventKind.ProcessTerminated);
+    BlockedEventKind EventKind = BlockedEventKind.ProcessTerminated,
+    bool ShouldQueuePendingApproval = false);
 
 /// <summary>
 /// Pure policy evaluator deciding whether a running Windows process should be terminated.
@@ -68,6 +77,20 @@ public static class ProcessPolicyEvaluator
         "openconnect", "wireguard", "tailscale", "tailscaled", "cloudflarewarp", "warpcli",
         "psiphon", "psiphon3", "orbot", "tor", "lantern", "clash", "v2ray", "xray",
         "shadowsocks", "singbox", "hiddify", "nekoray", "ultrasurf", "hotspotshield"
+    };
+
+    private static readonly HashSet<string> VirtualizationAndWslTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "wsl", "wslhost", "wslservice", "windowssandbox", "windowssandboxclient",
+        "virtualbox", "virtualboxvm", "vboxheadless", "vmware", "vmwarevmx",
+        "qemusystemx8664", "qemusystemaarch64", "vmconnect"
+    };
+
+    private static readonly HashSet<string> StrictCliInterpreterTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "python", "pythonw", "py", "node", "deno", "bun", "perl", "ruby",
+        "cscript", "wscript", "mshta", "bash", "sh", "mintty", "gitbash",
+        "certutil", "bitsadmin"
     };
 
     private static readonly Dictionary<ManagedBrowserKind, string[]> ManagedBrowserTokens = new()
@@ -123,6 +146,10 @@ public static class ProcessPolicyEvaluator
                 .Where(t => !string.IsNullOrEmpty(t));
 
             var effectiveShellTokens = new HashSet<string>(AdminAndShellTokens, StringComparer.OrdinalIgnoreCase);
+            if (config.Shields.CliSelfProtectionLevel == CliSelfProtectionLevel.Strict)
+            {
+                effectiveShellTokens.UnionWith(StrictCliInterpreterTokens);
+            }
             effectiveShellTokens.UnionWith(customShells);
             effectiveShellTokens.ExceptWith(exempt);
 
@@ -132,6 +159,19 @@ public static class ProcessPolicyEvaluator
                 return new ProcessEnforcementDecision(
                     true,
                     $"Blocked admin/shell tool while locked ({shellHit}).",
+                    BlockedEventKind.TamperAttempt);
+            }
+        }
+
+        // 1b. Shields: Virtualization, Windows Sandbox & WSL escape hatches when locked.
+        if (config.Shields.BlockVirtualizationAndWslWhenLocked && shieldsLocked)
+        {
+            var virtHit = canonicalTokens.FirstOrDefault(VirtualizationAndWslTokens.Contains);
+            if (virtHit is not null)
+            {
+                return new ProcessEnforcementDecision(
+                    true,
+                    $"Blocked virtualization/WSL tool while locked ({virtHit}).",
                     BlockedEventKind.TamperAttempt);
             }
         }
@@ -191,6 +231,33 @@ public static class ProcessPolicyEvaluator
                 return new ProcessEnforcementDecision(
                     true,
                     $"Blocked unmanaged browser ({explicitUnmanagedHit}).");
+            }
+
+            if (config.BrowserHardening.AutoDetectHeuristicBrowsers &&
+                proc.HasEmbeddedBrowserEngine &&
+                !isAllowedManaged &&
+                MatchesConfiguredApps(rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers) is null)
+            {
+                return new ProcessEnforcementDecision(
+                    true,
+                    $"Blocked disguised/embedded Chromium or Gecko browser ({proc.ProcessName}).");
+            }
+        }
+
+        if (config.BrowserHardening.BlockEmbeddedWebViewApps &&
+            (proc.HasWebView2Engine || proc.HasEmbeddedBrowserEngine) &&
+            !IsWindowsSystemExecutablePath(proc.ExecutablePath))
+        {
+            var isAllowedManaged = config.BrowserHardening.AllowedManagedBrowsers
+                .SelectMany(k => ManagedBrowserTokens.TryGetValue(k, out var t) ? t : [])
+                .Any(canonicalTokens.Contains);
+            var isApproved = MatchesConfiguredApps(rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers) is not null;
+
+            if (!isAllowedManaged && !isApproved)
+            {
+                return new ProcessEnforcementDecision(
+                    true,
+                    $"Blocked embedded WebView app ({proc.ProcessName}).");
             }
         }
 
@@ -258,7 +325,19 @@ public static class ProcessPolicyEvaluator
             }
         }
 
-        // 8. Smart Quarantine (New App Guard): blocks non-OS user-space apps outside approved baseline.
+        // 8. Anti-tamper signature check: blocks unsigned or tampered user-space executables when enabled.
+        if (config.AppBlocker.BlockUnsignedOrTamperedApps &&
+            proc.AuthenticodeValid == false &&
+            !IsWindowsSystemExecutablePath(proc.ExecutablePath) &&
+            MatchesConfiguredApps(rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers) is null)
+        {
+            return new ProcessEnforcementDecision(
+                true,
+                $"Blocked unsigned or tampered executable ({proc.ProcessName}).",
+                BlockedEventKind.TamperAttempt);
+        }
+
+        // 9. Smart Quarantine (New App Guard): blocks non-OS user-space apps outside approved baseline.
         if (config.AppBlocker.NewAppGuard != NewAppGuardMode.Off &&
             !IsWindowsSystemExecutablePath(proc.ExecutablePath))
         {
@@ -271,7 +350,9 @@ public static class ProcessPolicyEvaluator
             {
                 return new ProcessEnforcementDecision(
                     true,
-                    $"Blocked by Smart Quarantine ({config.AppBlocker.NewAppGuard}): unapproved app {proc.ProcessName}.");
+                    $"Blocked by Smart Quarantine ({config.AppBlocker.NewAppGuard}): unapproved app {proc.ProcessName}.",
+                    BlockedEventKind.ProcessTerminated,
+                    ShouldQueuePendingApproval: config.AppBlocker.NewAppGuard == NewAppGuardMode.DelayBeforeLaunch);
             }
         }
 

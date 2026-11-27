@@ -16,7 +16,8 @@ public sealed record ForegroundWindowSnapshot(
     int ProcessId,
     string ProcessName,
     string WindowTitle,
-    string? FocusedElementText);
+    string? FocusedElementText,
+    string? ExecutablePath = null);
 
 /// <summary>
 /// High-speed native COM UI Automation (IUIAutomation via CsWin32) scanner for Session 1+.
@@ -28,7 +29,7 @@ public sealed class ComUiAutomationScanner
     [ThreadStatic]
     private static IUIAutomation? t_automation;
 
-    private readonly ConcurrentDictionary<int, (string Name, long TickMs)> _processNameCache = new();
+    private readonly ConcurrentDictionary<int, (string Name, string? FullPath, long TickMs)> _processNameCache = new();
 
     private static IUIAutomation? GetThreadAutomation()
     {
@@ -55,7 +56,9 @@ public sealed class ComUiAutomationScanner
         string.Equals(processName, "control", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(processName, "rundll32", StringComparison.OrdinalIgnoreCase);
 
-    public unsafe ForegroundWindowSnapshot? CaptureForegroundWindow(bool includeFocusedText = true)
+    public unsafe ForegroundWindowSnapshot? CaptureForegroundWindow(
+        bool includeFocusedText = true,
+        Func<string, string?, bool>? shouldSkipUia = null)
     {
         var hwnd = PInvoke.GetForegroundWindow();
         if (hwnd.IsNull)
@@ -71,10 +74,10 @@ public sealed class ComUiAutomationScanner
         }
 
         var title = ReadWindowTitle(hwnd);
-        var processName = ResolveProcessName((int)pid);
+        var (processName, exePath) = ResolveProcessIdentity((int)pid);
         string? focusedText = null;
 
-        if (includeFocusedText)
+        if (includeFocusedText && shouldSkipUia?.Invoke(processName, exePath) != true)
         {
             IUIAutomationElement? focused = null;
             try
@@ -98,7 +101,7 @@ public sealed class ComUiAutomationScanner
             }
         }
 
-        return new ForegroundWindowSnapshot((nint)hwnd.Value, (int)pid, processName, title, focusedText);
+        return new ForegroundWindowSnapshot((nint)hwnd.Value, (int)pid, processName, title, focusedText, exePath);
     }
 
     /// <summary>
@@ -272,12 +275,14 @@ public sealed class ComUiAutomationScanner
         return len > 0 ? new string(buf[..len]) : string.Empty;
     }
 
-    private string ResolveProcessName(int pid)
+    private string ResolveProcessName(int pid) => ResolveProcessIdentity(pid).Name;
+
+    private (string Name, string? FullPath) ResolveProcessIdentity(int pid)
     {
         var now = Environment.TickCount64;
         if (_processNameCache.TryGetValue(pid, out var cached) && now - cached.TickMs < 30_000)
         {
-            return cached.Name;
+            return (cached.Name, cached.FullPath);
         }
 
         try
@@ -288,28 +293,29 @@ public sealed class ComUiAutomationScanner
                 (uint)pid);
             if (handle.IsInvalid)
             {
-                return string.Empty;
+                return (string.Empty, null);
             }
 
             Span<char> buffer = stackalloc char[1024];
             uint length = (uint)buffer.Length;
             if (!PInvoke.QueryFullProcessImageName(handle, 0, buffer, ref length) || length == 0)
             {
-                return string.Empty;
+                return (string.Empty, null);
             }
 
-            var name = Path.GetFileNameWithoutExtension(new string(buffer[..(int)length]));
+            var fullPath = new string(buffer[..(int)length]);
+            var name = Path.GetFileNameWithoutExtension(fullPath);
             if (_processNameCache.Count >= 256)
             {
                 _processNameCache.Clear();
             }
 
-            _processNameCache[pid] = (name, now);
-            return name;
+            _processNameCache[pid] = (name, fullPath, now);
+            return (name, fullPath);
         }
         catch (Exception)
         {
-            return string.Empty;
+            return (string.Empty, null);
         }
     }
 

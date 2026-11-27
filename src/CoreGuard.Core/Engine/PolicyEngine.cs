@@ -1,4 +1,5 @@
 using System.Text.Json;
+using CoreGuard.Core.Dns;
 using CoreGuard.Core.Models;
 
 namespace CoreGuard.Core.Engine;
@@ -365,10 +366,12 @@ public sealed class PolicyEngine
             (current.TextOnlyNoImagesMode && !normalized.TextOnlyNoImagesMode) ||
             (current.ForceBrowserDoH && !normalized.ForceBrowserDoH) ||
             (current.BlockUnmanagedBrowsers && !normalized.BlockUnmanagedBrowsers) ||
+            (current.BlockEmbeddedWebViewApps && !normalized.BlockEmbeddedWebViewApps) ||
             (current.BlockInternalBrowserEscapeRoutes && !normalized.BlockInternalBrowserEscapeRoutes) ||
             (current.BlockInstallerDownloads && !normalized.BlockInstallerDownloads) ||
             (current.LockSafeSearchUrlParameters && !normalized.LockSafeSearchUrlParameters) ||
             (current.BlockUnapprovedExtensions && !normalized.BlockUnapprovedExtensions) ||
+            (current.ProtectForcedExtensionSettingsOnDisk && !normalized.ProtectForcedExtensionSettingsOnDisk) ||
             normalized.YouTubeMode < current.YouTubeMode ||
             current.ForcedExtensions.Any(e => !normalized.ForcedExtensions.Contains(e)) ||
             (current.ManagedBrowsersEnabled && normalized.AllowedManagedBrowsers.Any(b => !current.AllowedManagedBrowsers.Contains(b))) ||
@@ -536,6 +539,7 @@ public sealed class PolicyEngine
 
         var isLoosening =
             dto.NewAppGuard < current.NewAppGuard ||
+            (current.BlockUnsignedOrTamperedApps && !dto.BlockUnsignedOrTamperedApps) ||
             (current.FocusModeEnabled && !dto.FocusModeEnabled) ||
             current.AlwaysBlockedAppIdentifiers.Any(a => !nextAlways.Contains(a)) ||
             current.BlockedAppIdentifiers.Any(a => !nextBlocked.Contains(a)) ||
@@ -548,6 +552,7 @@ public sealed class PolicyEngine
                 AppBlocker = current with
                 {
                     NewAppGuard = dto.NewAppGuard,
+                    BlockUnsignedOrTamperedApps = dto.BlockUnsignedOrTamperedApps,
                     AlwaysBlockedAppIdentifiers = nextAlways,
                     BlockedAppIdentifiers = nextBlocked,
                     ApprovedAppIdentifiers = nextApproved,
@@ -555,7 +560,7 @@ public sealed class PolicyEngine
                 }
             };
             CancelPendingByKey("appBlocker.rules", now);
-            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Updated App Blocker (NewAppGuard={dto.NewAppGuard})");
+            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Updated App Blocker (NewAppGuard={dto.NewAppGuard}, BlockUnsigned={dto.BlockUnsignedOrTamperedApps})");
             return new ChangeSubmissionResult(true, null, "App Blocker settings applied immediately.");
         }
 
@@ -584,6 +589,8 @@ public sealed class PolicyEngine
             (current.LockEnforcementFilesImmutable && !dto.LockEnforcementFilesImmutable) ||
             (current.BlockVpnAndProxyAppsWhenLocked && !dto.BlockVpnAndProxyAppsWhenLocked) ||
             (current.ProtectSensitiveSettingsPanesWhenLocked && !dto.ProtectSensitiveSettingsPanesWhenLocked) ||
+            (current.BlockVirtualizationAndWslWhenLocked && !dto.BlockVirtualizationAndWslWhenLocked) ||
+            dto.CliSelfProtectionLevel < current.CliSelfProtectionLevel ||
             (current.ProtectSensitiveSettingsPanesWhenLocked && current.BlockedSettingsItems.Any(i => !nextItems.Contains(i)));
 
         if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
@@ -599,7 +606,9 @@ public sealed class PolicyEngine
                     LockEnforcementFilesImmutable = dto.LockEnforcementFilesImmutable,
                     BlockVpnAndProxyAppsWhenLocked = dto.BlockVpnAndProxyAppsWhenLocked,
                     ProtectSensitiveSettingsPanesWhenLocked = dto.ProtectSensitiveSettingsPanesWhenLocked,
-                    BlockedSettingsItems = nextItems
+                    BlockedSettingsItems = nextItems,
+                    BlockVirtualizationAndWslWhenLocked = dto.BlockVirtualizationAndWslWhenLocked,
+                    CliSelfProtectionLevel = dto.CliSelfProtectionLevel
                 }
             };
             CancelPendingByKey("shields.core", now);
@@ -613,6 +622,388 @@ public sealed class PolicyEngine
             PolicyChangeSeverity.Critical,
             JsonSerializer.Serialize(dto, PolicyEngineJson.Options),
             now);
+    }
+
+    public ChangeSubmissionResult SetDnsCustomOverrides(IReadOnlyList<CustomDnsOverrideRule> next, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var normalized = new List<CustomDnsOverrideRule>();
+        var seenDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var raw in next)
+        {
+            if (!DnsOverrideValidator.TryNormalize(raw, out var norm, out var error) || norm is null)
+            {
+                throw new ArgumentException(error ?? "Invalid custom DNS override rule.", nameof(next));
+            }
+
+            if (seenDomains.Add(norm.DomainPattern))
+            {
+                normalized.Add(norm);
+            }
+        }
+
+        var current = Configuration.Dns.CustomOverrides;
+        var nextByDomain = normalized.ToDictionary(r => r.DomainPattern, StringComparer.OrdinalIgnoreCase);
+        var isLoosening = current.Any(existing =>
+            !nextByDomain.TryGetValue(existing.DomainPattern, out var updated) ||
+            updated.Kind != existing.Kind ||
+            !string.Equals(updated.Target, existing.Target, StringComparison.OrdinalIgnoreCase) ||
+            updated.MirrorToHosts != existing.MirrorToHosts);
+
+        if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
+        {
+            Configuration = Configuration with
+            {
+                Dns = Configuration.Dns with { CustomOverrides = normalized }
+            };
+            CancelPendingByKey("dns.customOverrides", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Updated Custom DNS Overrides ({normalized.Count} rules)");
+            return new ChangeSubmissionResult(true, null, $"Custom DNS Overrides applied ({normalized.Count} rules).");
+        }
+
+        return QueuePending(
+            "dns.customOverrides",
+            "Remove or modify locked Custom DNS Overrides",
+            PolicyChangeSeverity.Critical,
+            JsonSerializer.Serialize(normalized, PolicyEngineJson.Options),
+            now);
+    }
+
+    public ChangeSubmissionResult SetDnsAllowedDomains(IReadOnlyList<string> next, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var normalized = next
+            .Select(d => d.Trim().TrimEnd('.').ToLowerInvariant())
+            .Where(d => !string.IsNullOrEmpty(d))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var current = Configuration.Dns.AllowedDomains;
+        var firewallOrDnsRestricting =
+            Configuration.Dns.Enabled || Configuration.Dns.FirewallMode == FirewallMode.AllowlistOnly;
+        var isLoosening = firewallOrDnsRestricting && normalized.Any(d => !current.Contains(d));
+
+        if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
+        {
+            Configuration = Configuration with
+            {
+                Dns = Configuration.Dns with { AllowedDomains = normalized }
+            };
+            CancelPendingByKey("dns.allowedDomains", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Updated DNS Allowed Domains ({normalized.Count})");
+            return new ChangeSubmissionResult(true, null, $"DNS Allowed Domains applied ({normalized.Count}).");
+        }
+
+        return QueuePending(
+            "dns.allowedDomains",
+            "Expand DNS Allowed Domains while DNS/Firewall active",
+            PolicyChangeSeverity.Critical,
+            JsonSerializer.Serialize(normalized.OrderBy(d => d, StringComparer.OrdinalIgnoreCase).ToList(), PolicyEngineJson.Options),
+            now);
+    }
+
+    public ChangeSubmissionResult SetNetworkBlockedApps(IReadOnlyList<string> next, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var normalized = next
+            .Select(p => p.Trim().Replace('/', '\\'))
+            .Where(p => !string.IsNullOrEmpty(p))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var current = Configuration.Dns.NetworkBlockedAppPaths;
+        var isLoosening = current.Any(p => !normalized.Contains(p));
+
+        if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
+        {
+            Configuration = Configuration with
+            {
+                Dns = Configuration.Dns with { NetworkBlockedAppPaths = normalized }
+            };
+            CancelPendingByKey("dns.networkBlockedApps", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Updated WFP Per-App Network Blocks ({normalized.Count})");
+            return new ChangeSubmissionResult(true, null, $"Per-App Network Blocks applied ({normalized.Count}).");
+        }
+
+        return QueuePending(
+            "dns.networkBlockedApps",
+            "Remove app from WFP Per-App Network Blocker",
+            PolicyChangeSeverity.Standard,
+            JsonSerializer.Serialize(normalized.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList(), PolicyEngineJson.Options),
+            now);
+    }
+
+    public ChangeSubmissionResult ProtectApp(
+        string executablePath,
+        string displayName,
+        bool immutable,
+        string? pinnedThumbprint,
+        DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var normalizedPath = executablePath.Trim().Replace('/', '\\');
+        if (string.IsNullOrWhiteSpace(normalizedPath) ||
+            normalizedPath.Length < 4 ||
+            normalizedPath[1] != ':' ||
+            normalizedPath[2] != '\\')
+        {
+            throw new ArgumentException($"Executable path must be a rooted Windows path: {executablePath}", nameof(executablePath));
+        }
+
+        var id = normalizedPath.ToLowerInvariant();
+        var existing = Configuration.ResourceProtection.ProtectedApps.FirstOrDefault(
+            a => string.Equals(a.Id, id, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(a.ExecutablePath, normalizedPath, StringComparison.OrdinalIgnoreCase));
+
+        var effectiveDisplay = string.IsNullOrWhiteSpace(displayName)
+            ? Path.GetFileNameWithoutExtension(normalizedPath)
+            : displayName.Trim();
+        var entry = new ProtectedAppEntry
+        {
+            Id = existing?.Id ?? id,
+            DisplayName = effectiveDisplay,
+            ExecutablePath = normalizedPath,
+            ProtectExecutableImmutable = immutable,
+            UpdateWindowUntil = existing?.UpdateWindowUntil,
+            PinnedAuthenticodeThumbprint = !string.IsNullOrWhiteSpace(pinnedThumbprint)
+                ? pinnedThumbprint
+                : existing?.PinnedAuthenticodeThumbprint,
+            LastUpdateVerificationWarning = existing?.LastUpdateVerificationWarning
+        };
+
+        var isLoosening = existing is not null && existing.ProtectExecutableImmutable && !immutable;
+        if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
+        {
+            var next = Configuration.ResourceProtection.ProtectedApps
+                .Where(a => !string.Equals(a.Id, entry.Id, StringComparison.OrdinalIgnoreCase))
+                .Append(entry)
+                .ToList();
+            Configuration = Configuration with
+            {
+                ResourceProtection = Configuration.ResourceProtection with { ProtectedApps = next }
+            };
+            CancelPendingByKey($"resource.app.{entry.Id}", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Protected executable {effectiveDisplay} (immutable={immutable})");
+            return new ChangeSubmissionResult(true, null, $"Protected executable {effectiveDisplay}.");
+        }
+
+        return QueuePending(
+            $"resource.app.{entry.Id}",
+            $"Relax executable protection for {effectiveDisplay}",
+            PolicyChangeSeverity.Critical,
+            JsonSerializer.Serialize(entry, PolicyEngineJson.Options),
+            now);
+    }
+
+    public ChangeSubmissionResult UnprotectApp(string appIdOrPath, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var trimmed = appIdOrPath.Trim();
+        var existing = Configuration.ResourceProtection.ProtectedApps.FirstOrDefault(
+            a => string.Equals(a.Id, trimmed, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(a.ExecutablePath, trimmed, StringComparison.OrdinalIgnoreCase));
+        if (existing is null)
+        {
+            return new ChangeSubmissionResult(true, null, "App is not currently protected.");
+        }
+
+        if (!Configuration.HasActiveRestrictions)
+        {
+            var remaining = Configuration.ResourceProtection.ProtectedApps
+                .Where(a => !string.Equals(a.Id, existing.Id, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            Configuration = Configuration with
+            {
+                ResourceProtection = Configuration.ResourceProtection with { ProtectedApps = remaining }
+            };
+            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Unprotected app {existing.DisplayName}");
+            return new ChangeSubmissionResult(true, null, $"Unprotected {existing.DisplayName} immediately.");
+        }
+
+        return QueuePending(
+            $"resource.app.remove.{existing.Id}",
+            $"Remove NTFS/Authenticode protection from {existing.DisplayName}",
+            PolicyChangeSeverity.Critical,
+            JsonSerializer.Serialize(existing.Id, PolicyEngineJson.Options),
+            now);
+    }
+
+    public ChangeSubmissionResult GrantAppUpdateWindow(string appId, int durationMinutes, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var trimmed = appId.Trim();
+        var existing = Configuration.ResourceProtection.ProtectedApps.FirstOrDefault(
+            a => string.Equals(a.Id, trimmed, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(a.ExecutablePath, trimmed, StringComparison.OrdinalIgnoreCase));
+        if (existing is null)
+        {
+            return new ChangeSubmissionResult(true, null, "App is not in protected apps list.");
+        }
+
+        var clamped = Math.Clamp(durationMinutes, 5, 60);
+        return QueuePending(
+            $"resource.app.update.{existing.Id}",
+            $"Grant {clamped}m update window for {existing.DisplayName}",
+            PolicyChangeSeverity.Critical,
+            JsonSerializer.Serialize(new Ipc.GrantAppUpdateWindowDto(existing.Id, clamped), PolicyEngineJson.Options),
+            now);
+    }
+
+    public bool UpdateProtectedAppVerification(string appId, string? pinnedThumbprint, string? warning)
+    {
+        var idx = Configuration.ResourceProtection.ProtectedApps.FindIndex(
+            a => string.Equals(a.Id, appId, StringComparison.OrdinalIgnoreCase));
+        if (idx < 0)
+        {
+            return false;
+        }
+
+        var existing = Configuration.ResourceProtection.ProtectedApps[idx];
+        var nextThumb = string.IsNullOrWhiteSpace(existing.PinnedAuthenticodeThumbprint) && !string.IsNullOrWhiteSpace(pinnedThumbprint)
+            ? pinnedThumbprint
+            : existing.PinnedAuthenticodeThumbprint;
+
+        if (string.Equals(existing.PinnedAuthenticodeThumbprint, nextThumb, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(existing.LastUpdateVerificationWarning, warning, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var updated = new List<ProtectedAppEntry>(Configuration.ResourceProtection.ProtectedApps);
+        updated[idx] = existing with
+        {
+            PinnedAuthenticodeThumbprint = nextThumb,
+            LastUpdateVerificationWarning = warning
+        };
+        Configuration = Configuration with
+        {
+            ResourceProtection = Configuration.ResourceProtection with { ProtectedApps = updated }
+        };
+        return true;
+    }
+
+    public bool RecordPendingNewApp(string token, string displayName, string executablePath, DateTimeOffset now)
+    {
+        var trimmedToken = PolicyConfiguration.CanonicalAppToken(token);
+        if (string.IsNullOrEmpty(trimmedToken) ||
+            Configuration.AppBlocker.ApprovedAppIdentifiers.Any(a =>
+                string.Equals(PolicyConfiguration.CanonicalAppToken(a), trimmedToken, StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
+        var delay = Cooldown.EffectiveDelay(PolicyChangeSeverity.Standard);
+        if (Configuration.AppBlocker.LockedUntil is { } lockedUntil && lockedUntil > now)
+        {
+            var lockRemaining = lockedUntil - now;
+            if (lockRemaining > delay)
+            {
+                delay = lockRemaining;
+            }
+        }
+
+        var readyAt = now + delay;
+        var list = new List<PendingAppApproval>(Configuration.AppBlocker.PendingNewAppApprovals);
+        var existingIdx = list.FindIndex(p => string.Equals(p.Token, trimmedToken, StringComparison.OrdinalIgnoreCase));
+        if (existingIdx >= 0)
+        {
+            var existing = list[existingIdx];
+            if (string.Equals(existing.ExecutablePath, executablePath, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            // Never shorten ReadyAtUtc when re-seen.
+            list[existingIdx] = existing with
+            {
+                DisplayName = string.IsNullOrWhiteSpace(displayName) ? existing.DisplayName : displayName.Trim(),
+                ExecutablePath = executablePath,
+                ReadyAtUtc = existing.ReadyAtUtc > readyAt ? existing.ReadyAtUtc : readyAt
+            };
+        }
+        else
+        {
+            list.Add(new PendingAppApproval
+            {
+                Token = trimmedToken,
+                DisplayName = string.IsNullOrWhiteSpace(displayName) ? trimmedToken : displayName.Trim(),
+                ExecutablePath = executablePath,
+                FirstSeenUtc = now,
+                ReadyAtUtc = readyAt
+            });
+            if (list.Count > 64)
+            {
+                list.RemoveRange(0, list.Count - 64);
+            }
+        }
+
+        Configuration = Configuration with
+        {
+            AppBlocker = Configuration.AppBlocker with { PendingNewAppApprovals = list }
+        };
+        return true;
+    }
+
+    public (bool Succeeded, string Message) ApprovePendingNewApp(string token, DateTimeOffset now)
+    {
+        if (Configuration.AppBlocker.IsLocked(now))
+        {
+            return (false, $"Cannot approve new apps while Commitment Lock is active until {Configuration.AppBlocker.LockedUntil!.Value.ToLocalTime():g}.");
+        }
+
+        var canonical = PolicyConfiguration.CanonicalAppToken(token);
+        var list = Configuration.AppBlocker.PendingNewAppApprovals;
+        var entry = list.FirstOrDefault(p =>
+            string.Equals(p.Token, token, StringComparison.OrdinalIgnoreCase) ||
+            (!string.IsNullOrEmpty(canonical) && string.Equals(p.Token, canonical, StringComparison.OrdinalIgnoreCase)));
+        if (entry is null)
+        {
+            return (false, "Pending app approval was not found.");
+        }
+
+        if (entry.ReadyAtUtc > now)
+        {
+            return (false, $"App approval delay has not elapsed yet (ready at {entry.ReadyAtUtc.ToLocalTime():g}).");
+        }
+
+        var nextApproved = new HashSet<string>(Configuration.AppBlocker.ApprovedAppIdentifiers, StringComparer.OrdinalIgnoreCase)
+        {
+            entry.Token
+        };
+        var nextPending = list
+            .Where(p => !string.Equals(p.Token, entry.Token, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        Configuration = Configuration with
+        {
+            AppBlocker = Configuration.AppBlocker with
+            {
+                ApprovedAppIdentifiers = nextApproved,
+                PendingNewAppApprovals = nextPending
+            }
+        };
+        AppendAudit(now, AuditActionKind.ConfirmedPending, $"Approved new app {entry.DisplayName} ({entry.Token})");
+        return (true, $"Approved {entry.DisplayName}. It may now launch.");
+    }
+
+    public bool DismissPendingNewApp(string token, DateTimeOffset now)
+    {
+        var canonical = PolicyConfiguration.CanonicalAppToken(token);
+        var nextPending = Configuration.AppBlocker.PendingNewAppApprovals
+            .Where(p =>
+                !string.Equals(p.Token, token, StringComparison.OrdinalIgnoreCase) &&
+                (string.IsNullOrEmpty(canonical) || !string.Equals(p.Token, canonical, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+        if (nextPending.Count == Configuration.AppBlocker.PendingNewAppApprovals.Count)
+        {
+            return false;
+        }
+
+        Configuration = Configuration with
+        {
+            AppBlocker = Configuration.AppBlocker with { PendingNewAppApprovals = nextPending }
+        };
+        AppendAudit(now, AuditActionKind.CancelledPending, $"Dismissed pending new app {token}");
+        return true;
     }
 
     public ChangeSubmissionResult SetDemoteAdminWhileLocked(bool enabled, DateTimeOffset now)
@@ -1416,6 +1807,7 @@ public sealed class PolicyEngine
                         AppBlocker = Configuration.AppBlocker with
                         {
                             NewAppGuard = appDto.NewAppGuard,
+                            BlockUnsignedOrTamperedApps = appDto.BlockUnsignedOrTamperedApps,
                             AlwaysBlockedAppIdentifiers = appDto.AlwaysBlockedAppIdentifiers.ToHashSet(StringComparer.OrdinalIgnoreCase),
                             BlockedAppIdentifiers = appDto.BlockedAppIdentifiers.ToHashSet(StringComparer.OrdinalIgnoreCase),
                             ApprovedAppIdentifiers = appDto.ApprovedAppIdentifiers.ToHashSet(StringComparer.OrdinalIgnoreCase),
@@ -1439,7 +1831,45 @@ public sealed class PolicyEngine
                             LockEnforcementFilesImmutable = shieldDto.LockEnforcementFilesImmutable,
                             BlockVpnAndProxyAppsWhenLocked = shieldDto.BlockVpnAndProxyAppsWhenLocked,
                             ProtectSensitiveSettingsPanesWhenLocked = shieldDto.ProtectSensitiveSettingsPanesWhenLocked,
-                            BlockedSettingsItems = shieldDto.BlockedSettingsItems.ToHashSet(StringComparer.OrdinalIgnoreCase)
+                            BlockedSettingsItems = shieldDto.BlockedSettingsItems.ToHashSet(StringComparer.OrdinalIgnoreCase),
+                            BlockVirtualizationAndWslWhenLocked = shieldDto.BlockVirtualizationAndWslWhenLocked,
+                            CliSelfProtectionLevel = shieldDto.CliSelfProtectionLevel
+                        }
+                    };
+                }
+                break;
+
+            case "dns.customOverrides":
+                if (JsonSerializer.Deserialize<List<CustomDnsOverrideRule>>(pending.PayloadJson, PolicyEngineJson.Options) is { } nextOverrides)
+                {
+                    Configuration = Configuration with
+                    {
+                        Dns = Configuration.Dns with { CustomOverrides = nextOverrides }
+                    };
+                }
+                break;
+
+            case "dns.allowedDomains":
+                if (JsonSerializer.Deserialize<List<string>>(pending.PayloadJson, PolicyEngineJson.Options) is { } nextAllowedDomains)
+                {
+                    Configuration = Configuration with
+                    {
+                        Dns = Configuration.Dns with
+                        {
+                            AllowedDomains = nextAllowedDomains.ToHashSet(StringComparer.OrdinalIgnoreCase)
+                        }
+                    };
+                }
+                break;
+
+            case "dns.networkBlockedApps":
+                if (JsonSerializer.Deserialize<List<string>>(pending.PayloadJson, PolicyEngineJson.Options) is { } nextNetApps)
+                {
+                    Configuration = Configuration with
+                    {
+                        Dns = Configuration.Dns with
+                        {
+                            NetworkBlockedAppPaths = nextNetApps.ToHashSet(StringComparer.OrdinalIgnoreCase)
                         }
                     };
                 }
@@ -1541,6 +1971,43 @@ public sealed class PolicyEngine
                         ResourceProtection = Configuration.ResourceProtection with { ProtectedFolders = next }
                     };
                 }
+                else if (pending.DeduplicationKey.StartsWith("resource.app.remove.", StringComparison.Ordinal) &&
+                    JsonSerializer.Deserialize<string>(pending.PayloadJson, PolicyEngineJson.Options) is { } removeAppId)
+                {
+                    var remainingApps = Configuration.ResourceProtection.ProtectedApps
+                        .Where(a => !string.Equals(a.Id, removeAppId, StringComparison.OrdinalIgnoreCase))
+                        .ToList();
+                    Configuration = Configuration with
+                    {
+                        ResourceProtection = Configuration.ResourceProtection with { ProtectedApps = remainingApps }
+                    };
+                }
+                else if (pending.DeduplicationKey.StartsWith("resource.app.update.", StringComparison.Ordinal) &&
+                    JsonSerializer.Deserialize<Ipc.GrantAppUpdateWindowDto>(pending.PayloadJson, PolicyEngineJson.Options) is { } updateWin)
+                {
+                    var windowEnd = now.AddMinutes(Math.Clamp(updateWin.DurationMinutes, 5, 60));
+                    var updatedApps = Configuration.ResourceProtection.ProtectedApps
+                        .Select(a => string.Equals(a.Id, updateWin.AppId, StringComparison.OrdinalIgnoreCase)
+                            ? a with { UpdateWindowUntil = windowEnd }
+                            : a)
+                        .ToList();
+                    Configuration = Configuration with
+                    {
+                        ResourceProtection = Configuration.ResourceProtection with { ProtectedApps = updatedApps }
+                    };
+                }
+                else if (pending.DeduplicationKey.StartsWith("resource.app.", StringComparison.Ordinal) &&
+                    JsonSerializer.Deserialize<ProtectedAppEntry>(pending.PayloadJson, PolicyEngineJson.Options) is { } protectedApp)
+                {
+                    var nextApps = Configuration.ResourceProtection.ProtectedApps
+                        .Where(a => !string.Equals(a.Id, protectedApp.Id, StringComparison.OrdinalIgnoreCase))
+                        .Append(protectedApp)
+                        .ToList();
+                    Configuration = Configuration with
+                    {
+                        ResourceProtection = Configuration.ResourceProtection with { ProtectedApps = nextApps }
+                    };
+                }
                 break;
         }
     }
@@ -1589,7 +2056,9 @@ public sealed class PolicyEngine
         dns = dns with
         {
             Provider = provider with { ServerAddresses = provider.ServerAddresses ?? [] },
-            AllowedDomains = ToIgnoreCaseSet(dns.AllowedDomains)
+            AllowedDomains = ToIgnoreCaseSet(dns.AllowedDomains),
+            CustomOverrides = dns.CustomOverrides ?? [],
+            NetworkBlockedAppPaths = ToIgnoreCaseSet(dns.NetworkBlockedAppPaths)
         };
 
         var wf = cfg.WebFilter ?? new WebFilterPolicy();
@@ -1637,6 +2106,7 @@ public sealed class PolicyEngine
             AlwaysBlockedAppIdentifiers = ToIgnoreCaseSet(ab.AlwaysBlockedAppIdentifiers),
             BlockedAppIdentifiers = ToIgnoreCaseSet(ab.BlockedAppIdentifiers),
             ApprovedAppIdentifiers = ToIgnoreCaseSet(ab.ApprovedAppIdentifiers),
+            PendingNewAppApprovals = ab.PendingNewAppApprovals ?? [],
             DailySchedule = sched,
             DailyAllowance = allow,
             ActiveAllowanceLease = ab.ActiveAllowanceLease ?? new TemporaryAllowanceLease()

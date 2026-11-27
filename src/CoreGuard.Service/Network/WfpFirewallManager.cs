@@ -59,13 +59,15 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
         IReadOnlyCollection<string> dohBypassIps,
         bool captivePortalGraceActive,
         bool scheduleBlackoutActive,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyCollection<IPAddress>? allowlistResolvedIps = null)
     {
         var plan = WfpFilterPlanBuilder.Build(
             dnsPolicy,
             dohBypassIps,
             captivePortalGraceActive,
-            scheduleBlackoutActive);
+            scheduleBlackoutActive,
+            allowlistResolvedIps);
 
         var fingerprint = BuildFingerprint(plan);
         if (string.Equals(fingerprint, _lastPlanFingerprint, StringComparison.Ordinal))
@@ -180,6 +182,7 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
         }
 
         FWP_BYTE_BLOB* selfAppIdBlob = null;
+        var blockedAppBlobs = new List<nint>();
         try
         {
             var selfExe = Environment.ProcessPath;
@@ -278,13 +281,55 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
                     }
                 }
 
-                // 5. Internet Blackout: block all outbound non-LAN TCP & UDP (Loopback, LAN, DHCP, and CoreGuard.Service still permitted).
-                if (plan.BlockAllOutboundWeb)
+                // 5. Per-app WFP outbound blocks at WeightSpecificBlock (12).
+                if (plan.BlockedAppExecutablePaths is { Count: > 0 })
                 {
-                    AddProtocolBlock(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, "CoreGuard Blackout All TCP V4", IpProtoTcp, WeightCatchAllBlock);
-                    AddProtocolBlock(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, "CoreGuard Blackout All UDP V4", IpProtoUdp, WeightCatchAllBlock);
-                    AddProtocolBlock(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, "CoreGuard Blackout All TCP V6", IpProtoTcp, WeightCatchAllBlock);
-                    AddProtocolBlock(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, "CoreGuard Blackout All UDP V6", IpProtoUdp, WeightCatchAllBlock);
+                    foreach (var blockedExe in plan.BlockedAppExecutablePaths)
+                    {
+                        if (!File.Exists(blockedExe))
+                        {
+                            continue;
+                        }
+
+                        FWP_BYTE_BLOB* appBlob = null;
+                        if (PInvoke.FwpmGetAppIdFromFileName0(blockedExe, out appBlob) == ErrorSuccess && appBlob is not null)
+                        {
+                            blockedAppBlobs.Add((nint)appBlob);
+                            var shortName = Path.GetFileName(blockedExe);
+                            AddAppIdBlock(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block App V4 {shortName}", appBlob);
+                            AddAppIdBlock(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block App V6 {shortName}", appBlob);
+                        }
+                    }
+                }
+
+                // 6. Allowlist-Only Mode permits dynamically resolved Allowlist IPs at WeightLanPermit (11)
+                // (below SpecificBlock DoH/QUIC blocks at 12, above CatchAllBlock at 10).
+                if (plan.AllowlistOnlyWeb)
+                {
+                    if (plan.AllowlistPermittedIpv4 is { Count: > 0 })
+                    {
+                        foreach (var allowV4 in plan.AllowlistPermittedIpv4)
+                        {
+                            AddRemoteIpv4AnyPortPermit(engine, allowV4, WeightLanPermit, $"CoreGuard Permit Allowlist V4 {allowV4}");
+                        }
+                    }
+
+                    if (plan.AllowlistPermittedIpv6 is { Count: > 0 })
+                    {
+                        foreach (var allowV6 in plan.AllowlistPermittedIpv6)
+                        {
+                            AddRemoteIpv6AnyPortPermit(engine, allowV6, WeightLanPermit, $"CoreGuard Permit Allowlist V6 {allowV6}");
+                        }
+                    }
+                }
+
+                // 7. Internet Blackout or Allowlist-Only catch-all: block remaining outbound non-LAN TCP & UDP at weight 10.
+                if (plan.BlockAllOutboundWeb || plan.AllowlistOnlyWeb)
+                {
+                    AddProtocolBlock(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, "CoreGuard CatchAll Block TCP V4", IpProtoTcp, WeightCatchAllBlock);
+                    AddProtocolBlock(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, "CoreGuard CatchAll Block UDP V4", IpProtoUdp, WeightCatchAllBlock);
+                    AddProtocolBlock(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, "CoreGuard CatchAll Block TCP V6", IpProtoTcp, WeightCatchAllBlock);
+                    AddProtocolBlock(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, "CoreGuard CatchAll Block UDP V6", IpProtoUdp, WeightCatchAllBlock);
                 }
 
                 var commitStatus = PInvoke.FwpmTransactionCommit0(engine);
@@ -301,6 +346,12 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
         }
         finally
         {
+            foreach (var rawBlob in blockedAppBlobs)
+            {
+                var ptr = (void*)rawBlob;
+                PInvoke.FwpmFreeMemory0(&ptr);
+            }
+
             if (selfAppIdBlob is not null)
             {
                 var ptr = (void*)selfAppIdBlob;
@@ -514,6 +565,22 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
         };
 
         AddFilterWithConditions(engine, layerKey, name, &cond, 1, FWP_ACTION_TYPE.FWP_ACTION_PERMIT, WeightSelfAppPermit, bootTime: false);
+    }
+
+    private static unsafe void AddAppIdBlock(FWPM_ENGINE_HANDLE engine, Guid layerKey, string name, FWP_BYTE_BLOB* appIdBlob)
+    {
+        var cond = new FWPM_FILTER_CONDITION0
+        {
+            fieldKey = PInvoke.FWPM_CONDITION_ALE_APP_ID,
+            matchType = FWP_MATCH_TYPE.FWP_MATCH_EQUAL,
+            conditionValue = new FWP_CONDITION_VALUE0
+            {
+                type = FWP_DATA_TYPE.FWP_BYTE_BLOB_TYPE,
+                Anonymous = new FWP_CONDITION_VALUE0._Anonymous_e__Union { byteBlob = appIdBlob }
+            }
+        };
+
+        AddFilterWithConditions(engine, layerKey, name, &cond, 1, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime: false);
     }
 
     private static unsafe void AddPortFilter(
@@ -733,10 +800,66 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
         }
     }
 
+    private static unsafe void AddRemoteIpv4AnyPortPermit(
+        FWPM_ENGINE_HANDLE engine,
+        IPAddress ip,
+        byte weight,
+        string name)
+    {
+        var bytes = ip.GetAddressBytes();
+        var hostOrderAddr = BinaryPrimitives.ReadUInt32BigEndian(bytes);
+        var addrAndMask = new FWP_V4_ADDR_AND_MASK { addr = hostOrderAddr, mask = 0xFFFFFFFF };
+
+        var cond = new FWPM_FILTER_CONDITION0
+        {
+            fieldKey = PInvoke.FWPM_CONDITION_IP_REMOTE_ADDRESS,
+            matchType = FWP_MATCH_TYPE.FWP_MATCH_EQUAL,
+            conditionValue = new FWP_CONDITION_VALUE0
+            {
+                type = FWP_DATA_TYPE.FWP_V4_ADDR_MASK,
+                Anonymous = new FWP_CONDITION_VALUE0._Anonymous_e__Union { v4AddrMask = &addrAndMask }
+            }
+        };
+
+        AddFilterWithConditions(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            name, &cond, 1, FWP_ACTION_TYPE.FWP_ACTION_PERMIT, weight, bootTime: false);
+    }
+
+    private static unsafe void AddRemoteIpv6AnyPortPermit(
+        FWPM_ENGINE_HANDLE engine,
+        IPAddress ip,
+        byte weight,
+        string name)
+    {
+        var bytes = ip.GetAddressBytes();
+        var addrAndMask = new FWP_V6_ADDR_AND_MASK { prefixLength = 128 };
+        for (var i = 0; i < 16; i++)
+        {
+            addrAndMask.addr[i] = bytes[i];
+        }
+
+        var cond = new FWPM_FILTER_CONDITION0
+        {
+            fieldKey = PInvoke.FWPM_CONDITION_IP_REMOTE_ADDRESS,
+            matchType = FWP_MATCH_TYPE.FWP_MATCH_EQUAL,
+            conditionValue = new FWP_CONDITION_VALUE0
+            {
+                type = FWP_DATA_TYPE.FWP_V6_ADDR_MASK,
+                Anonymous = new FWP_CONDITION_VALUE0._Anonymous_e__Union { v6AddrMask = &addrAndMask }
+            }
+        };
+
+        AddFilterWithConditions(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+            name, &cond, 1, FWP_ACTION_TYPE.FWP_ACTION_PERMIT, weight, bootTime: false);
+    }
+
     private static string BuildFingerprint(WfpFilterPlan plan) =>
         $"{plan.EnforcementActive}|{plan.BlockExternalDnsPorts}|{plan.BlockQuicUdp443}|" +
         $"{plan.BlockAllOutboundWeb}|{plan.AllowlistOnlyWeb}|" +
         $"{string.Join(',', plan.BlockedDohIpv4.Select(i => i.ToString()).OrderBy(s => s, StringComparer.Ordinal))}|" +
         $"{string.Join(',', plan.BlockedDohIpv6.Select(i => i.ToString()).OrderBy(s => s, StringComparer.Ordinal))}|" +
-        $"{string.Join(',', plan.PermittedUpstreamDnsIps.Select(i => i.ToString()).OrderBy(s => s, StringComparer.Ordinal))}";
+        $"{string.Join(',', plan.PermittedUpstreamDnsIps.Select(i => i.ToString()).OrderBy(s => s, StringComparer.Ordinal))}|" +
+        $"{string.Join(',', (plan.AllowlistPermittedIpv4 ?? []).Select(i => i.ToString()).OrderBy(s => s, StringComparer.Ordinal))}|" +
+        $"{string.Join(',', (plan.AllowlistPermittedIpv6 ?? []).Select(i => i.ToString()).OrderBy(s => s, StringComparer.Ordinal))}|" +
+        $"{string.Join(',', (plan.BlockedAppExecutablePaths ?? []).OrderBy(s => s, StringComparer.OrdinalIgnoreCase))}";
 }

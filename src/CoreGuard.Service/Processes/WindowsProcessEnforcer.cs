@@ -2,19 +2,24 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using CoreGuard.Core.Models;
 using CoreGuard.Core.Processes;
+using CoreGuard.Service.Security;
 using Microsoft.Extensions.Logging;
 using Windows.Win32;
 using Windows.Win32.System.Threading;
 
 namespace CoreGuard.Service.Processes;
 
+public sealed record PendingNewAppCandidate(string Token, string DisplayName, string ExecutablePath);
+
 /// <summary>
-/// Scans running Windows processes every 1s, inspects PE VersionInfo metadata
-/// (OriginalFileName, ProductName, FileDescription) to defeat renamed-.exe bypasses,
-/// exempts CoreGuard.Service's own short-lived helper child processes (netsh/powershell/sc),
-/// and terminates entire process trees for disallowed browsers, VPNs, shells, and focus-blocked apps.
+/// Scans running Windows processes (via real-time ETW triggers and a 1s sweep), inspects PE VersionInfo metadata,
+/// Authenticode signatures, and loaded browser/WebView modules to defeat renamed/edited-.exe bypasses,
+/// exempts CoreGuard.Service's own helper children, and terminates disallowed process trees.
 /// </summary>
-public sealed class WindowsProcessEnforcer(ILogger<WindowsProcessEnforcer> logger)
+public sealed class WindowsProcessEnforcer(
+    ILogger<WindowsProcessEnforcer> logger,
+    AuthenticodeVerifier authenticodeVerifier,
+    ProcessArtifactInspector artifactInspector)
 {
     private sealed record CachedVersionInfo(
         string? FileDescription,
@@ -31,9 +36,17 @@ public sealed class WindowsProcessEnforcer(ILogger<WindowsProcessEnforcer> logge
     public List<BlockedEventRecord> EnforceOnce(
         PolicyConfiguration config,
         DateTimeOffset localNow,
-        IReadOnlySet<string>? remoteUnmanagedBrowserTokens = null)
+        IReadOnlySet<string>? remoteUnmanagedBrowserTokens = null) =>
+        EnforceOnce(config, localNow, remoteUnmanagedBrowserTokens, out _);
+
+    public List<BlockedEventRecord> EnforceOnce(
+        PolicyConfiguration config,
+        DateTimeOffset localNow,
+        IReadOnlySet<string>? remoteUnmanagedBrowserTokens,
+        out List<PendingNewAppCandidate> pendingNewAppCandidates)
     {
         var events = new List<BlockedEventRecord>();
+        pendingNewAppCandidates = [];
         var currentPid = Environment.ProcessId;
 
         Process[] processes;
@@ -56,42 +69,104 @@ public sealed class WindowsProcessEnforcer(ILogger<WindowsProcessEnforcer> logge
                     continue;
                 }
 
-                var info = InspectProcess(proc);
-                if (info is null)
-                {
-                    continue;
-                }
-
-                var decision = ProcessPolicyEvaluator.Evaluate(info, config, localNow, remoteUnmanagedBrowserTokens);
-                if (!decision.ShouldTerminate)
-                {
-                    continue;
-                }
-
-                try
-                {
-                    proc.Kill(entireProcessTree: true);
-                    var record = new BlockedEventRecord(
-                        Guid.NewGuid(),
-                        localNow,
-                        decision.EventKind,
-                        info.ProcessName,
-                        decision.Reason ?? "Terminated by CoreGuard Process Enforcer.");
-                    events.Add(record);
-                    logger.LogInformation("Terminated process tree PID={Pid} ({Name}): {Reason}",
-                        proc.Id, info.ProcessName, record.Reason);
-                }
-                catch (Exception ex)
-                {
-                    logger.LogDebug(ex, "Could not terminate PID={Pid} ({Name}).", proc.Id, info.ProcessName);
-                }
+                EvaluateAndEnforceProcess(
+                    proc,
+                    config,
+                    localNow,
+                    remoteUnmanagedBrowserTokens,
+                    events,
+                    pendingNewAppCandidates);
             }
         }
 
         return events;
     }
 
-    private static ProcessInspectionInfo? InspectProcess(Process proc)
+    public List<BlockedEventRecord> EnforceSinglePid(
+        int pid,
+        PolicyConfiguration config,
+        DateTimeOffset localNow,
+        IReadOnlySet<string>? remoteUnmanagedBrowserTokens,
+        out List<PendingNewAppCandidate> pendingNewAppCandidates)
+    {
+        var events = new List<BlockedEventRecord>();
+        pendingNewAppCandidates = [];
+        if (pid <= 4 || pid == Environment.ProcessId || ServiceOwnedChildPids.ContainsKey(pid))
+        {
+            return events;
+        }
+
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            EvaluateAndEnforceProcess(
+                proc,
+                config,
+                localNow,
+                remoteUnmanagedBrowserTokens,
+                events,
+                pendingNewAppCandidates);
+        }
+        catch (Exception)
+        {
+            // Short-lived process exited before evaluation.
+        }
+
+        return events;
+    }
+
+    private void EvaluateAndEnforceProcess(
+        Process proc,
+        PolicyConfiguration config,
+        DateTimeOffset localNow,
+        IReadOnlySet<string>? remoteUnmanagedBrowserTokens,
+        List<BlockedEventRecord> events,
+        List<PendingNewAppCandidate> pendingNewAppCandidates)
+    {
+        var info = InspectProcess(proc, config);
+        if (info is null)
+        {
+            return;
+        }
+
+        var decision = ProcessPolicyEvaluator.Evaluate(info, config, localNow, remoteUnmanagedBrowserTokens);
+        if (!decision.ShouldTerminate)
+        {
+            return;
+        }
+
+        if (decision.ShouldQueuePendingApproval)
+        {
+            var token = PolicyConfiguration.CanonicalAppToken(info.ProcessName);
+            if (!string.IsNullOrEmpty(token))
+            {
+                pendingNewAppCandidates.Add(new PendingNewAppCandidate(
+                    token,
+                    info.ProcessName,
+                    info.ExecutablePath ?? info.ProcessName));
+            }
+        }
+
+        try
+        {
+            proc.Kill(entireProcessTree: true);
+            var record = new BlockedEventRecord(
+                Guid.NewGuid(),
+                localNow,
+                decision.EventKind,
+                info.ProcessName,
+                decision.Reason ?? "Terminated by CoreGuard Process Enforcer.");
+            events.Add(record);
+            logger.LogInformation("Terminated process tree PID={Pid} ({Name}): {Reason}",
+                proc.Id, info.ProcessName, record.Reason);
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "Could not terminate PID={Pid} ({Name}).", proc.Id, info.ProcessName);
+        }
+    }
+
+    private ProcessInspectionInfo? InspectProcess(Process proc, PolicyConfiguration config)
     {
         string name;
         try
@@ -108,6 +183,12 @@ public sealed class WindowsProcessEnforcer(ILogger<WindowsProcessEnforcer> logge
         string? productName = null;
         string? origFile = null;
         string? company = null;
+        bool? authenticodeValid = null;
+        string? authenticodeSigner = null;
+        string? authenticodeThumbprint = null;
+        string? packageFamilyName = null;
+        var hasBrowserEngine = false;
+        var hasWebView2 = false;
 
         try
         {
@@ -133,6 +214,27 @@ public sealed class WindowsProcessEnforcer(ILogger<WindowsProcessEnforcer> logge
                 productName = cached.ProductName;
                 origFile = cached.OriginalFilename;
                 company = cached.CompanyName;
+
+                var isNonTempWindows = IsNonTempWindowsBinary(exePath);
+                if (!isNonTempWindows)
+                {
+                    if (config.AppBlocker.BlockUnsignedOrTamperedApps)
+                    {
+                        var sig = authenticodeVerifier.VerifyFile(exePath);
+                        authenticodeValid = sig.IsValidSignature;
+                        authenticodeSigner = sig.SignerSubject;
+                        authenticodeThumbprint = sig.ThumbprintSha1;
+                    }
+
+                    if (config.BrowserHardening.BlockEmbeddedWebViewApps ||
+                        (config.BrowserHardening.BlockUnmanagedBrowsers && config.BrowserHardening.AutoDetectHeuristicBrowsers))
+                    {
+                        var artifacts = artifactInspector.InspectRuntimeArtifacts(proc, exePath);
+                        packageFamilyName = artifacts.PackageFamilyName;
+                        hasBrowserEngine = artifacts.HasEmbeddedBrowserEngine;
+                        hasWebView2 = artifacts.HasWebView2Engine;
+                    }
+                }
             }
         }
         catch (Exception)
@@ -147,7 +249,26 @@ public sealed class WindowsProcessEnforcer(ILogger<WindowsProcessEnforcer> logge
             fileDesc,
             productName,
             origFile,
-            company);
+            company,
+            authenticodeValid,
+            authenticodeSigner,
+            authenticodeThumbprint,
+            packageFamilyName,
+            hasBrowserEngine,
+            hasWebView2);
+    }
+
+    private static bool IsNonTempWindowsBinary(string exePath)
+    {
+        var norm = exePath.Trim().Replace('/', '\\');
+        if (!norm.StartsWith(@"C:\Windows\", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return !norm.StartsWith(@"C:\Windows\Temp\", StringComparison.OrdinalIgnoreCase) &&
+               !norm.StartsWith(@"C:\Windows\Tasks\", StringComparison.OrdinalIgnoreCase) &&
+               !norm.StartsWith(@"C:\Windows\Tracing\", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string? TryQueryProcessImagePath(int pid)

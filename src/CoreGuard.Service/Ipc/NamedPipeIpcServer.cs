@@ -8,6 +8,8 @@ using CoreGuard.Core.Engine;
 using CoreGuard.Core.Ipc;
 using CoreGuard.Core.Models;
 using CoreGuard.Service.Network;
+using CoreGuard.Service.Processes;
+using CoreGuard.Service.Security;
 using CoreGuard.Service.Storage;
 using CoreGuard.Service.Workers;
 using Microsoft.Extensions.Logging;
@@ -28,6 +30,10 @@ public sealed class NamedPipeIpcServer(
     ILocalDnsServer localDnsServer,
     DohBootstrapResolver dohBootstrapResolver,
     RemoteBlocklistSyncManager remoteSyncManager,
+    AuthenticodeVerifier authenticodeVerifier,
+    EtwProcessStartMonitor etwProcessMonitor,
+    WindowsAppLockerManager appLockerManager,
+    WindowsHostsFileManager hostsFileManager,
     ILogger<NamedPipeIpcServer> logger)
 {
     private enum ClientRole { App, Agent }
@@ -273,6 +279,7 @@ public sealed class NamedPipeIpcServer(
                 {
                     var concreteDns = localDnsServer as LocalDnsServer;
                     var remoteSnap = remoteSyncManager.CurrentSnapshot;
+                    var appLockerSupported = appLockerManager.IsEditionSupported();
                     var status = await stateStore.ReadAsync(engine => new ServiceStatusSnapshot(
                         Version: typeof(NamedPipeIpcServer).Assembly.GetName().Version?.ToString(3) ?? "0.1.0",
                         ServiceHealthy: true,
@@ -285,7 +292,14 @@ public sealed class NamedPipeIpcServer(
                         LastDnsLatencyMs: concreteDns?.LastUpstreamLatencyMs ?? 0,
                         DnsUpstreamHealthy: concreteDns?.IsUpstreamHealthy ?? true,
                         RemoteDomainCount: remoteSnap.RuleBundle.Domains.Count,
-                        LastRemoteSyncUtc: remoteSnap.LastSyncedUtc), cancellationToken);
+                        LastRemoteSyncUtc: remoteSnap.LastSyncedUtc,
+                        EtwProcessMonitorActive: etwProcessMonitor.IsActive,
+                        AppLockerSupported: appLockerSupported,
+                        AppLockerActive: appLockerSupported && engine.Configuration.Shields.AppLocker.IsEnabled,
+                        HostsFileLockedImmutable: hostsFileManager.IsHostsLockedImmutable,
+                        WindowsEdition: appLockerManager.EditionId,
+                        CustomDnsOverrideCount: engine.Configuration.Dns.CustomOverrides.Count,
+                        NetworkBlockedAppCount: engine.Configuration.Dns.NetworkBlockedAppPaths.Count), cancellationToken);
 
                     return new IpcResponse(
                         request.RequestId,
@@ -613,6 +627,81 @@ public sealed class NamedPipeIpcServer(
                     var res = await stateStore.MutateAsync(
                         e => e.RequestTemporaryAdminWindow(durationMinutes, now), cancellationToken);
                     return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.SetDnsCustomOverrides:
+                {
+                    var rules = DeserializePayload<List<CustomDnsOverrideRule>>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e => e.SetDnsCustomOverrides(rules, now), cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetDnsCustomOverrides");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.SetDnsAllowedDomains:
+                {
+                    var domains = DeserializePayload<List<string>>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e => e.SetDnsAllowedDomains(domains, now), cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetDnsAllowedDomains");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.SetNetworkBlockedApps:
+                {
+                    var appPaths = DeserializePayload<List<string>>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e => e.SetNetworkBlockedApps(appPaths, now), cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetNetworkBlockedApps");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.ProtectApp:
+                {
+                    var dto = DeserializePayload<ProtectAppDto>(request.PayloadJson);
+                    var thumb = !string.IsNullOrWhiteSpace(dto.PinnedAuthenticodeThumbprint)
+                        ? dto.PinnedAuthenticodeThumbprint
+                        : authenticodeVerifier.VerifyFile(dto.ExecutablePath).ThumbprintSha1;
+                    var res = await stateStore.MutateAsync(
+                        e => e.ProtectApp(dto.ExecutablePath, dto.DisplayName, dto.ProtectExecutableImmutable, thumb, now),
+                        cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC ProtectApp");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.UnprotectApp:
+                {
+                    var appIdOrPath = DeserializePayload<string>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e => e.UnprotectApp(appIdOrPath, now), cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC UnprotectApp");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.GrantAppUpdateWindow:
+                {
+                    var dto = DeserializePayload<GrantAppUpdateWindowDto>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(
+                        e => e.GrantAppUpdateWindow(dto.AppId, dto.DurationMinutes, now), cancellationToken);
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.ApprovePendingNewApp:
+                {
+                    var token = DeserializePayload<string>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e =>
+                    {
+                        DefendClockBeforeAction(e, now);
+                        return e.ApprovePendingNewApp(token, now);
+                    }, cancellationToken);
+                    if (res.Succeeded) tamperWatcher.RequestImmediateReconcile("IPC ApprovePendingNewApp");
+                    return new IpcResponse(request.RequestId, Ok: res.Succeeded, Message: res.Message);
+                }
+
+                case IpcCommandType.DismissPendingNewApp:
+                {
+                    var token = DeserializePayload<string>(request.PayloadJson);
+                    var dismissed = await stateStore.MutateAsync(e => e.DismissPendingNewApp(token, now), cancellationToken);
+                    return new IpcResponse(
+                        request.RequestId,
+                        Ok: dismissed,
+                        Message: dismissed ? "Pending app entry dismissed." : "Pending app entry not found.");
                 }
 
                 default:

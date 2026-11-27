@@ -13,7 +13,10 @@ public sealed record WfpFilterPlan(
     bool AllowlistOnlyWeb,
     IReadOnlyList<IPAddress> PermittedUpstreamDnsIps,
     IReadOnlyList<IPAddress> BlockedDohIpv4,
-    IReadOnlyList<IPAddress> BlockedDohIpv6);
+    IReadOnlyList<IPAddress> BlockedDohIpv6,
+    IReadOnlyList<IPAddress>? AllowlistPermittedIpv4 = null,
+    IReadOnlyList<IPAddress>? AllowlistPermittedIpv6 = null,
+    IReadOnlyList<string>? BlockedAppExecutablePaths = null);
 
 /// <summary>
 /// Pure deterministic planner that converts CoreGuard policy + HaGeZi DoH bypass IPs + Captive Portal state
@@ -37,12 +40,20 @@ public static class WfpFilterPlanBuilder
         DnsPolicy dnsPolicy,
         IReadOnlyCollection<string> hageziDohBypassIps,
         bool captivePortalGraceActive,
-        bool scheduleBlackoutActive = false)
+        bool scheduleBlackoutActive = false,
+        IReadOnlyCollection<IPAddress>? allowlistResolvedIps = null)
     {
+        var blockedAppPaths = dnsPolicy.NetworkBlockedAppPaths
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Select(p => p.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
         if (captivePortalGraceActive)
         {
             return new WfpFilterPlan(
-                EnforcementActive: false,
+                EnforcementActive: blockedAppPaths.Count > 0,
                 PermitLoopbackAndDhcp: true,
                 BlockExternalDnsPorts: false,
                 BlockQuicUdp443: false,
@@ -50,12 +61,13 @@ public static class WfpFilterPlanBuilder
                 AllowlistOnlyWeb: false,
                 PermittedUpstreamDnsIps: [],
                 BlockedDohIpv4: [],
-                BlockedDohIpv6: []);
+                BlockedDohIpv6: [],
+                BlockedAppExecutablePaths: blockedAppPaths);
         }
 
         var blackout = dnsPolicy.FirewallMode == FirewallMode.InternetBlackout || scheduleBlackoutActive;
         var allowlistOnly = !blackout && dnsPolicy.FirewallMode == FirewallMode.AllowlistOnly;
-        var enforcementActive = dnsPolicy.Enabled || dnsPolicy.WfpPortBlockEnabled || blackout || allowlistOnly;
+        var enforcementActive = dnsPolicy.Enabled || dnsPolicy.WfpPortBlockEnabled || blackout || allowlistOnly || blockedAppPaths.Count > 0;
 
         if (!enforcementActive)
         {
@@ -87,6 +99,7 @@ public static class WfpFilterPlanBuilder
                              dnsPolicy.BlockQuicAndDohBypassIps;
         var blockedV4 = new List<IPAddress>();
         var blockedV6 = new List<IPAddress>();
+        var blockedDohStrings = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         if (strictDohBlock)
         {
@@ -107,6 +120,7 @@ public static class WfpFilterPlanBuilder
                     continue;
                 }
 
+                blockedDohStrings.Add(canonical);
                 if (ip.AddressFamily == AddressFamily.InterNetwork)
                 {
                     blockedV4.Add(ip);
@@ -114,6 +128,34 @@ public static class WfpFilterPlanBuilder
                 else if (ip.AddressFamily == AddressFamily.InterNetworkV6)
                 {
                     blockedV6.Add(ip);
+                }
+            }
+        }
+
+        var allowV4 = new List<IPAddress>();
+        var allowV6 = new List<IPAddress>();
+        if (allowlistOnly && allowlistResolvedIps is not null)
+        {
+            var seenAllow = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var ip in allowlistResolvedIps)
+            {
+                var canonical = ip.ToString();
+                if (IPAddress.IsLoopback(ip) ||
+                    ip.Equals(IPAddress.Any) ||
+                    ip.Equals(IPAddress.IPv6Any) ||
+                    blockedDohStrings.Contains(canonical) ||
+                    !seenAllow.Add(canonical))
+                {
+                    continue;
+                }
+
+                if (ip.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    allowV4.Add(ip);
+                }
+                else if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+                {
+                    allowV6.Add(ip);
                 }
             }
         }
@@ -127,6 +169,9 @@ public static class WfpFilterPlanBuilder
             AllowlistOnlyWeb: allowlistOnly,
             PermittedUpstreamDnsIps: activeUpstreams,
             BlockedDohIpv4: blockedV4,
-            BlockedDohIpv6: blockedV6);
+            BlockedDohIpv6: blockedV6,
+            AllowlistPermittedIpv4: allowV4,
+            AllowlistPermittedIpv6: allowV6,
+            BlockedAppExecutablePaths: blockedAppPaths);
     }
 }

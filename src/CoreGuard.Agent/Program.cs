@@ -180,8 +180,14 @@ internal static class Program
                 }
 
                 var includeFocusedText = policy.WebFilter.KeywordScope == KeywordBlockingScope.BrowsersAndWindowContent;
-                var fg = scanner.CaptureForegroundWindow(includeFocusedText);
-                if (fg is null || PolicyConfiguration.IsProtectedFromBlocking(fg.ProcessName))
+                var fg = scanner.CaptureForegroundWindow(
+                    includeFocusedText,
+                    shouldSkipUia: (name, exePath) =>
+                        PolicyConfiguration.IsProtectedFromBlocking(name) ||
+                        WebFilterPolicy.IsTrustedScannerProcess(name, exePath, policy.WebFilter));
+                if (fg is null ||
+                    PolicyConfiguration.IsProtectedFromBlocking(fg.ProcessName) ||
+                    WebFilterPolicy.IsTrustedScannerProcess(fg.ProcessName, fg.ExecutablePath, policy.WebFilter))
                 {
                     continue;
                 }

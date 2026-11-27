@@ -1,3 +1,4 @@
+using System.Net;
 using CoreGuard.Core.Models;
 
 namespace CoreGuard.Core.Dns;
@@ -7,26 +8,37 @@ public enum DnsDecisionKind
     ForwardUpstream,
     BlockSinkhole,
     RewriteSafeSearchCname,
-    ReturnNodata
+    ReturnNodata,
+    RewriteStaticIps
 }
 
 public sealed record DnsFilterDecision(
     DnsDecisionKind Kind,
     string Reason,
     string? MatchedRule = null,
-    string? SafeSearchTarget = null);
+    string? SafeSearchTarget = null,
+    IReadOnlyList<IPAddress>? StaticAddresses = null);
 
 /// <summary>
 /// Thread-safe lock-free snapshot DNS filter engine supporting instant atomic reloads of
 /// 100k+ coredpc/HaGeZi domains, allowlist precedence, AllowlistOnly/InternetBlackout firewall modes,
-/// and SafeSearch/YouTube CNAME overrides.
+/// SafeSearch/YouTube CNAME overrides, and user-defined custom DNS CNAME/static IP overrides.
 /// </summary>
 public sealed class DnsFilterEngine
 {
+    private sealed record CompiledCustomOverride(
+        string BareDomain,
+        bool IsWildcard,
+        DnsOverrideKind Kind,
+        string? CnameTarget,
+        IReadOnlyList<IPAddress> StaticAddresses);
+
     private sealed record Snapshot(
         HashSet<string> BlockedDomains,
         HashSet<string> AllowedDomains,
         HashSet<string> SparedExceptionHosts,
+        Dictionary<string, CompiledCustomOverride> ExactOverrides,
+        List<CompiledCustomOverride> WildcardOverrides,
         FirewallMode FirewallMode,
         bool EnforceSafeSearch,
         YouTubeRestrictionMode YouTubeMode,
@@ -36,6 +48,8 @@ public sealed class DnsFilterEngine
         new HashSet<string>(StringComparer.OrdinalIgnoreCase),
         new HashSet<string>(StringComparer.OrdinalIgnoreCase),
         new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+        new Dictionary<string, CompiledCustomOverride>(StringComparer.OrdinalIgnoreCase),
+        [],
         FirewallMode.Standard,
         EnforceSafeSearch: false,
         YouTubeMode: YouTubeRestrictionMode.Unrestricted,
@@ -70,10 +84,41 @@ public sealed class DnsFilterEngine
             .Where(d => !string.IsNullOrEmpty(d))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
+        var exactOverrides = new Dictionary<string, CompiledCustomOverride>(StringComparer.OrdinalIgnoreCase);
+        var wildcardOverrides = new List<CompiledCustomOverride>();
+
+        foreach (var rawRule in config.Dns.CustomOverrides)
+        {
+            if (!DnsOverrideValidator.TryNormalize(rawRule, out var norm, out _) || norm is null)
+            {
+                continue;
+            }
+
+            var isWildcard = norm.DomainPattern.StartsWith("*.", StringComparison.Ordinal);
+            var bare = isWildcard ? norm.DomainPattern[2..] : norm.DomainPattern;
+            var compiled = norm.Kind == DnsOverrideKind.Cname
+                ? new CompiledCustomOverride(bare, isWildcard, DnsOverrideKind.Cname, norm.Target, [])
+                : new CompiledCustomOverride(bare, isWildcard, DnsOverrideKind.StaticIp, null, DnsOverrideValidator.ParseTargetAddresses(norm.Target));
+
+            if (isWildcard)
+            {
+                wildcardOverrides.Add(compiled);
+            }
+            else
+            {
+                exactOverrides[bare] = compiled;
+            }
+        }
+
+        // Most-specific suffix first for deterministic wildcard resolution.
+        wildcardOverrides.Sort((a, b) => b.BareDomain.Length.CompareTo(a.BareDomain.Length));
+
         _snapshot = new Snapshot(
             BlockedDomains: blocked,
             AllowedDomains: allowed,
             SparedExceptionHosts: exceptionHosts,
+            ExactOverrides: exactOverrides,
+            WildcardOverrides: wildcardOverrides,
             FirewallMode: config.Dns.FirewallMode,
             EnforceSafeSearch: config.Dns.EnforceSafeSearchAtDns || config.WebFilter.SafeSearchEnforced,
             YouTubeMode: config.BrowserHardening.YouTubeMode,
@@ -138,6 +183,35 @@ public sealed class DnsFilterEngine
         Snapshot snap,
         string defaultReason)
     {
+        if (MatchCustomOverride(host, snap) is { } customRule)
+        {
+            if (qtype is DnsRecordType.HTTPS or DnsRecordType.SVCB)
+            {
+                return new DnsFilterDecision(
+                    DnsDecisionKind.ReturnNodata,
+                    $"Custom override NODATA ({customRule.BareDomain})",
+                    customRule.IsWildcard ? $"*.{customRule.BareDomain}" : customRule.BareDomain);
+            }
+
+            if (customRule.Kind == DnsOverrideKind.Cname && !string.IsNullOrEmpty(customRule.CnameTarget))
+            {
+                return new DnsFilterDecision(
+                    DnsDecisionKind.RewriteSafeSearchCname,
+                    $"Custom CNAME override -> {customRule.CnameTarget}",
+                    customRule.IsWildcard ? $"*.{customRule.BareDomain}" : customRule.BareDomain,
+                    customRule.CnameTarget);
+            }
+
+            if (customRule.Kind == DnsOverrideKind.StaticIp && customRule.StaticAddresses.Count > 0)
+            {
+                return new DnsFilterDecision(
+                    DnsDecisionKind.RewriteStaticIps,
+                    $"Custom IP override -> {string.Join(", ", customRule.StaticAddresses.Select(ip => ip.ToString()))}",
+                    customRule.IsWildcard ? $"*.{customRule.BareDomain}" : customRule.BareDomain,
+                    StaticAddresses: customRule.StaticAddresses);
+            }
+        }
+
         if (SafeSearchDnsCatalog.ResolveSafeSearchCnameTarget(host, snap.EnforceSafeSearch, snap.YouTubeMode) is { } target)
         {
             if (qtype is DnsRecordType.HTTPS or DnsRecordType.SVCB)
@@ -157,6 +231,25 @@ public sealed class DnsFilterEngine
         }
 
         return new DnsFilterDecision(DnsDecisionKind.ForwardUpstream, defaultReason);
+    }
+
+    private static CompiledCustomOverride? MatchCustomOverride(string host, Snapshot snap)
+    {
+        if (snap.ExactOverrides.TryGetValue(host, out var exact))
+        {
+            return exact;
+        }
+
+        foreach (var wc in snap.WildcardOverrides)
+        {
+            if (string.Equals(host, wc.BareDomain, StringComparison.OrdinalIgnoreCase) ||
+                host.EndsWith("." + wc.BareDomain, StringComparison.OrdinalIgnoreCase))
+            {
+                return wc;
+            }
+        }
+
+        return null;
     }
 
     private static string? MatchesDomainSet(string host, HashSet<string> set)

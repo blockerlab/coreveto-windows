@@ -22,6 +22,7 @@ public partial class MainWindow : Window
 
     private readonly MainViewModel _viewModel;
     private readonly DispatcherTimer _autoRefreshTimer;
+    private readonly DispatcherTimer _countdownTimer;
     private Forms.NotifyIcon? _trayIcon;
     private Drawing.Icon? _trayCustomIcon;
     private Forms.ContextMenuStrip? _trayMenu;
@@ -45,6 +46,12 @@ public partial class MainWindow : Window
             Interval = TimeSpan.FromSeconds(5)
         };
         _autoRefreshTimer.Tick += OnAutoRefreshTick;
+
+        _countdownTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(1)
+        };
+        _countdownTimer.Tick += OnCountdownTick;
 
         InitializeTrayIcon();
         Loaded += OnLoaded;
@@ -193,6 +200,8 @@ public partial class MainWindow : Window
     {
         _autoRefreshTimer.Stop();
         _autoRefreshTimer.Tick -= OnAutoRefreshTick;
+        _countdownTimer.Stop();
+        _countdownTimer.Tick -= OnCountdownTick;
         if (_trayIcon is not null)
         {
             _trayIcon.MouseClick -= OnTrayMouseClick;
@@ -215,6 +224,7 @@ public partial class MainWindow : Window
         {
             await _viewModel.RefreshStatusCommand.ExecuteAsync(null);
             _autoRefreshTimer.Start();
+            _countdownTimer.Start();
         }
         catch (Exception ex)
         {
@@ -242,6 +252,21 @@ public partial class MainWindow : Window
         {
             _isAutoRefreshing = false;
         }
+    }
+
+    private void OnCountdownTick(object? sender, EventArgs e)
+    {
+        if (!IsVisible || WindowState == WindowState.Minimized)
+        {
+            return;
+        }
+
+        if (_viewModel.PendingChanges.Count == 0 && _viewModel.PendingNewAppApprovals.Count == 0)
+        {
+            return;
+        }
+
+        _viewModel.TickPendingCountdowns();
     }
 
     private async void OnSetPasscodeClick(object sender, RoutedEventArgs e)
@@ -323,6 +348,128 @@ public partial class MainWindow : Window
         if (dlg.ShowDialog() == Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath))
         {
             _viewModel.FolderPathInput = dlg.SelectedPath;
+        }
+    }
+
+    private void OnBrowseNetworkBlockedAppClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            using var dlg = new Forms.OpenFileDialog
+            {
+                Title = "Select Executable to Block Outbound Network Access (WFP)",
+                Filter = "Executables (*.exe)|*.exe|All Files (*.*)|*.*"
+            };
+            if (dlg.ShowDialog() == Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.FileName))
+            {
+                _viewModel.NetworkBlockedAppPathInput = dlg.FileName;
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
+    }
+
+    private void OnBrowseProtectedAppClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            using var dlg = new Forms.OpenFileDialog
+            {
+                Title = "Select Executable to Lock with Immutable NTFS ACL & Pin Signature",
+                Filter = "Executables (*.exe)|*.exe|All Files (*.*)|*.*"
+            };
+            if (dlg.ShowDialog() == Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.FileName))
+            {
+                _viewModel.ProtectedAppPathInput = dlg.FileName;
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
+    }
+
+    private void OnExportAuditJsonClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            using var dlg = new Forms.SaveFileDialog
+            {
+                Title = "Export CoreGuard Audit Log as JSON",
+                Filter = "JSON Files (*.json)|*.json",
+                FileName = $"coreguard-audit-{DateTime.Now:yyyyMMdd-HHmm}.json"
+            };
+            if (dlg.ShowDialog() == Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.FileName))
+            {
+                System.IO.File.WriteAllText(dlg.FileName, _viewModel.BuildAuditExportJson());
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
+    }
+
+    private void OnExportAuditCsvClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            using var dlg = new Forms.SaveFileDialog
+            {
+                Title = "Export CoreGuard Audit Log as CSV",
+                Filter = "CSV Files (*.csv)|*.csv",
+                FileName = $"coreguard-audit-{DateTime.Now:yyyyMMdd-HHmm}.csv"
+            };
+            if (dlg.ShowDialog() == Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.FileName))
+            {
+                System.IO.File.WriteAllText(dlg.FileName, _viewModel.BuildAuditExportCsv());
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
+    }
+
+    private void OnBrowseReleasePackageClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            using var dlg = new Forms.OpenFileDialog
+            {
+                Title = "Select Release Binary or Zip Archive",
+                Filter = "Packages (*.zip;*.exe;*.msi)|*.zip;*.exe;*.msi|All Files (*.*)|*.*"
+            };
+            if (dlg.ShowDialog() == Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.FileName))
+            {
+                _viewModel.ReleasePackagePathInput = dlg.FileName;
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
+    }
+
+    private void OnBrowseReleaseEnvelopeClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            using var dlg = new Forms.OpenFileDialog
+            {
+                Title = "Select ReleaseSignature.json Envelope",
+                Filter = "JSON Files (*.json)|*.json|All Files (*.*)|*.*"
+            };
+            if (dlg.ShowDialog() == Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.FileName))
+            {
+                _viewModel.ReleaseEnvelopePathInput = dlg.FileName;
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
         }
     }
 

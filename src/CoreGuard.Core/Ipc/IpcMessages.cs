@@ -37,7 +37,15 @@ public enum IpcCommandType
     SetDailySchedule,
     UnprotectFolder,
     TestDnsProvider,
-    ForceSyncRemoteLists
+    ForceSyncRemoteLists,
+    SetDnsCustomOverrides,
+    SetDnsAllowedDomains,
+    SetNetworkBlockedApps,
+    ProtectApp,
+    UnprotectApp,
+    GrantAppUpdateWindow,
+    ApprovePendingNewApp,
+    DismissPendingNewApp
 }
 
 public sealed record SubmitGenericChangeDto(
@@ -52,6 +60,14 @@ public sealed record OverridePendingChangeDto(Guid ChangeId, string Passcode);
 public sealed record SetPasscodeDto(string NewPasscode, string? CurrentPasscode);
 
 public sealed record ProtectFolderDto(string FolderPath, string DisplayName, FolderProtectionMode Mode);
+
+public sealed record ProtectAppDto(
+    string ExecutablePath,
+    string DisplayName,
+    bool ProtectExecutableImmutable = true,
+    string? PinnedAuthenticodeThumbprint = null);
+
+public sealed record GrantAppUpdateWindowDto(string AppId, int DurationMinutes = 15);
 
 public sealed record DnsOptionsDto(
     bool DisableSmartMultiHomedNameResolution,
@@ -72,7 +88,8 @@ public sealed record AppBlockerUpdateDto(
     IReadOnlyList<string> AlwaysBlockedAppIdentifiers,
     IReadOnlyList<string> BlockedAppIdentifiers,
     IReadOnlyList<string> ApprovedAppIdentifiers,
-    bool FocusModeEnabled);
+    bool FocusModeEnabled,
+    bool BlockUnsignedOrTamperedApps = false);
 
 public sealed record ShieldsCoreUpdateDto(
     bool ServiceDaclHardeningEnabled,
@@ -82,7 +99,9 @@ public sealed record ShieldsCoreUpdateDto(
     bool LockEnforcementFilesImmutable,
     bool BlockVpnAndProxyAppsWhenLocked,
     bool ProtectSensitiveSettingsPanesWhenLocked,
-    IReadOnlyList<string> BlockedSettingsItems);
+    IReadOnlyList<string> BlockedSettingsItems,
+    bool BlockVirtualizationAndWslWhenLocked = false,
+    CliSelfProtectionLevel CliSelfProtectionLevel = CliSelfProtectionLevel.Balanced);
 
 public sealed record IpcRequest(
     Guid RequestId,
@@ -107,4 +126,11 @@ public sealed record ServiceStatusSnapshot(
     long LastDnsLatencyMs = 0,
     bool DnsUpstreamHealthy = true,
     int RemoteDomainCount = 0,
-    DateTimeOffset? LastRemoteSyncUtc = null);
+    DateTimeOffset? LastRemoteSyncUtc = null,
+    bool EtwProcessMonitorActive = false,
+    bool AppLockerSupported = false,
+    bool AppLockerActive = false,
+    bool HostsFileLockedImmutable = false,
+    string WindowsEdition = "",
+    int CustomDnsOverrideCount = 0,
+    int NetworkBlockedAppCount = 0);

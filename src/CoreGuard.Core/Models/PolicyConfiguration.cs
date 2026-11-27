@@ -88,6 +88,30 @@ public enum AppLockerEnforcementMode
     Enforce = 2
 }
 
+public enum DnsOverrideKind
+{
+    Cname = 0,
+    StaticIp = 1
+}
+
+public sealed record CustomDnsOverrideRule
+{
+    public required string DomainPattern { get; init; }
+    public DnsOverrideKind Kind { get; init; } = DnsOverrideKind.Cname;
+    public required string Target { get; init; }
+    public bool MirrorToHosts { get; init; } = true;
+    public string? Note { get; init; }
+}
+
+public sealed record PendingAppApproval
+{
+    public required string Token { get; init; }
+    public required string DisplayName { get; init; }
+    public required string ExecutablePath { get; init; }
+    public DateTimeOffset FirstSeenUtc { get; init; }
+    public DateTimeOffset ReadyAtUtc { get; init; }
+}
+
 public sealed record AppLockerHashRule(
     string Sha256Hex,
     string SourceFileName,
@@ -170,9 +194,16 @@ public sealed record DnsPolicy
     public bool DisableSmartMultiHomedNameResolution { get; init; } = true;
     public bool EnforceSafeSearchAtDns { get; init; } = true;
     public HashSet<string> AllowedDomains { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public List<CustomDnsOverrideRule> CustomOverrides { get; init; } = [];
+    public HashSet<string> NetworkBlockedAppPaths { get; init; } = new(StringComparer.OrdinalIgnoreCase);
 
     public bool HasActiveRestrictions =>
-        Enabled || WfpPortBlockEnabled || FirewallMode != FirewallMode.Standard || BlockQuicAndDohBypassIps;
+        Enabled ||
+        WfpPortBlockEnabled ||
+        FirewallMode != FirewallMode.Standard ||
+        BlockQuicAndDohBypassIps ||
+        CustomOverrides.Count > 0 ||
+        NetworkBlockedAppPaths.Count > 0;
 }
 
 public sealed record WebFilterPolicy
@@ -331,6 +362,70 @@ public sealed record WebFilterPolicy
 
         return string.IsNullOrWhiteSpace(normalized) ? null : normalized;
     }
+
+    public static bool IsTrustedScannerProcess(string processName, string? executablePath, WebFilterPolicy webFilter)
+    {
+        var token = PolicyConfiguration.CanonicalAppToken(processName);
+        if (string.IsNullOrWhiteSpace(token) && string.IsNullOrWhiteSpace(executablePath))
+        {
+            return false;
+        }
+
+        if (webFilter.AutoTrustSafeWindowsApps && !string.IsNullOrWhiteSpace(executablePath))
+        {
+            var norm = executablePath.Trim().Replace('/', '\\');
+            var isTemp = norm.StartsWith(@"C:\Windows\Temp\", StringComparison.OrdinalIgnoreCase) ||
+                         norm.StartsWith(@"C:\Windows\Tasks\", StringComparison.OrdinalIgnoreCase);
+            var isSafeWin = !isTemp &&
+                (norm.StartsWith(@"C:\Windows\System32\", StringComparison.OrdinalIgnoreCase) ||
+                 norm.StartsWith(@"C:\Windows\SystemApps\", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(norm, @"C:\Windows\explorer.exe", StringComparison.OrdinalIgnoreCase));
+            var isBrowserToken = token is "chrome" or "msedge" or "brave" or "firefox" or "opera" or "vivaldi" or "iexplore";
+            if (isSafeWin && !isBrowserToken)
+            {
+                return true;
+            }
+        }
+
+        if (webFilter.TrustedScannerAppIdentifiers.Count == 0)
+        {
+            return false;
+        }
+
+        var fileName = string.IsNullOrWhiteSpace(executablePath)
+            ? string.Empty
+            : Path.GetFileName(executablePath.Trim());
+        var fileStem = string.IsNullOrWhiteSpace(fileName)
+            ? string.Empty
+            : Path.GetFileNameWithoutExtension(fileName);
+
+        foreach (var raw in webFilter.TrustedScannerAppIdentifiers)
+        {
+            var trimmed = raw.Trim();
+            if (string.IsNullOrEmpty(trimmed))
+            {
+                continue;
+            }
+
+            if (string.Equals(processName, trimmed, StringComparison.OrdinalIgnoreCase) ||
+                (!string.IsNullOrEmpty(fileName) && string.Equals(fileName, trimmed, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrEmpty(fileStem) && string.Equals(fileStem, trimmed, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+
+            var trustedCanon = PolicyConfiguration.CanonicalAppToken(trimmed);
+            if (!string.IsNullOrEmpty(trustedCanon) &&
+                (string.Equals(token, trustedCanon, StringComparison.OrdinalIgnoreCase) ||
+                 (!string.IsNullOrEmpty(fileStem) &&
+                  string.Equals(PolicyConfiguration.CanonicalAppToken(fileStem), trustedCanon, StringComparison.OrdinalIgnoreCase))))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 }
 
 public sealed record RemoteBlocklistsPolicy
@@ -411,7 +506,9 @@ public sealed record AppBlockerPolicy
     public DateTimeOffset? LockedUntil { get; init; }
     public DailyScheduleWindow DailySchedule { get; init; } = new();
     public NewAppGuardMode NewAppGuard { get; init; } = NewAppGuardMode.Off;
+    public bool BlockUnsignedOrTamperedApps { get; init; }
     public HashSet<string> ApprovedAppIdentifiers { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public List<PendingAppApproval> PendingNewAppApprovals { get; init; } = [];
     public DailyAllowanceConfig DailyAllowance { get; init; } = new();
     public TemporaryAllowanceLease ActiveAllowanceLease { get; init; } = new();
 
@@ -436,7 +533,8 @@ public sealed record AppBlockerPolicy
 
     public bool HasActiveRestrictions =>
         FocusModeEnabled || AlwaysBlockedAppIdentifiers.Count > 0 || BlockedAppIdentifiers.Count > 0 ||
-        LockedUntil is not null || DailySchedule.Enabled || NewAppGuard != NewAppGuardMode.Off;
+        LockedUntil is not null || DailySchedule.Enabled || NewAppGuard != NewAppGuardMode.Off ||
+        BlockUnsignedOrTamperedApps;
 }
 
 public sealed record ShieldProtectionPolicy
@@ -461,6 +559,7 @@ public sealed record ShieldProtectionPolicy
     public bool BlockVpnAndProxyAppsWhenLocked { get; init; }
     public bool ProtectSensitiveSettingsPanesWhenLocked { get; init; }
     public bool DemoteAdminWhileLocked { get; init; }
+    public bool BlockVirtualizationAndWslWhenLocked { get; init; }
     public OsTamperLockOptions OsTamperLocks { get; init; } = new();
     public AppLockerOptions AppLocker { get; init; } = new();
     public TimeSpan? AdminPrivilegeCustomDelay { get; init; }
@@ -474,7 +573,7 @@ public sealed record ShieldProtectionPolicy
         ServiceDaclHardeningEnabled || SafeModeRegistrationEnabled || SystemTimeAndAuthProtectionEnabled ||
         BlockShellsAndAdminToolsWhenLocked || LockEnforcementFilesImmutable ||
         BlockVpnAndProxyAppsWhenLocked || ProtectSensitiveSettingsPanesWhenLocked || DemoteAdminWhileLocked ||
-        OsTamperLocks.HasAnyLock || AppLocker.IsEnabled;
+        BlockVirtualizationAndWslWhenLocked || OsTamperLocks.HasAnyLock || AppLocker.IsEnabled;
 
     public TimeSpan EffectiveMinimumDelayForSettingsRule(string ruleKey, TimeSpan baseCriticalDelay)
     {

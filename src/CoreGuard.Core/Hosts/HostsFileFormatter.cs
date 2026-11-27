@@ -1,10 +1,12 @@
 using System.Text;
+using CoreGuard.Core.Dns;
+using CoreGuard.Core.Models;
 
 namespace CoreGuard.Core.Hosts;
 
 /// <summary>
 /// Manages the surgical # BEGIN/END COREGUARD HOSTS section inside C:\Windows\System32\drivers\etc\hosts,
-/// preserving all unrelated user entries while writing 0.0.0.0 and :: sinkholes for apex and www. subdomains.
+/// preserving all unrelated user entries while writing static IP overrides and 0.0.0.0 / :: sinkholes.
 /// </summary>
 public static class HostsFileFormatter
 {
@@ -14,7 +16,14 @@ public static class HostsFileFormatter
     public static string MergeHostsContent(
         string existingContent,
         IEnumerable<string> domainsToBlock,
-        bool enabled)
+        bool enabled) =>
+        MergeHostsContent(existingContent, domainsToBlock, enabled, staticIpOverrides: null);
+
+    public static string MergeHostsContent(
+        string existingContent,
+        IEnumerable<string> domainsToBlock,
+        bool enabled,
+        IEnumerable<CustomDnsOverrideRule>? staticIpOverrides)
     {
         var preservedLines = StripCoreGuardBlock(existingContent);
         var sb = new StringBuilder();
@@ -24,19 +33,52 @@ public static class HostsFileFormatter
             sb.Append(line).Append('\n');
         }
 
-        if (!enabled)
+        var overrideEntries = new List<(string Domain, IReadOnlyList<System.Net.IPAddress> Addresses)>();
+        var overriddenHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (staticIpOverrides is not null)
         {
-            return sb.ToString();
+            foreach (var rawRule in staticIpOverrides)
+            {
+                if (!rawRule.MirrorToHosts || rawRule.Kind != DnsOverrideKind.StaticIp)
+                {
+                    continue;
+                }
+
+                if (!DnsOverrideValidator.TryNormalize(rawRule, out var norm, out _) ||
+                    norm is null ||
+                    norm.DomainPattern.StartsWith("*.", StringComparison.Ordinal) ||
+                    !IsValidHostsDomain(norm.DomainPattern))
+                {
+                    continue;
+                }
+
+                var addresses = DnsOverrideValidator.ParseTargetAddresses(norm.Target);
+                if (addresses.Count == 0)
+                {
+                    continue;
+                }
+
+                overrideEntries.Add((norm.DomainPattern, addresses));
+                overriddenHosts.Add(norm.DomainPattern);
+                if (!norm.DomainPattern.StartsWith("www.", StringComparison.Ordinal) &&
+                    norm.DomainPattern.Split('.').Length == 2)
+                {
+                    overriddenHosts.Add($"www.{norm.DomainPattern}");
+                }
+            }
         }
 
-        var normalized = domainsToBlock
-            .Select(d => d.Trim().TrimEnd('.').ToLowerInvariant())
-            .Where(IsValidHostsDomain)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(d => d, StringComparer.OrdinalIgnoreCase)
-            .ToList();
+        var normalizedBlocks = enabled
+            ? domainsToBlock
+                .Select(d => d.Trim().TrimEnd('.').ToLowerInvariant())
+                .Where(d => IsValidHostsDomain(d) && !overriddenHosts.Contains(d))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(d => d, StringComparer.OrdinalIgnoreCase)
+                .ToList()
+            : [];
 
-        if (normalized.Count == 0)
+        if (overrideEntries.Count == 0 && normalizedBlocks.Count == 0)
         {
             return sb.ToString();
         }
@@ -47,12 +89,25 @@ public static class HostsFileFormatter
         }
 
         sb.Append(BeginMarker).Append('\n');
-        foreach (var domain in normalized)
+        foreach (var (domain, addresses) in overrideEntries.OrderBy(o => o.Domain, StringComparer.OrdinalIgnoreCase))
+        {
+            foreach (var ip in addresses)
+            {
+                sb.Append(ip).Append(' ').Append(domain).Append('\n');
+                if (!domain.StartsWith("www.", StringComparison.Ordinal) && domain.Split('.').Length == 2)
+                {
+                    sb.Append(ip).Append(" www.").Append(domain).Append('\n');
+                }
+            }
+        }
+
+        foreach (var domain in normalizedBlocks)
         {
             sb.Append("0.0.0.0 ").Append(domain).Append('\n');
             sb.Append(":: ").Append(domain).Append('\n');
 
-            if (!domain.StartsWith("www.", StringComparison.Ordinal))
+            if (!domain.StartsWith("www.", StringComparison.Ordinal) &&
+                !overriddenHosts.Contains($"www.{domain}"))
             {
                 sb.Append("0.0.0.0 www.").Append(domain).Append('\n');
                 sb.Append(":: www.").Append(domain).Append('\n');

@@ -34,6 +34,7 @@ public sealed class LocalDnsServer : ILocalDnsServer
     private readonly DnsFilterEngine _filterEngine = new();
     private readonly ConcurrentDictionary<string, CachedTargetIps> _safeSearchTargetCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CachedDnsResponse> _responseCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<IPAddress, DateTimeOffset> _allowlistResolvedIps = new();
     private readonly SemaphoreSlim _udpConcurrency = new(MaxConcurrentUdpQueries, MaxConcurrentUdpQueries);
     private readonly SemaphoreSlim _tcpConcurrency = new(MaxConcurrentTcpClients, MaxConcurrentTcpClients);
 
@@ -46,6 +47,7 @@ public sealed class LocalDnsServer : ILocalDnsServer
 
     private volatile string _upstreamDohUrl = DnsProvider.CleanBrowsingFamily.ServerUrl;
     private volatile string? _lastPolicyFingerprint;
+    private volatile bool _allowlistOnlyActive;
     private long _lastUpstreamLatencyMs;
     private int _upstreamHealthy = 1;
 
@@ -66,6 +68,31 @@ public sealed class LocalDnsServer : ILocalDnsServer
     public long LastUpstreamLatencyMs => Interlocked.Read(ref _lastUpstreamLatencyMs);
     public bool IsUpstreamHealthy => Volatile.Read(ref _upstreamHealthy) == 1;
     public Action<string, string>? OnQueryBlocked { get; set; }
+    public Action? OnAllowlistIpsChanged { get; set; }
+
+    public IReadOnlyCollection<IPAddress> GetAllowlistResolvedIps()
+    {
+        if (!_allowlistOnlyActive || _allowlistResolvedIps.IsEmpty)
+        {
+            return [];
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var results = new List<IPAddress>();
+        foreach (var kv in _allowlistResolvedIps)
+        {
+            if (kv.Value > now)
+            {
+                results.Add(kv.Key);
+            }
+            else
+            {
+                _allowlistResolvedIps.TryRemove(kv.Key, out _);
+            }
+        }
+
+        return results;
+    }
 
     public Task StartAsync(
         PolicyConfiguration config,
@@ -185,10 +212,17 @@ public sealed class LocalDnsServer : ILocalDnsServer
 
         _bootstrapResolver?.SetActiveProvider(config.Dns.Provider);
 
+        var nextAllowlistOnly = config.Dns.FirewallMode == FirewallMode.AllowlistOnly && !captivePortalGraceActive;
         var fingerprint = BuildPolicyFingerprint(config, remoteDomains, captivePortalGraceActive, remoteLastSyncedUtc);
         if (string.Equals(fingerprint, _lastPolicyFingerprint, StringComparison.Ordinal))
         {
             return;
+        }
+
+        _allowlistOnlyActive = nextAllowlistOnly;
+        if (!nextAllowlistOnly)
+        {
+            _allowlistResolvedIps.Clear();
         }
 
         _filterEngine.UpdateSnapshot(config, remoteDomains, captivePortalGraceActive);
@@ -425,6 +459,31 @@ public sealed class LocalDnsServer : ILocalDnsServer
             case DnsDecisionKind.ReturnNodata:
                 return DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.NoError);
 
+            case DnsDecisionKind.RewriteStaticIps when decision.StaticAddresses is { Count: > 0 }:
+            {
+                var matching = decision.StaticAddresses
+                    .Where(ip => query.Question.Type switch
+                    {
+                        DnsRecordType.A => ip.AddressFamily == AddressFamily.InterNetwork,
+                        DnsRecordType.AAAA => ip.AddressFamily == AddressFamily.InterNetworkV6,
+                        DnsRecordType.ANY => true,
+                        _ => false
+                    })
+                    .ToList();
+
+                if (matching.Count == 0)
+                {
+                    return DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.NoError);
+                }
+
+                if (_allowlistOnlyActive)
+                {
+                    RecordAllowlistResolvedIps(matching);
+                }
+
+                return DnsWireCodec.BuildAddressResponse(query, matching, ttlSeconds: 60);
+            }
+
             case DnsDecisionKind.RewriteSafeSearchCname when !string.IsNullOrEmpty(decision.SafeSearchTarget):
             {
                 if (query.Question.Type is DnsRecordType.HTTPS or DnsRecordType.SVCB)
@@ -433,11 +492,75 @@ public sealed class LocalDnsServer : ILocalDnsServer
                 }
 
                 var targetIps = await ResolveSafeSearchTargetAsync(decision.SafeSearchTarget, query.Question.Type, ct);
+                if (_allowlistOnlyActive && targetIps.Count > 0)
+                {
+                    RecordAllowlistResolvedIps(targetIps);
+                }
+
                 return DnsWireCodec.BuildCnameAndAddressResponse(query, decision.SafeSearchTarget, targetIps);
             }
 
             default:
-                return await ForwardWithCacheAsync(query, ct);
+            {
+                var raw = await ForwardWithCacheAsync(query, ct);
+                if (_allowlistOnlyActive && raw.Length >= 12)
+                {
+                    var addrs = DnsWireCodec.ExtractResponseAddresses(raw);
+                    if (addrs.Count > 0)
+                    {
+                        RecordAllowlistResolvedIps(addrs);
+                    }
+                }
+
+                return raw;
+            }
+        }
+    }
+
+    private void RecordAllowlistResolvedIps(IReadOnlyList<IPAddress> addresses)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var expires = now.AddMinutes(15);
+        var addedNew = false;
+
+        if (_allowlistResolvedIps.Count >= 512)
+        {
+            foreach (var kv in _allowlistResolvedIps)
+            {
+                if (kv.Value <= now)
+                {
+                    _allowlistResolvedIps.TryRemove(kv.Key, out _);
+                }
+            }
+
+            while (_allowlistResolvedIps.Count >= 512)
+            {
+                var first = _allowlistResolvedIps.Keys.FirstOrDefault();
+                if (first is null || !_allowlistResolvedIps.TryRemove(first, out _))
+                {
+                    break;
+                }
+            }
+        }
+
+        foreach (var ip in addresses)
+        {
+            if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any))
+            {
+                continue;
+            }
+
+            var existed = _allowlistResolvedIps.ContainsKey(ip);
+            _allowlistResolvedIps[ip] = expires;
+            if (!existed)
+            {
+                addedNew = true;
+            }
+        }
+
+        if (addedNew)
+        {
+            OnAllowlistIpsChanged?.Invoke();
         }
     }
 

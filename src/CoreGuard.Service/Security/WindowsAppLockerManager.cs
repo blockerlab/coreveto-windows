@@ -21,6 +21,8 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
     private bool? _editionSupported;
     private DateTimeOffset _lastFailureWarnUtc = DateTimeOffset.MinValue;
 
+    public string EditionId { get; private set; } = string.Empty;
+
     public void InvalidateCache() => _lastAppliedXml = null;
 
     public bool IsEditionSupported()
@@ -34,6 +36,7 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
         {
             using var key = NativeRegistry.LocalMachine().OpenSubKey(CurrentVersionKey, writable: false);
             var editionId = (key?.GetValue("EditionID") as string ?? string.Empty).Trim();
+            EditionId = editionId;
             // Windows Home editions report EditionID starting with "Core" (Core, CoreSingleLanguage, CoreCountrySpecific, CoreN).
             _editionSupported = !string.IsNullOrEmpty(editionId) &&
                                 !editionId.StartsWith("Core", StringComparison.OrdinalIgnoreCase);

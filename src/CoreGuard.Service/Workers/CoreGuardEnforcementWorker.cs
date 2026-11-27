@@ -37,6 +37,7 @@ public sealed class CoreGuardEnforcementWorker(
     WindowsAdminDemotionManager adminDemotionManager,
     NtfsResourceProtector ntfsResourceProtector,
     TamperWatcherService tamperWatcher,
+    EtwProcessStartMonitor etwProcessMonitor,
     HttpClient httpClient,
     ILogger<CoreGuardEnforcementWorker> logger) : BackgroundService
 {
@@ -52,15 +53,18 @@ public sealed class CoreGuardEnforcementWorker(
         logger.LogInformation("CoreGuard.Service starting in Session 0.");
 
         await stateStore.InitializeAsync(stoppingToken);
+        localDnsServer.OnAllowlistIpsChanged = () => tamperWatcher.RequestImmediateReconcile("Allowlist IP resolved");
         tamperWatcher.Start(stoppingToken);
+        etwProcessMonitor.Start(stoppingToken);
 
         var ipcTask = ipcServer.RunAsync(stoppingToken);
         var processLoopTask = RunProcessLoopAsync(stoppingToken);
+        var etwConsumerTask = RunEtwProcessConsumerAsync(stoppingToken);
         var reconcileLoopTask = RunReconcileLoopAsync(stoppingToken);
 
         try
         {
-            await Task.WhenAll(processLoopTask, reconcileLoopTask);
+            await Task.WhenAll(processLoopTask, etwConsumerTask, reconcileLoopTask);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
@@ -148,6 +152,37 @@ public sealed class CoreGuardEnforcementWorker(
         }
     }
 
+    private async Task RunEtwProcessConsumerAsync(CancellationToken stoppingToken)
+    {
+        try
+        {
+            await foreach (var pid in etwProcessMonitor.NewProcessIds.ReadAllAsync(stoppingToken))
+            {
+                try
+                {
+                    var config = await stateStore.ReadAsync(e => e.Configuration, stoppingToken);
+                    var localNow = DateTimeOffset.Now;
+                    var blockedEvents = processEnforcer.EnforceSinglePid(
+                        pid,
+                        config,
+                        localNow,
+                        remoteSyncManager.CurrentSnapshot.UnmanagedBrowserTokens,
+                        out var pendingNewApps);
+
+                    await PersistProcessEnforcementResultsAsync(blockedEvents, pendingNewApps, localNow, stoppingToken);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    logger.LogDebug(ex, "ETW immediate process enforcement failed for PID={Pid}.", pid);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // Clean shutdown.
+        }
+    }
+
     private async Task EnforceProcessesTickAsync(DateTimeOffset localNow, CancellationToken cancellationToken)
     {
         try
@@ -156,25 +191,50 @@ public sealed class CoreGuardEnforcementWorker(
             var blockedEvents = processEnforcer.EnforceOnce(
                 config,
                 localNow,
-                remoteSyncManager.CurrentSnapshot.UnmanagedBrowserTokens);
+                remoteSyncManager.CurrentSnapshot.UnmanagedBrowserTokens,
+                out var pendingNewApps);
 
-            if (blockedEvents.Count > 0)
-            {
-                await stateStore.MutateAsync(engine =>
-                {
-                    foreach (var evt in blockedEvents)
-                    {
-                        engine.Stats.Record(evt);
-                    }
-
-                    return true;
-                }, cancellationToken);
-            }
+            await PersistProcessEnforcementResultsAsync(blockedEvents, pendingNewApps, localNow, cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             logger.LogDebug(ex, "1s process enforcement tick failed.");
         }
+    }
+
+    private async Task PersistProcessEnforcementResultsAsync(
+        List<BlockedEventRecord> blockedEvents,
+        List<PendingNewAppCandidate> pendingNewApps,
+        DateTimeOffset localNow,
+        CancellationToken cancellationToken)
+    {
+        if (blockedEvents.Count == 0 && pendingNewApps.Count == 0)
+        {
+            return;
+        }
+
+        var changed = false;
+        await stateStore.MutateAsync(
+            engine =>
+            {
+                foreach (var evt in blockedEvents)
+                {
+                    engine.Stats.Record(evt);
+                    changed = true;
+                }
+
+                foreach (var candidate in pendingNewApps)
+                {
+                    if (engine.RecordPendingNewApp(candidate.Token, candidate.DisplayName, candidate.ExecutablePath, localNow))
+                    {
+                        changed = true;
+                    }
+                }
+
+                return true;
+            },
+            _ => changed,
+            cancellationToken);
     }
 
     private async Task ReconcileAllAsync(
@@ -316,10 +376,56 @@ public sealed class CoreGuardEnforcementWorker(
         RunIsolated("WindowsOsPolicyHardener", () => osPolicyHardener.Reconcile(config.Shields.OsTamperLocks, isUninstallAuthorized));
         RunIsolated("WindowsAppLockerManager", () => appLockerManager.Reconcile(config, isUninstallAuthorized));
         await RunIsolatedAsync("WindowsAdminDemotionManager", () => adminDemotionManager.ReconcileAsync(now, cancellationToken), cancellationToken);
-        RunIsolated("NtfsResourceProtector", () => ntfsResourceProtector.Reconcile(config.ResourceProtection, now, isUninstallAuthorized));
+        var appVerifications = new List<(string AppId, string? PinnedThumb, string? Warning)>();
+        var resourceTamperEvents = new List<BlockedEventRecord>();
+        RunIsolated("NtfsResourceProtector", () => ntfsResourceProtector.Reconcile(
+            config.ResourceProtection,
+            now,
+            isUninstallAuthorized,
+            (appId, thumb, warn) => appVerifications.Add((appId, thumb, warn)),
+            evt => resourceTamperEvents.Add(evt)));
+
+        if (appVerifications.Count > 0 || resourceTamperEvents.Count > 0)
+        {
+            await RunIsolatedAsync("StateStore(ProtectedApps)", async () =>
+            {
+                var updated = false;
+                await stateStore.MutateAsync(
+                    engine =>
+                    {
+                        foreach (var (appId, thumb, warn) in appVerifications)
+                        {
+                            if (engine.UpdateProtectedAppVerification(appId, thumb, warn))
+                            {
+                                updated = true;
+                            }
+                        }
+
+                        foreach (var evt in resourceTamperEvents)
+                        {
+                            engine.Stats.Record(evt);
+                            updated = true;
+                        }
+
+                        return true;
+                    },
+                    _ => updated,
+                    cancellationToken);
+            }, cancellationToken);
+        }
 
         if (isUninstallAuthorized)
         {
+            await RunIsolatedAsync("WindowsHostsFileManager(Uninstall)", () =>
+                hostsFileManager.ReconcileAsync(
+                    config.WebFilter,
+                    remoteDomains: null,
+                    cancellationToken,
+                    localDnsActive: false,
+                    highPriorityRemoteDomains: null,
+                    customOverrides: null,
+                    lockImmutable: false,
+                    isUninstallAuthorized: true), cancellationToken);
             RunIsolated("WindowsInterfaceDnsManager(Uninstall)", () =>
                 interfaceDnsManager.Reconcile(config.Dns, captivePortalGraceActive: false, isUninstallAuthorized: true, ipv4DnsActive: false, ipv6DnsActive: false));
             await RunIsolatedAsync("WfpFirewallManager(Clear)", async () =>
@@ -400,7 +506,8 @@ public sealed class CoreGuardEnforcementWorker(
                 remoteSnapshot.DohBypassIps,
                 captiveGraceActive,
                 scheduleBlackout,
-                cancellationToken);
+                cancellationToken,
+                localDnsServer.GetAllowlistResolvedIps());
             stateStore.WfpActive = wfpFirewallManager.IsActive;
         }, cancellationToken);
 
@@ -411,7 +518,10 @@ public sealed class CoreGuardEnforcementWorker(
                 remoteSnapshot.RuleBundle.Domains,
                 cancellationToken,
                 localDnsActive: localDnsServer.IsRunning,
-                highPriorityRemoteDomains: remoteSnapshot.RuleBundle.HighPriorityDomains), cancellationToken);
+                highPriorityRemoteDomains: remoteSnapshot.RuleBundle.HighPriorityDomains,
+                customOverrides: config.Dns.CustomOverrides,
+                lockImmutable: config.Shields.LockEnforcementFilesImmutable,
+                isUninstallAuthorized: isUninstallAuthorized), cancellationToken);
         RunIsolated("WindowsSettingsVisibilityWriter", () => settingsVisibilityWriter.Reconcile(config));
 
         RunIsolated("SessionAgentWatchdog", () =>

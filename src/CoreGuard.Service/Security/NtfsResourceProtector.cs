@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using CoreGuard.Core.Models;
@@ -7,15 +8,24 @@ namespace CoreGuard.Service.Security;
 
 /// <summary>
 /// Windows NTFS App &amp; Folder Protector mirroring coreguard-mac ResourceProtectorManager.swift.
-/// Applies SYSTEM-managed Deny-Delete / Deny-Write NTFS ACLs on user-chosen folders &amp; executables
-/// while rejecting OS/profile roots and automatically restoring ACLs when folders are unprotected or uninstalled.
+/// Applies SYSTEM-managed Deny-Delete / Deny-Write NTFS ACLs on user-chosen folders &amp; executables,
+/// verifies pinned Authenticode thumbprints on ProtectedApps,
+/// and automatically restores ACLs when unprotected or uninstalled.
 /// </summary>
-public sealed class NtfsResourceProtector(ILogger<NtfsResourceProtector> logger)
+public sealed class NtfsResourceProtector(
+    ILogger<NtfsResourceProtector> logger,
+    AuthenticodeVerifier authenticodeVerifier)
 {
     private readonly HashSet<string> _trackedProtectedFolders = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _trackedProtectedApps = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _lastTamperEventUtc = new(StringComparer.OrdinalIgnoreCase);
 
-    public void Reconcile(ResourceProtectionPolicy policy, DateTimeOffset nowUtc, bool isUninstallAuthorized)
+    public void Reconcile(
+        ResourceProtectionPolicy policy,
+        DateTimeOffset nowUtc,
+        bool isUninstallAuthorized,
+        Action<string, string?, string?>? onAppVerification = null,
+        Action<BlockedEventRecord>? onTamperEvent = null)
     {
         var currentFolderPaths = policy.ProtectedFolders
             .Select(f => f.Path)
@@ -72,7 +82,39 @@ public sealed class NtfsResourceProtector(ILogger<NtfsResourceProtector> logger)
                 continue;
             }
 
+            var sig = authenticodeVerifier.VerifyFile(app.ExecutablePath);
+            if (string.IsNullOrWhiteSpace(app.PinnedAuthenticodeThumbprint) && sig.IsValidSignature)
+            {
+                onAppVerification?.Invoke(app.Id, sig.ThumbprintSha1, null);
+            }
+
             var inUpdateWindow = app.UpdateWindowUntil is { } until && nowUtc < until;
+            if (!isUninstallAuthorized &&
+                !inUpdateWindow &&
+                !string.IsNullOrWhiteSpace(app.PinnedAuthenticodeThumbprint))
+            {
+                if (!sig.IsValidSignature ||
+                    !string.Equals(sig.ThumbprintSha1, app.PinnedAuthenticodeThumbprint, StringComparison.OrdinalIgnoreCase))
+                {
+                    var warn = $"Authenticode mismatch on protected executable {app.DisplayName}.";
+                    onAppVerification?.Invoke(app.Id, null, warn);
+                    if (!_lastTamperEventUtc.TryGetValue(app.Id, out var lastEvt) || nowUtc - lastEvt > TimeSpan.FromMinutes(5))
+                    {
+                        _lastTamperEventUtc[app.Id] = nowUtc;
+                        onTamperEvent?.Invoke(new BlockedEventRecord(
+                            Guid.NewGuid(),
+                            DateTimeOffset.Now,
+                            BlockedEventKind.TamperAttempt,
+                            app.DisplayName,
+                            warn));
+                    }
+                }
+                else if (!string.IsNullOrEmpty(app.LastUpdateVerificationWarning))
+                {
+                    onAppVerification?.Invoke(app.Id, null, null);
+                }
+            }
+
             if (isUninstallAuthorized || !app.ProtectExecutableImmutable || inUpdateWindow)
             {
                 TryClearFileDenyRules(app.ExecutablePath);
