@@ -1,5 +1,6 @@
 using CoreGuard.Core.Models;
 using CoreGuard.Core.Security;
+using CoreGuard.Service.Platform;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32;
 
@@ -33,21 +34,22 @@ public sealed class WindowsSettingsVisibilityWriter(ILogger<WindowsSettingsVisib
 
         try
         {
-            using var existingKey = Registry.LocalMachine.OpenSubKey(ExplorerPoliciesPath, writable: false);
+            var lm = NativeRegistry.LocalMachine();
+            using var existingKey = lm.OpenSubKey(ExplorerPoliciesPath, writable: false);
             var current = existingKey?.GetValue(ValueName) as string;
 
             if (string.IsNullOrEmpty(desired))
             {
                 if (current is not null)
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(ExplorerPoliciesPath, writable: true);
+                    using var key = lm.OpenSubKey(ExplorerPoliciesPath, writable: true);
                     key?.DeleteValue(ValueName, throwOnMissingValue: false);
                     logger.LogInformation("Cleared Windows SettingsPageVisibility.");
                 }
             }
             else if (!string.Equals(current, desired, StringComparison.Ordinal))
             {
-                using var key = Registry.LocalMachine.CreateSubKey(ExplorerPoliciesPath, writable: true);
+                using var key = lm.CreateSubKey(ExplorerPoliciesPath, writable: true);
                 key.SetValue(ValueName, desired, RegistryValueKind.String);
                 logger.LogInformation("Updated Windows SettingsPageVisibility: {Value}.", desired);
             }

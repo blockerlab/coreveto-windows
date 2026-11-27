@@ -4,7 +4,9 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
+using System.Text.Json;
 using CoreGuard.Core.Dns;
+using CoreGuard.Core.Engine;
 using CoreGuard.Core.Models;
 using Microsoft.Extensions.Logging;
 
@@ -24,6 +26,7 @@ public sealed class LocalDnsServer : ILocalDnsServer
 
     private const int MaxResponseCacheEntries = 4096;
     private const int MaxConcurrentUdpQueries = 64;
+    private const int MaxConcurrentTcpClients = 64;
 
     private readonly HttpClient _httpClient;
     private readonly DohBootstrapResolver? _bootstrapResolver;
@@ -32,6 +35,7 @@ public sealed class LocalDnsServer : ILocalDnsServer
     private readonly ConcurrentDictionary<string, CachedTargetIps> _safeSearchTargetCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CachedDnsResponse> _responseCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _udpConcurrency = new(MaxConcurrentUdpQueries, MaxConcurrentUdpQueries);
+    private readonly SemaphoreSlim _tcpConcurrency = new(MaxConcurrentTcpClients, MaxConcurrentTcpClients);
 
     private CancellationTokenSource? _runCts;
     private UdpClient? _udpV4;
@@ -41,6 +45,7 @@ public sealed class LocalDnsServer : ILocalDnsServer
     private Task? _loopTask;
 
     private volatile string _upstreamDohUrl = DnsProvider.CleanBrowsingFamily.ServerUrl;
+    private volatile string? _lastPolicyFingerprint;
     private long _lastUpstreamLatencyMs;
     private int _upstreamHealthy = 1;
 
@@ -55,8 +60,8 @@ public sealed class LocalDnsServer : ILocalDnsServer
     }
 
     public int ListenPort { get; init; } = 53;
-    public bool IsIpv4Running => _runCts is { IsCancellationRequested: false } && (_udpV4 is not null || _tcpV4 is not null);
-    public bool IsIpv6Running => _runCts is { IsCancellationRequested: false } && (_udpV6 is not null || _tcpV6 is not null);
+    public bool IsIpv4Running => _runCts is { IsCancellationRequested: false } && _udpV4 is not null;
+    public bool IsIpv6Running => _runCts is { IsCancellationRequested: false } && _udpV6 is not null;
     public bool IsRunning => IsIpv4Running || IsIpv6Running;
     public long LastUpstreamLatencyMs => Interlocked.Read(ref _lastUpstreamLatencyMs);
     public bool IsUpstreamHealthy => Volatile.Read(ref _upstreamHealthy) == 1;
@@ -89,17 +94,26 @@ public sealed class LocalDnsServer : ILocalDnsServer
             _logger.LogError(ex, "Failed to bind IPv4 UDP loopback DNS on 127.0.0.1:{Port}.", ListenPort);
         }
 
-        try
+        if (_udpV4 is not null)
         {
-            _tcpV4 = new TcpListener(IPAddress.Loopback, ListenPort);
-            _tcpV4.Start();
-            tasks.Add(RunTcpLoopAsync(_tcpV4, "127.0.0.1", token));
+            try
+            {
+                _tcpV4 = new TcpListener(IPAddress.Loopback, ListenPort);
+                _tcpV4.Start();
+                tasks.Add(RunTcpLoopAsync(_tcpV4, "127.0.0.1", token));
+            }
+            catch (Exception ex)
+            {
+                _tcpV4?.Stop();
+                _tcpV4 = null;
+                _logger.LogWarning(ex, "Failed to bind IPv4 TCP loopback DNS on 127.0.0.1:{Port}.", ListenPort);
+            }
         }
-        catch (Exception ex)
+        else
         {
             _tcpV4?.Stop();
             _tcpV4 = null;
-            _logger.LogWarning(ex, "Failed to bind IPv4 TCP loopback DNS on 127.0.0.1:{Port}.", ListenPort);
+            _logger.LogWarning("Skipping IPv4 TCP loopback DNS because UDP 127.0.0.1:{Port} did not bind.", ListenPort);
         }
 
         if (Socket.OSSupportsIPv6)
@@ -116,17 +130,26 @@ public sealed class LocalDnsServer : ILocalDnsServer
                 _logger.LogWarning(ex, "Failed to bind IPv6 UDP loopback DNS on [::1]:{Port}.", ListenPort);
             }
 
-            try
+            if (_udpV6 is not null)
             {
-                _tcpV6 = new TcpListener(IPAddress.IPv6Loopback, ListenPort);
-                _tcpV6.Start();
-                tasks.Add(RunTcpLoopAsync(_tcpV6, "[::1]", token));
+                try
+                {
+                    _tcpV6 = new TcpListener(IPAddress.IPv6Loopback, ListenPort);
+                    _tcpV6.Start();
+                    tasks.Add(RunTcpLoopAsync(_tcpV6, "[::1]", token));
+                }
+                catch (Exception ex)
+                {
+                    _tcpV6?.Stop();
+                    _tcpV6 = null;
+                    _logger.LogWarning(ex, "Failed to bind IPv6 TCP loopback DNS on [::1]:{Port}.", ListenPort);
+                }
             }
-            catch (Exception ex)
+            else
             {
                 _tcpV6?.Stop();
                 _tcpV6 = null;
-                _logger.LogWarning(ex, "Failed to bind IPv6 TCP loopback DNS on [::1]:{Port}.", ListenPort);
+                _logger.LogWarning("Skipping IPv6 TCP loopback DNS because UDP [::1]:{Port} did not bind.", ListenPort);
             }
         }
 
@@ -150,20 +173,38 @@ public sealed class LocalDnsServer : ILocalDnsServer
     public void ApplyPolicy(
         PolicyConfiguration config,
         IReadOnlySet<string>? remoteDomains,
-        bool captivePortalGraceActive = false)
+        bool captivePortalGraceActive = false,
+        DateTimeOffset? remoteLastSyncedUtc = null)
     {
         if (!string.IsNullOrWhiteSpace(config.Dns.Provider.ServerUrl) &&
             !string.Equals(_upstreamDohUrl, config.Dns.Provider.ServerUrl, StringComparison.OrdinalIgnoreCase))
         {
             _upstreamDohUrl = config.Dns.Provider.ServerUrl;
-            _responseCache.Clear();
             _safeSearchTargetCache.Clear();
         }
 
         _bootstrapResolver?.SetActiveProvider(config.Dns.Provider);
+
+        var fingerprint = BuildPolicyFingerprint(config, remoteDomains, captivePortalGraceActive, remoteLastSyncedUtc);
+        if (string.Equals(fingerprint, _lastPolicyFingerprint, StringComparison.Ordinal))
+        {
+            return;
+        }
+
         _filterEngine.UpdateSnapshot(config, remoteDomains, captivePortalGraceActive);
-        // Clear cached allow responses so newly blocked domains take effect immediately.
         _responseCache.Clear();
+        _lastPolicyFingerprint = fingerprint;
+    }
+
+    private static string BuildPolicyFingerprint(
+        PolicyConfiguration config,
+        IReadOnlySet<string>? remoteDomains,
+        bool captivePortalGraceActive,
+        DateTimeOffset? remoteLastSyncedUtc)
+    {
+        var dnsJson = JsonSerializer.Serialize(config.Dns, PolicyEngineJson.Options);
+        var webJson = JsonSerializer.Serialize(config.WebFilter, PolicyEngineJson.Options);
+        return $"{dnsJson}|{webJson}|{config.BrowserHardening.YouTubeMode}|{captivePortalGraceActive}|{remoteDomains?.Count ?? 0}|{remoteLastSyncedUtc?.UtcTicks ?? 0}";
     }
 
     public async Task StopAsync(CancellationToken cancellationToken)
@@ -206,6 +247,7 @@ public sealed class LocalDnsServer : ILocalDnsServer
     {
         await StopAsync(CancellationToken.None);
         _udpConcurrency.Dispose();
+        _tcpConcurrency.Dispose();
     }
 
     private async Task RunUdpLoopAsync(UdpClient udp, string label, CancellationToken ct)
@@ -227,6 +269,14 @@ public sealed class LocalDnsServer : ILocalDnsServer
                         var response = await HandleDnsPacketAsync(received.Buffer, ct);
                         if (response is not null)
                         {
+                            var maxUdpPayload = DnsWireCodec.GetEdnsMaxUdpPayload(received.Buffer);
+                            if (response.Length > maxUdpPayload &&
+                                DnsWireCodec.TryParseQuery(received.Buffer, out var udpQuery) &&
+                                udpQuery is not null)
+                            {
+                                response = DnsWireCodec.BuildTruncatedResponse(udpQuery, response);
+                            }
+
                             await udp.SendAsync(response, response.Length, received.RemoteEndPoint);
                         }
                     }
@@ -262,6 +312,12 @@ public sealed class LocalDnsServer : ILocalDnsServer
             try
             {
                 var client = await listener.AcceptTcpClientAsync(ct);
+                if (!_tcpConcurrency.Wait(0))
+                {
+                    client.Dispose();
+                    continue;
+                }
+
                 _ = Task.Run(() => HandleTcpClientAsync(client, ct), ct);
             }
             catch (OperationCanceledException)
@@ -281,52 +337,62 @@ public sealed class LocalDnsServer : ILocalDnsServer
 
     private async Task HandleTcpClientAsync(TcpClient client, CancellationToken ct)
     {
-        using (client)
+        try
         {
-            var stream = client.GetStream();
-            var lenBuf = new byte[2];
-            try
+            using (client)
             {
-                // RFC 7766: handle multiple sequential DNS queries over one TCP connection with idle timeout.
-                for (var queries = 0; queries < 32 && !ct.IsCancellationRequested; queries++)
+                var stream = client.GetStream();
+                var lenBuf = new byte[2];
+                try
                 {
-                    using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    idleCts.CancelAfter(TimeSpan.FromSeconds(10));
-
-                    if (!await TryReadExactAsync(stream, lenBuf, idleCts.Token))
+                    // RFC 7766: handle multiple sequential DNS queries over one TCP connection with idle timeout.
+                    for (var queries = 0; queries < 32 && !ct.IsCancellationRequested; queries++)
                     {
-                        break;
-                    }
+                        using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        idleCts.CancelAfter(TimeSpan.FromSeconds(10));
 
-                    var msgLen = BinaryPrimitives.ReadUInt16BigEndian(lenBuf);
-                    if (msgLen < 12 || msgLen > 4096)
-                    {
-                        break;
-                    }
+                        if (!await TryReadExactAsync(stream, lenBuf, idleCts.Token))
+                        {
+                            break;
+                        }
 
-                    var queryBuf = new byte[msgLen];
-                    if (!await TryReadExactAsync(stream, queryBuf, idleCts.Token))
-                    {
-                        break;
-                    }
+                        var msgLen = BinaryPrimitives.ReadUInt16BigEndian(lenBuf);
+                        if (msgLen < 12 || msgLen > 4096)
+                        {
+                            break;
+                        }
 
-                    var response = await HandleDnsPacketAsync(queryBuf, ct);
-                    if (response is null || response.Length > ushort.MaxValue)
-                    {
-                        continue;
-                    }
+                        var queryBuf = new byte[msgLen];
+                        if (!await TryReadExactAsync(stream, queryBuf, idleCts.Token))
+                        {
+                            break;
+                        }
 
-                    var respLenBuf = new byte[2];
-                    BinaryPrimitives.WriteUInt16BigEndian(respLenBuf, (ushort)response.Length);
-                    await stream.WriteAsync(respLenBuf, ct);
-                    await stream.WriteAsync(response, ct);
-                    await stream.FlushAsync(ct);
+                        var response = await HandleDnsPacketAsync(queryBuf, ct);
+                        if (response is null || response.Length > ushort.MaxValue)
+                        {
+                            continue;
+                        }
+
+                        var respLenBuf = new byte[2];
+                        BinaryPrimitives.WriteUInt16BigEndian(respLenBuf, (ushort)response.Length);
+
+                        using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        writeCts.CancelAfter(TimeSpan.FromSeconds(10));
+                        await stream.WriteAsync(respLenBuf, writeCts.Token);
+                        await stream.WriteAsync(response, writeCts.Token);
+                        await stream.FlushAsync(writeCts.Token);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or OperationCanceledException)
+                {
+                    // Client disconnected or idle/write timeout elapsed.
                 }
             }
-            catch (Exception ex) when (ex is IOException or OperationCanceledException)
-            {
-                // Client disconnected or idle timeout elapsed.
-            }
+        }
+        finally
+        {
+            _tcpConcurrency.Release();
         }
     }
 
@@ -348,13 +414,16 @@ public sealed class LocalDnsServer : ILocalDnsServer
             return null;
         }
 
-        var decision = _filterEngine.Evaluate(query.Question.Name);
+        var decision = _filterEngine.Evaluate(query.Question.Name, query.Question.Type);
 
         switch (decision.Kind)
         {
             case DnsDecisionKind.BlockSinkhole:
                 OnQueryBlocked?.Invoke(query.Question.Name, decision.Reason);
-                return DnsWireCodec.BuildBlockedResponse(query);
+                return DnsWireCodec.BuildBlockedResponse(query, useNxDomain: true);
+
+            case DnsDecisionKind.ReturnNodata:
+                return DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.NoError);
 
             case DnsDecisionKind.RewriteSafeSearchCname when !string.IsNullOrEmpty(decision.SafeSearchTarget):
             {
@@ -383,8 +452,10 @@ public sealed class LocalDnsServer : ILocalDnsServer
         }
 
         var raw = await ForwardViaDohAsync(query, ct);
-        // Only cache clean NOERROR responses with at least 1 answer/authority record (never cache SERVFAIL).
-        if (raw.Length >= 12 && (raw[3] & 0x0F) == (byte)DnsResponseCode.NoError)
+        // Only cache non-truncated (TC=0) clean NOERROR responses (never cache SERVFAIL or TC=1 truncated packets).
+        if (raw.Length >= 12 &&
+            (raw[2] & 0x02) == 0 &&
+            (raw[3] & 0x0F) == (byte)DnsResponseCode.NoError)
         {
             if (_responseCache.Count >= MaxResponseCacheEntries)
             {

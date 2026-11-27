@@ -1,4 +1,5 @@
 using CoreGuard.Core;
+using CoreGuard.Service.Platform;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32;
 using Windows.Win32;
@@ -26,7 +27,9 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
     ];
 
     private readonly List<FileSystemWatcher> _fileWatchers = [];
+    private readonly List<Task> _watcherTasks = [];
     private readonly SemaphoreSlim _signal = new(0, 1);
+    private CancellationTokenSource? _internalCts;
     private long _lastSignalTickMs;
 
     public Task<bool> WaitForTamperSignalAsync(TimeSpan timeout, CancellationToken cancellationToken) =>
@@ -36,13 +39,17 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
 
     public void Start(CancellationToken stoppingToken)
     {
+        _internalCts?.Dispose();
+        _internalCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        var ct = _internalCts.Token;
+
         TryWatchFile(Path.GetDirectoryName(CoreGuardConstants.Paths.HostsFile)!, "hosts");
         TryWatchFile(@"C:\Program Files\Mozilla Firefox\distribution", "policies.json");
         TryWatchFile(@"C:\Program Files (x86)\Mozilla Firefox\distribution", "policies.json");
 
         foreach (var subKey in WatchedHklmKeys)
         {
-            _ = Task.Run(() => RunRegistryWatcherLoopAsync(subKey, stoppingToken), stoppingToken);
+            _watcherTasks.Add(Task.Run(() => RunRegistryWatcherLoopAsync(subKey, ct), ct));
         }
     }
 
@@ -79,7 +86,7 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
         {
             try
             {
-                using var key = Registry.LocalMachine.OpenSubKey(subKeyPath, writable: false);
+                using var key = NativeRegistry.LocalMachine().OpenSubKey(subKeyPath, writable: false);
                 if (key is null)
                 {
                     await Task.Delay(TimeSpan.FromSeconds(30), ct);
@@ -149,7 +156,7 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
         }
     }
 
-    private static Task WaitHandleAsync(WaitHandle handle, CancellationToken ct)
+    private static async Task WaitHandleAsync(WaitHandle handle, CancellationToken ct)
     {
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var reg = ThreadPool.RegisterWaitForSingleObject(
@@ -159,16 +166,52 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
             Timeout.Infinite,
             executeOnlyOnce: true);
 
-        var ctReg = ct.Register(static state => ((TaskCompletionSource)state!).TrySetCanceled(), tcs);
-        return tcs.Task.ContinueWith(_ =>
+        using var ctReg = ct.Register(
+            static state =>
+            {
+                var (source, token) = ((TaskCompletionSource, CancellationToken))state!;
+                source.TrySetCanceled(token);
+            },
+            (tcs, ct));
+
+        try
+        {
+            await tcs.Task.ConfigureAwait(false);
+        }
+        finally
         {
             reg.Unregister(null);
-            ctReg.Dispose();
-        }, TaskScheduler.Default);
+        }
     }
 
     public void Dispose()
     {
+        try
+        {
+            _internalCts?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already disposed.
+        }
+
+        if (_watcherTasks.Count > 0)
+        {
+            try
+            {
+                Task.WhenAll(_watcherTasks).Wait(TimeSpan.FromSeconds(1));
+            }
+            catch
+            {
+                // Ignore cancellation / timeout during disposal.
+            }
+
+            _watcherTasks.Clear();
+        }
+
+        _internalCts?.Dispose();
+        _internalCts = null;
+
         foreach (var w in _fileWatchers)
         {
             w.Dispose();

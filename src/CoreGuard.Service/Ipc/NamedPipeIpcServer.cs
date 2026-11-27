@@ -32,6 +32,9 @@ public sealed class NamedPipeIpcServer(
 {
     private enum ClientRole { App, Agent }
 
+    private const int MaxServerInstances = 16;
+    private static readonly TimeSpan IdleReadTimeout = TimeSpan.FromSeconds(120);
+    private static readonly TimeSpan WriteTimeout = TimeSpan.FromSeconds(15);
     private static readonly string[] RejectedPathFragments = [@"\temp\", @"\downloads\", @"\appdata\local\temp\"];
 
     public async Task RunAsync(CancellationToken cancellationToken)
@@ -60,7 +63,14 @@ public sealed class NamedPipeIpcServer(
             {
                 pipe?.Dispose();
                 logger.LogError(ex, "Named Pipe accept loop encountered an error; retrying in 500ms.");
-                await Task.Delay(500, cancellationToken);
+                try
+                {
+                    await Task.Delay(500, cancellationToken);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
             }
         }
     }
@@ -84,7 +94,7 @@ public sealed class NamedPipeIpcServer(
         return NamedPipeServerStreamAcl.Create(
             CoreGuardConstants.IpcPipeName,
             PipeDirection.InOut,
-            NamedPipeServerStream.MaxAllowedServerInstances,
+            MaxServerInstances,
             PipeTransmissionMode.Byte,
             PipeOptions.Asynchronous,
             inBufferSize: 64 * 1024,
@@ -102,21 +112,27 @@ public sealed class NamedPipeIpcServer(
                 return;
             }
 
+            var frameReader = new IpcFrameReader(pipe);
             try
             {
                 while (pipe.IsConnected && !cancellationToken.IsCancellationRequested)
                 {
-                    var request = await IpcFraming.ReadFrameAsync<IpcRequest>(pipe, cancellationToken);
+                    using var readCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    readCts.CancelAfter(IdleReadTimeout);
+                    var request = await frameReader.ReadFrameAsync<IpcRequest>(readCts.Token);
                     if (request is null)
                     {
                         break;
                     }
 
                     var response = await DispatchAsync(request, role, cancellationToken);
-                    await IpcFraming.WriteFrameAsync(pipe, response, cancellationToken);
+
+                    using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    writeCts.CancelAfter(WriteTimeout);
+                    await IpcFraming.WriteFrameAsync(pipe, response, writeCts.Token);
                 }
             }
-            catch (Exception ex) when (ex is IOException or OperationCanceledException)
+            catch (Exception ex) when (ex is IOException or OperationCanceledException or EndOfStreamException)
             {
                 logger.LogDebug(ex, "IPC client disconnected (PID={Pid}).", clientProcessId);
             }
@@ -176,20 +192,23 @@ public sealed class NamedPipeIpcServer(
                 return false;
             }
 
-            var baseDir = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
-            var serviceRoot = Directory.GetParent(baseDir)?.FullName;
-            // Guard against installing directly in Program Files where parent would be C:\Program Files\.
-            if (!string.IsNullOrEmpty(serviceRoot) &&
-                !string.Equals(serviceRoot.TrimEnd('\\'), Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+            var baseDir = Path.GetFullPath(AppContext.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var installRoot = Directory.GetParent(baseDir)?.FullName;
+            if (string.IsNullOrEmpty(installRoot))
             {
-                var rootWithSep = serviceRoot.EndsWith(Path.DirectorySeparatorChar)
-                    ? serviceRoot
-                    : serviceRoot + Path.DirectorySeparatorChar;
-                if (!exePath.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
-                {
-                    rejectReason = $"Client outside CoreGuard install root ({rootWithSep}): {exePath}";
-                    return false;
-                }
+                rejectReason = "Unable to resolve CoreGuard install root.";
+                return false;
+            }
+
+            var expectedExe = role == ClientRole.App
+                ? Path.GetFullPath(Path.Combine(installRoot, "App", "CoreGuard.App.exe"))
+                : Path.GetFullPath(Path.Combine(installRoot, "Agent", "CoreGuard.Agent.exe"));
+            var normalizedExe = Path.GetFullPath(exePath);
+
+            if (!string.Equals(normalizedExe, expectedExe, StringComparison.OrdinalIgnoreCase))
+            {
+                rejectReason = $"Client path mismatch (expected {expectedExe}, got {normalizedExe})";
+                return false;
             }
 
             return true;

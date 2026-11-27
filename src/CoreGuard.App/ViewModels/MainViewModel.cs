@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Globalization;
 using System.Text.Json;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -45,7 +46,11 @@ public sealed partial class MixedServiceItem : ObservableObject
 public sealed partial class MainViewModel : ObservableObject
 {
     private readonly NamedPipeIpcClient _ipcClient = new();
+    private readonly SemaphoreSlim _ipcGate = new(1, 1);
+    private CancellationTokenSource? _feedbackCts;
     private PolicyEngine _localPolicy = new();
+
+    public Func<string, string, bool>? ConfirmAction { get; set; }
 
     public ObservableCollection<string> NavigationTabs { get; } =
     [
@@ -64,7 +69,10 @@ public sealed partial class MainViewModel : ObservableObject
     ];
 
     public IReadOnlyList<DnsProvider> DnsPresets => DnsProvider.BuiltInPresets;
-    public IReadOnlyList<FirewallMode> FirewallModes { get; } = Enum.GetValues<FirewallMode>();
+    // AllowlistOnly is hidden until AllowedDomains editing is exposed in the UI to prevent accidental self-lockout.
+    public IReadOnlyList<FirewallMode> FirewallModes { get; } = Enum.GetValues<FirewallMode>()
+        .Where(m => m != FirewallMode.AllowlistOnly)
+        .ToArray();
     public IReadOnlyList<YouTubeRestrictionMode> YouTubeModes { get; } = Enum.GetValues<YouTubeRestrictionMode>();
     public IReadOnlyList<NewAppGuardMode> NewAppGuardModes { get; } = Enum.GetValues<NewAppGuardMode>();
     public IReadOnlyList<CommandPromptLockMode> CommandPromptLockModes { get; } = Enum.GetValues<CommandPromptLockMode>();
@@ -90,10 +98,17 @@ public sealed partial class MainViewModel : ObservableObject
     private int _selectedTabIndex;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanSubmitActions))]
     private bool _isBusy;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanSubmitActions))]
     private bool _isServiceConnected;
+
+    public bool CanSubmitActions => IsServiceConnected && !IsBusy;
+
+    [ObservableProperty]
+    private bool _isFeedbackVisible = true;
 
     [ObservableProperty]
     private string _serviceStatusBadge = "Connecting to service...";
@@ -195,6 +210,7 @@ public sealed partial class MainViewModel : ObservableObject
     private string _appLockerCustomAllowPathsInput = string.Empty;
 
     [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(ConfirmSelectedPendingCommand))]
     private PendingChange? _selectedPendingChange;
 
     // System Shields & Settings Guard (Tab 2)
@@ -443,11 +459,33 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task RefreshStatusAsync(CancellationToken cancellationToken)
     {
-        await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+        await _ipcGate.WaitAsync(cancellationToken);
+        try
+        {
+            await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+        }
+        finally
+        {
+            _ipcGate.Release();
+        }
     }
 
-    public Task AutoRefreshStatusAsync(CancellationToken cancellationToken) =>
-        RefreshInternalAsync(isAutoRefresh: true, cancellationToken);
+    public async Task AutoRefreshStatusAsync(CancellationToken cancellationToken)
+    {
+        if (!await _ipcGate.WaitAsync(0, cancellationToken))
+        {
+            return;
+        }
+
+        try
+        {
+            await RefreshInternalAsync(isAutoRefresh: true, cancellationToken);
+        }
+        finally
+        {
+            _ipcGate.Release();
+        }
+    }
 
     private async Task RefreshInternalAsync(bool isAutoRefresh, CancellationToken cancellationToken)
     {
@@ -533,6 +571,7 @@ public sealed partial class MainViewModel : ObservableObject
     private async Task TestDnsProviderAsync(CancellationToken cancellationToken)
     {
         if (IsBusy) return;
+        await _ipcGate.WaitAsync(cancellationToken);
         IsBusy = true;
         try
         {
@@ -557,6 +596,7 @@ public sealed partial class MainViewModel : ObservableObject
         finally
         {
             IsBusy = false;
+            _ipcGate.Release();
         }
     }
 
@@ -564,13 +604,17 @@ public sealed partial class MainViewModel : ObservableObject
     private async Task ForceSyncRemoteListsAsync(CancellationToken cancellationToken)
     {
         if (IsBusy) return;
+        await _ipcGate.WaitAsync(cancellationToken);
         IsBusy = true;
         try
         {
             SetFeedback("Syncing 14 CoreDPC feeds + HaGeZi DoH IPs...", "Info");
             var resp = await SendSingleAsync(IpcCommandType.ForceSyncRemoteLists, true, cancellationToken);
             SetFeedback(resp.Message ?? (resp.Ok ? "Synced." : "Sync failed."), resp.Ok ? "Success" : "Error");
-            await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+            if (resp.Ok)
+            {
+                await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+            }
         }
         catch (Exception ex)
         {
@@ -579,6 +623,7 @@ public sealed partial class MainViewModel : ObservableObject
         finally
         {
             IsBusy = false;
+            _ipcGate.Release();
         }
     }
 
@@ -711,23 +756,28 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task ApplyCooldownSettingsAsync(CancellationToken cancellationToken)
     {
-        if (!double.TryParse(StandardDelayMinutesText, out var stdMins) || stdMins < 1 ||
-            !double.TryParse(CriticalDelayHoursText, out var critHours) || critHours < 1)
+        if (!double.TryParse(StandardDelayMinutesText, NumberStyles.Float, CultureInfo.InvariantCulture, out var stdMins) ||
+            stdMins is < 1 or > 2880 ||
+            !double.TryParse(CriticalDelayHoursText, NumberStyles.Float, CultureInfo.InvariantCulture, out var critHours) ||
+            critHours is < 1 or > 48)
         {
-            SetFeedback("Enter valid positive numbers for Standard Delay (min) and Critical Floor (hr).", "Warning");
+            SetFeedback("Enter Standard Delay between 1 and 2880 minutes and Critical Floor between 1 and 48 hours.", "Warning");
             return;
         }
 
         var settings = new CooldownSettings
         {
-            StandardDelay = CooldownSettings.Clamp(TimeSpan.FromMinutes(stdMins)),
-            CriticalMinimumDelay = CooldownSettings.Clamp(TimeSpan.FromHours(critHours)),
+            StandardDelay = TimeSpan.FromMinutes(stdMins),
+            CriticalMinimumDelay = TimeSpan.FromHours(critHours),
             PermitDirectTightening = PermitDirectTightening
         };
         await SendMutationAsync(IpcCommandType.SetCooldownSettings, settings, cancellationToken);
     }
 
-    [RelayCommand]
+    private bool CanConfirmSelectedPending() =>
+        SelectedPendingChange is { } pending && pending.ReadyAt <= DateTimeOffset.UtcNow;
+
+    [RelayCommand(CanExecute = nameof(CanConfirmSelectedPending))]
     private async Task ConfirmSelectedPendingAsync(CancellationToken cancellationToken)
     {
         if (SelectedPendingChange is null)
@@ -755,6 +805,14 @@ public sealed partial class MainViewModel : ObservableObject
     private async Task ApplyDnsAndFirewallAsync(CancellationToken cancellationToken)
     {
         if (IsBusy) return;
+        if (SelectedFirewallMode == FirewallMode.InternetBlackout &&
+            _localPolicy.Configuration.Dns.FirewallMode != FirewallMode.InternetBlackout &&
+            !Confirm("Confirm Internet Blackout", "Internet Blackout blocks ALL outbound non-LAN internet traffic at kernel WFP level (preserving LAN/SSH only). Reverting requires Critical cooldown. Continue?"))
+        {
+            return;
+        }
+
+        await _ipcGate.WaitAsync(cancellationToken);
         IsBusy = true;
         var messages = new List<string>();
         var anyQueued = false;
@@ -769,6 +827,11 @@ public sealed partial class MainViewModel : ObservableObject
 
             // Order matters: set provider BEFORE enabling DNS so initial provider choice applies immediately without cooldown!
             var providerResp = await SendSingleAsync(IpcCommandType.SetDnsProvider, provider, cancellationToken);
+            if (!providerResp.Ok)
+            {
+                SetFeedback(providerResp.Message ?? "Failed to update DNS provider.", "Error");
+                return;
+            }
             if (!string.IsNullOrWhiteSpace(providerResp.Message))
             {
                 messages.Add(providerResp.Message);
@@ -783,6 +846,11 @@ public sealed partial class MainViewModel : ObservableObject
                 RemoteListsEnabled: RemoteListsEnabled,
                 BlockQuicAndDohBypassIps: BlockQuicAndDohBypassIps);
             var optResp = await SendSingleAsync(IpcCommandType.SetDnsOptions, optionsDto, cancellationToken);
+            if (!optResp.Ok)
+            {
+                SetFeedback(optResp.Message ?? "Failed to update DNS options.", "Error");
+                return;
+            }
             if (!string.IsNullOrWhiteSpace(optResp.Message))
             {
                 messages.Add(optResp.Message);
@@ -790,6 +858,11 @@ public sealed partial class MainViewModel : ObservableObject
             }
 
             var enableResp = await SendSingleAsync(IpcCommandType.SetDnsEnabled, DnsEnforcementEnabled, cancellationToken);
+            if (!enableResp.Ok)
+            {
+                SetFeedback(enableResp.Message ?? "Failed to toggle DNS enforcement.", "Error");
+                return;
+            }
             if (!string.IsNullOrWhiteSpace(enableResp.Message))
             {
                 messages.Add(enableResp.Message);
@@ -797,6 +870,11 @@ public sealed partial class MainViewModel : ObservableObject
             }
 
             var fwResp = await SendSingleAsync(IpcCommandType.SetFirewallMode, SelectedFirewallMode, cancellationToken);
+            if (!fwResp.Ok)
+            {
+                SetFeedback(fwResp.Message ?? "Failed to update WFP firewall mode.", "Error");
+                return;
+            }
             if (!string.IsNullOrWhiteSpace(fwResp.Message))
             {
                 messages.Add(fwResp.Message);
@@ -813,6 +891,7 @@ public sealed partial class MainViewModel : ObservableObject
         finally
         {
             IsBusy = false;
+            _ipcGate.Release();
         }
     }
 
@@ -881,8 +960,15 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private Task ApplyShieldsCoreAsync(CancellationToken cancellationToken)
+    private async Task ApplyShieldsCoreAsync(CancellationToken cancellationToken)
     {
+        if (ServiceDaclHardeningEnabled &&
+            !_localPolicy.Configuration.Shields.ServiceDaclHardeningEnabled &&
+            !Confirm("Confirm Service DACL Hardening", "Enabling Service DACL Hardening prevents administrators from stopping CoreGuardService or altering its Services/SafeBoot registry keys until disabled via cooldown. Continue?"))
+        {
+            return;
+        }
+
         var dto = new ShieldsCoreUpdateDto(
             ServiceDaclHardeningEnabled: ServiceDaclHardeningEnabled,
             SafeModeRegistrationEnabled: SafeModeRegistrationEnabled,
@@ -892,18 +978,27 @@ public sealed partial class MainViewModel : ObservableObject
             BlockVpnAndProxyAppsWhenLocked: BlockVpnAndProxyAppsWhenLocked,
             ProtectSensitiveSettingsPanesWhenLocked: ProtectSensitiveSettingsPanesWhenLocked,
             BlockedSettingsItems: [.. SplitTokens(BlockedSettingsItemsInput)]);
-        return SendMutationAsync(IpcCommandType.SetShieldsCore, dto, cancellationToken);
+        await SendMutationAsync(IpcCommandType.SetShieldsCore, dto, cancellationToken);
     }
 
     [RelayCommand]
     private async Task ApplyDailyScheduleAsync(CancellationToken cancellationToken)
     {
-        if (!int.TryParse(ScheduleStartHourText, out var sh) || sh is < 0 or > 23 ||
-            !int.TryParse(ScheduleStartMinuteText, out var sm) || sm is < 0 or > 59 ||
-            !int.TryParse(ScheduleEndHourText, out var eh) || eh is < 0 or > 23 ||
-            !int.TryParse(ScheduleEndMinuteText, out var em) || em is < 0 or > 59)
+        if (!int.TryParse(ScheduleStartHourText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var sh) || sh is < 0 or > 23 ||
+            !int.TryParse(ScheduleStartMinuteText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var sm) || sm is < 0 or > 59 ||
+            !int.TryParse(ScheduleEndHourText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var eh) || eh is < 0 or > 23 ||
+            !int.TryParse(ScheduleEndMinuteText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var em) || em is < 0 or > 59)
         {
             SetFeedback("Enter valid schedule hours (0-23) and minutes (0-59).", "Warning");
+            return;
+        }
+
+        var currentSched = _localPolicy.Configuration.AppBlocker.DailySchedule;
+        if (ScheduleEnabled &&
+            ScheduleInternetBlackout &&
+            !(currentSched.Enabled && currentSched.EnforcesInternetBlackout) &&
+            !Confirm("Confirm Scheduled Internet Blackout", "During the configured Daily Schedule window, ALL outbound non-LAN internet traffic will be blocked at WFP level (preserving LAN/SSH only). Continue?"))
+        {
             return;
         }
 
@@ -923,7 +1018,8 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task ApplyDailyAllowanceAsync(CancellationToken cancellationToken)
     {
-        if (!int.TryParse(DailyAllowanceBudgetMinutesText, out var budget) || budget < 1)
+        if (!int.TryParse(DailyAllowanceBudgetMinutesText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var budget) ||
+            budget is < 1 or > 240)
         {
             SetFeedback("Enter a valid Daily Allowance budget (1-240 minutes).", "Warning");
             return;
@@ -932,7 +1028,7 @@ public sealed partial class MainViewModel : ObservableObject
         var cfg = _localPolicy.Configuration.AppBlocker.DailyAllowance with
         {
             Enabled = DailyAllowanceEnabled,
-            DailyBudgetMinutes = Math.Clamp(budget, 1, 240),
+            DailyBudgetMinutes = budget,
             EligibleAppIdentifiers = SplitTokens(DailyAllowanceEligibleAppsInput)
         };
         await SendMutationAsync(IpcCommandType.SetDailyAllowance, cfg, cancellationToken);
@@ -947,19 +1043,39 @@ public sealed partial class MainViewModel : ObservableObject
         SendMutationAsync(IpcCommandType.EndAllowanceBreakEarly, true, cancellationToken);
 
     [RelayCommand]
-    private Task LockFocusOneHourAsync(CancellationToken cancellationToken) =>
-        SendMutationAsync(IpcCommandType.LockFocusSession, DateTimeOffset.UtcNow.AddHours(1), cancellationToken);
+    private async Task LockFocusOneHourAsync(CancellationToken cancellationToken)
+    {
+        if (!Confirm("Confirm Commitment Lock", "Lock Focus Session for 1 hour? All pending cooldown changes will extend until the lock expires and cannot be cancelled early."))
+        {
+            return;
+        }
+
+        await SendMutationAsync(IpcCommandType.LockFocusSession, DateTimeOffset.UtcNow.AddHours(1), cancellationToken);
+    }
 
     [RelayCommand]
-    private Task LockFocusFourHoursAsync(CancellationToken cancellationToken) =>
-        SendMutationAsync(IpcCommandType.LockFocusSession, DateTimeOffset.UtcNow.AddHours(4), cancellationToken);
+    private async Task LockFocusFourHoursAsync(CancellationToken cancellationToken)
+    {
+        if (!Confirm("Confirm Commitment Lock", "Lock Focus Session for 4 hours? All pending cooldown changes will extend until the lock expires and cannot be cancelled early."))
+        {
+            return;
+        }
+
+        await SendMutationAsync(IpcCommandType.LockFocusSession, DateTimeOffset.UtcNow.AddHours(4), cancellationToken);
+    }
 
     [RelayCommand]
     private async Task LockFocusCustomAsync(CancellationToken cancellationToken)
     {
-        if (!int.TryParse(CustomFocusLockMinutesText, out var mins) || mins < 5 || mins > 43_200)
+        if (!int.TryParse(CustomFocusLockMinutesText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var mins) ||
+            mins is < 5 or > 43_200)
         {
             SetFeedback("Enter a custom focus lock duration between 5 and 43200 minutes (30 days).", "Warning");
+            return;
+        }
+
+        if (!Confirm("Confirm Commitment Lock", $"Lock Focus Session for {mins} minutes ({FormatRemaining(TimeSpan.FromMinutes(mins))})? This cannot be cancelled early."))
+        {
             return;
         }
 
@@ -967,12 +1083,35 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private Task ApplyAdminDemotionAsync(CancellationToken cancellationToken) =>
-        SendMutationAsync(IpcCommandType.SetDemoteAdminWhileLocked, DemoteAdminWhileLocked, cancellationToken);
+    private async Task ApplyAdminDemotionAsync(CancellationToken cancellationToken)
+    {
+        if (DemoteAdminWhileLocked &&
+            !_localPolicy.Configuration.Shields.DemoteAdminWhileLocked &&
+            !Confirm("Confirm Admin Demotion", "Enabling Standard-User Demotion removes your user account from BUILTIN\\Administrators while locked. Restoring admin requires a cooldown or emergency passcode. Continue?"))
+        {
+            return;
+        }
+
+        await SendMutationAsync(IpcCommandType.SetDemoteAdminWhileLocked, DemoteAdminWhileLocked, cancellationToken);
+    }
 
     [RelayCommand]
-    private Task ApplyOsTamperLocksAsync(CancellationToken cancellationToken)
+    private async Task ApplyOsTamperLocksAsync(CancellationToken cancellationToken)
     {
+        var cur = _localPolicy.Configuration.Shields.OsTamperLocks;
+        var enablingLock =
+            (DisableTaskManager && !cur.DisableTaskManager) ||
+            (DisableRegistryTools && !cur.DisableRegistryTools) ||
+            (HideRunDialog && !cur.HideRunDialog) ||
+            (DisableControlPanelAndSettings && !cur.DisableControlPanelAndSettings) ||
+            (SelectedCommandPromptLock != CommandPromptLockMode.Off && cur.CommandPromptLock == CommandPromptLockMode.Off);
+
+        if (enablingLock &&
+            !Confirm("Confirm OS Tamper Locks", "Enabling Windows OS Tamper Locks disables Task Manager, Registry Editor, Win+R, Control Panel/Settings, or CMD across HKLM and all user hives. Reverting requires Critical cooldown. Continue?"))
+        {
+            return;
+        }
+
         var opts = new OsTamperLockOptions
         {
             DisableTaskManager = DisableTaskManager,
@@ -983,12 +1122,19 @@ public sealed partial class MainViewModel : ObservableObject
             ExemptShellAndAdminTokens = SplitTokens(ExemptShellTokensInput),
             CustomBlockedProcessTokens = SplitTokens(CustomBlockedProcessTokensInput)
         };
-        return SendMutationAsync(IpcCommandType.SetOsTamperLocks, opts, cancellationToken);
+        await SendMutationAsync(IpcCommandType.SetOsTamperLocks, opts, cancellationToken);
     }
 
     [RelayCommand]
-    private Task ApplyAppLockerOptionsAsync(CancellationToken cancellationToken)
+    private async Task ApplyAppLockerOptionsAsync(CancellationToken cancellationToken)
     {
+        if (SelectedAppLockerMode == AppLockerEnforcementMode.Enforce &&
+            _localPolicy.Configuration.Shields.AppLocker.Mode != AppLockerEnforcementMode.Enforce &&
+            !Confirm("Confirm AppLocker Enforce Mode", "Switching AppLocker to Enforce mode blocks non-exempt executables at kernel launch (Pro/Enterprise/Education). Reverting requires cooldown. Continue?"))
+        {
+            return;
+        }
+
         var opts = new AppLockerOptions
         {
             Mode = SelectedAppLockerMode,
@@ -998,7 +1144,7 @@ public sealed partial class MainViewModel : ObservableObject
             CustomDenyPaths = SplitTokens(AppLockerCustomDenyPathsInput),
             CustomAllowPaths = SplitTokens(AppLockerCustomAllowPathsInput)
         };
-        return SendMutationAsync(IpcCommandType.SetAppLockerOptions, opts, cancellationToken);
+        await SendMutationAsync(IpcCommandType.SetAppLockerOptions, opts, cancellationToken);
     }
 
     [RelayCommand]
@@ -1006,18 +1152,32 @@ public sealed partial class MainViewModel : ObservableObject
         SendMutationAsync(IpcCommandType.RequestTemporaryAdminWindow, 15, cancellationToken);
 
     [RelayCommand]
-    private Task RequestUninstallAsync(CancellationToken cancellationToken) =>
-        SendMutationAsync(IpcCommandType.RequestUninstall, true, cancellationToken);
+    private async Task RequestUninstallAsync(CancellationToken cancellationToken)
+    {
+        if (!Confirm("Confirm Uninstall Request", "Request uninstall authorization? Under active protections this queues at Critical cooldown (or can be overridden with your emergency passcode) so service cleanup can proceed once confirmed."))
+        {
+            return;
+        }
+
+        await SendMutationAsync(IpcCommandType.RequestUninstall, true, cancellationToken);
+    }
 
     [RelayCommand]
-    private Task ProtectFolderAsync(CancellationToken cancellationToken) =>
-        SendMutationAsync(
+    private async Task ProtectFolderAsync(CancellationToken cancellationToken)
+    {
+        if (!ResourceProtectionPolicy.IsSafeProtectableFolderPath(FolderPathInput))
+        {
+            SetFeedback("Cannot protect Windows system roots, bare drives, or bare user profile directories.", "Warning");
+            return;
+        }
+
+        var rawName = System.IO.Path.GetFileName(FolderPathInput.TrimEnd('\\', '/', ' '));
+        var displayName = string.IsNullOrWhiteSpace(rawName) ? "Protected Folder" : rawName;
+        await SendMutationAsync(
             IpcCommandType.ProtectFolder,
-            new ProtectFolderDto(
-                FolderPathInput,
-                System.IO.Path.GetFileName(FolderPathInput.TrimEnd('\\')) ?? "Protected Folder",
-                SelectedFolderProtectionMode),
+            new ProtectFolderDto(FolderPathInput.Trim(), displayName, SelectedFolderProtectionMode),
             cancellationToken);
+    }
 
     [RelayCommand]
     private async Task UnprotectSelectedFolderAsync(CancellationToken cancellationToken)
@@ -1033,22 +1193,24 @@ public sealed partial class MainViewModel : ObservableObject
 
     public async Task<bool> SetEmergencyPasscodeAsync(string newPasscode, string? currentPasscode, CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(newPasscode) || newPasscode.Trim().Length < 4)
+        var trimmedNew = (newPasscode ?? string.Empty).Trim();
+        if (trimmedNew.Length < 4)
         {
             SetFeedback("Enter a new emergency passcode of at least 4 characters.", "Warning");
             return false;
         }
 
+        var trimmedCurrent = string.IsNullOrWhiteSpace(currentPasscode) ? null : currentPasscode.Trim();
         return await SendMutationAsync(
             IpcCommandType.SetPasscode,
-            new SetPasscodeDto(newPasscode, string.IsNullOrWhiteSpace(currentPasscode) ? null : currentPasscode),
+            new SetPasscodeDto(trimmedNew, trimmedCurrent),
             cancellationToken);
     }
 
     public Task<bool> ClearEmergencyPasscodeAsync(string? currentPasscode, CancellationToken cancellationToken) =>
         SendMutationAsync(
             IpcCommandType.ClearPasscode,
-            string.IsNullOrWhiteSpace(currentPasscode) ? null : currentPasscode,
+            string.IsNullOrWhiteSpace(currentPasscode) ? null : currentPasscode.Trim(),
             cancellationToken);
 
     public async Task<bool> OverrideSelectedPendingAsync(string passcode, CancellationToken cancellationToken)
@@ -1067,14 +1229,54 @@ public sealed partial class MainViewModel : ObservableObject
 
         return await SendMutationAsync(
             IpcCommandType.OverridePendingChange,
-            new OverridePendingChangeDto(SelectedPendingChange.Id, passcode),
+            new OverridePendingChangeDto(SelectedPendingChange.Id, passcode.Trim()),
             cancellationToken);
     }
 
+    [RelayCommand]
+    private void DismissFeedback()
+    {
+        _feedbackCts?.Cancel();
+        IsFeedbackVisible = false;
+    }
+
+    public void ReportUiError(Exception ex) => SetFeedback($"UI error: {ex.Message}", "Error");
+
+    private bool Confirm(string title, string message) =>
+        ConfirmAction?.Invoke(title, message) ?? true;
+
     private void SetFeedback(string message, string tone)
     {
+        _feedbackCts?.Cancel();
+        _feedbackCts?.Dispose();
+        _feedbackCts = null;
+
         ActionFeedbackMessage = message;
         FeedbackTone = tone;
+        IsFeedbackVisible = true;
+
+        if (tone is "Success" or "Info")
+        {
+            var cts = new CancellationTokenSource();
+            _feedbackCts = cts;
+            _ = AutoDismissFeedbackAsync(cts);
+        }
+    }
+
+    private async Task AutoDismissFeedbackAsync(CancellationTokenSource cts)
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(8), cts.Token);
+            if (!cts.IsCancellationRequested)
+            {
+                IsFeedbackVisible = false;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Superseded by newer feedback or manual dismiss.
+        }
     }
 
     private Task<IpcResponse> SendSingleAsync<T>(IpcCommandType command, T payload, CancellationToken cancellationToken) =>
@@ -1085,6 +1287,7 @@ public sealed partial class MainViewModel : ObservableObject
     private async Task<bool> SendMutationAsync<T>(IpcCommandType command, T payload, CancellationToken cancellationToken)
     {
         if (IsBusy) return false;
+        await _ipcGate.WaitAsync(cancellationToken);
         IsBusy = true;
         try
         {
@@ -1096,7 +1299,11 @@ public sealed partial class MainViewModel : ObservableObject
                     ? "Warning"
                     : "Success";
             SetFeedback(msg, tone);
-            await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+            if (resp.Ok)
+            {
+                await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+            }
+
             return resp.Ok;
         }
         catch (Exception ex)
@@ -1107,6 +1314,7 @@ public sealed partial class MainViewModel : ObservableObject
         finally
         {
             IsBusy = false;
+            _ipcGate.Release();
         }
     }
 
@@ -1140,41 +1348,25 @@ public sealed partial class MainViewModel : ObservableObject
         TotalKeywordBlocks = snapshot.Stats.TotalKeywordBlocks;
         TotalTamperBlocks = snapshot.Stats.TotalTamperBlocks;
 
-        // Always update live read-only collections (preserving selection by Id/Path when possible).
+        // Always update live read-only collections without UI flicker (preserving selection by Id/Path when possible).
         var selectedPendingId = SelectedPendingChange?.Id;
-        PendingChanges.Clear();
-        foreach (var item in snapshot.PendingChanges)
-        {
-            PendingChanges.Add(item);
-        }
+        SyncCollection(PendingChanges, snapshot.PendingChanges, p => p.Id);
         if (selectedPendingId is { } pid)
         {
             SelectedPendingChange = PendingChanges.FirstOrDefault(p => p.Id == pid);
         }
 
         var selectedFolderPath = SelectedProtectedFolder?.Path;
-        ProtectedFolders.Clear();
-        foreach (var f in snapshot.Configuration.ResourceProtection.ProtectedFolders)
-        {
-            ProtectedFolders.Add(f);
-        }
+        SyncCollection(ProtectedFolders, snapshot.Configuration.ResourceProtection.ProtectedFolders, f => f.Path, StringComparer.OrdinalIgnoreCase);
         if (selectedFolderPath is not null)
         {
             SelectedProtectedFolder = ProtectedFolders.FirstOrDefault(f =>
                 string.Equals(f.Path, selectedFolderPath, StringComparison.OrdinalIgnoreCase));
         }
 
-        AuditEntries.Clear();
-        foreach (var entry in snapshot.AuditLog.AsEnumerable().Reverse())
-        {
-            AuditEntries.Add(entry);
-        }
-
-        RecentBlockedEvents.Clear();
-        foreach (var evt in snapshot.Stats.RecentBlockedEvents.AsEnumerable().Reverse())
-        {
-            RecentBlockedEvents.Add(evt);
-        }
+        SyncCollection(AuditEntries, snapshot.AuditLog.AsEnumerable().Reverse().ToList(), e => e.Id);
+        SyncCollection(RecentBlockedEvents, snapshot.Stats.RecentBlockedEvents.AsEnumerable().Reverse().ToList(), e => e.Id);
+        ConfirmSelectedPendingCommand.NotifyCanExecuteChanged();
 
         // During background 5s auto-refresh, don't clobber unsaved form inputs the user is actively typing!
         if (!overwriteUserEdits)
@@ -1182,8 +1374,8 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
-        StandardDelayMinutesText = ((int)Math.Round(snapshot.Cooldown.StandardDelay.TotalMinutes)).ToString();
-        CriticalDelayHoursText = snapshot.Cooldown.CriticalMinimumDelay.TotalHours.ToString("0.#");
+        StandardDelayMinutesText = ((int)Math.Round(snapshot.Cooldown.StandardDelay.TotalMinutes)).ToString(CultureInfo.InvariantCulture);
+        CriticalDelayHoursText = snapshot.Cooldown.CriticalMinimumDelay.TotalHours.ToString("0.#", CultureInfo.InvariantCulture);
         PermitDirectTightening = snapshot.Cooldown.PermitDirectTightening;
 
         DemoteAdminWhileLocked = shields.DemoteAdminWhileLocked;
@@ -1286,7 +1478,47 @@ public sealed partial class MainViewModel : ObservableObject
         ScheduleFocusAppsAndWeb = ab.DailySchedule.EnforcesFocusAppsAndWeb;
 
         DailyAllowanceEnabled = ab.DailyAllowance.Enabled;
-        DailyAllowanceBudgetMinutesText = ab.DailyAllowance.DailyBudgetMinutes.ToString();
+        DailyAllowanceBudgetMinutesText = ab.DailyAllowance.DailyBudgetMinutes.ToString(CultureInfo.InvariantCulture);
         DailyAllowanceEligibleAppsInput = string.Join(", ", ab.DailyAllowance.EligibleAppIdentifiers.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+    }
+
+    private static void SyncCollection<T, TKey>(
+        ObservableCollection<T> target,
+        IList<T> source,
+        Func<T, TKey> keySelector,
+        IEqualityComparer<TKey>? comparer = null) where TKey : notnull
+    {
+        comparer ??= EqualityComparer<TKey>.Default;
+        if (target.Count == source.Count)
+        {
+            var sameKeys = true;
+            for (var i = 0; i < target.Count; i++)
+            {
+                if (!comparer.Equals(keySelector(target[i]), keySelector(source[i])))
+                {
+                    sameKeys = false;
+                    break;
+                }
+            }
+
+            if (sameKeys)
+            {
+                for (var i = 0; i < target.Count; i++)
+                {
+                    if (!EqualityComparer<T>.Default.Equals(target[i], source[i]))
+                    {
+                        target[i] = source[i];
+                    }
+                }
+
+                return;
+            }
+        }
+
+        target.Clear();
+        foreach (var item in source)
+        {
+            target.Add(item);
+        }
     }
 }

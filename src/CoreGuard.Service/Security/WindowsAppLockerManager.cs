@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Xml.Linq;
 using CoreGuard.Core.Models;
 using CoreGuard.Core.Security;
+using CoreGuard.Service.Platform;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32;
 
@@ -15,8 +16,10 @@ namespace CoreGuard.Service.Security;
 public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> logger)
 {
     private const string CurrentVersionKey = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    private static readonly TimeSpan FailureWarnInterval = TimeSpan.FromMinutes(10);
     private string? _lastAppliedXml;
     private bool? _editionSupported;
+    private DateTimeOffset _lastFailureWarnUtc = DateTimeOffset.MinValue;
 
     public void InvalidateCache() => _lastAppliedXml = null;
 
@@ -29,7 +32,7 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
 
         try
         {
-            using var key = Registry.LocalMachine.OpenSubKey(CurrentVersionKey, writable: false);
+            using var key = NativeRegistry.LocalMachine().OpenSubKey(CurrentVersionKey, writable: false);
             var editionId = (key?.GetValue("EditionID") as string ?? string.Empty).Trim();
             // Windows Home editions report EditionID starting with "Core" (Core, CoreSingleLanguage, CoreCountrySpecific, CoreN).
             _editionSupported = !string.IsNullOrEmpty(editionId) &&
@@ -102,7 +105,16 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "Failed to apply AppLocker policy; falling back to WindowsProcessEnforcer.");
+            var now = DateTimeOffset.UtcNow;
+            if (now - _lastFailureWarnUtc >= FailureWarnInterval)
+            {
+                _lastFailureWarnUtc = now;
+                logger.LogWarning(ex, "Failed to apply AppLocker policy; falling back to WindowsProcessEnforcer (next warning in 10m).");
+            }
+            else
+            {
+                logger.LogDebug(ex, "AppLocker policy apply still failing; using WindowsProcessEnforcer fallback.");
+            }
         }
     }
 

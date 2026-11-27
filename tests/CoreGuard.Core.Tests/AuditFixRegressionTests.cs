@@ -336,4 +336,131 @@ public sealed class AuditFixRegressionTests
         Assert.Contains(@"%PROGRAMFILES%\*", xml32, StringComparison.Ordinal);
         Assert.DoesNotContain(@"%PROGRAMFILES(X86)%\*", xml32, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public async Task IpcFrameReader_ReadsBackToBackFramesOnNonSeekableStream_AndDetectsTruncatedEof()
+    {
+        using var backing = new MemoryStream();
+        var req1 = new IpcRequest(Guid.NewGuid(), IpcCommandType.GetStatus);
+        var req2 = new IpcRequest(Guid.NewGuid(), IpcCommandType.SetDnsEnabled, "true");
+        await IpcFraming.WriteFrameAsync(backing, req1, CancellationToken.None);
+        await IpcFraming.WriteFrameAsync(backing, req2, CancellationToken.None);
+        backing.Position = 0;
+
+        using var nonSeekable = new NonSeekableReadStream(backing);
+        var reader = new IpcFrameReader(nonSeekable);
+        var decoded1 = await reader.ReadFrameAsync<IpcRequest>(CancellationToken.None);
+        var decoded2 = await reader.ReadFrameAsync<IpcRequest>(CancellationToken.None);
+        var decoded3 = await reader.ReadFrameAsync<IpcRequest>(CancellationToken.None);
+
+        Assert.Equal(req1.RequestId, decoded1!.RequestId);
+        Assert.Equal(req2.RequestId, decoded2!.RequestId);
+        Assert.Null(decoded3);
+
+        // Truncated EOF without newline must throw EndOfStreamException
+        using var truncated = new NonSeekableReadStream(new MemoryStream("{\"command\":\"getStatus\""u8.ToArray()));
+        var truncReader = new IpcFrameReader(truncated);
+        await Assert.ThrowsAsync<EndOfStreamException>(() => truncReader.ReadFrameAsync<IpcRequest>(CancellationToken.None));
+    }
+
+    [Fact]
+    public void DefendClockTamper_AccumulatesSubThresholdSteps_AndFlags45mCrossRebootForwardJump()
+    {
+        var engine = new PolicyEngine();
+        engine.DefendClockTamper(new SystemBootClockReading("boot-1", 1_000, T0));
+        var sub = engine.SubmitChange("dns:disable", "Disable DNS", ChangeDirection.Loosening, PolicyChangeSeverity.Standard, "{}", T0);
+        var originalReadyAt = sub.QueuedChange!.ReadyAt;
+
+        var wall = T0;
+        long tick = 1_000;
+        for (var i = 0; i < 10; i++)
+        {
+            wall = wall.AddSeconds(101);
+            tick += 1_000;
+            engine.DefendClockTamper(new SystemBootClockReading("boot-1", tick, wall));
+        }
+
+        Assert.True(engine.PendingChanges[0].ReadyAt - originalReadyAt >= TimeSpan.FromSeconds(900));
+
+        // Cross-reboot +45m jump must require online verification and NOT advance HighestObservedUtc to the forged time.
+        var beforeCrossRebootHighWater = engine.ClockAnchor!.HighestObservedUtc;
+        var forgedTime = beforeCrossRebootHighWater.AddMinutes(45);
+        var crossEval = engine.DefendClockTamper(new SystemBootClockReading("boot-2", 500, forgedTime));
+        Assert.True(crossEval.RequiresOnlineVerification);
+        Assert.Equal(beforeCrossRebootHighWater, engine.ClockAnchor!.HighestObservedUtc);
+    }
+
+    [Fact]
+    public void PasscodeDigest_SupportsV2Pbkdf2AndLegacyV1_AndPersistsLockoutAcrossRoundTrip()
+    {
+        var v2 = PasscodeDigest.Create("My-Strong-Secret");
+        Assert.Equal(2, v2.Version);
+        Assert.Equal(210_000, v2.Iterations);
+        Assert.True(v2.Verify("My-Strong-Secret"));
+        Assert.False(v2.Verify("Wrong"));
+
+        // Legacy v1 single SHA-256 verification
+        var salt = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        var passBytes = System.Text.Encoding.UTF8.GetBytes("LegacyPass123");
+        var combined = new byte[salt.Length + passBytes.Length];
+        Buffer.BlockCopy(salt, 0, combined, 0, salt.Length);
+        Buffer.BlockCopy(passBytes, 0, combined, salt.Length, passBytes.Length);
+        var v1 = new PasscodeDigest(
+            Convert.ToBase64String(salt),
+            Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(combined)));
+        Assert.Equal(1, v1.Version);
+        Assert.True(v1.Verify("LegacyPass123"));
+
+        var engine = new PolicyEngine();
+        engine.SetPasscode("My-Strong-Secret", null, T0);
+        engine.SetDnsEnabled(true, T0);
+        var q = engine.SetDnsEnabled(false, T0.AddMinutes(1)).QueuedChange!;
+        for (var i = 0; i < 5; i++)
+        {
+            Assert.False(engine.OverridePendingChangeWithPasscode(q.Id, "bad", T0.AddMinutes(2)).Succeeded);
+        }
+
+        var json = PolicyEngineJson.SerializeState(engine);
+        var restored = PolicyEngineJson.DeserializeState(json);
+        Assert.NotNull(restored.PasscodeLockoutUntil);
+        var blockedAfterRestart = restored.OverridePendingChangeWithPasscode(q.Id, "My-Strong-Secret", T0.AddMinutes(5));
+        Assert.False(blockedAfterRestart.Succeeded);
+        Assert.Contains("Too many failed", blockedAfterRestart.Message);
+
+        var backupJson = PolicyEngineJson.SerializeBackup(engine.ExportBackup(T0));
+        Assert.DoesNotContain("passcodeLockoutUntil", backupJson, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void QueuePending_ReplacesUpdatedPayloadWithoutShorteningCooldown_AndDeserializeNormalizesNulls()
+    {
+        var engine = new PolicyEngine();
+        var s1 = engine.SubmitChange("web.test", "First", ChangeDirection.Loosening, PolicyChangeSeverity.Standard, "{\"v\":1}", T0);
+        var s2 = engine.SubmitChange("web.test", "Same", ChangeDirection.Loosening, PolicyChangeSeverity.Standard, "{\"v\":1}", T0.AddMinutes(2));
+        Assert.Equal(s1.QueuedChange!.ReadyAt, s2.QueuedChange!.ReadyAt);
+
+        var s3 = engine.SubmitChange("web.test", "Updated", ChangeDirection.Loosening, PolicyChangeSeverity.Standard, "{\"v\":2}", T0.AddMinutes(5));
+        Assert.Single(engine.PendingChanges);
+        Assert.Equal("{\"v\":2}", engine.PendingChanges[0].PayloadJson);
+        Assert.Equal(T0.AddMinutes(20), engine.PendingChanges[0].ReadyAt);
+        Assert.Contains("not shortened", s3.Message);
+
+        var sparseEngine = PolicyEngineJson.DeserializeState("{\"pendingChanges\":null,\"auditLog\":null,\"configuration\":null}");
+        Assert.True(sparseEngine.SetDnsEnabled(true, T0).AppliedImmediately);
+    }
+
+    private sealed class NonSeekableReadStream(Stream inner) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() => inner.Flush();
+        public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => inner.ReadAsync(buffer, cancellationToken);
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
 }

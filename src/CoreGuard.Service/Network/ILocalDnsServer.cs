@@ -11,6 +11,10 @@ public interface ILocalDnsServer : IAsyncDisposable
 {
     bool IsRunning { get; }
     Task StartAsync(PolicyConfiguration config, IReadOnlySet<string>? remoteDomains, CancellationToken cancellationToken);
-    void ApplyPolicy(PolicyConfiguration config, IReadOnlySet<string>? remoteDomains, bool captivePortalGraceActive = false);
+    void ApplyPolicy(
+        PolicyConfiguration config,
+        IReadOnlySet<string>? remoteDomains,
+        bool captivePortalGraceActive = false,
+        DateTimeOffset? remoteLastSyncedUtc = null);
     Task StopAsync(CancellationToken cancellationToken);
 }

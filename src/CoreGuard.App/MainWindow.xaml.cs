@@ -23,6 +23,8 @@ public partial class MainWindow : Window
     private readonly MainViewModel _viewModel;
     private readonly DispatcherTimer _autoRefreshTimer;
     private Forms.NotifyIcon? _trayIcon;
+    private Drawing.Icon? _trayCustomIcon;
+    private Forms.ContextMenuStrip? _trayMenu;
     private bool _allowExit;
     private bool _isAutoRefreshing;
 
@@ -31,7 +33,11 @@ public partial class MainWindow : Window
         InitializeComponent();
         FitWithinWorkArea();
 
-        _viewModel = new MainViewModel();
+        _viewModel = new MainViewModel
+        {
+            ConfirmAction = (title, message) =>
+                System.Windows.MessageBox.Show(this, message, title, MessageBoxButton.YesNo, MessageBoxImage.Warning) == MessageBoxResult.Yes
+        };
         DataContext = _viewModel;
 
         _autoRefreshTimer = new DispatcherTimer
@@ -102,19 +108,28 @@ public partial class MainWindow : Window
     {
         try
         {
-            Drawing.Icon? icon = null;
             var res = Application.GetResourceStream(new Uri("pack://application:,,,/Assets/CoreGuard.ico"));
             if (res?.Stream is not null)
             {
                 using var stream = res.Stream;
-                icon = new Drawing.Icon(stream);
+                _trayCustomIcon = new Drawing.Icon(stream);
             }
 
-            var menu = new Forms.ContextMenuStrip();
-            menu.Items.Add("Open CoreGuard", null, (_, _) => Dispatcher.Invoke(RestoreFromTray));
-            menu.Items.Add("Refresh Status", null, (_, _) => Dispatcher.Invoke(() => _ = _viewModel.RefreshStatusCommand.ExecuteAsync(null)));
-            menu.Items.Add(new Forms.ToolStripSeparator());
-            menu.Items.Add("Exit UI (Service Keeps Running)", null, (_, _) => Dispatcher.Invoke(() =>
+            _trayMenu = new Forms.ContextMenuStrip();
+            _trayMenu.Items.Add("Open CoreGuard", null, (_, _) => _ = Dispatcher.InvokeAsync(RestoreFromTray));
+            _trayMenu.Items.Add("Refresh Status", null, (_, _) => _ = Dispatcher.InvokeAsync(async () =>
+            {
+                try
+                {
+                    await _viewModel.RefreshStatusCommand.ExecuteAsync(null);
+                }
+                catch (Exception ex)
+                {
+                    _viewModel.ReportUiError(ex);
+                }
+            }));
+            _trayMenu.Items.Add(new Forms.ToolStripSeparator());
+            _trayMenu.Items.Add("Exit UI (Service Keeps Running)", null, (_, _) => _ = Dispatcher.InvokeAsync(() =>
             {
                 _allowExit = true;
                 Close();
@@ -123,11 +138,12 @@ public partial class MainWindow : Window
             _trayIcon = new Forms.NotifyIcon
             {
                 Text = "CoreGuard for Windows",
-                Icon = icon ?? Drawing.SystemIcons.Shield,
-                ContextMenuStrip = menu,
+                Icon = _trayCustomIcon ?? Drawing.SystemIcons.Shield,
+                ContextMenuStrip = _trayMenu,
                 Visible = true
             };
-            _trayIcon.DoubleClick += (_, _) => Dispatcher.Invoke(RestoreFromTray);
+            _trayIcon.MouseClick += OnTrayMouseClick;
+            _trayIcon.DoubleClick += OnTrayDoubleClick;
         }
         catch
         {
@@ -135,7 +151,18 @@ public partial class MainWindow : Window
         }
     }
 
-    private void RestoreFromTray()
+    private void OnTrayMouseClick(object? sender, Forms.MouseEventArgs e)
+    {
+        if (e.Button == Forms.MouseButtons.Left)
+        {
+            _ = Dispatcher.InvokeAsync(RestoreFromTray);
+        }
+    }
+
+    private void OnTrayDoubleClick(object? sender, EventArgs e) =>
+        _ = Dispatcher.InvokeAsync(RestoreFromTray);
+
+    public void RestoreFromTray()
     {
         Show();
         if (WindowState == WindowState.Minimized)
@@ -153,6 +180,10 @@ public partial class MainWindow : Window
     {
         if (!_allowExit && _trayIcon is not null)
         {
+            NewPasscodeBox.Password = string.Empty;
+            OverridePasscodeBox.Password = string.Empty;
+            RecoveryPassphraseBox.Password = string.Empty;
+            _viewModel.RecoveryCardPayloadText = string.Empty;
             e.Cancel = true;
             Hide();
         }
@@ -161,24 +192,39 @@ public partial class MainWindow : Window
     private void OnWindowClosed(object? sender, EventArgs e)
     {
         _autoRefreshTimer.Stop();
+        _autoRefreshTimer.Tick -= OnAutoRefreshTick;
         if (_trayIcon is not null)
         {
+            _trayIcon.MouseClick -= OnTrayMouseClick;
+            _trayIcon.DoubleClick -= OnTrayDoubleClick;
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
             _trayIcon = null;
         }
+
+        _trayMenu?.Dispose();
+        _trayMenu = null;
+        _trayCustomIcon?.Dispose();
+        _trayCustomIcon = null;
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
         Loaded -= OnLoaded;
-        await _viewModel.RefreshStatusCommand.ExecuteAsync(null);
-        _autoRefreshTimer.Start();
+        try
+        {
+            await _viewModel.RefreshStatusCommand.ExecuteAsync(null);
+            _autoRefreshTimer.Start();
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
     }
 
     private async void OnAutoRefreshTick(object? sender, EventArgs e)
     {
-        if (_isAutoRefreshing || _viewModel.IsBusy || !IsVisible)
+        if (_isAutoRefreshing || _viewModel.IsBusy || !IsVisible || WindowState == WindowState.Minimized)
         {
             return;
         }
@@ -188,6 +234,10 @@ public partial class MainWindow : Window
         {
             await _viewModel.AutoRefreshStatusAsync(CancellationToken.None);
         }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
         finally
         {
             _isAutoRefreshing = false;
@@ -196,31 +246,69 @@ public partial class MainWindow : Window
 
     private async void OnSetPasscodeClick(object sender, RoutedEventArgs e)
     {
-        var newPass = NewPasscodeBox.Password;
-        var currentPass = OverridePasscodeBox.Password;
-        var ok = await _viewModel.SetEmergencyPasscodeAsync(newPass, currentPass, CancellationToken.None);
-        if (ok)
+        if (!_viewModel.CanSubmitActions)
         {
-            NewPasscodeBox.Password = string.Empty;
-            OverridePasscodeBox.Password = string.Empty;
+            return;
+        }
+
+        try
+        {
+            var newPass = NewPasscodeBox.Password;
+            var currentPass = OverridePasscodeBox.Password;
+            var ok = await _viewModel.SetEmergencyPasscodeAsync(newPass, currentPass, CancellationToken.None);
+            if (ok)
+            {
+                NewPasscodeBox.Password = string.Empty;
+                OverridePasscodeBox.Password = string.Empty;
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
         }
     }
 
     private async void OnClearPasscodeClick(object sender, RoutedEventArgs e)
     {
-        var currentPass = OverridePasscodeBox.Password;
-        var ok = await _viewModel.ClearEmergencyPasscodeAsync(currentPass, CancellationToken.None);
-        if (ok)
+        if (!_viewModel.CanSubmitActions)
         {
-            OverridePasscodeBox.Password = string.Empty;
+            return;
+        }
+
+        try
+        {
+            var currentPass = OverridePasscodeBox.Password;
+            var ok = await _viewModel.ClearEmergencyPasscodeAsync(currentPass, CancellationToken.None);
+            if (ok)
+            {
+                OverridePasscodeBox.Password = string.Empty;
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
         }
     }
 
     private async void OnOverridePendingClick(object sender, RoutedEventArgs e)
     {
-        var pass = OverridePasscodeBox.Password;
-        await _viewModel.OverrideSelectedPendingAsync(pass, CancellationToken.None);
-        OverridePasscodeBox.Password = string.Empty;
+        if (!_viewModel.CanSubmitActions)
+        {
+            return;
+        }
+
+        try
+        {
+            var pass = OverridePasscodeBox.Password;
+            if (await _viewModel.OverrideSelectedPendingAsync(pass, CancellationToken.None))
+            {
+                OverridePasscodeBox.Password = string.Empty;
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
     }
 
     private void OnBrowseFolderClick(object sender, RoutedEventArgs e)
@@ -240,16 +328,30 @@ public partial class MainWindow : Window
 
     private void OnGenerateRecoveryCardClick(object sender, RoutedEventArgs e)
     {
-        var pass = RecoveryPassphraseBox.Password;
-        _viewModel.GenerateEncryptedRecoveryCard(pass);
-        RecoveryPassphraseBox.Password = string.Empty;
+        try
+        {
+            var pass = RecoveryPassphraseBox.Password;
+            _viewModel.GenerateEncryptedRecoveryCard(pass);
+            RecoveryPassphraseBox.Password = string.Empty;
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
     }
 
     private async void OnImportRecoveryCardClick(object sender, RoutedEventArgs e)
     {
-        var pass = RecoveryPassphraseBox.Password;
-        await _viewModel.ImportEncryptedRecoveryCardAsync(pass, CancellationToken.None);
-        RecoveryPassphraseBox.Password = string.Empty;
+        try
+        {
+            var pass = RecoveryPassphraseBox.Password;
+            await _viewModel.ImportEncryptedRecoveryCardAsync(pass, CancellationToken.None);
+            RecoveryPassphraseBox.Password = string.Empty;
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
     }
 
     [DllImport("dwmapi.dll")]

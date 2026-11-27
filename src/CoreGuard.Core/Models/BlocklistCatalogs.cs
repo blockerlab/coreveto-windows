@@ -191,9 +191,10 @@ public sealed record DailyScheduleWindow
             return false;
         }
 
+        var local = localDateTime.ToLocalTime();
         var normalized = Normalized();
-        var weekday = ToCoreGuardWeekday(localDateTime.DayOfWeek);
-        var current = (localDateTime.Hour * 60) + localDateTime.Minute;
+        var weekday = ToCoreGuardWeekday(local.DayOfWeek);
+        var current = (local.Hour * 60) + local.Minute;
         var start = (normalized.StartHour * 60) + normalized.StartMinute;
         var end = (normalized.EndHour * 60) + normalized.EndMinute;
 

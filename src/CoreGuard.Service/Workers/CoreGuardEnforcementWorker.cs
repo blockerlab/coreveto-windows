@@ -42,7 +42,9 @@ public sealed class CoreGuardEnforcementWorker(
 {
     private static readonly TimeSpan FastLoopInterval = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan ReconcileInterval = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan ClockAnchorPersistInterval = TimeSpan.FromMinutes(5);
     private DateTimeOffset _lastOnlineClockCheckUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastClockAnchorPersistUtc = DateTimeOffset.MinValue;
     private bool _pendingOnlineClockVerification;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -53,42 +55,97 @@ public sealed class CoreGuardEnforcementWorker(
         tamperWatcher.Start(stoppingToken);
 
         var ipcTask = ipcServer.RunAsync(stoppingToken);
-        var lastReconcileUtc = DateTimeOffset.MinValue;
+        var processLoopTask = RunProcessLoopAsync(stoppingToken);
+        var reconcileLoopTask = RunReconcileLoopAsync(stoppingToken);
 
         try
         {
-            while (!stoppingToken.IsCancellationRequested)
-            {
-                // Wake up either every 1s OR immediately (~150ms debounced) on an IPC mutation or file/registry tamper event.
-                bool tamperTriggered;
-                try
-                {
-                    tamperTriggered = await tamperWatcher.WaitForTamperSignalAsync(FastLoopInterval, stoppingToken);
-                }
-                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-                {
-                    break;
-                }
-
-                var now = DateTimeOffset.UtcNow;
-                var localNow = DateTimeOffset.Now;
-
-                await EnforceProcessesTickAsync(localNow, stoppingToken);
-
-                if (tamperTriggered || now - lastReconcileUtc >= ReconcileInterval)
-                {
-                    lastReconcileUtc = now;
-                    await ReconcileAllAsync(now, localNow, forceSelfHeal: tamperTriggered, stoppingToken);
-                }
-            }
+            await Task.WhenAll(processLoopTask, reconcileLoopTask);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
             logger.LogInformation("CoreGuard.Service shutting down cleanly.");
         }
 
+        try
+        {
+            var (config, isUninstallAuthorized) = await stateStore.ReadAsync(
+                e => (e.Configuration, e.IsUninstallAuthorized),
+                CancellationToken.None);
+
+            if (isUninstallAuthorized)
+            {
+                // Restore interface DNS & remove WFP filters before stopping LocalDnsServer during authorized uninstall.
+                RunIsolated("WindowsInterfaceDnsManager(ShutdownUninstall)", () =>
+                    interfaceDnsManager.Reconcile(
+                        config.Dns,
+                        captivePortalGraceActive: false,
+                        isUninstallAuthorized: true,
+                        ipv4DnsActive: false,
+                        ipv6DnsActive: false));
+                await wfpFirewallManager.ClearAllFiltersAsync(CancellationToken.None);
+                stateStore.WfpActive = false;
+            }
+            // Note: on normal service stop/restart while protections are active and NOT uninstall-authorized,
+            // persistent/boot-time WFP and interface DNS bindings intentionally remain fail-closed until SCM/watchdog restarts the service.
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Error checking uninstall state during shutdown cleanup.");
+        }
+
         await localDnsServer.StopAsync(CancellationToken.None);
         await ipcTask;
+    }
+
+    private async Task RunProcessLoopAsync(CancellationToken stoppingToken)
+    {
+        using var timer = new PeriodicTimer(FastLoopInterval);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(stoppingToken))
+            {
+                await EnforceProcessesTickAsync(DateTimeOffset.Now, stoppingToken);
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // Clean shutdown.
+        }
+    }
+
+    private async Task RunReconcileLoopAsync(CancellationToken stoppingToken)
+    {
+        var firstRun = true;
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            var tamperTriggered = false;
+            if (!firstRun)
+            {
+                try
+                {
+                    tamperTriggered = await tamperWatcher.WaitForTamperSignalAsync(ReconcileInterval, stoppingToken);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    break;
+                }
+            }
+
+            firstRun = false;
+            try
+            {
+                await ReconcileAllAsync(DateTimeOffset.UtcNow, DateTimeOffset.Now, forceSelfHeal: tamperTriggered, stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Unexpected error in reconciliation loop; continuing.");
+            }
+        }
     }
 
     private async Task EnforceProcessesTickAsync(DateTimeOffset localNow, CancellationToken cancellationToken)
@@ -146,11 +203,27 @@ public sealed class CoreGuardEnforcementWorker(
         try
         {
             var tick64 = checked((long)PInvoke.GetTickCount64());
-            (config, clockEval, isUninstallAuthorized) = await stateStore.MutateAsync(engine =>
+            var shouldPersistClockAnchor = false;
+            (config, clockEval, isUninstallAuthorized) = await stateStore.MutateAsync(
+                engine =>
+                {
+                    var prevAnchor = engine.ClockAnchor;
+                    var bootChanged = prevAnchor is null ||
+                                      !string.Equals(prevAnchor.BootSessionId, stateStore.BootSessionId, StringComparison.Ordinal);
+                    var eval = engine.DefendClockTamper(new SystemBootClockReading(stateStore.BootSessionId, tick64, now));
+                    shouldPersistClockAnchor = bootChanged ||
+                                             eval.TamperDetected ||
+                                             eval.RequiresOnlineVerification ||
+                                             now - _lastClockAnchorPersistUtc >= ClockAnchorPersistInterval;
+                    return (engine.Configuration, eval, engine.IsUninstallAuthorized);
+                },
+                _ => shouldPersistClockAnchor,
+                cancellationToken);
+
+            if (shouldPersistClockAnchor)
             {
-                var eval = engine.DefendClockTamper(new SystemBootClockReading(stateStore.BootSessionId, tick64, now));
-                return (engine.Configuration, eval, engine.IsUninstallAuthorized);
-            }, cancellationToken);
+                _lastClockAnchorPersistUtc = now;
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -224,16 +297,18 @@ public sealed class CoreGuardEnforcementWorker(
             }, cancellationToken);
         }
 
-        // Prune expired pending changes AFTER clock-tamper defense & online verification.
+        // Prune expired pending changes AFTER clock-tamper defense & online verification (persists only if any expired).
         await RunIsolatedAsync("PrunePendingChanges", async () =>
         {
-            await stateStore.MutateAsync(engine =>
-            {
-                engine.PruneExpiredPendingChanges(now);
-                config = engine.Configuration;
-                isUninstallAuthorized = engine.IsUninstallAuthorized;
-                return true;
-            }, cancellationToken);
+            var prunedCount = 0;
+            (config, isUninstallAuthorized) = await stateStore.MutateAsync(
+                engine =>
+                {
+                    prunedCount = engine.PruneExpiredPendingChanges(now);
+                    return (engine.Configuration, engine.IsUninstallAuthorized);
+                },
+                _ => prunedCount > 0,
+                cancellationToken);
         }, cancellationToken);
 
         // Milestone 5 anti-tamper & safety reconciliation (each isolated so one failure never skips another).
@@ -290,7 +365,7 @@ public sealed class CoreGuardEnforcementWorker(
                     await localDnsServer.StartAsync(config, remoteSnapshot.RuleBundle.Domains, cancellationToken);
                 }
 
-                localDnsServer.ApplyPolicy(config, remoteSnapshot.RuleBundle.Domains, captiveGraceActive);
+                localDnsServer.ApplyPolicy(config, remoteSnapshot.RuleBundle.Domains, captiveGraceActive, remoteSnapshot.LastSyncedUtc);
                 stateStore.LocalDnsActive = localDnsServer.IsRunning;
             }
             else

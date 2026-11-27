@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Threading.Channels;
 using CoreGuard.Core.Engine;
 using CoreGuard.Core.Models;
 using Windows.Win32;
@@ -9,7 +11,7 @@ namespace CoreGuard.Agent;
 /// Interactive user-session (Session 1+) companion agent monitored by CoreGuard.Service.
 /// Enforces single-instance Mutex per user session, hosts native COM UI Automation (IUIAutomation)
 /// keyword/window scanning (honoring KeywordBlockingScope), WH_MOUSE_LL / WH_KEYBOARD_LL Settings Guard,
-/// and 15s IPC heartbeats on a dedicated Win32 STA pump.
+/// and adaptive IPC heartbeats on a dedicated Win32 STA pump.
 /// </summary>
 internal static class Program
 {
@@ -21,7 +23,7 @@ internal static class Program
     private static volatile CompiledKeywordMatcher? _keywordMatcher;
 
     [STAThread]
-    private static void Main(string[] args)
+    private static unsafe void Main(string[] args)
     {
         // Prevent SessionAgentWatchdog from ever running duplicate agent instances in the same desktop session.
         using var singleInstance = new Mutex(initiallyOwned: true, @"Local\CoreGuard.Agent.SingleInstance", out var createdNew);
@@ -31,15 +33,24 @@ internal static class Program
         }
 
         using var cts = new CancellationTokenSource();
-        AppDomain.CurrentDomain.ProcessExit += (_, _) => cts.Cancel();
+        var hookThreadId = PInvoke.GetCurrentThreadId();
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        {
+            cts.Cancel();
+            PInvoke.PostThreadMessage(hookThreadId, PInvoke.WM_QUIT, default, default);
+        };
 
         var ipc = new AgentIpcClient();
         var scanner = new ComUiAutomationScanner();
+        var eventChannel = Channel.CreateUnbounded<BlockedEventRecord>(new UnboundedChannelOptions
+        {
+            SingleReader = true
+        });
 
         using var inputHook = new SettingsInputHook(
             scanner,
             () => _activePolicy,
-            evt => _ = ipc.ReportBlockedEventAsync(evt, cts.Token));
+            evt => eventChannel.Writer.TryWrite(evt));
 
         try
         {
@@ -50,8 +61,18 @@ internal static class Program
             // Non-Windows or restricted desktop environment.
         }
 
-        // Background policy sync + heartbeat + foreground window keyword scanner.
-        _ = Task.Run(() => RunBackgroundLoopsAsync(ipc, scanner, cts.Token), cts.Token);
+        _ = Task.Run(() => DrainBlockedEventsAsync(eventChannel.Reader, ipc, cts.Token), cts.Token);
+
+        // Dedicated MTA scanner thread isolates COM UIA RCWs from the STA low-level hook pump.
+        var scannerThread = new Thread(() => RunBackgroundLoopsAsync(ipc, scanner, cts.Token).GetAwaiter().GetResult())
+        {
+            IsBackground = true,
+            Name = "CoreGuard.Agent.Scanner"
+        };
+        scannerThread.SetApartmentState(ApartmentState.MTA);
+        scannerThread.Start();
+
+        var hookRefreshTimerId = PInvoke.SetTimer(default, 0, 60_000, null);
 
         // Win32 STA message loop required for WH_MOUSE_LL / WH_KEYBOARD_LL hooks.
         // GetMessage returns >0 for normal messages, 0 for WM_QUIT, and -1 on error.
@@ -59,6 +80,20 @@ internal static class Program
         {
             while (!cts.IsCancellationRequested && PInvoke.GetMessage(out MSG msg, default, 0, 0).Value > 0)
             {
+                if (msg.hwnd.IsNull && msg.message == PInvoke.WM_TIMER)
+                {
+                    try
+                    {
+                        inputHook.Reinstall();
+                    }
+                    catch (Exception)
+                    {
+                        // Best-effort hook watchdog refresh.
+                    }
+
+                    continue;
+                }
+
                 PInvoke.TranslateMessage(in msg);
                 PInvoke.DispatchMessage(in msg);
             }
@@ -66,6 +101,32 @@ internal static class Program
         catch (Exception) when (cts.IsCancellationRequested)
         {
             // Clean exit.
+        }
+        finally
+        {
+            eventChannel.Writer.TryComplete();
+            if (hookRefreshTimerId != 0)
+            {
+                PInvoke.KillTimer(default, hookRefreshTimerId);
+            }
+        }
+    }
+
+    private static async Task DrainBlockedEventsAsync(
+        ChannelReader<BlockedEventRecord> reader,
+        AgentIpcClient ipc,
+        CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var evt in reader.ReadAllAsync(ct))
+            {
+                await ipc.ReportBlockedEventAsync(evt, ct);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Shutdown cleanly.
         }
     }
 
@@ -75,6 +136,9 @@ internal static class Program
         CancellationToken ct)
     {
         var lastHeartbeatUtc = DateTimeOffset.MinValue;
+        var isConnected = false;
+        string? lastWebFilterJson = null;
+        var tabCloseAttempts = new Dictionary<nint, (string Title, int Attempts, long LastTickMs)>();
         using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(750));
 
         try
@@ -82,20 +146,29 @@ internal static class Program
             while (await timer.WaitForNextTickAsync(ct))
             {
                 var now = DateTimeOffset.UtcNow;
-                if (now - lastHeartbeatUtc >= TimeSpan.FromSeconds(15))
+                var syncInterval = isConnected ? TimeSpan.FromSeconds(15) : TimeSpan.FromSeconds(3);
+                if (now - lastHeartbeatUtc >= syncInterval)
                 {
                     lastHeartbeatUtc = now;
-                    await ipc.SendHeartbeatAsync(ct);
+                    isConnected = await ipc.SendHeartbeatAsync(ct);
 
-                    var snapshot = await ipc.FetchPolicySnapshotAsync(ct);
-                    if (snapshot is not null)
+                    if (isConnected)
                     {
-                        _activePolicy = snapshot.Configuration;
-                        _keywordMatcher = new CompiledKeywordMatcher(
-                            snapshot.Configuration.WebFilter.BlockedKeywords,
-                            snapshot.Configuration.WebFilter.IgnoredKeywords,
-                            snapshot.Configuration.WebFilter.AllowedWebPatterns,
-                            snapshot.Configuration.WebFilter.AllowlistExemptsKeywords);
+                        var snapshot = await ipc.FetchPolicySnapshotAsync(ct);
+                        if (snapshot is not null)
+                        {
+                            _activePolicy = snapshot.Configuration;
+                            var webFilterJson = JsonSerializer.Serialize(snapshot.Configuration.WebFilter, PolicyEngineJson.Options);
+                            if (!string.Equals(webFilterJson, lastWebFilterJson, StringComparison.Ordinal))
+                            {
+                                lastWebFilterJson = webFilterJson;
+                                _keywordMatcher = new CompiledKeywordMatcher(
+                                    snapshot.Configuration.WebFilter.BlockedKeywords,
+                                    snapshot.Configuration.WebFilter.IgnoredKeywords,
+                                    snapshot.Configuration.WebFilter.AllowedWebPatterns,
+                                    snapshot.Configuration.WebFilter.AllowlistExemptsKeywords);
+                            }
+                        }
                     }
                 }
 
@@ -106,26 +179,78 @@ internal static class Program
                     continue;
                 }
 
-                var fg = scanner.CaptureForegroundWindow();
+                var includeFocusedText = policy.WebFilter.KeywordScope == KeywordBlockingScope.BrowsersAndWindowContent;
+                var fg = scanner.CaptureForegroundWindow(includeFocusedText);
                 if (fg is null || PolicyConfiguration.IsProtectedFromBlocking(fg.ProcessName))
                 {
                     continue;
                 }
 
+                var isBrowser = BrowserProcessNames.Contains(fg.ProcessName);
+
                 // Honor KeywordScope.BrowsersOnly so non-browser apps aren't closed when scope is BrowsersOnly.
-                if (policy.WebFilter.KeywordScope == KeywordBlockingScope.BrowsersOnly &&
-                    !BrowserProcessNames.Contains(fg.ProcessName))
+                if (policy.WebFilter.KeywordScope == KeywordBlockingScope.BrowsersOnly && !isBrowser)
                 {
                     continue;
                 }
 
-                var texts = policy.WebFilter.KeywordScope == KeywordBlockingScope.BrowsersAndWindowContent &&
-                            !string.IsNullOrWhiteSpace(fg.FocusedElementText)
+                var texts = includeFocusedText && !string.IsNullOrWhiteSpace(fg.FocusedElementText)
                     ? new[] { fg.WindowTitle, fg.FocusedElementText! }
                     : new[] { fg.WindowTitle };
 
                 var hit = matcher.FindMatch(texts);
-                if (hit is not null)
+                if (hit is null)
+                {
+                    continue;
+                }
+
+                if (isBrowser)
+                {
+                    var nowMs = Environment.TickCount64;
+                    if (tabCloseAttempts.TryGetValue(fg.WindowHandle, out var prev))
+                    {
+                        if (nowMs - prev.LastTickMs < 3_000)
+                        {
+                            continue;
+                        }
+
+                        var sameTitle = string.Equals(prev.Title, fg.WindowTitle, StringComparison.Ordinal);
+                        var attempts = sameTitle ? prev.Attempts + 1 : 1;
+                        if (attempts > 2)
+                        {
+                            scanner.CloseWindow(fg.WindowHandle);
+                            tabCloseAttempts.Remove(fg.WindowHandle);
+                            await ipc.ReportBlockedEventAsync(new BlockedEventRecord(
+                                Guid.NewGuid(),
+                                DateTimeOffset.Now,
+                                BlockedEventKind.KeywordMatch,
+                                fg.ProcessName,
+                                $"Closed browser window matching keyword \"{hit}\"."), ct);
+                            continue;
+                        }
+
+                        scanner.CloseBrowserTab(fg.WindowHandle);
+                        tabCloseAttempts[fg.WindowHandle] = (fg.WindowTitle, attempts, nowMs);
+                    }
+                    else
+                    {
+                        if (tabCloseAttempts.Count >= 64)
+                        {
+                            tabCloseAttempts.Clear();
+                        }
+
+                        scanner.CloseBrowserTab(fg.WindowHandle);
+                        tabCloseAttempts[fg.WindowHandle] = (fg.WindowTitle, 1, nowMs);
+                    }
+
+                    await ipc.ReportBlockedEventAsync(new BlockedEventRecord(
+                        Guid.NewGuid(),
+                        DateTimeOffset.Now,
+                        BlockedEventKind.KeywordMatch,
+                        fg.ProcessName,
+                        $"Closed browser tab matching keyword \"{hit}\"."), ct);
+                }
+                else
                 {
                     scanner.CloseWindow(fg.WindowHandle);
                     await ipc.ReportBlockedEventAsync(new BlockedEventRecord(

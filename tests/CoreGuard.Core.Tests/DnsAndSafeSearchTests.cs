@@ -125,4 +125,67 @@ public sealed class DnsAndSafeSearchTests
         engine.UpdateSnapshot(blackoutConfig, remote, captivePortalGraceActive: true);
         Assert.Equal(DnsDecisionKind.ForwardUpstream, engine.Evaluate("www.msftconnecttest.com").Kind);
     }
+
+    [Fact]
+    public void SubdomainException_DoesNotUnblockParentOrSiblingSubdomains()
+    {
+        var config = new PolicyConfiguration
+        {
+            Dns = new DnsPolicy { Enabled = true },
+            WebFilter = new WebFilterPolicy
+            {
+                BlockedDomains = new HashSet<string>(["badsite.com"], StringComparer.OrdinalIgnoreCase),
+                AllowedWebPatterns = new HashSet<string>(["safe.badsite.com"], StringComparer.OrdinalIgnoreCase)
+            }
+        };
+
+        Assert.Contains("badsite.com", config.WebFilter.EffectiveHostBlockedDomains());
+
+        var engine = new DnsFilterEngine();
+        engine.UpdateSnapshot(config);
+
+        Assert.Equal(DnsDecisionKind.ForwardUpstream, engine.Evaluate("safe.badsite.com").Kind);
+        Assert.Equal(DnsDecisionKind.ForwardUpstream, engine.Evaluate("sub.safe.badsite.com").Kind);
+        Assert.Equal(DnsDecisionKind.BlockSinkhole, engine.Evaluate("badsite.com").Kind);
+        Assert.Equal(DnsDecisionKind.BlockSinkhole, engine.Evaluate("evil.badsite.com").Kind);
+    }
+
+    [Fact]
+    public void SafeSearchCatalog_CoversCountryTLDs_Images_BingCn_YouTube_AndHttpsNodata()
+    {
+        Assert.Equal(
+            SafeSearchDnsCatalog.GoogleSafeSearchTarget,
+            SafeSearchDnsCatalog.ResolveSafeSearchCnameTarget("www.google.ch", enforceSafeSearch: true, YouTubeRestrictionMode.Unrestricted));
+        Assert.Equal(
+            SafeSearchDnsCatalog.GoogleSafeSearchTarget,
+            SafeSearchDnsCatalog.ResolveSafeSearchCnameTarget("images.google.co.uk", enforceSafeSearch: true, YouTubeRestrictionMode.Unrestricted));
+        Assert.Equal(
+            SafeSearchDnsCatalog.BingSafeSearchTarget,
+            SafeSearchDnsCatalog.ResolveSafeSearchCnameTarget("cn.bing.com", enforceSafeSearch: true, YouTubeRestrictionMode.Unrestricted));
+        Assert.Equal(
+            SafeSearchDnsCatalog.YouTubeStrictTarget,
+            SafeSearchDnsCatalog.ResolveSafeSearchCnameTarget("music.youtube.com", enforceSafeSearch: false, YouTubeRestrictionMode.Strict));
+        Assert.Equal(
+            SafeSearchDnsCatalog.YouTubeModerateTarget,
+            SafeSearchDnsCatalog.ResolveSafeSearchCnameTarget("youtube.com", enforceSafeSearch: false, YouTubeRestrictionMode.Moderate));
+
+        var engine = new DnsFilterEngine();
+        engine.UpdateSnapshot(new PolicyConfiguration
+        {
+            Dns = new DnsPolicy { Enabled = true, EnforceSafeSearchAtDns = true }
+        });
+
+        Assert.Equal(DnsDecisionKind.ReturnNodata, engine.Evaluate("www.google.ch", DnsRecordType.HTTPS).Kind);
+        Assert.Equal(DnsDecisionKind.ReturnNodata, engine.Evaluate("images.google.co.uk", DnsRecordType.SVCB).Kind);
+        Assert.Equal(DnsDecisionKind.RewriteSafeSearchCname, engine.Evaluate("www.google.ch", DnsRecordType.A).Kind);
+
+        var qBytes = DnsWireCodec.BuildQueryPacket("example.com", DnsRecordType.A, 0x1111);
+        Assert.True(DnsWireCodec.TryParseQuery(qBytes, out var query));
+        var bigResp = new byte[600];
+        Array.Copy(qBytes, bigResp, Math.Min(qBytes.Length, bigResp.Length));
+        var trunc = DnsWireCodec.BuildTruncatedResponse(query!, bigResp);
+        Assert.True((trunc[2] & 0x02) != 0);
+        Assert.Equal((ushort)0, BinaryPrimitives.ReadUInt16BigEndian(trunc.AsSpan(6, 2)));
+        Assert.Equal(query!.Question.QuestionEndOffset, trunc.Length);
+    }
 }

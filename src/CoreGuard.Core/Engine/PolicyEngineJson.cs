@@ -23,9 +23,13 @@ public static class PolicyEngineJson
     public static string SerializeState(PolicyEngine engine) =>
         JsonSerializer.Serialize(engine, Options);
 
-    public static PolicyEngine DeserializeState(string json) =>
-        JsonSerializer.Deserialize<PolicyEngine>(json, Options)
-        ?? throw new JsonException("Deserialized PolicyEngine state was null.");
+    public static PolicyEngine DeserializeState(string json)
+    {
+        var engine = JsonSerializer.Deserialize<PolicyEngine>(json, Options)
+            ?? throw new JsonException("Deserialized PolicyEngine state was null.");
+        engine.NormalizeAfterDeserialization();
+        return engine;
+    }
 
     public static string SerializeBackup(CoreGuardBackupPayload payload) =>
         JsonSerializer.Serialize(payload, Options);

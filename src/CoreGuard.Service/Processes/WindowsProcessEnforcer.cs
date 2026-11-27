@@ -16,7 +16,14 @@ namespace CoreGuard.Service.Processes;
 /// </summary>
 public sealed class WindowsProcessEnforcer(ILogger<WindowsProcessEnforcer> logger)
 {
+    private sealed record CachedVersionInfo(
+        string? FileDescription,
+        string? ProductName,
+        string? OriginalFilename,
+        string? CompanyName);
+
     private static readonly ConcurrentDictionary<int, byte> ServiceOwnedChildPids = new();
+    private static readonly ConcurrentDictionary<(string Path, DateTime LastWriteUtc), CachedVersionInfo> VersionInfoCache = new();
 
     public static void RegisterServiceOwnedPid(int pid) => ServiceOwnedChildPids[pid] = 1;
     public static void UnregisterServiceOwnedPid(int pid) => ServiceOwnedChildPids.TryRemove(pid, out _);
@@ -104,14 +111,28 @@ public sealed class WindowsProcessEnforcer(ILogger<WindowsProcessEnforcer> logge
 
         try
         {
-            exePath = TryQueryProcessImagePath(proc.Id) ?? proc.MainModule?.FileName;
+            var isWow64 = Environment.Is64BitOperatingSystem && !Environment.Is64BitProcess;
+            exePath = TryQueryProcessImagePath(proc.Id) ?? (isWow64 ? null : proc.MainModule?.FileName);
             if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
             {
-                var vi = FileVersionInfo.GetVersionInfo(exePath);
-                fileDesc = vi.FileDescription;
-                productName = vi.ProductName;
-                origFile = vi.OriginalFilename;
-                company = vi.CompanyName;
+                var lastWrite = File.GetLastWriteTimeUtc(exePath);
+                var cacheKey = (exePath, lastWrite);
+                if (!VersionInfoCache.TryGetValue(cacheKey, out var cached))
+                {
+                    if (VersionInfoCache.Count > 4096)
+                    {
+                        VersionInfoCache.Clear();
+                    }
+
+                    var vi = FileVersionInfo.GetVersionInfo(exePath);
+                    cached = new CachedVersionInfo(vi.FileDescription, vi.ProductName, vi.OriginalFilename, vi.CompanyName);
+                    VersionInfoCache[cacheKey] = cached;
+                }
+
+                fileDesc = cached.FileDescription;
+                productName = cached.ProductName;
+                origFile = cached.OriginalFilename;
+                company = cached.CompanyName;
             }
         }
         catch (Exception)

@@ -79,6 +79,15 @@ public sealed partial class WindowsHostsFileManager(ILogger<WindowsHostsFileMana
 
             var tmpPath = HostsFilePath + ".coreguard.tmp";
             await File.WriteAllTextAsync(tmpPath, updated, cancellationToken);
+            if (File.Exists(HostsFilePath))
+            {
+                var attrs = File.GetAttributes(HostsFilePath);
+                if ((attrs & FileAttributes.ReadOnly) != 0)
+                {
+                    File.SetAttributes(HostsFilePath, attrs & ~FileAttributes.ReadOnly);
+                }
+            }
+
             File.Move(tmpPath, HostsFilePath, overwrite: true);
 
             TryFlushDnsCache();

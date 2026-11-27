@@ -54,6 +54,23 @@ public static class CoreGuardConstants
         public const string RecoveryLockboxFile = @"C:\ProgramData\CoreGuard\recovery-lockbox.json";
         public const string RemoteListsDirectory = @"C:\ProgramData\CoreGuard\remote-lists";
         public const string LogsDirectory = @"C:\ProgramData\CoreGuard\logs";
-        public const string HostsFile = @"C:\Windows\System32\drivers\etc\hosts";
+        public static string HostsFile { get; } = ResolveHostsFilePath();
+
+        private static string ResolveHostsFilePath()
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                return @"C:\Windows\System32\drivers\etc\hosts";
+            }
+
+            if (Environment.Is64BitOperatingSystem && !Environment.Is64BitProcess)
+            {
+                var winDir = Environment.GetEnvironmentVariable("SystemRoot")
+                    ?? Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                return Path.Combine(winDir, "Sysnative", "drivers", "etc", "hosts");
+            }
+
+            return Path.Combine(Environment.SystemDirectory, "drivers", "etc", "hosts");
+        }
     }
 }

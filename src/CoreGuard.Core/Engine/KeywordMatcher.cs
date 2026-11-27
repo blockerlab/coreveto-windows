@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using CoreGuard.Core.Models;
 
 namespace CoreGuard.Core.Engine;
@@ -105,30 +106,15 @@ public sealed class CompiledKeywordMatcher
 
         var textList = texts as IList<string> ?? texts.ToList();
 
-        // Allowlist exemption runs BEFORE URL decoding and BEFORE ignored-keyword scrubbing.
-        if (_allowlistExemptsKeywords && _normalizedAllowedPatterns.Count > 0)
-        {
-            foreach (var text in textList)
-            {
-                if (string.IsNullOrEmpty(text))
-                {
-                    continue;
-                }
-
-                var lower = text.ToLowerInvariant();
-                foreach (var pattern in _normalizedAllowedPatterns)
-                {
-                    if (lower.Contains(pattern, StringComparison.Ordinal))
-                    {
-                        return null;
-                    }
-                }
-            }
-        }
-
         foreach (var raw in textList)
         {
             if (string.IsNullOrEmpty(raw))
+            {
+                continue;
+            }
+
+            // Allowlist exemption applies per-URL item using host/path rules BEFORE URL decoding/keyword matching.
+            if (_allowlistExemptsKeywords && _normalizedAllowedPatterns.Count > 0 && IsTextExemptedByAllowlist(raw))
             {
                 continue;
             }
@@ -556,6 +542,30 @@ public sealed class CompiledKeywordMatcher
         return variants;
     }
 
+    private bool IsTextExemptedByAllowlist(string raw)
+    {
+        var trimmed = raw.Trim();
+        if (trimmed.Any(char.IsWhiteSpace))
+        {
+            return false;
+        }
+
+        var withScheme = trimmed.Contains("://", StringComparison.Ordinal)
+            ? trimmed
+            : $"https://{trimmed}";
+        if (!Uri.TryCreate(withScheme, UriKind.Absolute, out var uri) ||
+            string.IsNullOrWhiteSpace(uri.Host) ||
+            !uri.Host.Contains('.'))
+        {
+            return false;
+        }
+
+        var normalizedUrl = WebFilterPolicy.NormalizeWebPattern(trimmed);
+        var host = WebFilterPolicy.ExtractHost(normalizedUrl) ?? uri.Host.ToLowerInvariant();
+        return _normalizedAllowedPatterns.Any(pattern =>
+            RuleEvaluator.MatchesUrlOrHostPattern(normalizedUrl, host, pattern));
+    }
+
     private string ScrubIgnoredKeywords(string text)
     {
         if (_ignoredKeywords.Count == 0)
@@ -566,7 +576,18 @@ public sealed class CompiledKeywordMatcher
         var result = text;
         foreach (var ignored in _ignoredKeywords)
         {
-            result = result.Replace(ignored, " ", StringComparison.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(ignored))
+            {
+                continue;
+            }
+
+            var prefix = IsWordChar(ignored[0]) ? @"\b" : string.Empty;
+            var suffix = IsWordChar(ignored[^1]) ? @"\b" : string.Empty;
+            result = Regex.Replace(
+                result,
+                prefix + Regex.Escape(ignored) + suffix,
+                " ",
+                RegexOptions.IgnoreCase);
         }
 
         return result;
@@ -608,7 +629,7 @@ public sealed class CompiledKeywordMatcher
                 return true;
             }
 
-            searchStart = end;
+            searchStart = idx + 1;
         }
 
         return false;

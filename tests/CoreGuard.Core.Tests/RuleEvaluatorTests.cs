@@ -121,4 +121,24 @@ public sealed class RuleEvaluatorTests
         Assert.False(RuleEvaluator.EvaluateUrl("https://learn.microsoft.com/en-us/dotnet/", config, Noon).IsBlocked);
         Assert.True(RuleEvaluator.EvaluateUrl("https://example.org", config, Noon).IsBlocked);
     }
+
+    [Fact]
+    public void BrowserBlocklist_UsesDomainAndPathBoundary_NotRawSubstringContainment()
+    {
+        var config = new PolicyConfiguration
+        {
+            BrowserHardening = new BrowserHardeningPolicy { ManagedBrowsersEnabled = true },
+            WebFilter = new WebFilterPolicy
+            {
+                BlockedDomains = new HashSet<string>(["x.com", "t.co", "reddit.com/r/nsfw"], StringComparer.OrdinalIgnoreCase)
+            }
+        };
+
+        Assert.False(RuleEvaluator.EvaluateUrl("https://netflix.com", config, Noon).IsBlocked);
+        Assert.False(RuleEvaluator.EvaluateUrl("https://www.reddit.com", config, Noon).IsBlocked);
+        Assert.True(RuleEvaluator.EvaluateUrl("https://x.com/home", config, Noon).IsBlocked);
+        Assert.True(RuleEvaluator.EvaluateUrl("https://www.x.com", config, Noon).IsBlocked);
+        Assert.True(RuleEvaluator.EvaluateUrl("https://www.reddit.com/r/nsfw/top", config, Noon).IsBlocked);
+        Assert.False(RuleEvaluator.EvaluateUrl("https://www.reddit.com/r/dotnet", config, Noon).IsBlocked);
+    }
 }

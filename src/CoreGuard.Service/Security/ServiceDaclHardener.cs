@@ -4,6 +4,7 @@ using System.Security.Principal;
 using CoreGuard.Core;
 using CoreGuard.Core.Models;
 using CoreGuard.Core.Security;
+using CoreGuard.Service.Platform;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32;
 using Windows.Win32;
@@ -28,11 +29,13 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
 
     private bool? _lastHardenedState;
     private bool? _lastSafeBootState;
+    private bool? _lastSafeBootHardened;
 
     public void InvalidateCache()
     {
         _lastHardenedState = null;
         _lastSafeBootState = null;
+        _lastSafeBootHardened = null;
     }
 
     public void Reconcile(ShieldProtectionPolicy shields, bool isUninstallAuthorized)
@@ -52,12 +55,14 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
         }
 
         var shouldRegisterSafeBoot = shields.SafeModeRegistrationEnabled && !isUninstallAuthorized;
-        if (_lastSafeBootState != shouldRegisterSafeBoot || (_lastHardenedState == shouldHarden && shouldRegisterSafeBoot))
+        var wantSafeBootHardened = shouldHarden && shouldRegisterSafeBoot;
+        if (_lastSafeBootState != shouldRegisterSafeBoot || _lastSafeBootHardened != wantSafeBootHardened)
         {
-            var sbOk = ApplySafeBootRegistration(shouldRegisterSafeBoot, hardenAcl: shouldHarden && shouldRegisterSafeBoot);
+            var sbOk = ApplySafeBootRegistration(shouldRegisterSafeBoot, hardenAcl: wantSafeBootHardened);
             if (sbOk)
             {
                 _lastSafeBootState = shouldRegisterSafeBoot;
+                _lastSafeBootHardened = wantSafeBootHardened;
             }
         }
     }
@@ -132,9 +137,10 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
         {
             try
             {
+                var lm = NativeRegistry.LocalMachine();
                 if (register)
                 {
-                    using var key = Registry.LocalMachine.CreateSubKey(path, writable: true);
+                    using var key = lm.CreateSubKey(path, writable: true);
                     if (!string.Equals(key.GetValue(string.Empty) as string, "Service", StringComparison.Ordinal))
                     {
                         key.SetValue(string.Empty, "Service", RegistryValueKind.String);
@@ -146,7 +152,7 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
                 {
                     // Restore writable ACL before deleting so cleanup never fails with AccessDenied.
                     ApplyRegistryKeyAcl(path, harden: false);
-                    Registry.LocalMachine.DeleteSubKeyTree(path, throwOnMissingSubKey: false);
+                    lm.DeleteSubKeyTree(path, throwOnMissingSubKey: false);
                 }
             }
             catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException)
@@ -167,7 +173,7 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
     {
         try
         {
-            using var key = Registry.LocalMachine.OpenSubKey(
+            using var key = NativeRegistry.LocalMachine().OpenSubKey(
                 subKeyPath,
                 RegistryKeyPermissionCheck.ReadWriteSubTree,
                 RegistryRights.ReadPermissions | RegistryRights.ChangePermissions);

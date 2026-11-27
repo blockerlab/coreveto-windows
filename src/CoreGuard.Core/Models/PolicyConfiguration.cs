@@ -275,8 +275,7 @@ public sealed record WebFilterPolicy
 
         foreach (var ex in exceptionHosts)
         {
-            if (ex.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase) ||
-                domain.EndsWith("." + ex, StringComparison.OrdinalIgnoreCase))
+            if (domain.EndsWith("." + ex, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }

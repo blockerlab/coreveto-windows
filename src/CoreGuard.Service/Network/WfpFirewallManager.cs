@@ -34,13 +34,17 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
     private const byte IpProtoUdp = 17;
 
     // Weight tiers inside our 0xFFFF sublayer (higher wins):
-    // 15 = Loopback & DHCP permits (always pass)
-    // 14 = CoreGuard.Service.exe ALE_APP_ID outbound permit (for upstream DoH)
-    // 12 = Specific blocks (port 53/853, UDP 443 QUIC, HaGeZi DoH IPs)
-    // 10 = Internet Blackout catch-all outbound HTTP/HTTPS block
+    // 15 = Loopback (127.0.0.0/8, ::1) & DHCP (67/68/547) permits (always pass)
+    // 14 = CoreGuard.Service.exe ALE_APP_ID & active upstream DoH TCP 443 permits
+    // 13 = External DNS / DoT / DoQ port blocks (53/853) — beats LAN permit so router/LAN DNS cannot bypass!
+    // 12 = Specific bypass blocks (UDP 443 QUIC, HaGeZi DoH bypass IPs)
+    // 11 = Private RFC1918 & IPv6 link-local LAN permits (preserves SSH/local LAN without permitting LAN DNS)
+    // 10 = Internet Blackout catch-all outbound non-LAN TCP & UDP block
     private const byte WeightLoopbackAndDhcp = 15;
     private const byte WeightSelfAppPermit = 14;
+    private const byte WeightDnsPortBlock = 13;
     private const byte WeightSpecificBlock = 12;
+    private const byte WeightLanPermit = 11;
     private const byte WeightCatchAllBlock = 10;
 
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -203,14 +207,15 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
                 DeleteCoreGuardFiltersInLayer(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4);
                 DeleteCoreGuardFiltersInLayer(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6);
 
-                // 1. Always permit loopback (127.0.0.1 / ::1), private RFC1918/link-local LAN, and DHCP at max priority.
+                // 1. Always permit loopback (127.0.0.1 / ::1) & DHCP at weight 15, and RFC1918/link-local LAN at weight 11
+                // (below WeightDnsPortBlock 13 so router DNS on port 53/853 cannot bypass CoreGuard DNS).
                 AddLoopbackPermitV4(engine);
                 AddLoopbackPermitV6(engine);
-                AddSubnetPermitV4(engine, "CoreGuard Permit LAN 10/8", 0x0A000000, 0xFF000000);
-                AddSubnetPermitV4(engine, "CoreGuard Permit LAN 172.16/12", 0xAC100000, 0xFFF00000);
-                AddSubnetPermitV4(engine, "CoreGuard Permit LAN 192.168/16", 0xC0A80000, 0xFFFF0000);
-                AddSubnetPermitV4(engine, "CoreGuard Permit LinkLocal 169.254/16", 0xA9FE0000, 0xFFFF0000);
-                AddLinkLocalPermitV6(engine);
+                AddSubnetPermitV4(engine, "CoreGuard Permit LAN 10/8", 0x0A000000, 0xFF000000, WeightLanPermit);
+                AddSubnetPermitV4(engine, "CoreGuard Permit LAN 172.16/12", 0xAC100000, 0xFFF00000, WeightLanPermit);
+                AddSubnetPermitV4(engine, "CoreGuard Permit LAN 192.168/16", 0xC0A80000, 0xFFFF0000, WeightLanPermit);
+                AddSubnetPermitV4(engine, "CoreGuard Permit LinkLocal 169.254/16", 0xA9FE0000, 0xFFFF0000, WeightLanPermit);
+                AddLinkLocalPermitV6(engine, WeightLanPermit);
                 AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, "CoreGuard Permit DHCPv4 67",
                     IpProtoUdp, 67, FWP_ACTION_TYPE.FWP_ACTION_PERMIT, WeightLoopbackAndDhcp, bootTime: false);
                 AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, "CoreGuard Permit DHCPv4 68",
@@ -238,21 +243,21 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
                     }
                 }
 
-                // 3. Block external DNS (UDP/TCP 53, TCP/UDP 853) on IPv4 + IPv6 (paired PERSISTENT + BOOTTIME).
+                // 3. Block external & router DNS (UDP/TCP 53, TCP/UDP 853) on IPv4 + IPv6 (paired PERSISTENT + BOOTTIME) at WeightDnsPortBlock (13).
                 if (plan.BlockExternalDnsPorts)
                 {
                     foreach (var bootTime in new[] { false, true })
                     {
                         var tag = bootTime ? "Boot" : "Runtime";
-                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block DNS UDP 53 V4 ({tag})", IpProtoUdp, 53, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
-                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block DNS TCP 53 V4 ({tag})", IpProtoTcp, 53, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
-                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block DoT TCP 853 V4 ({tag})", IpProtoTcp, 853, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
-                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block DoQ UDP 853 V4 ({tag})", IpProtoUdp, 853, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block DNS UDP 53 V4 ({tag})", IpProtoUdp, 53, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightDnsPortBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block DNS TCP 53 V4 ({tag})", IpProtoTcp, 53, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightDnsPortBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block DoT TCP 853 V4 ({tag})", IpProtoTcp, 853, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightDnsPortBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block DoQ UDP 853 V4 ({tag})", IpProtoUdp, 853, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightDnsPortBlock, bootTime);
 
-                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block DNS UDP 53 V6 ({tag})", IpProtoUdp, 53, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
-                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block DNS TCP 53 V6 ({tag})", IpProtoTcp, 53, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
-                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block DoT TCP 853 V6 ({tag})", IpProtoTcp, 853, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
-                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block DoQ UDP 853 V6 ({tag})", IpProtoUdp, 853, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block DNS UDP 53 V6 ({tag})", IpProtoUdp, 53, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightDnsPortBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block DNS TCP 53 V6 ({tag})", IpProtoTcp, 53, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightDnsPortBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block DoT TCP 853 V6 ({tag})", IpProtoTcp, 853, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightDnsPortBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block DoQ UDP 853 V6 ({tag})", IpProtoUdp, 853, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightDnsPortBlock, bootTime);
                     }
                 }
 
@@ -546,7 +551,7 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
         AddFilterWithConditions(engine, layerKey, name, conds, 2, action, weight, bootTime);
     }
 
-    private static unsafe void AddSubnetPermitV4(FWPM_ENGINE_HANDLE engine, string name, uint hostAddr, uint mask)
+    private static unsafe void AddSubnetPermitV4(FWPM_ENGINE_HANDLE engine, string name, uint hostAddr, uint mask, byte weight)
     {
         var addrAndMask = new FWP_V4_ADDR_AND_MASK { addr = hostAddr, mask = mask };
         var cond = new FWPM_FILTER_CONDITION0
@@ -561,10 +566,10 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
         };
 
         AddFilterWithConditions(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, name, &cond, 1,
-            FWP_ACTION_TYPE.FWP_ACTION_PERMIT, WeightLoopbackAndDhcp, bootTime: false);
+            FWP_ACTION_TYPE.FWP_ACTION_PERMIT, weight, bootTime: false);
     }
 
-    private static unsafe void AddLinkLocalPermitV6(FWPM_ENGINE_HANDLE engine)
+    private static unsafe void AddLinkLocalPermitV6(FWPM_ENGINE_HANDLE engine, byte weight)
     {
         var addrAndMask = new FWP_V6_ADDR_AND_MASK { prefixLength = 10 };
         addrAndMask.addr[0] = 0xFE;
@@ -582,7 +587,7 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
         };
 
         AddFilterWithConditions(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, "CoreGuard Permit LinkLocal fe80::/10", &cond, 1,
-            FWP_ACTION_TYPE.FWP_ACTION_PERMIT, WeightLoopbackAndDhcp, bootTime: false);
+            FWP_ACTION_TYPE.FWP_ACTION_PERMIT, weight, bootTime: false);
     }
 
     private static unsafe void AddProtocolBlock(FWPM_ENGINE_HANDLE engine, Guid layerKey, string name, byte ipProtocol, byte weight)

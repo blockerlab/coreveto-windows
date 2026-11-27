@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows;
 using Wpf.Ui.Appearance;
 using Wpf.Ui.Controls;
@@ -7,17 +7,46 @@ namespace CoreGuard.App;
 
 public partial class App : Application
 {
-    private const int SwRestore = 9;
+    private const string SingleInstanceMutexName = @"Local\CoreGuard.App.SingleInstance";
+    private const string ActivateEventName = @"Local\CoreGuard.App.Activate";
+
     private Mutex? _singleInstanceMutex;
+    private EventWaitHandle? _activateEvent;
+    private RegisteredWaitHandle? _activateWaitHandle;
 
     protected override void OnStartup(StartupEventArgs e)
     {
-        _singleInstanceMutex = new Mutex(initiallyOwned: true, @"Local\CoreGuard.App.SingleInstance", out var createdNew);
+        _singleInstanceMutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out var createdNew);
         if (!createdNew)
         {
-            TryActivateExistingInstance();
+            TrySignalExistingInstance();
             Shutdown();
             return;
+        }
+
+        try
+        {
+            _activateEvent = new EventWaitHandle(initialState: false, EventResetMode.AutoReset, ActivateEventName);
+            _activateWaitHandle = ThreadPool.RegisterWaitForSingleObject(
+                _activateEvent,
+                static (state, _) =>
+                {
+                    var app = (App)state!;
+                    app.Dispatcher.InvokeAsync(() =>
+                    {
+                        if (app.MainWindow is MainWindow mw)
+                        {
+                            mw.RestoreFromTray();
+                        }
+                    });
+                },
+                this,
+                Timeout.Infinite,
+                executeOnlyOnce: false);
+        }
+        catch
+        {
+            // Continue normally even if named event creation is restricted.
         }
 
         base.OnStartup(e);
@@ -26,6 +55,11 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _activateWaitHandle?.Unregister(null);
+        _activateWaitHandle = null;
+        _activateEvent?.Dispose();
+        _activateEvent = null;
+
         try
         {
             _singleInstanceMutex?.ReleaseMutex();
@@ -37,34 +71,22 @@ public partial class App : Application
         finally
         {
             _singleInstanceMutex?.Dispose();
+            _singleInstanceMutex = null;
         }
 
         base.OnExit(e);
     }
 
-    private static void TryActivateExistingInstance()
+    private static void TrySignalExistingInstance()
     {
         try
         {
-            var hwnd = FindWindow(null, "CoreGuard for Windows");
-            if (hwnd != nint.Zero)
-            {
-                ShowWindow(hwnd, SwRestore);
-                SetForegroundWindow(hwnd);
-            }
+            using var activate = EventWaitHandle.OpenExisting(ActivateEventName);
+            activate.Set();
         }
         catch
         {
-            // Ignore activation errors on restricted desktops.
+            // Existing instance may still be initializing or closing.
         }
     }
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern nint FindWindow(string? lpClassName, string lpWindowName);
-
-    [DllImport("user32.dll")]
-    private static extern bool ShowWindow(nint hWnd, int nCmdShow);
-
-    [DllImport("user32.dll")]
-    private static extern bool SetForegroundWindow(nint hWnd);
 }

@@ -1,5 +1,6 @@
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text;
 using CoreGuard.Core;
 using CoreGuard.Core.Engine;
 using CoreGuard.Core.Models;
@@ -9,20 +10,41 @@ namespace CoreGuard.Service.Storage;
 
 /// <summary>
 /// Thread-safe, atomic state.json persistence store in C:\ProgramData\CoreGuard
-/// protected with SYSTEM-only write NTFS ACLs.
+/// with write-through fsync, .bak recovery fallback, and SYSTEM-only write NTFS ACLs.
 /// </summary>
 public sealed class StateStore(ILogger<StateStore> logger)
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
     private PolicyEngine _engine = new();
+    private long _lastAgentHeartbeatTicks = -1;
+    private volatile bool _wfpActive;
+    private volatile bool _localDnsActive;
 
     public string BootSessionId { get; } = Guid.NewGuid().ToString("N");
-    public DateTimeOffset? LastAgentHeartbeatUtc { get; private set; }
-    public bool WfpActive { get; set; }
-    public bool LocalDnsActive { get; set; }
+    public DateTimeOffset? LastAgentHeartbeatUtc
+    {
+        get
+        {
+            var ticks = Interlocked.Read(ref _lastAgentHeartbeatTicks);
+            return ticks >= 0 ? new DateTimeOffset(ticks, TimeSpan.Zero) : null;
+        }
+    }
+
+    public bool WfpActive
+    {
+        get => _wfpActive;
+        set => _wfpActive = value;
+    }
+
+    public bool LocalDnsActive
+    {
+        get => _localDnsActive;
+        set => _localDnsActive = value;
+    }
 
     public string StateDirectory { get; init; } = CoreGuardConstants.Paths.ProgramDataRoot;
     public string StateFilePath => Path.Combine(StateDirectory, "state.json");
+    private string BackupStateFilePath => StateFilePath + ".bak";
 
     public async Task InitializeAsync(CancellationToken cancellationToken)
     {
@@ -40,15 +62,52 @@ public sealed class StateStore(ILogger<StateStore> logger)
                     _engine = PolicyEngineJson.DeserializeState(json);
                     logger.LogInformation("Loaded CoreGuard state ({PendingCount} pending change(s), {AuditCount} audit entries).",
                         _engine.PendingChanges.Count, _engine.AuditLog.Count);
+                    return;
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    var backupPath = $"{StateFilePath}.corrupt.{DateTimeOffset.UtcNow:yyyyMMddHHmmss}";
-                    try { File.Move(StateFilePath, backupPath, overwrite: true); } catch { /* ignore */ }
-                    logger.LogError(ex, "Corrupt CoreGuard state.json backed up to {Backup}; initializing clean state.", backupPath);
+                    var corruptPath = $"{StateFilePath}.corrupt.{DateTimeOffset.UtcNow:yyyyMMddHHmmss}";
+                    try { File.Move(StateFilePath, corruptPath, overwrite: true); } catch { /* ignore */ }
+                    logger.LogError(ex, "Corrupt CoreGuard state.json backed up to {Backup}; checking .bak fallback.", corruptPath);
+
+                    if (File.Exists(BackupStateFilePath))
+                    {
+                        try
+                        {
+                            var bakJson = await File.ReadAllTextAsync(BackupStateFilePath, cancellationToken);
+                            _engine = PolicyEngineJson.DeserializeState(bakJson);
+                            await PersistLockedAsync(cancellationToken);
+                            logger.LogWarning("Recovered CoreGuard state from {BakPath} ({PendingCount} pending change(s)).",
+                                BackupStateFilePath, _engine.PendingChanges.Count);
+                            return;
+                        }
+                        catch (Exception bakEx) when (bakEx is not OperationCanceledException)
+                        {
+                            logger.LogError(bakEx, "Fallback state.json.bak also failed to parse; initializing clean state.");
+                        }
+                    }
+
                     _engine = new PolicyEngine();
                     await PersistLockedAsync(cancellationToken);
                 }
+            }
+            else if (File.Exists(BackupStateFilePath))
+            {
+                try
+                {
+                    var bakJson = await File.ReadAllTextAsync(BackupStateFilePath, cancellationToken);
+                    _engine = PolicyEngineJson.DeserializeState(bakJson);
+                    await PersistLockedAsync(cancellationToken);
+                    logger.LogWarning("Recovered missing state.json from {BakPath}.", BackupStateFilePath);
+                    return;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    logger.LogError(ex, "Failed to recover state.json from .bak; initializing fresh state.");
+                }
+
+                _engine = new PolicyEngine();
+                await PersistLockedAsync(cancellationToken);
             }
             else
             {
@@ -76,13 +135,23 @@ public sealed class StateStore(ILogger<StateStore> logger)
         }
     }
 
-    public async Task<T> MutateAsync<T>(Func<PolicyEngine, T> mutator, CancellationToken cancellationToken)
+    public Task<T> MutateAsync<T>(Func<PolicyEngine, T> mutator, CancellationToken cancellationToken) =>
+        MutateAsync(mutator, static _ => true, cancellationToken);
+
+    public async Task<T> MutateAsync<T>(
+        Func<PolicyEngine, T> mutator,
+        Func<T, bool> shouldPersist,
+        CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken);
         try
         {
             var result = mutator(_engine);
-            await PersistLockedAsync(cancellationToken);
+            if (shouldPersist(result))
+            {
+                await PersistLockedAsync(cancellationToken);
+            }
+
             return result;
         }
         finally
@@ -91,10 +160,8 @@ public sealed class StateStore(ILogger<StateStore> logger)
         }
     }
 
-    public void RecordAgentHeartbeat(DateTimeOffset utcNow)
-    {
-        LastAgentHeartbeatUtc = utcNow;
-    }
+    public void RecordAgentHeartbeat(DateTimeOffset utcNow) =>
+        Interlocked.Exchange(ref _lastAgentHeartbeatTicks, utcNow.UtcTicks);
 
     public bool IsAgentConnected(DateTimeOffset utcNow) =>
         LastAgentHeartbeatUtc is { } last && (utcNow - last) <= TimeSpan.FromSeconds(30);
@@ -104,9 +171,32 @@ public sealed class StateStore(ILogger<StateStore> logger)
         Directory.CreateDirectory(StateDirectory);
         var tmpPath = StateFilePath + ".tmp";
         var json = PolicyEngineJson.SerializeState(_engine);
+        var bytes = Encoding.UTF8.GetBytes(json);
 
-        await File.WriteAllTextAsync(tmpPath, json, cancellationToken);
-        File.Move(tmpPath, StateFilePath, overwrite: true);
+        await using (var fs = new FileStream(
+            tmpPath,
+            FileMode.Create,
+            FileAccess.Write,
+            FileShare.None,
+            bufferSize: 4096,
+            FileOptions.WriteThrough))
+        {
+            await fs.WriteAsync(bytes, cancellationToken);
+            fs.Flush(flushToDisk: true);
+        }
+
+        TryHardenFileAcl(tmpPath);
+
+        if (File.Exists(StateFilePath))
+        {
+            File.Replace(tmpPath, StateFilePath, BackupStateFilePath, ignoreMetadataErrors: true);
+            TryHardenFileAcl(BackupStateFilePath);
+        }
+        else
+        {
+            File.Move(tmpPath, StateFilePath, overwrite: true);
+        }
+
         TryHardenFileAcl(StateFilePath);
     }
 

@@ -259,6 +259,95 @@ public static class DnsWireCodec
         return copy;
     }
 
+    public static int GetEdnsMaxUdpPayload(byte[] queryPacket)
+    {
+        const int DefaultUdpPayload = 512;
+        if (queryPacket.Length < 12)
+        {
+            return DefaultUdpPayload;
+        }
+
+        var qdCount = BinaryPrimitives.ReadUInt16BigEndian(queryPacket.AsSpan(4, 2));
+        var anCount = BinaryPrimitives.ReadUInt16BigEndian(queryPacket.AsSpan(6, 2));
+        var nsCount = BinaryPrimitives.ReadUInt16BigEndian(queryPacket.AsSpan(8, 2));
+        var arCount = BinaryPrimitives.ReadUInt16BigEndian(queryPacket.AsSpan(10, 2));
+        if (arCount == 0)
+        {
+            return DefaultUdpPayload;
+        }
+
+        var offset = 12;
+        for (var q = 0; q < qdCount; q++)
+        {
+            if (!TryReadDomainName(queryPacket, offset, out _, out offset) || offset + 4 > queryPacket.Length)
+            {
+                return DefaultUdpPayload;
+            }
+
+            offset += 4;
+        }
+
+        for (var i = 0; i < anCount + nsCount; i++)
+        {
+            if (!TryReadDomainName(queryPacket, offset, out _, out offset) || offset + 10 > queryPacket.Length)
+            {
+                return DefaultUdpPayload;
+            }
+
+            var rdLen = BinaryPrimitives.ReadUInt16BigEndian(queryPacket.AsSpan(offset + 8, 2));
+            offset += 10 + rdLen;
+            if (offset > queryPacket.Length)
+            {
+                return DefaultUdpPayload;
+            }
+        }
+
+        for (var a = 0; a < arCount; a++)
+        {
+            if (!TryReadDomainName(queryPacket, offset, out _, out offset) || offset + 10 > queryPacket.Length)
+            {
+                return DefaultUdpPayload;
+            }
+
+            var rtype = BinaryPrimitives.ReadUInt16BigEndian(queryPacket.AsSpan(offset, 2));
+            var rclass = BinaryPrimitives.ReadUInt16BigEndian(queryPacket.AsSpan(offset + 2, 2));
+            var rdLen = BinaryPrimitives.ReadUInt16BigEndian(queryPacket.AsSpan(offset + 8, 2));
+            if (rtype == 41) // EDNS0 OPT pseudo-RR
+            {
+                return Math.Max(DefaultUdpPayload, (int)rclass);
+            }
+
+            offset += 10 + rdLen;
+            if (offset > queryPacket.Length)
+            {
+                return DefaultUdpPayload;
+            }
+        }
+
+        return DefaultUdpPayload;
+    }
+
+    public static byte[] BuildTruncatedResponse(DnsQueryPacket query, byte[] responsePacket)
+    {
+        var qLen = Math.Max(0, query.Question.QuestionEndOffset - 12);
+        var truncated = new byte[12 + qLen];
+        if (responsePacket.Length >= 12)
+        {
+            Buffer.BlockCopy(responsePacket, 0, truncated, 0, 12);
+        }
+
+        BinaryPrimitives.WriteUInt16BigEndian(truncated.AsSpan(0, 2), query.TransactionId);
+        truncated[2] |= 0x82; // QR=1, TC=1
+        BinaryPrimitives.WriteUInt16BigEndian(truncated.AsSpan(4, 2), 1); // QDCOUNT=1
+        Array.Clear(truncated, 6, 6); // Zero ANCOUNT, NSCOUNT, ARCOUNT
+        if (qLen > 0)
+        {
+            Buffer.BlockCopy(query.RawBytes, 12, truncated, 12, qLen);
+        }
+
+        return truncated;
+    }
+
     public static IReadOnlyList<IPAddress> ExtractResponseAddresses(byte[] responsePacket)
     {
         var results = new List<IPAddress>();

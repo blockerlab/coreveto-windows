@@ -10,6 +10,11 @@ namespace CoreGuard.Core.Engine;
 public sealed record PasscodeDigest(string SaltBase64, string HashBase64)
 {
     public const int SaltByteLength = 32;
+    public const int CurrentVersion = 2;
+    public const int CurrentIterations = 210_000;
+
+    public int Version { get; init; } = 1;
+    public int Iterations { get; init; }
 
     public static PasscodeDigest Create(string passcode)
     {
@@ -19,13 +24,19 @@ public sealed record PasscodeDigest(string SaltBase64, string HashBase64)
         }
 
         var salt = RandomNumberGenerator.GetBytes(SaltByteLength);
-        var hash = ComputeHash(salt, passcode);
-        return new PasscodeDigest(Convert.ToBase64String(salt), Convert.ToBase64String(hash));
+        var hash = ComputePbkdf2Hash(salt, passcode, CurrentIterations);
+        return new PasscodeDigest(Convert.ToBase64String(salt), Convert.ToBase64String(hash))
+        {
+            Version = CurrentVersion,
+            Iterations = CurrentIterations
+        };
     }
 
     public bool Verify(string candidate)
     {
-        if (string.IsNullOrEmpty(candidate))
+        if (string.IsNullOrEmpty(candidate) ||
+            string.IsNullOrEmpty(SaltBase64) ||
+            string.IsNullOrEmpty(HashBase64))
         {
             return false;
         }
@@ -42,11 +53,27 @@ public sealed record PasscodeDigest(string SaltBase64, string HashBase64)
             return false;
         }
 
-        var candidateHash = ComputeHash(salt, candidate);
+        byte[] candidateHash;
+        if (Version >= 2)
+        {
+            var iterations = Iterations > 0 ? Iterations : CurrentIterations;
+            candidateHash = ComputePbkdf2Hash(salt, candidate, iterations);
+        }
+        else
+        {
+            candidateHash = ComputeLegacySha256Hash(salt, candidate);
+        }
+
         return CryptographicOperations.FixedTimeEquals(candidateHash, expectedHash);
     }
 
-    private static byte[] ComputeHash(byte[] salt, string passcode)
+    private static byte[] ComputePbkdf2Hash(byte[] salt, string passcode, int iterations)
+    {
+        var passcodeBytes = Encoding.UTF8.GetBytes(passcode);
+        return Rfc2898DeriveBytes.Pbkdf2(passcodeBytes, salt, iterations, HashAlgorithmName.SHA256, 32);
+    }
+
+    private static byte[] ComputeLegacySha256Hash(byte[] salt, string passcode)
     {
         var passcodeBytes = Encoding.UTF8.GetBytes(passcode);
         var combined = new byte[salt.Length + passcodeBytes.Length];

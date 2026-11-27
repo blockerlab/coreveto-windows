@@ -27,6 +27,9 @@ public sealed class RemoteBlocklistSyncManager(
     private static readonly TimeSpan FailedRetryBackoff = TimeSpan.FromMinutes(2);
 
     private DateTimeOffset _lastAttemptUtc = DateTimeOffset.MinValue;
+    private string? _lastCompiledPolicyJson;
+    private bool _hasSeededManifest;
+    private bool _hasCompiledOnce;
 
     public string CacheDirectory { get; init; } = CoreGuardConstants.Paths.RemoteListsDirectory;
 
@@ -43,8 +46,20 @@ public sealed class RemoteBlocklistSyncManager(
     {
         Directory.CreateDirectory(CacheDirectory);
 
+        if (!_hasSeededManifest)
+        {
+            _hasSeededManifest = true;
+            var manifestSyncedAt = await TryReadManifestSyncTimeAsync(cancellationToken);
+            if (manifestSyncedAt is { } synced)
+            {
+                CurrentSnapshot = CurrentSnapshot with { LastSyncedUtc = synced };
+            }
+        }
+
         if (!policy.Enabled)
         {
+            _lastCompiledPolicyJson = null;
+            _hasCompiledOnce = false;
             CurrentSnapshot = new RemoteSyncSnapshot(
                 RemoteRuleBundle.Empty,
                 new HashSet<string>(StringComparer.OrdinalIgnoreCase),
@@ -53,6 +68,7 @@ public sealed class RemoteBlocklistSyncManager(
             return CurrentSnapshot;
         }
 
+        var policyJson = JsonSerializer.Serialize(policy, PolicyEngineJson.Options);
         var now = DateTimeOffset.UtcNow;
         var interval = TimeSpan.FromHours(Math.Clamp(policy.AutoSyncIntervalHours, 1, 168));
         var shouldFetch = forceRefresh ||
@@ -60,18 +76,50 @@ public sealed class RemoteBlocklistSyncManager(
                           (policy.AutoSyncEnabled && CurrentSnapshot.LastSyncedUtc is { } last && now - last >= interval);
 
         DateTimeOffset? syncedAt = CurrentSnapshot.LastSyncedUtc;
+        var fetchedAny = false;
         if (shouldFetch)
         {
             _lastAttemptUtc = now;
-            var anySucceeded = await FetchEnabledFeedsAsync(policy, cancellationToken);
-            if (anySucceeded)
+            fetchedAny = await FetchEnabledFeedsAsync(policy, cancellationToken);
+            if (fetchedAny)
             {
                 syncedAt = DateTimeOffset.UtcNow;
             }
         }
 
-        CurrentSnapshot = await CompileFromCacheAsync(policy, syncedAt, cancellationToken);
+        if (fetchedAny || !_hasCompiledOnce || !string.Equals(policyJson, _lastCompiledPolicyJson, StringComparison.Ordinal))
+        {
+            CurrentSnapshot = await CompileFromCacheAsync(policy, syncedAt, cancellationToken);
+            _lastCompiledPolicyJson = policyJson;
+            _hasCompiledOnce = true;
+        }
+
         return CurrentSnapshot;
+    }
+
+    private async Task<DateTimeOffset?> TryReadManifestSyncTimeAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            var manifestPath = Path.Combine(CacheDirectory, "manifest.json");
+            if (!File.Exists(manifestPath))
+            {
+                return null;
+            }
+
+            using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(manifestPath, cancellationToken));
+            if (doc.RootElement.TryGetProperty("lastSyncedUtc", out var prop) &&
+                prop.TryGetDateTimeOffset(out var dt))
+            {
+                return dt;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogDebug(ex, "Could not read remote-lists manifest.json.");
+        }
+
+        return null;
     }
 
     private async Task<bool> FetchEnabledFeedsAsync(RemoteBlocklistsPolicy policy, CancellationToken cancellationToken)
@@ -115,6 +163,7 @@ public sealed class RemoteBlocklistSyncManager(
 
     private async Task<bool> TryDownloadFeedAsync(Uri uri, string destinationPath, CancellationToken cancellationToken)
     {
+        var tmp = destinationPath + ".tmp";
         try
         {
             using var resp = await httpClient.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
@@ -130,19 +179,38 @@ public sealed class RemoteBlocklistSyncManager(
                 return false;
             }
 
-            var content = await resp.Content.ReadAsStringAsync(cancellationToken);
-            if (content.Length > MaxFeedBytes)
+            await using (var remoteStream = await resp.Content.ReadAsStreamAsync(cancellationToken))
+            await using (var outStream = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
             {
-                return false;
+                var buffer = new byte[16384];
+                var totalRead = 0L;
+                while (true)
+                {
+                    var read = await remoteStream.ReadAsync(buffer, cancellationToken);
+                    if (read == 0)
+                    {
+                        break;
+                    }
+
+                    totalRead += read;
+                    if (totalRead > MaxFeedBytes)
+                    {
+                        logger.LogWarning("Aborting oversized streamed feed {Uri} (exceeded {Limit} bytes).", uri, MaxFeedBytes);
+                        outStream.Close();
+                        try { File.Delete(tmp); } catch { /* ignore */ }
+                        return false;
+                    }
+
+                    await outStream.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                }
             }
 
-            var tmp = destinationPath + ".tmp";
-            await File.WriteAllTextAsync(tmp, content, cancellationToken);
             File.Move(tmp, destinationPath, overwrite: true);
             return true;
         }
         catch (Exception ex)
         {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* ignore */ }
             logger.LogWarning(ex, "Failed to sync remote feed {Uri}; using cached copy if present.", uri);
             return false;
         }

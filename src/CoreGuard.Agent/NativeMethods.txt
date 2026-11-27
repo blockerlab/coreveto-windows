@@ -23,3 +23,20 @@ Windows.Win32.UI.Accessibility.CUIAutomation
 Windows.Win32.UI.Accessibility.IUIAutomationTogglePattern
 Windows.Win32.UI.Accessibility.IUIAutomationValuePattern
 Windows.Win32.UI.Accessibility.UIA_PATTERN_ID
+
+// Native process lookup, hook watchdog timer, clean shutdown, and browser tab close
+OpenProcess
+QueryFullProcessImageName
+PROCESS_ACCESS_RIGHTS
+SetTimer
+KillTimer
+PostThreadMessage
+GetCurrentThreadId
+SendInput
+INPUT
+INPUT_TYPE
+KEYBDINPUT
+KEYBD_EVENT_FLAGS
+VIRTUAL_KEY
+WM_TIMER
+WM_QUIT

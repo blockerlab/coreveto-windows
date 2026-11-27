@@ -78,18 +78,7 @@ public static class RuleEvaluator
 
         // 2. Website Exceptions
         var matchesException = config.WebFilter.AllowedWebPatterns.Any(rawPat =>
-        {
-            var p = WebFilterPolicy.NormalizeWebPattern(rawPat);
-            if (string.IsNullOrEmpty(p))
-            {
-                return false;
-            }
-
-            return normalizedUrl == p ||
-                   normalizedUrl.StartsWith(p + "/", StringComparison.Ordinal) ||
-                   host == p ||
-                   host.EndsWith("." + p, StringComparison.Ordinal);
-        });
+            MatchesUrlOrHostPattern(normalizedUrl, host, rawPat));
 
         var exceptionHosts = config.WebFilter.AllowedWebPatterns
             .Select(WebFilterPolicy.ExtractHost)
@@ -129,14 +118,7 @@ public static class RuleEvaluator
             else
             {
                 var matchedBrowserPattern = effectiveDomains.FirstOrDefault(rawP =>
-                {
-                    var p = rawP.Trim().ToLowerInvariant();
-                    return p != "*" &&
-                           !string.IsNullOrEmpty(p) &&
-                           (normalizedUrl.Contains(p, StringComparison.Ordinal) ||
-                            host == p ||
-                            host.EndsWith("." + p, StringComparison.Ordinal));
-                });
+                    MatchesUrlOrHostPattern(normalizedUrl, host, rawP));
 
                 if (matchedBrowserPattern is not null)
                 {
@@ -227,6 +209,26 @@ public static class RuleEvaluator
         return BlockedInstallerExtensions.Any(ext =>
             lower.EndsWith(ext, StringComparison.Ordinal) ||
             lower.Contains(ext + "?", StringComparison.Ordinal));
+    }
+
+    public static bool MatchesUrlOrHostPattern(string normalizedUrl, string host, string rawPattern)
+    {
+        var p = WebFilterPolicy.NormalizeWebPattern(rawPattern);
+        if (string.IsNullOrEmpty(p) || p == "*")
+        {
+            return false;
+        }
+
+        if (p.Contains('/'))
+        {
+            var pNoWww = p.StartsWith("www.", StringComparison.Ordinal) ? p[4..] : p;
+            var uNoWww = normalizedUrl.StartsWith("www.", StringComparison.Ordinal) ? normalizedUrl[4..] : normalizedUrl;
+            return uNoWww == pNoWww ||
+                   uNoWww.StartsWith(pNoWww + "/", StringComparison.Ordinal) ||
+                   uNoWww.StartsWith(pNoWww + "?", StringComparison.Ordinal);
+        }
+
+        return host == p || host.EndsWith("." + p, StringComparison.Ordinal);
     }
 
     private static string? FindMatchingDomain(string host, IReadOnlySet<string> domains)

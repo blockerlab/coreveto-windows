@@ -1,4 +1,5 @@
 using CoreGuard.Core.Models;
+using CoreGuard.Service.Platform;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32;
 
@@ -60,12 +61,13 @@ public sealed class WindowsOsPolicyHardener(ILogger<WindowsOsPolicyHardener> log
             int? noControlPanelVal = effective.DisableControlPanelAndSettings ? 1 : null;
 
             // Apply to HKLM (covers Explorer machine-wide policies)
-            ApplyToHive(Registry.LocalMachine, string.Empty, taskMgrVal, regeditVal, cmdVal, noRunVal, noControlPanelVal);
+            ApplyToHive(NativeRegistry.LocalMachine(), string.Empty, taskMgrVal, regeditVal, cmdVal, noRunVal, noControlPanelVal);
 
             // Apply to every loaded interactive user hive (required by Windows for DisableTaskMgr, DisableRegistryTools, DisableCMD)
+            var usersHive = NativeRegistry.Users();
             foreach (var sid in userSids)
             {
-                ApplyToHive(Registry.Users, sid + @"\", taskMgrVal, regeditVal, cmdVal, noRunVal, noControlPanelVal);
+                ApplyToHive(usersHive, sid + @"\", taskMgrVal, regeditVal, cmdVal, noRunVal, noControlPanelVal);
             }
 
             _lastApplied = effective;
@@ -107,7 +109,7 @@ public sealed class WindowsOsPolicyHardener(ILogger<WindowsOsPolicyHardener> log
         var result = new List<string>();
         try
         {
-            foreach (var name in Registry.Users.GetSubKeyNames())
+            foreach (var name in NativeRegistry.Users().GetSubKeyNames())
             {
                 if (name.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase))
                 {

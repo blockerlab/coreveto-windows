@@ -6,7 +6,8 @@ public enum DnsDecisionKind
 {
     ForwardUpstream,
     BlockSinkhole,
-    RewriteSafeSearchCname
+    RewriteSafeSearchCname,
+    ReturnNodata
 }
 
 public sealed record DnsFilterDecision(
@@ -79,7 +80,7 @@ public sealed class DnsFilterEngine
             CaptivePortalGraceActive: captivePortalGraceActive);
     }
 
-    public DnsFilterDecision Evaluate(string qname)
+    public DnsFilterDecision Evaluate(string qname, DnsRecordType qtype = DnsRecordType.A)
     {
         var snap = _snapshot;
         var host = qname.Trim().TrimEnd('.').ToLowerInvariant();
@@ -115,7 +116,12 @@ public sealed class DnsFilterEngine
         // Explicit DNS allowlist / Website Exception host sparing takes precedence over blocklists.
         if (MatchesDomainSet(host, snap.AllowedDomains) is { } allowedRule)
         {
-            return CheckSafeSearchOrForward(host, snap, $"Allowed by DNS allowlist ({allowedRule})");
+            return CheckSafeSearchOrForward(host, qtype, snap, $"Allowed by DNS allowlist ({allowedRule})");
+        }
+
+        if (MatchesDomainSet(host, snap.SparedExceptionHosts) is { } sparedRule)
+        {
+            return CheckSafeSearchOrForward(host, qtype, snap, $"Allowed by Website Exception ({sparedRule})");
         }
 
         if (MatchesDomainSet(host, snap.BlockedDomains) is { } blockedRule)
@@ -123,13 +129,26 @@ public sealed class DnsFilterEngine
             return new DnsFilterDecision(DnsDecisionKind.BlockSinkhole, $"Blocked domain ({blockedRule})", blockedRule);
         }
 
-        return CheckSafeSearchOrForward(host, snap, "Permitted");
+        return CheckSafeSearchOrForward(host, qtype, snap, "Permitted");
     }
 
-    private static DnsFilterDecision CheckSafeSearchOrForward(string host, Snapshot snap, string defaultReason)
+    private static DnsFilterDecision CheckSafeSearchOrForward(
+        string host,
+        DnsRecordType qtype,
+        Snapshot snap,
+        string defaultReason)
     {
         if (SafeSearchDnsCatalog.ResolveSafeSearchCnameTarget(host, snap.EnforceSafeSearch, snap.YouTubeMode) is { } target)
         {
+            if (qtype is DnsRecordType.HTTPS or DnsRecordType.SVCB)
+            {
+                return new DnsFilterDecision(
+                    DnsDecisionKind.ReturnNodata,
+                    $"SafeSearch/Restricted NODATA -> {target}",
+                    host,
+                    target);
+            }
+
             return new DnsFilterDecision(
                 DnsDecisionKind.RewriteSafeSearchCname,
                 $"SafeSearch/Restricted rewrite -> {target}",

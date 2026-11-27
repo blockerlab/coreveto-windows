@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using CoreGuard.Core.Models;
 
 namespace CoreGuard.Core.Dns;
@@ -6,7 +7,7 @@ namespace CoreGuard.Core.Dns;
 /// DNS-level SafeSearch and YouTube Restricted Mode CNAME/VIP rewrite catalog.
 /// Ensures SafeSearch works across ALL browsers (including Firefox, which lacks native SafeSearch policies).
 /// </summary>
-public static class SafeSearchDnsCatalog
+public static partial class SafeSearchDnsCatalog
 {
     public const string GoogleSafeSearchTarget = "forcesafesearch.google.com";
     public const string BingSafeSearchTarget = "strict.bing.com";
@@ -16,22 +17,18 @@ public static class SafeSearchDnsCatalog
     public const string YouTubeStrictTarget = "restrict.youtube.com";
     public const string YouTubeModerateTarget = "restrictmoderate.youtube.com";
 
-    private static readonly HashSet<string> GoogleSearchDomains = new(StringComparer.OrdinalIgnoreCase)
+    [GeneratedRegex(@"^(www\.|images\.|encrypted\.)?google\.(com|[a-z]{2}|com?\.[a-z]{2})$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex GoogleSearchHostRegex();
+
+    public static bool IsGoogleSearchHost(string host)
     {
-        "google.com", "www.google.com", "google.co.uk", "www.google.co.uk",
-        "google.ca", "www.google.ca", "google.de", "www.google.de",
-        "google.fr", "www.google.fr", "google.it", "www.google.it",
-        "google.es", "www.google.es", "google.nl", "www.google.nl",
-        "google.com.au", "www.google.com.au", "google.co.in", "www.google.co.in",
-        "google.co.jp", "www.google.co.jp", "google.com.br", "www.google.com.br",
-        "google.com.mx", "www.google.com.mx", "google.pl", "www.google.pl",
-        "google.com.eg", "www.google.com.eg", "google.com.sa", "www.google.com.sa",
-        "google.ae", "www.google.ae"
-    };
+        var normalized = host.Trim().TrimEnd('.');
+        return !string.IsNullOrEmpty(normalized) && GoogleSearchHostRegex().IsMatch(normalized);
+    }
 
     private static readonly HashSet<string> BingDomains = new(StringComparer.OrdinalIgnoreCase)
     {
-        "bing.com", "www.bing.com"
+        "bing.com", "www.bing.com", "cn.bing.com"
     };
 
     private static readonly HashSet<string> DuckDuckGoDomains = new(StringComparer.OrdinalIgnoreCase)
@@ -42,8 +39,8 @@ public static class SafeSearchDnsCatalog
 
     private static readonly HashSet<string> YouTubeDomains = new(StringComparer.OrdinalIgnoreCase)
     {
-        "www.youtube.com", "m.youtube.com", "youtubei.googleapis.com",
-        "youtube.googleapis.com", "www.youtube-nocookie.com"
+        "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
+        "youtubei.googleapis.com", "youtube.googleapis.com", "www.youtube-nocookie.com"
     };
 
     public static string? ResolveSafeSearchCnameTarget(
@@ -69,7 +66,7 @@ public static class SafeSearchDnsCatalog
             return null;
         }
 
-        if (GoogleSearchDomains.Contains(normalized))
+        if (IsGoogleSearchHost(normalized))
         {
             return GoogleSafeSearchTarget;
         }

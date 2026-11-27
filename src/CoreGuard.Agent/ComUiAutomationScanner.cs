@@ -1,11 +1,12 @@
 using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using CoreGuard.Core.Security;
 using Windows.Win32;
 using Windows.Win32.Foundation;
+using Windows.Win32.System.Threading;
 using Windows.Win32.UI.Accessibility;
+using Windows.Win32.UI.Input.KeyboardAndMouse;
 using Windows.Win32.UI.WindowsAndMessaging;
 
 namespace CoreGuard.Agent;
@@ -54,7 +55,7 @@ public sealed class ComUiAutomationScanner
         string.Equals(processName, "control", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(processName, "rundll32", StringComparison.OrdinalIgnoreCase);
 
-    public unsafe ForegroundWindowSnapshot? CaptureForegroundWindow()
+    public unsafe ForegroundWindowSnapshot? CaptureForegroundWindow(bool includeFocusedText = true)
     {
         var hwnd = PInvoke.GetForegroundWindow();
         if (hwnd.IsNull)
@@ -73,20 +74,28 @@ public sealed class ComUiAutomationScanner
         var processName = ResolveProcessName((int)pid);
         string? focusedText = null;
 
-        try
+        if (includeFocusedText)
         {
-            var uia = GetThreadAutomation();
-            var focused = uia?.GetFocusedElement();
-            if (focused is not null)
+            IUIAutomationElement? focused = null;
+            try
             {
-                var name = SafeBstr(focused.CurrentName);
-                var value = TryReadValuePattern(focused);
-                focusedText = string.IsNullOrWhiteSpace(value) ? name : $"{name} {value}".Trim();
+                var uia = GetThreadAutomation();
+                focused = uia?.GetFocusedElement();
+                if (focused is not null)
+                {
+                    var name = SafeBstr(focused.CurrentName);
+                    var value = TryReadValuePattern(focused);
+                    focusedText = string.IsNullOrWhiteSpace(value) ? name : $"{name} {value}".Trim();
+                }
             }
-        }
-        catch (Exception)
-        {
-            // Transient UIA cross-process COM error.
+            catch (Exception)
+            {
+                // Transient UIA cross-process COM error.
+            }
+            finally
+            {
+                ReleaseCom(focused);
+            }
         }
 
         return new ForegroundWindowSnapshot((nint)hwnd.Value, (int)pid, processName, title, focusedText);
@@ -140,9 +149,10 @@ public sealed class ComUiAutomationScanner
             return null;
         }
 
+        IUIAutomationElement? element = null;
         try
         {
-            var element = uia.GetFocusedElement();
+            element = uia.GetFocusedElement();
             if (element is null)
             {
                 return null;
@@ -165,6 +175,10 @@ public sealed class ComUiAutomationScanner
         catch (Exception)
         {
             return null;
+        }
+        finally
+        {
+            ReleaseCom(element);
         }
     }
 
@@ -176,9 +190,10 @@ public sealed class ComUiAutomationScanner
             return null;
         }
 
+        IUIAutomationElement? element = null;
         try
         {
-            var element = uia.ElementFromPoint(new Point(x, y));
+            element = uia.ElementFromPoint(new Point(x, y));
             if (element is null)
             {
                 return null;
@@ -202,6 +217,28 @@ public sealed class ComUiAutomationScanner
         {
             return null;
         }
+        finally
+        {
+            ReleaseCom(element);
+        }
+    }
+
+    public bool CloseBrowserTab(nint hwndValue)
+    {
+        if (hwndValue == 0 || PInvoke.GetForegroundWindow() != new HWND(hwndValue))
+        {
+            return false;
+        }
+
+        Span<INPUT> inputs =
+        [
+            CreateKeyInput(VIRTUAL_KEY.VK_CONTROL, keyUp: false),
+            CreateKeyInput(VIRTUAL_KEY.VK_W, keyUp: false),
+            CreateKeyInput(VIRTUAL_KEY.VK_W, keyUp: true),
+            CreateKeyInput(VIRTUAL_KEY.VK_CONTROL, keyUp: true)
+        ];
+
+        return PInvoke.SendInput(inputs, Marshal.SizeOf<INPUT>()) == (uint)inputs.Length;
     }
 
     public void CloseWindow(nint hwndValue)
@@ -214,6 +251,20 @@ public sealed class ComUiAutomationScanner
         PInvoke.PostMessage(new HWND(hwndValue), PInvoke.WM_CLOSE, default, default);
     }
 
+    private static INPUT CreateKeyInput(VIRTUAL_KEY key, bool keyUp)
+    {
+        var input = new INPUT
+        {
+            type = INPUT_TYPE.INPUT_KEYBOARD
+        };
+        input.Anonymous.ki = new KEYBDINPUT
+        {
+            wVk = key,
+            dwFlags = keyUp ? KEYBD_EVENT_FLAGS.KEYEVENTF_KEYUP : 0
+        };
+        return input;
+    }
+
     private static string ReadWindowTitle(HWND hwnd)
     {
         Span<char> buf = stackalloc char[512];
@@ -224,19 +275,35 @@ public sealed class ComUiAutomationScanner
     private string ResolveProcessName(int pid)
     {
         var now = Environment.TickCount64;
-        if (_processNameCache.TryGetValue(pid, out var cached) && now - cached.TickMs < 5_000)
+        if (_processNameCache.TryGetValue(pid, out var cached) && now - cached.TickMs < 30_000)
         {
             return cached.Name;
         }
 
         try
         {
-            using var proc = Process.GetProcessById(pid);
-            var name = proc.ProcessName;
-            if (_processNameCache.Count > 256)
+            using var handle = PInvoke.OpenProcess_SafeHandle(
+                PROCESS_ACCESS_RIGHTS.PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                (uint)pid);
+            if (handle.IsInvalid)
+            {
+                return string.Empty;
+            }
+
+            Span<char> buffer = stackalloc char[1024];
+            uint length = (uint)buffer.Length;
+            if (!PInvoke.QueryFullProcessImageName(handle, 0, buffer, ref length) || length == 0)
+            {
+                return string.Empty;
+            }
+
+            var name = Path.GetFileNameWithoutExtension(new string(buffer[..(int)length]));
+            if (_processNameCache.Count >= 256)
             {
                 _processNameCache.Clear();
             }
+
             _processNameCache[pid] = (name, now);
             return name;
         }
@@ -248,9 +315,10 @@ public sealed class ComUiAutomationScanner
 
     private static bool? TryReadTogglePattern(IUIAutomationElement element)
     {
+        object? obj = null;
         try
         {
-            var obj = element.GetCurrentPattern(UIA_PATTERN_ID.UIA_TogglePatternId);
+            obj = element.GetCurrentPattern(UIA_PATTERN_ID.UIA_TogglePatternId);
             if (obj is IUIAutomationTogglePattern toggle)
             {
                 return toggle.CurrentToggleState == ToggleState.ToggleState_On;
@@ -260,15 +328,20 @@ public sealed class ComUiAutomationScanner
         {
             // Element does not support TogglePattern.
         }
+        finally
+        {
+            ReleaseCom(obj);
+        }
 
         return null;
     }
 
     private static string? TryReadValuePattern(IUIAutomationElement element)
     {
+        object? obj = null;
         try
         {
-            var obj = element.GetCurrentPattern(UIA_PATTERN_ID.UIA_ValuePatternId);
+            obj = element.GetCurrentPattern(UIA_PATTERN_ID.UIA_ValuePatternId);
             if (obj is IUIAutomationValuePattern val)
             {
                 return SafeBstr(val.CurrentValue);
@@ -278,8 +351,20 @@ public sealed class ComUiAutomationScanner
         {
             // Element does not support ValuePattern.
         }
+        finally
+        {
+            ReleaseCom(obj);
+        }
 
         return null;
+    }
+
+    private static void ReleaseCom(object? obj)
+    {
+        if (obj is not null && Marshal.IsComObject(obj))
+        {
+            Marshal.ReleaseComObject(obj);
+        }
     }
 
     private static unsafe string? SafeBstr(BSTR bstr)

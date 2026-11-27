@@ -46,14 +46,76 @@ public static class IpcFraming
 
     public static async Task<T?> ReadFrameAsync<T>(Stream stream, CancellationToken cancellationToken)
     {
+        var reader = new IpcFrameReader(stream);
+        var result = await reader.ReadFrameAsync<T>(cancellationToken);
+        if (stream.CanSeek && reader.BufferedByteCount > 0)
+        {
+            stream.Seek(-reader.BufferedByteCount, SeekOrigin.Current);
+        }
+
+        return result;
+    }
+}
+
+/// <summary>
+/// Stateful buffered frame reader for non-seekable streams (such as NamedPipeStream) that preserves
+/// unread pipelined bytes received after a newline delimiter for subsequent frame reads.
+/// </summary>
+public sealed class IpcFrameReader(Stream stream)
+{
+    private readonly byte[] _carryBuffer = new byte[8192];
+    private int _carryOffset;
+    private int _carryCount;
+
+    internal int BufferedByteCount => _carryCount;
+
+    public async Task<T?> ReadFrameAsync<T>(CancellationToken cancellationToken)
+    {
         using var ms = new MemoryStream(capacity: 4096);
-        var buffer = ArrayPool<byte>.Shared.Rent(4096);
+        var rent = ArrayPool<byte>.Shared.Rent(4096);
 
         try
         {
             while (true)
             {
-                var read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken);
+                if (_carryCount > 0)
+                {
+                    var newlineIdx = Array.IndexOf(_carryBuffer, (byte)'\n', _carryOffset, _carryCount);
+                    if (newlineIdx >= 0)
+                    {
+                        var take = newlineIdx - _carryOffset;
+                        if (ms.Length + take > IpcFraming.MaxFrameBytes)
+                        {
+                            throw new InvalidDataException($"Incoming IPC frame exceeded {IpcFraming.MaxFrameBytes} byte limit.");
+                        }
+
+                        if (take > 0)
+                        {
+                            ms.Write(_carryBuffer, _carryOffset, take);
+                        }
+
+                        var consumed = take + 1;
+                        _carryOffset += consumed;
+                        _carryCount -= consumed;
+                        if (_carryCount == 0)
+                        {
+                            _carryOffset = 0;
+                        }
+
+                        break;
+                    }
+
+                    if (ms.Length + _carryCount > IpcFraming.MaxFrameBytes)
+                    {
+                        throw new InvalidDataException($"Incoming IPC frame exceeded {IpcFraming.MaxFrameBytes} byte limit.");
+                    }
+
+                    ms.Write(_carryBuffer, _carryOffset, _carryCount);
+                    _carryOffset = 0;
+                    _carryCount = 0;
+                }
+
+                var read = await stream.ReadAsync(rent.AsMemory(0, rent.Length), cancellationToken);
                 if (read == 0)
                 {
                     if (ms.Length == 0)
@@ -61,28 +123,34 @@ public static class IpcFraming
                         return default;
                     }
 
-                    break;
+                    throw new EndOfStreamException("IPC stream ended before frame delimiter.");
                 }
 
-                var newlineIdx = Array.IndexOf(buffer, (byte)'\n', 0, read);
-                var bytesToTake = newlineIdx >= 0 ? newlineIdx : read;
-
-                if (ms.Length + bytesToTake > MaxFrameBytes)
+                var nlIdx = Array.IndexOf(rent, (byte)'\n', 0, read);
+                var bytesToTake = nlIdx >= 0 ? nlIdx : read;
+                if (ms.Length + bytesToTake > IpcFraming.MaxFrameBytes)
                 {
-                    throw new InvalidDataException($"Incoming IPC frame exceeded {MaxFrameBytes} byte limit.");
+                    throw new InvalidDataException($"Incoming IPC frame exceeded {IpcFraming.MaxFrameBytes} byte limit.");
                 }
 
                 if (bytesToTake > 0)
                 {
-                    ms.Write(buffer, 0, bytesToTake);
+                    ms.Write(rent, 0, bytesToTake);
                 }
 
-                if (newlineIdx >= 0)
+                if (nlIdx >= 0)
                 {
-                    var extraBytes = read - newlineIdx - 1;
-                    if (extraBytes > 0 && stream.CanSeek)
+                    var extraBytes = read - nlIdx - 1;
+                    if (extraBytes > 0)
                     {
-                        stream.Seek(-extraBytes, SeekOrigin.Current);
+                        if (extraBytes > _carryBuffer.Length)
+                        {
+                            throw new InvalidDataException($"Unexpected carry buffer overflow ({extraBytes} bytes).");
+                        }
+
+                        Buffer.BlockCopy(rent, nlIdx + 1, _carryBuffer, 0, extraBytes);
+                        _carryOffset = 0;
+                        _carryCount = extraBytes;
                     }
 
                     break;
@@ -91,7 +159,7 @@ public static class IpcFraming
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(buffer);
+            ArrayPool<byte>.Shared.Return(rent);
         }
 
         if (ms.Length == 0)
@@ -105,6 +173,23 @@ public static class IpcFraming
             return default;
         }
 
-        return JsonSerializer.Deserialize<T>(text, CompactJsonOptions);
+        return JsonSerializer.Deserialize<T>(text, CompactOptionsProxy.Options);
+    }
+
+    private static class CompactOptionsProxy
+    {
+        public static readonly JsonSerializerOptions Options = Create();
+
+        private static JsonSerializerOptions Create()
+        {
+            var opts = new JsonSerializerOptions
+            {
+                PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+                PropertyNameCaseInsensitive = true,
+                WriteIndented = false
+            };
+            opts.Converters.Add(new JsonStringEnumConverter(JsonNamingPolicy.CamelCase));
+            return opts;
+        }
     }
 }

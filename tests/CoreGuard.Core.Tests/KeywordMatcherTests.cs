@@ -85,4 +85,24 @@ public sealed class KeywordMatcherTests
         // Unrelated word should not match
         Assert.Null(matcher.FindMatch(["play chess tonight"]));
     }
+
+    [Fact]
+    public void AllowlistExemption_DoesNotTriggerViaQuerySubstring_AndOverlappingCamelCaseMatches()
+    {
+        var matcher = new CompiledKeywordMatcher(
+            blockedKeywords: ["adult"],
+            allowedWebPatterns: ["wikipedia.org"],
+            allowlistExemptsKeywords: true);
+
+        Assert.Equal("adult", matcher.FindMatch(["https://blocked.com/?q=wikipedia.org+adult"]));
+        Assert.Null(matcher.FindMatch(["https://en.wikipedia.org/wiki/Adult_education"]));
+
+        var camelMatcher = new CompiledKeywordMatcher(["aba"]);
+        Assert.Equal("aba", camelMatcher.FindMatch(["abAba"]));
+
+        var scrubBoundary = new CompiledKeywordMatcher(
+            blockedKeywords: ["bet"],
+            ignoredKeywords: ["alphabet"]);
+        Assert.Equal("bet", scrubBoundary.FindMatch(["alphabet soup bet"]));
+    }
 }

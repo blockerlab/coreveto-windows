@@ -2,6 +2,7 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 using CoreGuard.Core.Browsers;
 using CoreGuard.Core.Models;
+using CoreGuard.Service.Platform;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32;
 
@@ -62,19 +63,20 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
         try
         {
             var shouldSet = dns.Enabled && dns.DisableSmartMultiHomedNameResolution;
-            using var existingKey = Registry.LocalMachine.OpenSubKey(DnsClientPolicyPath, writable: false);
+            var lm = NativeRegistry.LocalMachine();
+            using var existingKey = lm.OpenSubKey(DnsClientPolicyPath, writable: false);
             var currentVal = existingKey?.GetValue("DisableSmartNameResolution") as int?;
 
             if (shouldSet)
             {
                 if (currentVal == 1) return;
-                using var key = Registry.LocalMachine.CreateSubKey(DnsClientPolicyPath, writable: true);
+                using var key = lm.CreateSubKey(DnsClientPolicyPath, writable: true);
                 key.SetValue("DisableSmartNameResolution", 1, RegistryValueKind.DWord);
             }
             else
             {
                 if (currentVal is null) return;
-                using var key = Registry.LocalMachine.OpenSubKey(DnsClientPolicyPath, writable: true);
+                using var key = lm.OpenSubKey(DnsClientPolicyPath, writable: true);
                 key?.DeleteValue("DisableSmartNameResolution", throwOnMissingValue: false);
             }
         }
@@ -88,7 +90,7 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
     {
         try
         {
-            using var baseKey = Registry.LocalMachine.CreateSubKey(registrySubKeyPath, writable: true);
+            using var baseKey = NativeRegistry.LocalMachine().CreateSubKey(registrySubKeyPath, writable: true);
 
             foreach (var name in ManagedDwordNames)
             {

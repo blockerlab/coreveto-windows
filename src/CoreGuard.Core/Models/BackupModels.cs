@@ -55,7 +55,7 @@ public sealed record TemporaryAllowanceLease
     public bool IsActive(DateTimeOffset now) => ActiveUntil is { } until && now < until;
 
     public static string ComputeDayKey(DateTimeOffset localDateTime) =>
-        localDateTime.ToString("yyyy-MM-dd");
+        localDateTime.ToLocalTime().ToString("yyyy-MM-dd");
 }
 
 public enum BlockedEventKind

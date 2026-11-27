@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using CoreGuard.Core.Models;
 using CoreGuard.Core.Security;
 using Windows.Win32;
@@ -47,6 +48,18 @@ public sealed class SettingsInputHook : IDisposable
         var hMod = PInvoke.GetModuleHandle(default(PCWSTR));
         _mouseHook = PInvoke.SetWindowsHookEx(WINDOWS_HOOK_ID.WH_MOUSE_LL, _mouseProc, hMod, 0);
         _keyboardHook = PInvoke.SetWindowsHookEx(WINDOWS_HOOK_ID.WH_KEYBOARD_LL, _keyboardProc, hMod, 0);
+        if (_mouseHook.IsNull || _keyboardHook.IsNull)
+        {
+            var msg = $"[CoreGuard.Agent] Hook installation incomplete (mouse={(nint)_mouseHook.Value}, keyboard={(nint)_keyboardHook.Value}).";
+            Console.Error.WriteLine(msg);
+            Debug.WriteLine(msg);
+        }
+    }
+
+    public void Reinstall()
+    {
+        Dispose();
+        Install();
     }
 
     private unsafe LRESULT OnMouseEvent(int code, WPARAM wParam, LPARAM lParam)

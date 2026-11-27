@@ -85,6 +85,7 @@
 
             <!-- Global Action Feedback Banner (severity-coded across all 12 tabs) -->
             <Border Grid.Row="0"
+                    Visibility="{Binding IsFeedbackVisible, Converter={StaticResource BoolToVis}}"
                     Background="{StaticResource CoreGuardSurfaceElevated}"
                     BorderBrush="{StaticResource CoreGuardBorderBrush}"
                     BorderThickness="0,0,0,1"
@@ -93,6 +94,7 @@
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <TextBlock Grid.Column="0"
@@ -132,6 +134,14 @@
                                Visibility="{Binding IsBusy, Converter={StaticResource BoolToVis}}"
                                VerticalAlignment="Center"
                                Margin="10,0,0,0" />
+                    <ui:Button Grid.Column="3"
+                               Content="×"
+                               ToolTip="Dismiss notification"
+                               AutomationProperties.Name="Dismiss notification"
+                               Appearance="Secondary"
+                               Padding="8,2"
+                               Margin="10,0,0,0"
+                               Command="{Binding DismissFeedbackCommand}" />
                 </Grid>
             </Border>
 
@@ -204,7 +214,7 @@
                 <!-- 1: Cooldown & Anti-Tampering -->
                 <TabItem Header="Cooldown &amp; Anti-Tampering">
                     <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto">
-                        <StackPanel MaxWidth="940" HorizontalAlignment="Stretch">
+                        <StackPanel MaxWidth="940" HorizontalAlignment="Stretch" IsEnabled="{Binding CanSubmitActions}">
                             <TextBlock Text="Cooldown &amp; Anti-Tampering" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
 
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
@@ -243,6 +253,7 @@
                                             <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
                                         <ui:PasswordBox x:Name="NewPasscodeBox"
+                                                        AutomationProperties.Name="New Emergency Passcode"
                                                         Grid.Column="0"
                                                         PlaceholderText="New passcode (min 4 chars; to rotate/clear, enter current passcode below)"
                                                         Margin="0,0,8,0" />
@@ -260,7 +271,7 @@
                                     <CheckBox Content="Hide Win+R Run Dialog (NoRun = 1)" IsChecked="{Binding HideRunDialog}" Margin="0,0,0,6" />
                                     <CheckBox Content="Disable Control Panel &amp; Settings (NoControlPanel = 1)" IsChecked="{Binding DisableControlPanelAndSettings}" Margin="0,0,0,10" />
                                     <TextBlock Text="Command Prompt Lock (DisableCMD)" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ComboBox ItemsSource="{Binding CommandPromptLockModes}" SelectedItem="{Binding SelectedCommandPromptLock}" Margin="0,0,0,10" />
+                                    <ComboBox ItemsSource="{Binding CommandPromptLockModes}" SelectedItem="{Binding SelectedCommandPromptLock}" AutomationProperties.Name="Command Prompt Lock Mode" Margin="0,0,0,10" />
                                     <TextBlock Text="Exempt Shell / Dev Tools (comma-separated, e.g. powershell, wt)" FontWeight="SemiBold" Margin="0,0,0,4" />
                                     <ui:TextBox PlaceholderText="powershell, pwsh, wt" Text="{Binding ExemptShellTokensInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10" />
                                     <TextBlock Text="Custom Blocked Process Tokens (comma-separated)" FontWeight="SemiBold" Margin="0,0,0,4" />
@@ -273,7 +284,7 @@
                                 <StackPanel>
                                     <TextBlock Text="Optional Kernel Pre-Launch AppLocker (Pro / Enterprise)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,10" />
                                     <TextBlock Text="AppLocker Mode (auto-skipped gracefully on Windows Home)" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ComboBox ItemsSource="{Binding AppLockerModes}" SelectedItem="{Binding SelectedAppLockerMode}" Margin="0,0,0,10" />
+                                    <ComboBox ItemsSource="{Binding AppLockerModes}" SelectedItem="{Binding SelectedAppLockerMode}" AutomationProperties.Name="AppLocker Mode" Margin="0,0,0,10" />
                                     <CheckBox Content="Block Unmanaged Browsers at Kernel Launch" IsChecked="{Binding AppLockerBlockUnmanagedBrowsers}" Margin="0,0,0,6" />
                                     <CheckBox Content="Block Always-Blocked Apps at Kernel Launch" IsChecked="{Binding AppLockerBlockAlwaysBlockedApps}" Margin="0,0,0,6" />
                                     <CheckBox Content="Block Shells / Admin Tools via AppLocker" IsChecked="{Binding AppLockerBlockShells}" Margin="0,0,0,10" />
@@ -317,6 +328,7 @@
                                                    IsHitTestVisible="False" />
                                     </Grid>
                                     <ui:PasswordBox x:Name="OverridePasscodeBox"
+                                                    AutomationProperties.Name="Emergency Override Passcode"
                                                     PlaceholderText="Emergency passcode (for Override Selected, or current passcode to rotate/clear)"
                                                     Margin="0,0,0,10" />
                                     <WrapPanel>
@@ -333,7 +345,7 @@
                 <!-- 2: Settings & System Locks -->
                 <TabItem Header="Settings &amp; System Locks">
                     <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto">
-                        <StackPanel MaxWidth="940" HorizontalAlignment="Stretch">
+                        <StackPanel MaxWidth="940" HorizontalAlignment="Stretch" IsEnabled="{Binding CanSubmitActions}">
                             <TextBlock Text="Settings &amp; System Locks" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
 
                             <Border Style="{StaticResource CoreGuardCardStyle}">
@@ -365,7 +377,7 @@
                             <TextBlock Text="Element Picker &amp; Control Lock Rule Builder" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel>
-                                    <TextBlock Text="{Binding AgentStatusText, StringFormat='Session 1+ Agent Status: {0}'}" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,6" />
+                                    <TextBlock Text="{Binding AgentStatusText, StringFormat='Agent Status: {0}'}" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,6" />
                                     <TextBlock Text="CoreGuard.Agent runs in your interactive desktop session using thread-isolated COM UI Automation and Win32 pre-filtered WH_MOUSE_LL / WH_KEYBOARD_LL hooks (covering Settings, MMC, and Control Panel)."
                                                TextWrapping="Wrap"
                                                Foreground="{StaticResource CoreGuardTextSecondary}" />
@@ -373,13 +385,13 @@
                             </Border>
 
                             <Border Style="{StaticResource CoreGuardCardStyle}">
-                                <StackPanel>
+                                <StackPanel IsEnabled="{Binding CanSubmitActions}">
                                     <TextBlock Text="Add Settings Control Lock Rule" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,10" />
                                     <TextBlock Text="Target Page / Toggle / Control Name (e.g. Set time automatically, Use a proxy server)" FontWeight="SemiBold" Margin="0,0,0,4" />
                                     <ui:TextBox Text="{Binding PickerTargetNameInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10" />
 
                                     <TextBlock Text="Enforcement Mode" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ComboBox ItemsSource="{Binding ControlLockModes}" SelectedItem="{Binding SelectedControlLockMode}" Margin="0,0,0,10" />
+                                    <ComboBox ItemsSource="{Binding ControlLockModes}" SelectedItem="{Binding SelectedControlLockMode}" AutomationProperties.Name="Settings Control Lock Mode" Margin="0,0,0,10" />
 
                                     <TextBlock Text="Required Value (only for LockValue mode)" FontWeight="SemiBold" Margin="0,0,0,4" />
                                     <ui:TextBox PlaceholderText="Optional exact value" Text="{Binding PickerLockValueInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12" />
@@ -397,11 +409,11 @@
                         <StackPanel MaxWidth="940" HorizontalAlignment="Stretch">
                             <TextBlock Text="DNS &amp; WFP Firewall" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
-                                <StackPanel>
+                                <StackPanel IsEnabled="{Binding CanSubmitActions}">
                                     <CheckBox Content="Enable Loopback DoH DNS Server (127.0.0.1:53 &amp; [::1]:53 + TTL Cache)" IsChecked="{Binding DnsEnforcementEnabled}" Margin="0,0,0,10" />
 
                                     <TextBlock Text="Upstream Filtering DNS Preset (Direct-IP DoH Bootstrap)" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ComboBox ItemsSource="{Binding DnsPresets}" DisplayMemberPath="DisplayName" SelectedItem="{Binding SelectedDnsProvider}" Margin="0,0,0,10" />
+                                    <ComboBox ItemsSource="{Binding DnsPresets}" DisplayMemberPath="DisplayName" SelectedItem="{Binding SelectedDnsProvider}" AutomationProperties.Name="Upstream Filtering DNS Preset" Margin="0,0,0,10" />
 
                                     <CheckBox Content="Use Custom DoH Provider Instead" IsChecked="{Binding UseCustomDohProvider}" Margin="0,0,0,8" />
                                     <StackPanel Visibility="{Binding UseCustomDohProvider, Converter={StaticResource BoolToVis}}" Margin="16,0,0,10">
@@ -425,7 +437,7 @@
                                     </Border>
 
                                     <TextBlock Text="WFP Firewall Mode (Boot-Time + Persistent IPv4/IPv6; LAN Always Preserved)" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ComboBox ItemsSource="{Binding FirewallModes}" SelectedItem="{Binding SelectedFirewallMode}" Margin="0,0,0,12" />
+                                    <ComboBox ItemsSource="{Binding FirewallModes}" SelectedItem="{Binding SelectedFirewallMode}" AutomationProperties.Name="WFP Firewall Mode" Margin="0,0,0,12" />
 
                                     <CheckBox Content="Auto-Bind Active Network Adapters to 127.0.0.1 / ::1 (Self-Healing)" IsChecked="{Binding AutoBindInterfaceDns}" Margin="0,0,0,6" />
                                     <CheckBox Content="Enforce SafeSearch CNAME/VIP Rewrites at Loopback DNS" IsChecked="{Binding EnforceSafeSearchAtDns}" Margin="0,0,0,6" />
@@ -465,7 +477,7 @@
                             <TextBlock Text="Web &amp; Keyword Filter" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
 
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
-                                <StackPanel>
+                                <StackPanel IsEnabled="{Binding CanSubmitActions}">
                                     <TextBlock Text="Persistent Web, Hosts &amp; Keyword Rules" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,10" />
                                     <CheckBox Content="Enforce SafeSearch (Google, Bing, DuckDuckGo, Brave, YouTube)" IsChecked="{Binding SafeSearchEnforced}" Margin="0,0,0,6" />
                                     <CheckBox Content="Enable Windows Hosts File Blocking (capped safely for Dnscache speed)" IsChecked="{Binding HostsProtectionEnabled}" Margin="0,0,0,10" />
@@ -473,11 +485,11 @@
                                     <UniformGrid Columns="2" Margin="0,0,0,10">
                                         <StackPanel Margin="0,0,8,0">
                                             <TextBlock Text="Search Engine Enforcement" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                            <ComboBox ItemsSource="{Binding SearchEngineModes}" SelectedItem="{Binding SelectedSearchEngineMode}" />
+                                            <ComboBox ItemsSource="{Binding SearchEngineModes}" SelectedItem="{Binding SelectedSearchEngineMode}" AutomationProperties.Name="Search Engine Enforcement Mode" />
                                         </StackPanel>
                                         <StackPanel Margin="8,0,0,0">
                                             <TextBlock Text="Keyword Scanning Scope" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                            <ComboBox ItemsSource="{Binding KeywordScopes}" SelectedItem="{Binding SelectedKeywordScope}" />
+                                            <ComboBox ItemsSource="{Binding KeywordScopes}" SelectedItem="{Binding SelectedKeywordScope}" AutomationProperties.Name="Keyword Scanning Scope" />
                                         </StackPanel>
                                     </UniformGrid>
 
@@ -555,7 +567,7 @@
                         <StackPanel MaxWidth="940" HorizontalAlignment="Stretch">
                             <TextBlock Text="Browser Hardening (Chrome / Edge / Brave / Firefox)" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
-                                <StackPanel>
+                                <StackPanel IsEnabled="{Binding CanSubmitActions}">
                                     <CheckBox Content="Enable Managed Browser Enterprise Policies (HKLM + Firefox policies.json)" IsChecked="{Binding ManagedBrowsersEnabled}" FontWeight="SemiBold" Margin="0,0,0,8" />
                                     <CheckBox Content="Disable Incognito / InPrivate / Private Browsing" IsChecked="{Binding DisableIncognito}" Margin="0,0,0,6" />
                                     <CheckBox Content="Disable Browser History Deletion" IsChecked="{Binding DisableHistoryDeletion}" Margin="0,0,0,6" />
@@ -569,7 +581,7 @@
                                     <CheckBox Content="Pluckeye Text-Only No-Images Mode (DefaultImagesSetting = 2)" IsChecked="{Binding TextOnlyNoImagesMode}" Margin="0,0,0,10" />
 
                                     <TextBlock Text="YouTube Restricted Mode" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ComboBox ItemsSource="{Binding YouTubeModes}" SelectedItem="{Binding SelectedYouTubeMode}" Margin="0,0,0,12" />
+                                    <ComboBox ItemsSource="{Binding YouTubeModes}" SelectedItem="{Binding SelectedYouTubeMode}" AutomationProperties.Name="YouTube Restricted Mode" Margin="0,0,0,12" />
 
                                     <TextBlock Text="Forced Store Extensions (comma-separated normalized IDs)" FontWeight="SemiBold" Margin="0,0,0,4" />
                                     <ui:TextBox PlaceholderText="ddkjiahejlhfcafbddmgiahcphecmpfh" Text="{Binding ForcedExtensionsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12" />
@@ -602,10 +614,10 @@
                         <StackPanel MaxWidth="940" HorizontalAlignment="Stretch">
                             <TextBlock Text="App Blocker &amp; Smart Quarantine" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
                             <Border Style="{StaticResource CoreGuardCardStyle}">
-                                <StackPanel>
+                                <StackPanel IsEnabled="{Binding CanSubmitActions}">
                                     <CheckBox Content="Enable Focus Mode App Blocking" IsChecked="{Binding FocusModeEnabled}" Margin="0,0,0,10" />
                                     <TextBlock Text="New App Guard (Smart Quarantine)" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ComboBox ItemsSource="{Binding NewAppGuardModes}" SelectedItem="{Binding SelectedNewAppGuard}" Margin="0,0,0,12" />
+                                    <ComboBox ItemsSource="{Binding NewAppGuardModes}" SelectedItem="{Binding SelectedNewAppGuard}" AutomationProperties.Name="New App Guard Mode" Margin="0,0,0,12" />
 
                                     <TextBlock Text="Always-Blocked Apps (comma-separated exe or PE product names, e.g. discord, steam)" FontWeight="SemiBold" Margin="0,0,0,4" />
                                     <ui:TextBox PlaceholderText="discord, steam, telegram" Text="{Binding AlwaysBlockedAppsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10" />
@@ -628,7 +640,7 @@
                 <!-- 8: Focus & Schedules -->
                 <TabItem Header="Focus &amp; Schedules">
                     <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto">
-                        <StackPanel MaxWidth="940" HorizontalAlignment="Stretch">
+                        <StackPanel MaxWidth="940" HorizontalAlignment="Stretch" IsEnabled="{Binding CanSubmitActions}">
                             <TextBlock Text="Focus, Commitment Lock &amp; Daily Schedules" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
 
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
@@ -700,7 +712,7 @@
                 <!-- 9: App & Folder Protector -->
                 <TabItem Header="App &amp; Folder Protector">
                     <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto">
-                        <StackPanel MaxWidth="940" HorizontalAlignment="Stretch">
+                        <StackPanel MaxWidth="940" HorizontalAlignment="Stretch" IsEnabled="{Binding CanSubmitActions}">
                             <TextBlock Text="App &amp; Folder Protector (NTFS ACLs)" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel>
@@ -715,7 +727,7 @@
                                     </Grid>
                                     <TextBlock Text="{Binding FolderValidationMessage}" TextWrapping="Wrap" Foreground="{StaticResource CoreGuardTextSecondary}" FontSize="12" Margin="0,0,0,10" />
                                     <TextBlock Text="Protection Mode" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ComboBox ItemsSource="{Binding FolderProtectionModes}" SelectedItem="{Binding SelectedFolderProtectionMode}" Margin="0,0,0,12" />
+                                    <ComboBox ItemsSource="{Binding FolderProtectionModes}" SelectedItem="{Binding SelectedFolderProtectionMode}" AutomationProperties.Name="Folder Protection Mode" Margin="0,0,0,12" />
                                     <ui:Button Content="Lock Folder with NTFS ACLs" Appearance="Primary" Command="{Binding ProtectFolderCommand}" />
                                 </StackPanel>
                             </Border>
@@ -767,7 +779,7 @@
                                     <TextBlock Text="Secret-Free JSON Policy Backup" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,8" />
                                     <WrapPanel Margin="0,0,0,10">
                                         <ui:Button Content="Generate JSON Backup" Appearance="Primary" Command="{Binding GenerateBackupPreviewCommand}" Margin="0,0,8,8" />
-                                        <ui:Button Content="Import JSON Backup (Tightens Immediately)" Appearance="Secondary" Command="{Binding ImportBackupJsonCommand}" Margin="0,0,8,8" />
+                                        <ui:Button Content="Import JSON Backup (Tightens Immediately)" Appearance="Secondary" IsEnabled="{Binding CanSubmitActions}" Command="{Binding ImportBackupJsonCommand}" Margin="0,0,8,8" />
                                     </WrapPanel>
                                     <ui:TextBox Text="{Binding BackupPreviewJson, UpdateSourceTrigger=PropertyChanged}"
                                                 PlaceholderText="Click 'Generate JSON Backup' or paste a CoreGuard JSON backup here..."
@@ -783,11 +795,12 @@
                                 <StackPanel>
                                     <TextBlock Text="Encrypted Profile Recovery Card (AES-256-GCM • 100k PBKDF2-SHA256)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,8" />
                                     <ui:PasswordBox x:Name="RecoveryPassphraseBox"
+                                                    AutomationProperties.Name="Recovery Card Passphrase"
                                                     PlaceholderText="Enter passphrase (min 6 chars) to encrypt or decrypt a Recovery Card"
                                                     Margin="0,0,0,10" />
                                     <WrapPanel Margin="0,0,0,10">
                                         <ui:Button Content="Encrypt Recovery Card" Appearance="Primary" Click="OnGenerateRecoveryCardClick" Margin="0,0,8,8" />
-                                        <ui:Button Content="Decrypt &amp; Import Recovery Card" Appearance="Secondary" Click="OnImportRecoveryCardClick" Margin="0,0,8,8" />
+                                        <ui:Button Content="Decrypt Recovery Card" Appearance="Secondary" Click="OnImportRecoveryCardClick" Margin="0,0,8,8" />
                                     </WrapPanel>
                                     <ui:TextBox Text="{Binding RecoveryCardPayloadText, UpdateSourceTrigger=PropertyChanged}"
                                                 PlaceholderText="Encrypted AES-256-GCM Recovery Card JSON envelope appears here..."
