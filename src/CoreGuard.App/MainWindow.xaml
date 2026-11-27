@@ -224,9 +224,94 @@
 
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel>
-                                    <TextBlock Text="Remote Blocklists &amp; Live Status" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,6" />
+                                    <DockPanel Margin="0,0,0,8">
+                                        <Border DockPanel.Dock="Right" Style="{StaticResource RecommendedBadgeBorderStyle}">
+                                            <TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" />
+                                        </Border>
+                                        <TextBlock Text="Quick-Start Setup Guide" FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                    </DockPanel>
+                                    <TextBlock Text="All protections start OFF on a fresh installation so nothing locks you out unexpectedly. Start fast with one click, or set up each layer step by step:"
+                                               Foreground="{StaticResource CoreGuardTextSecondary}"
+                                               FontSize="12"
+                                               TextWrapping="Wrap"
+                                               Margin="0,0,0,10" />
+                                    <WrapPanel Margin="0,0,0,12">
+                                        <ui:Button Content="Apply Recommended Starter Setup"
+                                                   Appearance="Primary"
+                                                   IsEnabled="{Binding CanSubmitActions}"
+                                                   Command="{Binding ApplyRecommendedStarterSetupCommand}"
+                                                   Margin="0,0,10,6" />
+                                        <TextBlock Text="Enables safe family DNS, SafeSearch, Incognito &amp; DevTools locks, uBlock Origin Lite, and Hosts protection — leaves risky system lockouts OFF."
+                                                   Foreground="{StaticResource CoreGuardTextSecondary}"
+                                                   FontSize="11.5"
+                                                   TextWrapping="Wrap"
+                                                   VerticalAlignment="Center"
+                                                   MaxWidth="560" />
+                                    </WrapPanel>
+
+                                    <Border Background="{StaticResource CoreGuardWindowBackground}" BorderBrush="{StaticResource CoreGuardBorderBrush}" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,0,6">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                                                <TextBlock Text="1. Lock Safe Filtering DNS" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                                <TextBlock Text="{Binding Step1DnsStatus}" FontSize="12" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" />
+                                            </StackPanel>
+                                            <ui:Button Grid.Column="1" Content="Open DNS &amp; Firewall" Appearance="Secondary" Command="{Binding NavigateToTabCommand}" CommandParameter="4" />
+                                        </Grid>
+                                    </Border>
+
+                                    <Border Background="{StaticResource CoreGuardWindowBackground}" BorderBrush="{StaticResource CoreGuardBorderBrush}" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,0,6">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                                                <TextBlock Text="2. Harden Browsers (Incognito, SafeSearch &amp; Extensions)" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                                <TextBlock Text="{Binding Step2BrowserStatus}" FontSize="12" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" />
+                                            </StackPanel>
+                                            <ui:Button Grid.Column="1" Content="Open Browser Hardening" Appearance="Secondary" Command="{Binding NavigateToTabCommand}" CommandParameter="6" />
+                                        </Grid>
+                                    </Border>
+
+                                    <Border Background="{StaticResource CoreGuardWindowBackground}" BorderBrush="{StaticResource CoreGuardBorderBrush}" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,0,6">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                                                <TextBlock Text="3. Protect Settings &amp; System Shields" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                                <TextBlock Text="{Binding Step3ShieldsStatus}" FontSize="12" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" />
+                                            </StackPanel>
+                                            <ui:Button Grid.Column="1" Content="Open Shields" Appearance="Secondary" Command="{Binding NavigateToTabCommand}" CommandParameter="2" />
+                                        </Grid>
+                                    </Border>
+
+                                    <Border Background="{StaticResource CoreGuardWindowBackground}" BorderBrush="{StaticResource CoreGuardBorderBrush}" BorderThickness="1" CornerRadius="6" Padding="10">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                                                <TextBlock Text="4. Set Emergency Override Passcode" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                                <TextBlock Text="{Binding Step4PasscodeStatus}" FontSize="12" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" />
+                                            </StackPanel>
+                                            <ui:Button Grid.Column="1" Content="Open Cooldown" Appearance="Secondary" Command="{Binding NavigateToTabCommand}" CommandParameter="1" />
+                                        </Grid>
+                                    </Border>
+                                </StackPanel>
+                            </Border>
+
+                            <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
+                                <StackPanel>
+                                    <TextBlock Text="Remote Blocklists &amp; Background Behavior" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,6" />
                                     <TextBlock Text="{Binding RemoteListsStatusText}" Foreground="{StaticResource CoreGuardTextSecondary}" Margin="0,0,0,6" />
-                                    <TextBlock Text="All protections start OFF on a fresh installation so nothing locks you out unexpectedly. Closing this window minimizes CoreGuard to the system tray while CoreGuardService keeps running in Session 0."
+                                    <TextBlock Text="Closing this window minimizes CoreGuard to the system tray while CoreGuardService keeps enforcing rules in the background."
                                                Foreground="{StaticResource CoreGuardTextSecondary}"
                                                TextWrapping="Wrap" />
                                 </StackPanel>
@@ -243,9 +328,24 @@
 
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel>
-                                    <TextBlock Text="Asymmetric Two-Tier Cooldown &amp; Admin Privilege Guard" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,10" />
-                                    <CheckBox Content="Permit Immediate Tightening (Pluckeye / CoreDPC asymmetry)" IsChecked="{Binding PermitDirectTightening}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Temporary Standard-User Demotion (SID S-1-5-32-544) while locked" IsChecked="{Binding DemoteAdminWhileLocked}" Margin="0,0,0,6" />
+                                    <TextBlock Text="Asymmetric Two-Tier Cooldown &amp; Admin Privilege Guard" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,4" />
+                                    <TextBlock Text="Making restrictions stricter applies immediately, while loosening or removing protections waits out your cooldown delay."
+                                               Style="{StaticResource CoreGuardFieldHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Permit Immediate Tightening" IsChecked="{Binding PermitDirectTightening}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Lets you add new blocks right away while keeping a cooldown before rules can be weakened or removed."
+                                               Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Temporary Standard-User Demotion while locked" IsChecked="{Binding DemoteAdminWhileLocked}" />
+                                        <Border Style="{StaticResource CautionBadgeBorderStyle}"><TextBlock Text="CAUTION" Style="{StaticResource CautionBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Removes your account from the Windows Administrators group while locked so Windows UAC blocks system tampering. Use 'Request 15m Admin Window' when you genuinely need admin access."
+                                               Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
                                     <TextBlock Text="{Binding TempAdminStatusText}" Foreground="{StaticResource CoreGuardWarningBrush}" FontSize="12" Margin="0,0,0,8" />
                                     <UniformGrid Columns="2" Margin="0,0,0,12">
                                         <StackPanel Margin="0,0,8,0">
@@ -268,7 +368,12 @@
 
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel>
-                                    <TextBlock Text="Emergency Override Passcode (Masked)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,4" />
+                                    <DockPanel Margin="0,0,0,4">
+                                        <Border DockPanel.Dock="Right" Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                        <TextBlock Text="Emergency Override Passcode (Masked)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                    </DockPanel>
+                                    <TextBlock Text="Allows trusted accountability partners or emergencies to override pending cooldown changes without waiting."
+                                               Style="{StaticResource CoreGuardFieldHintStyle}" />
                                     <TextBlock Text="{Binding PasscodeStatusText}" FontSize="12" Foreground="{StaticResource CoreGuardTextSecondary}" Margin="0,0,0,10" />
                                     <Grid>
                                         <Grid.ColumnDefinitions>
@@ -289,14 +394,35 @@
 
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel>
-                                    <TextBlock Text="Optional OS Tamper Locks (Applies to HKLM + All Loaded User Hives)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,10" />
-                                    <CheckBox Content="Disable Task Manager (DisableTaskMgr = 1)" IsChecked="{Binding DisableTaskManager}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Disable Registry Editor (DisableRegistryTools = 1)" IsChecked="{Binding DisableRegistryTools}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Hide Win+R Run Dialog (NoRun = 1)" IsChecked="{Binding HideRunDialog}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Disable Control Panel &amp; Settings (NoControlPanel = 1)" IsChecked="{Binding DisableControlPanelAndSettings}" Margin="0,0,0,10" />
+                                    <DockPanel Margin="0,0,0,4">
+                                        <Border DockPanel.Dock="Right" Style="{StaticResource CautionBadgeBorderStyle}"><TextBlock Text="CAUTION" Style="{StaticResource CautionBadgeTextStyle}" /></Border>
+                                        <TextBlock Text="Optional OS Tamper Locks (HKLM + User Hives)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                    </DockPanel>
+                                    <TextBlock Text="Strong Windows group-policy locks. Leave unchecked unless you want CoreGuard to block these built-in system tools."
+                                               Style="{StaticResource CoreGuardFieldHintStyle}" />
+
+                                    <CheckBox Content="Disable Task Manager" IsChecked="{Binding DisableTaskManager}" />
+                                    <TextBlock Text="Prevents opening Windows Task Manager (Ctrl+Shift+Esc) so background blockers cannot be force-closed manually."
+                                               Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <CheckBox Content="Disable Registry Editor (regedit)" IsChecked="{Binding DisableRegistryTools}" />
+                                    <TextBlock Text="Blocks regedit.exe from opening so Windows and browser registry policies cannot be deleted manually."
+                                               Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <CheckBox Content="Hide Win+R Run Dialog" IsChecked="{Binding HideRunDialog}" />
+                                    <TextBlock Text="Hides the Windows Run dialog and blocks launching commands directly from Explorer."
+                                               Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <CheckBox Content="Disable Control Panel &amp; Settings App" IsChecked="{Binding DisableControlPanelAndSettings}" />
+                                    <TextBlock Text="Blocks opening Windows Settings and Control Panel completely. If you only want to lock specific toggles/pages, use Element Picker instead."
+                                               Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
                                     <TextBlock Text="Command Prompt Lock (DisableCMD)" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ComboBox ItemsSource="{Binding CommandPromptLockModes}" SelectedItem="{Binding SelectedCommandPromptLock}" AutomationProperties.Name="Command Prompt Lock Mode" Margin="0,0,0,10" />
-                                    <TextBlock Text="Exempt Shell / Dev Tools (comma-separated, e.g. powershell, wt)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                    <ComboBox ItemsSource="{Binding CommandPromptLockModes}" SelectedItem="{Binding SelectedCommandPromptLock}" AutomationProperties.Name="Command Prompt Lock Mode" Margin="0,0,0,4" />
+                                    <TextBlock Text="Off allows cmd.exe; BlockInteractiveOnly stops interactive cmd windows while letting system batch scripts run; BlockAll blocks all batch scripts too."
+                                               Style="{StaticResource CoreGuardFieldHintStyle}" />
+
+                                    <TextBlock Text="Exempt Shell / Dev Tools (comma-separated, e.g. powershell, wt)" FontWeight="SemiBold" Margin="0,4,0,4" />
                                     <ui:TextBox PlaceholderText="powershell, pwsh, wt" Text="{Binding ExemptShellTokensInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10" />
                                     <TextBlock Text="Custom Blocked Process Tokens (comma-separated)" FontWeight="SemiBold" Margin="0,0,0,4" />
                                     <ui:TextBox PlaceholderText="cheatengine, autoruns" Text="{Binding CustomBlockedProcessTokensInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12" />
@@ -306,12 +432,20 @@
 
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel>
-                                    <TextBlock Text="Optional Kernel Pre-Launch AppLocker (Pro / Enterprise)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,10" />
-                                    <TextBlock Text="AppLocker Mode (auto-skipped gracefully on Windows Home)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                    <DockPanel Margin="0,0,0,4">
+                                        <Border DockPanel.Dock="Right" Style="{StaticResource AdvancedBadgeBorderStyle}"><TextBlock Text="ADVANCED" Style="{StaticResource AdvancedBadgeTextStyle}" /></Border>
+                                        <TextBlock Text="Optional Kernel Pre-Launch AppLocker (Pro / Enterprise)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                    </DockPanel>
+                                    <TextBlock Text="Uses Windows Application Identity to stop blocked executables before they even start (automatically skipped on Windows Home)."
+                                               Style="{StaticResource CoreGuardFieldHintStyle}" />
+                                    <TextBlock Text="AppLocker Mode" FontWeight="SemiBold" Margin="0,0,0,4" />
                                     <ComboBox ItemsSource="{Binding AppLockerModes}" SelectedItem="{Binding SelectedAppLockerMode}" AutomationProperties.Name="AppLocker Mode" Margin="0,0,0,10" />
-                                    <CheckBox Content="Block Unmanaged Browsers at Kernel Launch" IsChecked="{Binding AppLockerBlockUnmanagedBrowsers}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Block Always-Blocked Apps at Kernel Launch" IsChecked="{Binding AppLockerBlockAlwaysBlockedApps}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Block Shells / Admin Tools via AppLocker" IsChecked="{Binding AppLockerBlockShells}" Margin="0,0,0,10" />
+                                    <CheckBox Content="Block Unmanaged Browsers at Kernel Launch" IsChecked="{Binding AppLockerBlockUnmanagedBrowsers}" />
+                                    <TextBlock Text="Prevents non-hardened browsers from launching at the Windows kernel layer." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+                                    <CheckBox Content="Block Always-Blocked Apps at Kernel Launch" IsChecked="{Binding AppLockerBlockAlwaysBlockedApps}" />
+                                    <TextBlock Text="Prevents executables listed in App Blocker from starting at all." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+                                    <CheckBox Content="Block Shells &amp; Admin Tools via AppLocker" IsChecked="{Binding AppLockerBlockShells}" />
+                                    <TextBlock Text="Denies shells/admin tools through AppLocker in addition to process termination." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
                                     <TextBlock Text="Custom Deny Paths (comma-separated)" FontWeight="SemiBold" Margin="0,0,0,4" />
                                     <ui:TextBox PlaceholderText="*\tor.exe, %USERPROFILE%\Downloads\*.exe" Text="{Binding AppLockerCustomDenyPathsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10" />
                                     <TextBlock Text="Custom Allow Paths (comma-separated exceptions)" FontWeight="SemiBold" Margin="0,0,0,4" />
@@ -381,23 +515,80 @@
 
                             <Border Style="{StaticResource CoreGuardCardStyle}">
                                 <StackPanel>
-                                    <TextBlock Text="Core Service &amp; System Shields" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,10" />
-                                    <CheckBox Content="Harden CoreGuardService SCM DACL + Services Registry ACL (blocks sc stop &amp; reg Start=4)" IsChecked="{Binding ServiceDaclHardeningEnabled}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Register CoreGuardService in Windows Safe Mode (SafeBoot\Minimal &amp; Network)" IsChecked="{Binding SafeModeRegistrationEnabled}" Margin="0,0,0,6" />
-                                    <CheckBox Content="System Clock &amp; Auth Tamper Protection" IsChecked="{Binding SystemTimeAndAuthProtectionEnabled}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Protect Sensitive Windows Settings Pages (SettingsPageVisibility + Session 1+ Agent)" IsChecked="{Binding ProtectSensitiveSettingsPanesWhenLocked}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Block VPN &amp; Proxy Apps When Locked" IsChecked="{Binding BlockVpnAndProxyAppsWhenLocked}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Block Shells &amp; Admin Tools When Locked (Process Enforcer)" IsChecked="{Binding BlockShellsAndAdminToolsWhenLocked}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Block Virtualization, WSL &amp; Windows Sandbox When Locked (wsl, vmware, vbox, sandbox)" IsChecked="{Binding BlockVirtualizationAndWslWhenLocked}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Lock Enforcement Files Immutable (SYSTEM-only ACL on Hosts &amp; Firefox Policies)" IsChecked="{Binding LockEnforcementFilesImmutable}" Margin="0,0,0,10" />
+                                    <TextBlock Text="Core Service &amp; System Shields" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,4" />
+                                    <TextBlock Text="Hardens CoreGuard against workarounds like stopping the service, changing system time, editing hosts, or using VPN/VM bypasses."
+                                               Style="{StaticResource CoreGuardFieldHintStyle}" />
 
-                                    <TextBlock Text="CLI Self-Protection Strictness" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ComboBox ItemsSource="{Binding CliSelfProtectionLevels}" SelectedItem="{Binding SelectedCliSelfProtectionLevel}" AutomationProperties.Name="CLI Self-Protection Level" Margin="0,0,0,10" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Protect CoreGuard Service Permissions" IsChecked="{Binding ServiceDaclHardeningEnabled}" />
+                                        <Border Style="{StaticResource CautionBadgeBorderStyle}"><TextBlock Text="CAUTION" Style="{StaticResource CautionBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Locks CoreGuardService access permissions and Windows Registry keys so even administrators cannot stop or disable the service until cooldown ends."
+                                               Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Keep Running in Windows Safe Mode" IsChecked="{Binding SafeModeRegistrationEnabled}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Registers CoreGuardService in Windows Safe Mode (SafeBoot Minimal &amp; Network) so restarting into Safe Mode does not disable protection."
+                                               Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="System Clock &amp; Defender Tamper Protection" IsChecked="{Binding SystemTimeAndAuthProtectionEnabled}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Monitors Windows clock jumps and prevents turning off automatic time sync or Windows Defender."
+                                               Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Protect Sensitive Windows Settings Pages &amp; Controls" IsChecked="{Binding ProtectSensitiveSettingsPanesWhenLocked}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Enforces your Element Picker rules and hides sensitive Settings pages (Proxy, VPN, Recovery, Other Users). Starts the Session 1+ Agent automatically."
+                                               Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Block VPN &amp; Proxy Apps When Locked" IsChecked="{Binding BlockVpnAndProxyAppsWhenLocked}" />
+                                        <Border Style="{StaticResource AdvancedBadgeBorderStyle}"><TextBlock Text="ADVANCED" Style="{StaticResource AdvancedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Closes standalone VPN and proxy apps (such as ProtonVPN, NordVPN, WireGuard, OpenVPN, Proxifier) while CoreGuard is locked."
+                                               Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Block Shells &amp; Admin Tools When Locked" IsChecked="{Binding BlockShellsAndAdminToolsWhenLocked}" />
+                                        <Border Style="{StaticResource CautionBadgeBorderStyle}"><TextBlock Text="CAUTION" Style="{StaticResource CautionBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Terminates Command Prompt, PowerShell, reg.exe, and admin consoles while locked (you can allow specific dev tools in Cooldown &amp; Anti-Tampering)."
+                                               Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Block Virtualization, WSL &amp; Windows Sandbox When Locked" IsChecked="{Binding BlockVirtualizationAndWslWhenLocked}" />
+                                        <Border Style="{StaticResource AdvancedBadgeBorderStyle}"><TextBlock Text="ADVANCED" Style="{StaticResource AdvancedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Blocks WSL, VMware, VirtualBox, and Windows Sandbox so an unfiltered secondary OS cannot be launched to bypass rules."
+                                               Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Lock Enforcement Files Immutable (SYSTEM-only ACL)" IsChecked="{Binding LockEnforcementFilesImmutable}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Prevents manual edits to the Windows hosts file and browser policy files (such as Firefox policies.json)."
+                                               Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <DockPanel Margin="0,4,0,4">
+                                        <Border DockPanel.Dock="Right" Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="BALANCED = RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                        <TextBlock Text="CLI Self-Protection Strictness" FontWeight="SemiBold" />
+                                    </DockPanel>
+                                    <ComboBox ItemsSource="{Binding CliSelfProtectionLevels}" SelectedItem="{Binding SelectedCliSelfProtectionLevel}" AutomationProperties.Name="CLI Self-Protection Level" Margin="0,0,0,4" />
+                                    <TextBlock Text="Balanced (Recommended) stops scripts trying to modify CoreGuard, DNS, hosts, or service settings while allowing everyday commands. Strict (Advanced) locks down administrative and power shells much more aggressively."
+                                               Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,10" />
 
                                     <TextBlock Text="Protected Settings Pages / Rules (comma-separated)" FontWeight="SemiBold" Margin="0,0,0,4" />
                                     <ui:TextBox PlaceholderText="lock_on:set time automatically, date &amp; time, proxy, vpn, other users, recovery"
                                                 Text="{Binding BlockedSettingsItemsInput, UpdateSourceTrigger=PropertyChanged}"
-                                                Margin="0,0,0,12" />
+                                                Margin="0,0,0,4" />
+                                    <TextBlock Text="Supports plain page names (proxy, vpn) or control-level rules created in the Element Picker tab (lock_on:..., lock_off:..., lock_value:...)."
+                                               Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,12" />
                                     <ui:Button Content="Apply System Shields &amp; Settings Locks" Appearance="Primary" Command="{Binding ApplyShieldsCoreCommand}" />
                                 </StackPanel>
                             </Border>
@@ -410,28 +601,102 @@
                     <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto">
                         <StackPanel MaxWidth="940" HorizontalAlignment="Stretch">
                             <TextBlock Text="Element Picker &amp; Control Lock Rule Builder" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
+
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel>
-                                    <TextBlock Text="{Binding AgentStatusText, StringFormat='Agent Status: {0}'}" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,6" />
-                                    <TextBlock Text="CoreGuard.Agent runs in your interactive desktop session using thread-isolated COM UI Automation and Win32 pre-filtered WH_MOUSE_LL / WH_KEYBOARD_LL hooks (covering Settings, MMC, and Control Panel)."
+                                    <DockPanel Margin="0,0,0,6">
+                                        <Border DockPanel.Dock="Right" Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="AUTOMATIC" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                        <TextBlock Text="{Binding AgentStatusText, StringFormat='Session 1+ Agent Status: {0}'}" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                    </DockPanel>
+                                    <TextBlock Text="CoreGuard.Agent runs inside your desktop session to guard individual Windows Settings toggles, buttons, and Control Panel windows. It stays on Standby until you enable Settings Guard (below or on Shields) or add Blocked Keywords."
                                                TextWrapping="Wrap"
                                                Foreground="{StaticResource CoreGuardTextSecondary}" />
                                 </StackPanel>
                             </Border>
 
-                            <Border Style="{StaticResource CoreGuardCardStyle}">
+                            <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel IsEnabled="{Binding CanSubmitActions}">
-                                    <TextBlock Text="Add Settings Control Lock Rule" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,10" />
+                                    <DockPanel Margin="0,0,0,4">
+                                        <Border DockPanel.Dock="Right" Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="LIVE PICKER" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                        <TextBlock Text="1. Pick a Control Directly From Your Screen (or Quick Preset)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                    </DockPanel>
+                                    <TextBlock Text="Step 1: Click 'Start Live Screen Picker'  •  Step 2: Hover your mouse over any toggle, button, or field in Windows Settings  •  Step 3: Press F8 to capture it (Esc to cancel)."
+                                               Style="{StaticResource CoreGuardFieldHintStyle}" />
+
+                                    <WrapPanel Margin="0,4,0,10">
+                                        <ui:Button Click="OnToggleElementPickerClick" Appearance="Primary" Margin="0,0,8,6">
+                                            <ui:Button.Style>
+                                                <Style TargetType="ui:Button" BasedOn="{StaticResource {x:Type ui:Button}}">
+                                                    <Setter Property="Content" Value="Start Live Screen Picker (F8 / Esc)" />
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsElementPickerActive}" Value="True">
+                                                            <Setter Property="Content" Value="Stop Screen Picker (Esc to Cancel)" />
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </ui:Button.Style>
+                                        </ui:Button>
+                                    </WrapPanel>
+
+                                    <Border Background="{StaticResource CoreGuardWindowBackground}" BorderBrush="{StaticResource CoreGuardBorderBrush}" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,0,10">
+                                        <TextBlock Text="{Binding PickerLivePreviewText}" TextWrapping="Wrap" FontSize="12" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                    </Border>
+
+                                    <TextBlock Text="Quick Windows Settings Presets (1-Click Lock &amp; Enable Settings Guard):" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextSecondary}" Margin="0,0,0,6" />
+                                    <WrapPanel Margin="0,0,0,12">
+                                        <ui:Button Content="+ Lock 'Set time automatically' ON" Appearance="Secondary" Command="{Binding AddPresetLockSetTimeAutoCommand}" Margin="0,0,6,6" />
+                                        <ui:Button Content="+ Block Proxy Settings" Appearance="Secondary" Command="{Binding AddPresetBlockProxyPageCommand}" Margin="0,0,6,6" />
+                                        <ui:Button Content="+ Block VPN Settings" Appearance="Secondary" Command="{Binding AddPresetBlockVpnPageCommand}" Margin="0,0,6,6" />
+                                        <ui:Button Content="+ Block Date &amp; Time Page" Appearance="Secondary" Command="{Binding AddPresetBlockDateAndTimePageCommand}" Margin="0,0,6,6" />
+                                        <ui:Button Content="+ Lock SmartScreen ON" Appearance="Secondary" Command="{Binding AddPresetLockSmartScreenCommand}" Margin="0,0,6,6" />
+                                    </WrapPanel>
+
+                                    <TextBlock Text="2. Configure &amp; Add Settings Control Lock Rule" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,6" />
                                     <TextBlock Text="Target Page / Toggle / Control Name (e.g. Set time automatically, Use a proxy server)" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ui:TextBox Text="{Binding PickerTargetNameInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10" />
+                                    <ui:TextBox Text="{Binding PickerTargetNameInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,6" />
+
+                                    <StackPanel Margin="0,0,0,8">
+                                        <TextBlock Text="{Binding PickerCapturedAutomationId, StringFormat='Captured AutomationId: {0}'}" FontSize="11.5" Foreground="{StaticResource CoreGuardAccentBrush}" Margin="0,0,0,4" />
+                                        <CheckBox Content="Match using captured AutomationId instead of display label" IsChecked="{Binding PickerUseAutomationId}" />
+                                        <TextBlock Text="Helpful if two controls share the same text or Windows changes labels across languages." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+                                    </StackPanel>
 
                                     <TextBlock Text="Enforcement Mode" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ComboBox ItemsSource="{Binding ControlLockModes}" SelectedItem="{Binding SelectedControlLockMode}" AutomationProperties.Name="Settings Control Lock Mode" Margin="0,0,0,10" />
+                                    <ComboBox ItemsSource="{Binding ControlLockModes}" SelectedItem="{Binding SelectedControlLockMode}" AutomationProperties.Name="Settings Control Lock Mode" Margin="0,0,0,4" />
+                                    <TextBlock Text="{Binding ControlLockModeDescription}" Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,10" />
 
-                                    <TextBlock Text="Required Value (only for LockValue mode)" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ui:TextBox PlaceholderText="Optional exact value" Text="{Binding PickerLockValueInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12" />
+                                    <StackPanel Visibility="{Binding IsPickerLockValueMode, Converter={StaticResource BoolToVis}}" Margin="0,0,0,10">
+                                        <TextBlock Text="Required Value (for LockValue mode)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ui:TextBox PlaceholderText="Exact required value" Text="{Binding PickerLockValueInput, UpdateSourceTrigger=PropertyChanged}" />
+                                    </StackPanel>
 
                                     <ui:Button Content="Add Control Lock Rule &amp; Enable Settings Guard" Appearance="Primary" Command="{Binding AddEncodedSettingsRuleCommand}" />
+                                </StackPanel>
+                            </Border>
+
+                            <Border Style="{StaticResource CoreGuardCardStyle}">
+                                <StackPanel IsEnabled="{Binding CanSubmitActions}">
+                                    <TextBlock Text="Active Settings Guard &amp; Element Picker Rules" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,4" />
+                                    <TextBlock Text="Control-level rules (lock_on, lock_off, lock_value) lock specific buttons while keeping the rest of that Windows Settings page usable. Removing active rules respects cooldown."
+                                               Style="{StaticResource CoreGuardFieldHintStyle}" />
+                                    <Grid Margin="0,4,0,10">
+                                        <ListBox ItemsSource="{Binding ActiveSettingsGuardRules}"
+                                                 SelectedItem="{Binding SelectedSettingsGuardRule, Mode=TwoWay}"
+                                                 ItemContainerStyle="{StaticResource CoreGuardListItemStyle}"
+                                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                                 MinHeight="72"
+                                                 MaxHeight="190"
+                                                 Background="{StaticResource CoreGuardWindowBackground}"
+                                                 BorderBrush="{StaticResource CoreGuardBorderBrush}"
+                                                 BorderThickness="1" />
+                                        <TextBlock Text="No Settings Guard rules configured yet."
+                                                   Visibility="{Binding ActiveSettingsGuardRules.Count, Converter={StaticResource ZeroCountToVis}}"
+                                                   Foreground="{StaticResource CoreGuardTextSecondary}"
+                                                   HorizontalAlignment="Center"
+                                                   VerticalAlignment="Center"
+                                                   IsHitTestVisible="False" />
+                                    </Grid>
+                                    <ui:Button Content="Remove Selected Rule (Cooldown)" Appearance="Secondary" Command="{Binding RemoveSelectedSettingsGuardRuleCommand}" />
                                 </StackPanel>
                             </Border>
                         </StackPanel>
@@ -445,12 +710,22 @@
                             <TextBlock Text="DNS &amp; WFP Firewall" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel IsEnabled="{Binding CanSubmitActions}">
-                                    <CheckBox Content="Enable Loopback DoH DNS Server (127.0.0.1:53 &amp; [::1]:53 + TTL Cache)" IsChecked="{Binding DnsEnforcementEnabled}" Margin="0,0,0,10" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Enable Loopback DoH DNS Server (127.0.0.1:53 &amp; [::1]:53)" IsChecked="{Binding DnsEnforcementEnabled}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Routes all Windows DNS lookups through CoreGuard's encrypted local DNS filter on Windows 10 and 11 (supports 32-bit and ARM64)."
+                                               Style="{StaticResource CoreGuardCheckboxHintStyle}" />
 
                                     <TextBlock Text="Upstream Filtering DNS Preset (Direct-IP DoH Bootstrap)" FontWeight="SemiBold" Margin="0,0,0,4" />
                                     <ComboBox ItemsSource="{Binding DnsPresets}" DisplayMemberPath="DisplayName" SelectedItem="{Binding SelectedDnsProvider}" AutomationProperties.Name="Upstream Filtering DNS Preset" Margin="0,0,0,10" />
 
-                                    <CheckBox Content="Use Custom DoH Provider Instead" IsChecked="{Binding UseCustomDohProvider}" Margin="0,0,0,8" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Use Custom DoH Provider Instead" IsChecked="{Binding UseCustomDohProvider}" />
+                                        <Border Style="{StaticResource AdvancedBadgeBorderStyle}"><TextBlock Text="ADVANCED" Style="{StaticResource AdvancedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Supply your own encrypted DNS-over-HTTPS server URL plus its static IP addresses."
+                                               Style="{StaticResource CoreGuardCheckboxHintStyle}" />
                                     <StackPanel Visibility="{Binding UseCustomDohProvider, Converter={StaticResource BoolToVis}}" Margin="16,0,0,10">
                                         <TextBlock Text="Custom Provider Name" FontSize="12" Foreground="{StaticResource CoreGuardTextSecondary}" Margin="0,0,0,3" />
                                         <ui:TextBox Text="{Binding CustomDohNameInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,6" />
@@ -472,14 +747,44 @@
                                     </Border>
 
                                     <TextBlock Text="WFP Firewall Mode (Boot-Time + Persistent IPv4/IPv6; LAN Always Preserved)" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ComboBox ItemsSource="{Binding FirewallModes}" SelectedItem="{Binding SelectedFirewallMode}" AutomationProperties.Name="WFP Firewall Mode" Margin="0,0,0,12" />
+                                    <ComboBox ItemsSource="{Binding FirewallModes}" SelectedItem="{Binding SelectedFirewallMode}" AutomationProperties.Name="WFP Firewall Mode" Margin="0,0,0,4" />
+                                    <TextBlock Text="{Binding FirewallModeDescription}" Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,10" />
 
-                                    <CheckBox Content="Auto-Bind Active Network Adapters to 127.0.0.1 / ::1 (Self-Healing)" IsChecked="{Binding AutoBindInterfaceDns}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Enforce SafeSearch CNAME/VIP Rewrites at Loopback DNS" IsChecked="{Binding EnforceSafeSearchAtDns}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Block QUIC (UDP 443) &amp; Unfiltered Public DoH IPs" IsChecked="{Binding BlockQuicAndDohBypassIps}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Disable Smart Multi-Homed Name Resolution (SMHNR leak protection)" IsChecked="{Binding DisableSmhnr}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Allow 5-minute NCSI Captive Portal sign-in grace" IsChecked="{Binding CaptivePortalBypassAllowed}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Enable Shared CoreDPC Remote Blocklist Feeds (14 Live Lists + HaGeZi DoH IPs)" IsChecked="{Binding RemoteListsEnabled}" Margin="0,0,0,10" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Auto-Bind Active Network Adapters to 127.0.0.1 / ::1 (Self-Healing)" IsChecked="{Binding AutoBindInterfaceDns}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Keeps Wi-Fi and Ethernet adapters pointed at CoreGuard DNS automatically whenever networks reconnect." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Enforce SafeSearch Rewrites at Loopback DNS" IsChecked="{Binding EnforceSafeSearchAtDns}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Redirects Google, Bing, and DuckDuckGo lookups to their official SafeSearch VIPs across every app." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Block QUIC (UDP 443) &amp; Unfiltered Public DoH IPs" IsChecked="{Binding BlockQuicAndDohBypassIps}" />
+                                        <Border Style="{StaticResource AdvancedBadgeBorderStyle}"><TextBlock Text="ADVANCED" Style="{StaticResource AdvancedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Blocks HTTP/3 QUIC and known public DoH servers so browsers cannot sneak around DNS filtering." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Disable Smart Multi-Homed Name Resolution (SMHNR leak protection)" IsChecked="{Binding DisableSmhnr}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Stops Windows from racing DNS queries on secondary network adapters to bypass local filtering." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Allow 5-minute Captive Portal sign-in grace" IsChecked="{Binding CaptivePortalBypassAllowed}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Temporarily allows hotel/airport Wi-Fi login pages when Windows detects a captive portal." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Enable Remote Blocklist Feeds (14 Live Lists + DoH Bypass IPs)" IsChecked="{Binding RemoteListsEnabled}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Downloads community malware, adult, tracker, and DoH-bypass domain lists for CoreGuard's local DNS blocker." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
 
                                     <TextBlock Text="Allowed Domains (Exemptions &amp; AllowlistOnly Mode, comma-separated)" FontWeight="SemiBold" Margin="0,0,0,4" />
                                     <Grid Margin="0,0,0,12">
@@ -607,7 +912,7 @@
 
                             <Border Style="{StaticResource CoreGuardCardStyle}">
                                 <StackPanel>
-                                    <TextBlock Text="Shared CoreDPC Remote Blocklist Feeds (14 Live Lists)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,4" />
+                                    <TextBlock Text="Remote Blocklist Feeds (14 Live Lists)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,4" />
                                     <TextBlock Text="{Binding RemoteListsStatusText}" FontSize="12" Foreground="{StaticResource CoreGuardTextSecondary}" Margin="0,0,0,8" />
                                     <ListBox ItemsSource="{Binding RemoteFeeds}"
                                              DisplayMemberPath="FileName"
@@ -631,9 +936,24 @@
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel IsEnabled="{Binding CanSubmitActions}">
                                     <TextBlock Text="Persistent Web, Hosts &amp; Keyword Rules" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,10" />
-                                    <CheckBox Content="Enforce SafeSearch (Google, Bing, DuckDuckGo, Brave, YouTube)" IsChecked="{Binding SafeSearchEnforced}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Enable Windows Hosts File Blocking (capped safely for Dnscache speed)" IsChecked="{Binding HostsProtectionEnabled}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Auto-Trust Safe Windows System Apps in Keyword Scanner (skips COM UIA)" IsChecked="{Binding AutoTrustSafeWindowsApps}" Margin="0,0,0,10" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Enforce SafeSearch (Google, Bing, DuckDuckGo, Brave, YouTube)" IsChecked="{Binding SafeSearchEnforced}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Forces safe results on major search engines across DNS, hosts, and browser rules." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Enable Windows Hosts File Blocking (capped safely for Dnscache speed)" IsChecked="{Binding HostsProtectionEnabled}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Writes your top blocked domains and SafeSearch entries into the Windows hosts file and heals them automatically if edited." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Auto-Trust Safe Windows System Apps in Keyword Scanner" IsChecked="{Binding AutoTrustSafeWindowsApps}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Skips keyword scanning on safe Windows desktop apps like Settings, Explorer, and Task Manager to reduce overhead." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
 
                                     <UniformGrid Columns="2" Margin="0,0,0,10">
                                         <StackPanel Margin="0,0,8,0">
@@ -724,19 +1044,83 @@
                             <TextBlock Text="Browser Hardening (Chrome / Edge / Brave / Firefox)" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel IsEnabled="{Binding CanSubmitActions}">
-                                    <CheckBox Content="Enable Managed Browser Enterprise Policies (HKLM + Firefox policies.json)" IsChecked="{Binding ManagedBrowsersEnabled}" FontWeight="SemiBold" Margin="0,0,0,8" />
-                                    <CheckBox Content="Disable Incognito / InPrivate / Private Browsing" IsChecked="{Binding DisableIncognito}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Disable Browser History Deletion" IsChecked="{Binding DisableHistoryDeletion}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Disable Guest Mode &amp; New Profile Creation" IsChecked="{Binding DisableGuestAndProfileCreation}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Disable Browser Developer Tools" IsChecked="{Binding DisableDeveloperTools}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Block Internal Escape Routes (chrome://extensions, about:config, flags)" IsChecked="{Binding BlockInternalEscapeRoutes}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Block Unmanaged Browsers &amp; Tor/Chromium Forks (PE + Path + Modules + AppLocker)" IsChecked="{Binding BlockUnmanagedBrowsers}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Block Embedded WebView2 / Electron Apps Outside Windows System Paths" IsChecked="{Binding BlockEmbeddedWebViewApps}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Protect Forced Extension Policy Files Immutable on Disk" IsChecked="{Binding ProtectForcedExtensionSettingsOnDisk}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Block Installer Downloads (.exe / .msi / .msix)" IsChecked="{Binding BlockInstallerDownloads}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Lock SafeSearch URL Parameters" IsChecked="{Binding LockSafeSearchUrlParameters}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Force Browser DNS-over-HTTPS Template to Active CoreGuard Provider" IsChecked="{Binding ForceBrowserDoH}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Pluckeye Text-Only No-Images Mode (DefaultImagesSetting = 2)" IsChecked="{Binding TextOnlyNoImagesMode}" Margin="0,0,0,10" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Enable Managed Browser Enterprise Policies (HKLM + Firefox policies.json)" IsChecked="{Binding ManagedBrowsersEnabled}" FontWeight="SemiBold" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Master switch for Chrome, Edge, Brave, and Firefox system policies enforced by CoreGuard." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Disable Incognito / InPrivate / Private Browsing" IsChecked="{Binding DisableIncognito}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Prevents private browsing windows that would hide history or bypass forced extensions." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Disable Browser History Deletion" IsChecked="{Binding DisableHistoryDeletion}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Locks the option to clear browsing history for accountability." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Disable Guest Mode &amp; New Profile Creation" IsChecked="{Binding DisableGuestAndProfileCreation}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Stops opening Guest or fresh browser profiles without your forced extensions and restrictions." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Disable Browser Developer Tools" IsChecked="{Binding DisableDeveloperTools}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Blocks DevTools / Inspect Element inside browsers so content filters cannot be bypassed in the DOM." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Block Internal Escape Routes (chrome://extensions, about:config, flags)" IsChecked="{Binding BlockInternalEscapeRoutes}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Blocks internal browser configuration pages where extensions, DNS, or SafeSearch flags can be turned off." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Block Unmanaged Browsers &amp; Tor / Chromium Forks" IsChecked="{Binding BlockUnmanagedBrowsers}" />
+                                        <Border Style="{StaticResource CautionBadgeBorderStyle}"><TextBlock Text="CAUTION" Style="{StaticResource CautionBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Automatically terminates third-party browsers (Opera, Vivaldi, Tor, unhardened forks) so everything must go through Chrome, Edge, Brave, or Firefox." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Block Embedded WebView2 / Electron Apps Outside System Paths" IsChecked="{Binding BlockEmbeddedWebViewApps}" />
+                                        <Border Style="{StaticResource AdvancedBadgeBorderStyle}"><TextBlock Text="ADVANCED" Style="{StaticResource AdvancedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Blocks custom embedded-browser apps (except Windows system apps). May affect apps like Slack, Discord, or VS Code." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Protect Forced Extension Policy Files Immutable on Disk" IsChecked="{Binding ProtectForcedExtensionSettingsOnDisk}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Applies strict file permissions so forced browser extension policy files cannot be deleted or edited manually." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Block Installer Downloads (.exe / .msi / .msix)" IsChecked="{Binding BlockInstallerDownloads}" />
+                                        <Border Style="{StaticResource AdvancedBadgeBorderStyle}"><TextBlock Text="ADVANCED" Style="{StaticResource AdvancedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Blocks dangerous/executable installer downloads inside managed browsers." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Lock SafeSearch URL Parameters" IsChecked="{Binding LockSafeSearchUrlParameters}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Forces Chrome, Edge, and Brave to keep SafeSearch URL parameters locked on search engines." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Force Browser DNS-over-HTTPS Template to Active CoreGuard Provider" IsChecked="{Binding ForceBrowserDoH}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Locks the browser's built-in Secure DNS setting to match CoreGuard instead of falling back to an unfiltered provider." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Text-Only No-Images Mode (Disables Images in Managed Browsers)" IsChecked="{Binding TextOnlyNoImagesMode}" />
+                                        <Border Style="{StaticResource AdvancedBadgeBorderStyle}"><TextBlock Text="ADVANCED" Style="{StaticResource AdvancedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Sets DefaultImagesSetting = 2 across managed browsers so web pages load text only without images." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
 
                                     <TextBlock Text="YouTube Restricted Mode" FontWeight="SemiBold" Margin="0,0,0,4" />
                                     <ComboBox ItemsSource="{Binding YouTubeModes}" SelectedItem="{Binding SelectedYouTubeMode}" AutomationProperties.Name="YouTube Restricted Mode" Margin="0,0,0,12" />
@@ -773,10 +1157,20 @@
                             <TextBlock Text="App Blocker &amp; Smart Quarantine" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel IsEnabled="{Binding CanSubmitActions}">
-                                    <CheckBox Content="Enable Focus Mode App Blocking" IsChecked="{Binding FocusModeEnabled}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Block Unsigned or Binary-Tampered Executables Outside C:\Windows\ (Works on Windows Home)" IsChecked="{Binding BlockUnsignedOrTamperedApps}" Margin="0,0,0,10" />
-                                    <TextBlock Text="New App Guard (Smart Quarantine)" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ComboBox ItemsSource="{Binding NewAppGuardModes}" SelectedItem="{Binding SelectedNewAppGuard}" AutomationProperties.Name="New App Guard Mode" Margin="0,0,0,12" />
+                                    <CheckBox Content="Enable Focus Mode App Blocking" IsChecked="{Binding FocusModeEnabled}" />
+                                    <TextBlock Text="Blocks the apps listed under 'Focus-Session Blocked Apps' while Focus Mode, a Commitment Lock, or a Scheduled Work window is active."
+                                               Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Block Unsigned or Binary-Tampered Executables Outside C:\Windows\" IsChecked="{Binding BlockUnsignedOrTamperedApps}" />
+                                        <Border Style="{StaticResource CautionBadgeBorderStyle}"><TextBlock Text="CAUTION" Style="{StaticResource CautionBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Terminates unsigned scripts/portable EXEs or programs whose digital signature breaks (leave OFF if you compile code locally or run unsigned indie tools)."
+                                               Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <TextBlock Text="New App Guard (Smart Quarantine)" FontWeight="SemiBold" Margin="0,4,0,4" />
+                                    <ComboBox ItemsSource="{Binding NewAppGuardModes}" SelectedItem="{Binding SelectedNewAppGuard}" AutomationProperties.Name="New App Guard Mode" Margin="0,0,0,4" />
+                                    <TextBlock Text="{Binding NewAppGuardDescription}" Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,10" />
 
                                     <TextBlock Text="Always-Blocked Apps (comma-separated exe or PE product names, e.g. discord, steam)" FontWeight="SemiBold" Margin="0,0,0,4" />
                                     <ui:TextBox PlaceholderText="discord, steam, telegram" Text="{Binding AlwaysBlockedAppsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10" />
@@ -883,8 +1277,17 @@
                                             <ui:TextBox Text="{Binding ScheduleEndMinuteText, UpdateSourceTrigger=PropertyChanged}" />
                                         </StackPanel>
                                     </UniformGrid>
-                                    <CheckBox Content="Enforce Full WFP Internet Blackout During Schedule (LAN Still Permitted)" IsChecked="{Binding ScheduleInternetBlackout}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Enforce Focus App &amp; Web Rules During Schedule" IsChecked="{Binding ScheduleFocusAppsAndWeb}" Margin="0,0,0,12" />
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Enforce Full WFP Internet Blackout During Schedule (LAN Still Permitted)" IsChecked="{Binding ScheduleInternetBlackout}" />
+                                        <Border Style="{StaticResource CautionBadgeBorderStyle}"><TextBlock Text="CAUTION" Style="{StaticResource CautionBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Blocks all non-LAN internet access during the schedule window above (e.g. bedtime blackout)." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Enforce Focus App &amp; Web Rules During Schedule" IsChecked="{Binding ScheduleFocusAppsAndWeb}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Automatically activates your Focus app &amp; web blocks during the schedule window." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
                                     <ui:Button Content="Apply Daily Schedule" Appearance="Primary" Command="{Binding ApplyDailyScheduleCommand}" />
                                 </StackPanel>
                             </Border>

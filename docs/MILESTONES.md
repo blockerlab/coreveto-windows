@@ -12,7 +12,7 @@ Use this phased plan to build from a fully tested cross-platform core up to a ha
 ## Milestone 2 — `CoreGuard.Service` Baseline, IPC, Browser Policies & Loopback DNS
 - [x] Hardened Named Pipe server (`\\.\pipe\CoreGuard.IPC`) with ACLs + `GetNamedPipeClientProcessId` binary verification and matching client in `CoreGuard.App`.
 - [x] Atomic `state.json` persistence in `C:\ProgramData\CoreGuard` with `SYSTEM`-only NTFS ACLs.
-- [x] `BrowserPolicyWriter`: Chrome / Edge / Brave `HKLM\SOFTWARE\Policies\*` (respecting 1,000-entry `URLBlocklist` cap, `ExtensionSettings` JSON, Store-hosted uBlock Origin Lite / Plucky Lite) + Firefox `distribution\policies.json`.
+- [x] `BrowserPolicyWriter`: Chrome / Edge / Brave `HKLM\SOFTWARE\Policies\*` (respecting 1,000-entry `URLBlocklist` cap, `ExtensionSettings` JSON, Store-hosted uBlock Origin Lite) + Firefox `distribution\policies.json`.
 - [x] `HostsFileManager` (`C:\Windows\System32\drivers\etc\hosts`) + `DnsFlushResolverCache` + `RemoteBlocklistSyncManager` (14 `coredpc` feeds + HaGeZi DoH IPs).
 - [x] Built-in C# dual-stack loopback DoH DNS server (`127.0.0.1:53` & `[::1]:53`, UDP+TCP) with `coredpc` feed matching, SafeSearch VIP/CNAME enforcement, and live block callbacks.
 - [x] Disable `Smart Multi-Homed Name Resolution` (`DisableSmartNameResolution = 1`).

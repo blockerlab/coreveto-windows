@@ -1,7 +1,7 @@
 namespace CoreGuard.Core.Models;
 
 /// <summary>
-/// Asymmetric two-tier Pluckeye/CoreDPC cooldown settings matching CoreGuard for macOS.
+/// Asymmetric two-tier cooldown settings matching CoreGuard for macOS.
 /// Tightening applies immediately when <see cref="PermitDirectTightening"/> is enabled;
 /// loosening, disabling, or uninstalling queues a delayed pending change with a 30-minute confirmation window.
 /// </summary>

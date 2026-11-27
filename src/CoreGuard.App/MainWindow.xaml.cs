@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Threading;
+using CoreGuard.App.Services;
 using CoreGuard.App.ViewModels;
 using Drawing = System.Drawing;
 using Forms = System.Windows.Forms;
@@ -23,6 +24,8 @@ public partial class MainWindow : Window
     private readonly MainViewModel _viewModel;
     private readonly DispatcherTimer _autoRefreshTimer;
     private readonly DispatcherTimer _countdownTimer;
+    private readonly DispatcherTimer _pickerTimer;
+    private readonly ScreenElementPickerService _screenPicker = new();
     private Forms.NotifyIcon? _trayIcon;
     private Drawing.Icon? _trayCustomIcon;
     private Forms.ContextMenuStrip? _trayMenu;
@@ -52,6 +55,12 @@ public partial class MainWindow : Window
             Interval = TimeSpan.FromSeconds(1)
         };
         _countdownTimer.Tick += OnCountdownTick;
+
+        _pickerTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(100)
+        };
+        _pickerTimer.Tick += OnPickerTimerTick;
 
         InitializeTrayIcon();
         Loaded += OnLoaded;
@@ -202,6 +211,8 @@ public partial class MainWindow : Window
         _autoRefreshTimer.Tick -= OnAutoRefreshTick;
         _countdownTimer.Stop();
         _countdownTimer.Tick -= OnCountdownTick;
+        _pickerTimer.Stop();
+        _pickerTimer.Tick -= OnPickerTimerTick;
         if (_trayIcon is not null)
         {
             _trayIcon.MouseClick -= OnTrayMouseClick;
@@ -499,6 +510,77 @@ public partial class MainWindow : Window
         {
             _viewModel.ReportUiError(ex);
         }
+    }
+
+    private void OnToggleElementPickerClick(object sender, RoutedEventArgs e)
+    {
+        if (_viewModel.IsElementPickerActive)
+        {
+            StopElementPicker("Screen picker stopped.");
+            return;
+        }
+
+        _viewModel.IsElementPickerActive = true;
+        _viewModel.PickerLivePreviewText =
+            "Screen picker ACTIVE — hover over any Windows Settings toggle or control and press F8 to capture (Esc to cancel).";
+        _viewModel.SetPickerStatusMessage(
+            "Screen picker started. Hover over the target control (for example in Windows Settings) and press F8.",
+            "Info");
+        _pickerTimer.Start();
+    }
+
+    private void OnPickerTimerTick(object? sender, EventArgs e)
+    {
+        if (!_viewModel.IsElementPickerActive)
+        {
+            _pickerTimer.Stop();
+            return;
+        }
+
+        try
+        {
+            if (_screenPicker.IsCancelHotkeyPressed())
+            {
+                StopElementPicker("Screen picker cancelled (Esc).");
+                RestoreFromTray();
+                return;
+            }
+
+            var hovered = _screenPicker.TryInspectCursorElement();
+            if (hovered is not null)
+            {
+                _viewModel.UpdatePickerHoverPreview(hovered);
+            }
+
+            if (_screenPicker.IsCaptureHotkeyPressed())
+            {
+                _pickerTimer.Stop();
+                _viewModel.IsElementPickerActive = false;
+                if (hovered is not null)
+                {
+                    _viewModel.ApplyPickedElement(hovered);
+                }
+                else
+                {
+                    _viewModel.SetPickerStatusMessage(
+                        "No external control found under cursor. Move cursor onto Windows Settings and press F8.",
+                        "Warning");
+                }
+
+                RestoreFromTray();
+            }
+        }
+        catch (Exception ex)
+        {
+            StopElementPicker($"Screen picker error: {ex.Message}", isError: true);
+        }
+    }
+
+    private void StopElementPicker(string statusMessage, bool isError = false)
+    {
+        _pickerTimer.Stop();
+        _viewModel.IsElementPickerActive = false;
+        _viewModel.SetPickerStatusMessage(statusMessage, isError ? "Error" : "Info");
     }
 
     [DllImport("dwmapi.dll")]

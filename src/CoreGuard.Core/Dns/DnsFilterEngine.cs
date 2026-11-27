@@ -21,7 +21,7 @@ public sealed record DnsFilterDecision(
 
 /// <summary>
 /// Thread-safe lock-free snapshot DNS filter engine supporting instant atomic reloads of
-/// 100k+ coredpc/HaGeZi domains, allowlist precedence, AllowlistOnly/InternetBlackout firewall modes,
+/// 100k+ remote blocklist domains, allowlist precedence, AllowlistOnly/InternetBlackout firewall modes,
 /// SafeSearch/YouTube CNAME overrides, and user-defined custom DNS CNAME/static IP overrides.
 /// </summary>
 public sealed class DnsFilterEngine

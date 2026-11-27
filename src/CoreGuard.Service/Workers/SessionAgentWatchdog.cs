@@ -152,12 +152,6 @@ public sealed class SessionAgentWatchdog(
     private static string? ResolveAgentExecutablePath()
     {
         var baseDir = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
-        var siblingDirect = Path.Combine(baseDir, "CoreGuard.Agent.exe");
-        if (File.Exists(siblingDirect))
-        {
-            return siblingDirect;
-        }
-
         var parent = Directory.GetParent(baseDir)?.FullName;
         if (!string.IsNullOrEmpty(parent))
         {
@@ -166,6 +160,12 @@ public sealed class SessionAgentWatchdog(
             {
                 return installSibling;
             }
+        }
+
+        var siblingDirect = Path.Combine(baseDir, "CoreGuard.Agent.exe");
+        if (File.Exists(siblingDirect))
+        {
+            return siblingDirect;
         }
 
         return null;

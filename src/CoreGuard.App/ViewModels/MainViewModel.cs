@@ -178,6 +178,7 @@ public sealed partial class MainViewModel : ObservableObject
     public ObservableCollection<CustomDnsOverrideRule> CustomDnsOverrides { get; } = [];
     public ObservableCollection<string> NetworkBlockedApps { get; } = [];
     public ObservableCollection<PendingAppApprovalDisplayItem> PendingNewAppApprovals { get; } = [];
+    public ObservableCollection<string> ActiveSettingsGuardRules { get; } = [];
 
     [ObservableProperty]
     private int _selectedTabIndex;
@@ -200,7 +201,7 @@ public sealed partial class MainViewModel : ObservableObject
 
     [ObservableProperty]
     private string _serviceStatusSummary =
-        $"IPC Target: \\\\.\\pipe\\{CoreGuardConstants.IpcPipeName} | Shared Blocklists: {CoreGuardConstants.DefaultRemoteListsBaseUrl}";
+        $"Connecting to CoreGuard Service (\\\\.\\pipe\\{CoreGuardConstants.IpcPipeName})";
 
     [ObservableProperty]
     private string _wfpStatusText = "Inactive";
@@ -209,10 +210,22 @@ public sealed partial class MainViewModel : ObservableObject
     private string _dnsStatusText = "Off";
 
     [ObservableProperty]
-    private string _agentStatusText = "Idle";
+    private string _agentStatusText = "Standby";
 
     [ObservableProperty]
     private string _remoteListsStatusText = "Disabled (0 domains)";
+
+    [ObservableProperty]
+    private string _step1DnsStatus = "Not active — pick a safe DNS filter & lock DNS";
+
+    [ObservableProperty]
+    private string _step2BrowserStatus = "Not active — harden browsers & enforce SafeSearch";
+
+    [ObservableProperty]
+    private string _step3ShieldsStatus = "Optional — protect Settings pages & service permissions";
+
+    [ObservableProperty]
+    private string _step4PasscodeStatus = "Recommended — set an emergency passcode for recovery";
 
     [ObservableProperty]
     private string _commitmentLockStatusText = "Unlocked";
@@ -343,13 +356,43 @@ public sealed partial class MainViewModel : ObservableObject
 
     // Element Picker / Settings Control Rule Builder (Tab 3)
     [ObservableProperty]
+    private bool _isElementPickerActive;
+
+    [ObservableProperty]
+    private string _pickerLivePreviewText =
+        "Click 'Start Live Screen Picker', hover over any Windows Settings toggle or control, then press F8 to capture (Esc to cancel).";
+
+    [ObservableProperty]
     private string _pickerTargetNameInput = "Set time automatically";
 
     [ObservableProperty]
+    private string _pickerCapturedAutomationId = string.Empty;
+
+    [ObservableProperty]
+    private bool _pickerUseAutomationId;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsPickerLockValueMode))]
+    [NotifyPropertyChangedFor(nameof(ControlLockModeDescription))]
     private SettingsControlLockMode _selectedControlLockMode = SettingsControlLockMode.LockOn;
+
+    public bool IsPickerLockValueMode => SelectedControlLockMode == SettingsControlLockMode.LockValue;
+
+    public string ControlLockModeDescription => SelectedControlLockMode switch
+    {
+        SettingsControlLockMode.Block => "Blocks clicks and keyboard toggles on the matching control or Settings page.",
+        SettingsControlLockMode.LockOn => "Recommended for switches: keeps the toggle ON and reverts or blocks turning it OFF.",
+        SettingsControlLockMode.LockOff => "Keeps the toggle OFF and blocks turning it ON.",
+        SettingsControlLockMode.LockValue => "Locks a text/dropdown/slider setting to the required value below.",
+        SettingsControlLockMode.TrapClose => "Monitors the matching Settings page and closes or escapes it immediately.",
+        _ => string.Empty
+    };
 
     [ObservableProperty]
     private string _pickerLockValueInput = string.Empty;
+
+    [ObservableProperty]
+    private string? _selectedSettingsGuardRule;
 
     // DNS & Firewall (Tab 4)
     [ObservableProperty]
@@ -371,7 +414,17 @@ public sealed partial class MainViewModel : ObservableObject
     private string _dnsProbeResultText = "Click 'Test Selected DNS Provider' to verify ISP reachability before locking DNS.";
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(FirewallModeDescription))]
     private FirewallMode _selectedFirewallMode = FirewallMode.Standard;
+
+    public string FirewallModeDescription => SelectedFirewallMode switch
+    {
+        FirewallMode.Standard => "Recommended: Filters DNS queries through CoreGuard while allowing normal internet traffic.",
+        FirewallMode.StrictAntiBypass => "Strict: Blocks third-party DNS/DoT/QUIC bypass paths and untrusted tunnel traffic.",
+        FirewallMode.AllowlistOnly => "Advanced: Blocks ALL internet traffic except domains in your Allowed Domains list and LAN.",
+        FirewallMode.InternetBlackout => "Caution: Cuts all non-LAN outbound internet immediately at Windows Firewall level.",
+        _ => string.Empty
+    };
 
     [ObservableProperty]
     private bool _dnsEnforcementEnabled;
@@ -505,11 +558,20 @@ public sealed partial class MainViewModel : ObservableObject
     private string _forcedExtensionsInput = string.Empty;
 
     [ObservableProperty]
-    private string _extensionParsePreview = "Paste a Chrome Web Store URL, Edge Add-ons URL, Firefox ID, or preset ('uBlock Origin Lite', 'Plucky Lite').";
+    private string _extensionParsePreview = "Paste a Chrome Web Store URL, Edge Add-ons URL, Firefox ID, or preset ('uBlock Origin', 'uBlock Origin Lite', 'Bitwarden').";
 
     // App Blocker & Schedules (Tabs 7 & 8)
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(NewAppGuardDescription))]
     private NewAppGuardMode _selectedNewAppGuard = NewAppGuardMode.Off;
+
+    public string NewAppGuardDescription => SelectedNewAppGuard switch
+    {
+        NewAppGuardMode.Off => "Recommended for beginners: Newly installed programs run normally unless explicitly blocked.",
+        NewAppGuardMode.DelayBeforeLaunch => "Strict: Holds new unknown apps for your cooldown period before you can approve them.",
+        NewAppGuardMode.LockCompletely => "Strictest: Automatically blocks any unknown newly installed app until your Approved list allows it.",
+        _ => string.Empty
+    };
 
     [ObservableProperty]
     private bool _blockUnsignedOrTamperedApps;
@@ -689,7 +751,6 @@ public sealed partial class MainViewModel : ObservableObject
                 DnsStatusText = "Off";
             }
 
-            AgentStatusText = status.AgentConnected ? "Connected (Session 1+)" : "Idle";
             RemoteListsStatusText = status.LastRemoteSyncUtc is { } synced
                 ? $"{status.RemoteDomainCount:N0} domains • Synced {synced.ToLocalTime():t}"
                 : (status.RemoteDomainCount > 0 ? $"{status.RemoteDomainCount:N0} cached domains" : "Not synced yet");
@@ -711,14 +772,23 @@ public sealed partial class MainViewModel : ObservableObject
                 ? "Windows"
                 : status.WindowsEdition;
 
-            ServiceStatusSummary =
-                $"CoreGuard v{status.Version} | DNS: {DnsStatusText} | WFP: {WfpStatusText} | ETW: {(status.EtwProcessMonitorActive ? "On" : "Poll")} | Pending: {status.PendingChangeCount}";
-
             var snapshot = await _ipcClient.GetPolicySnapshotAsync(cancellationToken);
             if (snapshot is not null)
             {
                 ApplyPolicySnapshot(snapshot, overwriteUserEdits: !isAutoRefresh);
             }
+
+            var cfg = snapshot?.Configuration ?? _localPolicy.Configuration;
+            var agentNeeded = cfg.Shields.ProtectSensitiveSettingsPanesWhenLocked ||
+                              cfg.WebFilter.BlockedKeywords.Count > 0;
+            AgentStatusText = status.AgentConnected
+                ? "Connected (Session 1+)"
+                : (agentNeeded
+                    ? "Starting / Reconnecting..."
+                    : "Standby (starts when Settings Guard or Keywords are enabled)");
+
+            ServiceStatusSummary =
+                $"CoreGuard v{status.Version} | DNS: {DnsStatusText} | WFP: {WfpStatusText} | ETW: {(status.EtwProcessMonitorActive ? "On" : "Poll")} | Pending: {status.PendingChangeCount}";
         }
         catch (Exception ex)
         {
@@ -796,7 +866,7 @@ public sealed partial class MainViewModel : ObservableObject
         IsBusy = true;
         try
         {
-            SetFeedback("Syncing 14 CoreDPC feeds + HaGeZi DoH IPs...", "Info");
+            SetFeedback("Syncing 14 remote blocklist feeds + HaGeZi DoH bypass IPs...", "Info");
             var resp = await SendSingleAsync(IpcCommandType.ForceSyncRemoteLists, true, cancellationToken);
             SetFeedback(resp.Message ?? (resp.Ok ? "Synced." : "Sync failed."), resp.Ok ? "Success" : "Error");
             if (resp.Ok)
@@ -843,24 +913,285 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
+    private void NavigateToTab(object? parameter)
+    {
+        if (parameter is int idx && idx >= 0 && idx < NavigationTabs.Count)
+        {
+            SelectedTabIndex = idx;
+        }
+        else if (parameter is string text &&
+                 int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) &&
+                 parsed >= 0 &&
+                 parsed < NavigationTabs.Count)
+        {
+            SelectedTabIndex = parsed;
+        }
+    }
+
+    public void UpdatePickerHoverPreview(PickedUiElement picked)
+    {
+        var label = !string.IsNullOrWhiteSpace(picked.ElementName)
+            ? picked.ElementName
+            : (!string.IsNullOrWhiteSpace(picked.AutomationId) ? picked.AutomationId : "(unnamed control)");
+        var idSuffix = !string.IsNullOrWhiteSpace(picked.AutomationId)
+            ? $" | Id: {picked.AutomationId}"
+            : string.Empty;
+        var stateSuffix = picked.ToggleIsOn is { } on
+            ? $" | Toggle: {(on ? "ON" : "OFF")}"
+            : (!string.IsNullOrWhiteSpace(picked.CurrentValue) ? $" | Value: {picked.CurrentValue}" : string.Empty);
+        PickerLivePreviewText =
+            $"Hovering [{picked.ProcessName}] \"{label}\"{idSuffix} ({picked.ControlType}){stateSuffix} — Press F8 to capture or Esc to cancel.";
+    }
+
+    public void ApplyPickedElement(PickedUiElement picked)
+    {
+        PickerCapturedAutomationId = picked.AutomationId;
+        PickerTargetNameInput = !string.IsNullOrWhiteSpace(picked.ElementName)
+            ? picked.ElementName
+            : (!string.IsNullOrWhiteSpace(picked.AutomationId) ? picked.AutomationId : picked.WindowTitle);
+        PickerUseAutomationId = string.IsNullOrWhiteSpace(picked.ElementName) &&
+                                !string.IsNullOrWhiteSpace(picked.AutomationId);
+
+        if (picked.ToggleIsOn == true)
+        {
+            SelectedControlLockMode = SettingsControlLockMode.LockOn;
+        }
+        else if (picked.ToggleIsOn == false)
+        {
+            SelectedControlLockMode = SettingsControlLockMode.LockOff;
+        }
+        else if (!string.IsNullOrWhiteSpace(picked.CurrentValue))
+        {
+            SelectedControlLockMode = SettingsControlLockMode.LockValue;
+            PickerLockValueInput = picked.CurrentValue;
+        }
+        else
+        {
+            SelectedControlLockMode = SettingsControlLockMode.Block;
+        }
+
+        PickerLivePreviewText =
+            $"Captured: Name=\"{picked.ElementName}\" | AutomationId=\"{picked.AutomationId}\" | Type={picked.ControlType} | App={picked.ProcessName}";
+        SetFeedback($"Captured control '{PickerTargetNameInput}'. Review the mode below and click 'Add Encoded Settings Guard Rule'.", "Success");
+    }
+
+    public void SetPickerStatusMessage(string message, string tone = "Info") =>
+        SetFeedback(message, tone);
+
+    [RelayCommand]
     private async Task AddEncodedSettingsRuleAsync(CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(PickerTargetNameInput))
+        var effectiveTerm = PickerUseAutomationId && !string.IsNullOrWhiteSpace(PickerCapturedAutomationId)
+            ? PickerCapturedAutomationId.Trim()
+            : PickerTargetNameInput.Trim();
+
+        if (string.IsNullOrWhiteSpace(effectiveTerm))
         {
-            SetFeedback("Enter a Windows Settings page or control label first.", "Warning");
+            SetFeedback("Enter a Windows Settings page or control label first, or use the Live Screen Picker.", "Warning");
             return;
         }
 
-        var encoded = SettingsGuardRules.EncodeRule(
-            SelectedControlLockMode,
-            PickerTargetNameInput.Trim(),
-            SelectedControlLockMode == SettingsControlLockMode.LockValue ? PickerLockValueInput.Trim() : null);
+        if (SelectedControlLockMode == SettingsControlLockMode.LockValue && string.IsNullOrWhiteSpace(PickerLockValueInput))
+        {
+            SetFeedback("Enter a Required Value before adding a LockValue rule.", "Warning");
+            return;
+        }
 
-        var items = SplitTokens(BlockedSettingsItemsInput);
-        items.Add(encoded);
-        BlockedSettingsItemsInput = string.Join(", ", items.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
-        ProtectSensitiveSettingsPanesWhenLocked = true;
-        await ApplyShieldsCoreAsync(cancellationToken);
+        await AddSettingsGuardRuleCoreAsync(
+            SelectedControlLockMode,
+            effectiveTerm,
+            SelectedControlLockMode == SettingsControlLockMode.LockValue ? PickerLockValueInput.Trim() : null,
+            cancellationToken);
+    }
+
+    [RelayCommand]
+    private Task AddPresetLockSetTimeAutoAsync(CancellationToken cancellationToken) =>
+        AddSettingsGuardRuleCoreAsync(SettingsControlLockMode.LockOn, "Set time automatically", null, cancellationToken);
+
+    [RelayCommand]
+    private Task AddPresetBlockProxyPageAsync(CancellationToken cancellationToken) =>
+        AddSettingsGuardRuleCoreAsync(SettingsControlLockMode.Block, "network-proxy", null, cancellationToken);
+
+    [RelayCommand]
+    private Task AddPresetBlockVpnPageAsync(CancellationToken cancellationToken) =>
+        AddSettingsGuardRuleCoreAsync(SettingsControlLockMode.Block, "network-vpn", null, cancellationToken);
+
+    [RelayCommand]
+    private Task AddPresetBlockDateAndTimePageAsync(CancellationToken cancellationToken) =>
+        AddSettingsGuardRuleCoreAsync(SettingsControlLockMode.Block, "dateandtime", null, cancellationToken);
+
+    [RelayCommand]
+    private Task AddPresetLockSmartScreenAsync(CancellationToken cancellationToken) =>
+        AddSettingsGuardRuleCoreAsync(SettingsControlLockMode.LockOn, "Check apps and files", null, cancellationToken);
+
+    [RelayCommand]
+    private Task RemoveSelectedSettingsGuardRuleAsync(CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(SelectedSettingsGuardRule))
+        {
+            SetFeedback("Select an active Settings Guard rule from the list first.", "Warning");
+            return Task.CompletedTask;
+        }
+
+        var currentShields = _localPolicy.Configuration.Shields;
+        var nextItems = currentShields.BlockedSettingsItems
+            .Where(r => !string.Equals(r, SelectedSettingsGuardRule, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(r => r, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var dto = new ShieldsCoreUpdateDto(
+            ServiceDaclHardeningEnabled: currentShields.ServiceDaclHardeningEnabled,
+            SafeModeRegistrationEnabled: currentShields.SafeModeRegistrationEnabled,
+            SystemTimeAndAuthProtectionEnabled: currentShields.SystemTimeAndAuthProtectionEnabled,
+            BlockShellsAndAdminToolsWhenLocked: currentShields.BlockShellsAndAdminToolsWhenLocked,
+            LockEnforcementFilesImmutable: currentShields.LockEnforcementFilesImmutable,
+            BlockVpnAndProxyAppsWhenLocked: currentShields.BlockVpnAndProxyAppsWhenLocked,
+            ProtectSensitiveSettingsPanesWhenLocked: currentShields.ProtectSensitiveSettingsPanesWhenLocked,
+            BlockedSettingsItems: nextItems,
+            BlockVirtualizationAndWslWhenLocked: currentShields.BlockVirtualizationAndWslWhenLocked,
+            CliSelfProtectionLevel: currentShields.CliSelfProtectionLevel);
+        return SendMutationAsync(IpcCommandType.SetShieldsCore, dto, cancellationToken);
+    }
+
+    private Task AddSettingsGuardRuleCoreAsync(
+        SettingsControlLockMode mode,
+        string targetTerm,
+        string? lockedValue,
+        CancellationToken cancellationToken)
+    {
+        var encoded = SettingsGuardRules.EncodeRule(mode, targetTerm, lockedValue);
+        var currentShields = _localPolicy.Configuration.Shields;
+        var nextItems = currentShields.BlockedSettingsItems
+            .Append(encoded)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(r => r, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var dto = new ShieldsCoreUpdateDto(
+            ServiceDaclHardeningEnabled: currentShields.ServiceDaclHardeningEnabled,
+            SafeModeRegistrationEnabled: currentShields.SafeModeRegistrationEnabled,
+            SystemTimeAndAuthProtectionEnabled: currentShields.SystemTimeAndAuthProtectionEnabled,
+            BlockShellsAndAdminToolsWhenLocked: currentShields.BlockShellsAndAdminToolsWhenLocked,
+            LockEnforcementFilesImmutable: currentShields.LockEnforcementFilesImmutable,
+            BlockVpnAndProxyAppsWhenLocked: currentShields.BlockVpnAndProxyAppsWhenLocked,
+            ProtectSensitiveSettingsPanesWhenLocked: true,
+            BlockedSettingsItems: nextItems,
+            BlockVirtualizationAndWslWhenLocked: currentShields.BlockVirtualizationAndWslWhenLocked,
+            CliSelfProtectionLevel: currentShields.CliSelfProtectionLevel);
+        return SendMutationAsync(IpcCommandType.SetShieldsCore, dto, cancellationToken);
+    }
+
+    [RelayCommand]
+    private async Task ApplyRecommendedStarterSetupAsync(CancellationToken cancellationToken)
+    {
+        if (IsBusy) return;
+        const string summary =
+            "This applies CoreGuard's safe Recommended Starter Setup:\n\n" +
+            "WILL ENABLE:\n" +
+            "• Family-safe encrypted DNS (CleanBrowsing Family + SafeSearch + Auto-Bind DNS)\n" +
+            "• Browser Hardening (Block Incognito/InPrivate, disable DevTools & internal browser pages, lock SafeSearch URLs, force uBlock Origin Lite)\n" +
+            "• Hosts File Protection & Balanced CLI Self-Protection\n" +
+            "• Safe Mode survival & enforcement file immutability\n\n" +
+            "KEPT OFF FOR SAFETY:\n" +
+            "• Internet Blackout & Allowlist-Only Firewall\n" +
+            "• Block Unsigned/Tampered Apps & OS Lockouts (Task Manager, Regedit, CMD)\n\n" +
+            "Apply Recommended Starter Setup now?";
+        if (!Confirm("Apply Recommended Starter Setup", summary))
+        {
+            return;
+        }
+
+        await _ipcGate.WaitAsync(cancellationToken);
+        IsBusy = true;
+        var messages = new List<string>();
+        var anyQueued = false;
+        try
+        {
+            var cur = _localPolicy.Configuration;
+            var curWf = cur.WebFilter;
+            var curBh = cur.BrowserHardening;
+            var curShields = cur.Shields;
+
+            var commands = new List<(IpcCommandType Command, object Payload)>
+            {
+                (IpcCommandType.SetDnsProvider, DnsProvider.CleanBrowsingFamily),
+                (IpcCommandType.SetDnsOptions, new DnsOptionsDto(
+                    DisableSmartMultiHomedNameResolution: true,
+                    CaptivePortalBypassAllowed: true,
+                    AutoBindInterfaceDns: true,
+                    EnforceSafeSearchAtDns: true,
+                    RemoteListsEnabled: cur.RemoteLists.Enabled,
+                    BlockQuicAndDohBypassIps: cur.Dns.BlockQuicAndDohBypassIps)),
+                (IpcCommandType.SetDnsEnabled, true),
+                (IpcCommandType.SetFirewallMode, cur.Dns.FirewallMode == FirewallMode.Standard ? FirewallMode.Standard : cur.Dns.FirewallMode),
+                (IpcCommandType.SetWebFilter, curWf with
+                {
+                    SafeSearchEnforced = true,
+                    HostsProtectionEnabled = true,
+                    AutoTrustSafeWindowsApps = true
+                }),
+                (IpcCommandType.SetBrowserHardening, curBh with
+                {
+                    ManagedBrowsersEnabled = true,
+                    DisableIncognito = true,
+                    DisableGuestAndProfileCreation = true,
+                    DisableDeveloperTools = true,
+                    BlockInternalBrowserEscapeRoutes = true,
+                    ForceBrowserDoH = true,
+                    LockSafeSearchUrlParameters = true,
+                    ForcedExtensions = curBh.ForcedExtensions
+                        .Append("uBlock Origin Lite")
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase)
+                }),
+                (IpcCommandType.SetShieldsCore, new ShieldsCoreUpdateDto(
+                    ServiceDaclHardeningEnabled: curShields.ServiceDaclHardeningEnabled,
+                    SafeModeRegistrationEnabled: true,
+                    SystemTimeAndAuthProtectionEnabled: curShields.SystemTimeAndAuthProtectionEnabled,
+                    BlockShellsAndAdminToolsWhenLocked: curShields.BlockShellsAndAdminToolsWhenLocked,
+                    LockEnforcementFilesImmutable: true,
+                    BlockVpnAndProxyAppsWhenLocked: curShields.BlockVpnAndProxyAppsWhenLocked,
+                    ProtectSensitiveSettingsPanesWhenLocked: curShields.ProtectSensitiveSettingsPanesWhenLocked,
+                    BlockedSettingsItems: curShields.BlockedSettingsItems.ToList(),
+                    BlockVirtualizationAndWslWhenLocked: curShields.BlockVirtualizationAndWslWhenLocked,
+                    CliSelfProtectionLevel: curShields.CliSelfProtectionLevel == CliSelfProtectionLevel.Strict
+                        ? CliSelfProtectionLevel.Strict
+                        : CliSelfProtectionLevel.Balanced))
+            };
+
+            foreach (var (cmd, payload) in commands)
+            {
+                var resp = await SendSingleAsync(cmd, payload, cancellationToken);
+                if (!resp.Ok)
+                {
+                    SetFeedback(resp.Message ?? $"Failed applying {cmd}.", "Error");
+                    return;
+                }
+
+                if (!string.IsNullOrWhiteSpace(resp.Message))
+                {
+                    messages.Add(resp.Message);
+                    if (resp.Message.Contains("queued", StringComparison.OrdinalIgnoreCase) ||
+                        resp.Message.Contains("cooldown", StringComparison.OrdinalIgnoreCase))
+                    {
+                        anyQueued = true;
+                    }
+                }
+            }
+
+            SetFeedback(
+                messages.Count > 0 ? string.Join(" | ", messages.Distinct()) : "Recommended Starter Setup applied.",
+                anyQueued ? "Warning" : "Success");
+            await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            SetFeedback($"Starter setup error: {ex.Message}", "Error");
+        }
+        finally
+        {
+            IsBusy = false;
+            _ipcGate.Release();
+        }
     }
 
     [RelayCommand]
@@ -1882,10 +2213,45 @@ public sealed partial class MainViewModel : ObservableObject
             ? "Emergency passcode configured (5-attempt lockout protection active)"
             : "No emergency passcode configured yet";
 
+        // Notice we intentionally keep Windows RemoteLists / Shield/Settings status synced below.
         var shields = snapshot.Configuration.Shields;
         TempAdminStatusText = shields.TemporaryAdminWindowUntil is { } adminUntil && adminUntil > DateTimeOffset.UtcNow
             ? $"Temporary Admin Window active ({FormatRemaining(adminUntil - DateTimeOffset.UtcNow)})"
             : string.Empty;
+
+        var selectedSettingsRule = SelectedSettingsGuardRule;
+        SyncCollection(
+            ActiveSettingsGuardRules,
+            shields.BlockedSettingsItems.OrderBy(s => s, StringComparer.OrdinalIgnoreCase).ToList(),
+            s => s,
+            StringComparer.OrdinalIgnoreCase);
+        if (selectedSettingsRule is not null)
+        {
+            SelectedSettingsGuardRule = ActiveSettingsGuardRules.FirstOrDefault(r =>
+                string.Equals(r, selectedSettingsRule, StringComparison.OrdinalIgnoreCase));
+        }
+
+        var dnsConfig = snapshot.Configuration.Dns;
+        var webConfig = snapshot.Configuration.WebFilter;
+        var bhConfig = snapshot.Configuration.BrowserHardening;
+        Step1DnsStatus = dnsConfig.Enabled
+            ? $"Active — {dnsConfig.Provider.DisplayName} ({dnsConfig.FirewallMode})"
+            : "Not active — pick a safe DNS filter & lock DNS";
+        Step2BrowserStatus = bhConfig.ManagedBrowsersEnabled
+            ? $"Active — {bhConfig.ForcedExtensions.Count} extension(s), SafeSearch {(webConfig.SafeSearchEnforced ? "On" : "Off")}"
+            : "Not active — block incognito & lock SafeSearch";
+        var activeShieldCount =
+            (shields.ServiceDaclHardeningEnabled ? 1 : 0) +
+            (shields.SafeModeRegistrationEnabled ? 1 : 0) +
+            (shields.SystemTimeAndAuthProtectionEnabled ? 1 : 0) +
+            (shields.LockEnforcementFilesImmutable ? 1 : 0) +
+            (shields.ProtectSensitiveSettingsPanesWhenLocked ? 1 : 0);
+        Step3ShieldsStatus = activeShieldCount > 0
+            ? $"{activeShieldCount}/5 core shields active ({ActiveSettingsGuardRules.Count} Settings rule(s))"
+            : "Optional — add Settings locks & system shields";
+        Step4PasscodeStatus = HasEmergencyPasscode
+            ? "Configured — recovery & emergency override ready"
+            : "Recommended — set an emergency passcode for recovery";
 
         var ab = snapshot.Configuration.AppBlocker;
         var remainingBudgetSecs = Math.Max(0, ab.DailyAllowance.DailyBudgetMinutes * 60 - ab.ActiveAllowanceLease.SecondsUsedToday);

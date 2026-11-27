@@ -60,10 +60,10 @@ public sealed class CatalogAndSecurityTests
         Assert.Equal("Ublock Origin Lite", chromeUrl.FriendlyName);
 
         var edgeUrl = BrowserExtensionParser.Parse(
-            "https://microsoftedge.microsoft.com/addons/detail/plucky-lite/mbiehjpcjnckjbpegnahbjgeddpmeigj");
+            "https://microsoftedge.microsoft.com/addons/detail/ublock-origin/odfafepnkmbhccpbejgmiehpchacaeak");
         Assert.NotNull(edgeUrl);
         Assert.Equal(ExtensionStoreKind.EdgeAddons, edgeUrl!.Store);
-        Assert.Equal($"mbiehjpcjnckjbpegnahbjgeddpmeigj;{BrowserExtensionParser.EdgeUpdateUrl}", edgeUrl.NormalizedRule);
+        Assert.Equal($"odfafepnkmbhccpbejgmiehpchacaeak;{BrowserExtensionParser.EdgeUpdateUrl}", edgeUrl.NormalizedRule);
 
         var firefox = BrowserExtensionParser.Parse("uBlock0@raymondhill.net");
         Assert.NotNull(firefox);

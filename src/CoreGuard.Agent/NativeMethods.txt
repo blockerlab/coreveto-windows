@@ -23,6 +23,9 @@ Windows.Win32.UI.Accessibility.CUIAutomation
 Windows.Win32.UI.Accessibility.IUIAutomationTogglePattern
 Windows.Win32.UI.Accessibility.IUIAutomationValuePattern
 Windows.Win32.UI.Accessibility.UIA_PATTERN_ID
+Windows.Win32.UI.Accessibility.IUIAutomationTreeWalker
+EnumChildWindows
+GetClassName
 
 // Native process lookup, hook watchdog timer, clean shutdown, and browser tab close
 OpenProcess

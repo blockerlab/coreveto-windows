@@ -16,9 +16,12 @@ namespace CoreGuard.Agent;
 public sealed class SettingsInputHook : IDisposable
 {
     private const uint WmLButtonDown = 0x0201;
+    private const uint WmLButtonDblClk = 0x0203;
     private const uint WmKeyDown = 0x0100;
     private const uint VkReturn = 0x0D;
     private const uint VkSpace = 0x20;
+    private const uint VkLeft = 0x25;
+    private const uint VkRight = 0x27;
 
     private readonly ComUiAutomationScanner _scanner;
     private readonly Func<PolicyConfiguration?> _policyProvider;
@@ -64,7 +67,7 @@ public sealed class SettingsInputHook : IDisposable
 
     private unsafe LRESULT OnMouseEvent(int code, WPARAM wParam, LPARAM lParam)
     {
-        if (code >= 0 && wParam.Value == WmLButtonDown)
+        if (code >= 0 && (wParam.Value == WmLButtonDown || wParam.Value == WmLButtonDblClk))
         {
             var config = _policyProvider();
             if (config is not null && config.Shields.ProtectSensitiveSettingsPanesWhenLocked)
@@ -85,7 +88,7 @@ public sealed class SettingsInputHook : IDisposable
         if (code >= 0 && wParam.Value == WmKeyDown)
         {
             var kbStruct = *(KBDLLHOOKSTRUCT*)lParam.Value;
-            if (kbStruct.vkCode is VkSpace or VkReturn)
+            if (kbStruct.vkCode is VkSpace or VkReturn or VkLeft or VkRight)
             {
                 var config = _policyProvider();
                 if (config is not null &&

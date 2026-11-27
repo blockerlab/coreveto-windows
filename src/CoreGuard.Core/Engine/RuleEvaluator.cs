@@ -102,7 +102,7 @@ public static class RuleEvaluator
                 var matchedRemote = FindMatchingDomain(host, remoteBundle.Domains);
                 if (matchedRemote is not null)
                 {
-                    blockingReasons.Add($"Blocked by remote coredpc domain feed: {matchedRemote}");
+                    blockingReasons.Add($"Blocked by remote blocklist feed: {matchedRemote}");
                 }
             }
         }

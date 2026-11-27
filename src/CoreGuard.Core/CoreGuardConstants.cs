@@ -1,7 +1,7 @@
 namespace CoreGuard.Core;
 
 /// <summary>
-/// Shared constants across CoreGuard for Windows, aligned with CoreDPC (Android) and CoreGuard (macOS).
+/// Shared constants across CoreGuard for Windows and CoreGuard for macOS.
 /// </summary>
 public static class CoreGuardConstants
 {
@@ -22,7 +22,7 @@ public static class CoreGuardConstants
     public const int ChromiumMaxUrlBlocklistEntries = 1000;
 
     /// <summary>
-    /// Default base URL for the shared CoreDPC / CoreGuard remote blocklist catalog.
+    /// Default base URL for the shared CoreGuard community remote blocklist catalog.
     /// </summary>
     public const string DefaultRemoteListsBaseUrl = "https://gitlab.com/blockerguy/coredpc/-/raw/main/lists";
 

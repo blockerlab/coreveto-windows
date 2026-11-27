@@ -92,7 +92,7 @@ public static class BrowserPolicyPayloadBuilder
 
         if (bh.TextOnlyNoImagesMode)
         {
-            dwords["DefaultImagesSetting"] = 2; // Block images by default (Pluckeye-style)
+            dwords["DefaultImagesSetting"] = 2; // Block images by default (Text-Only Mode)
         }
 
         if (wf.SafeSearchEnforced)
@@ -242,9 +242,6 @@ public static class BrowserPolicyPayloadBuilder
                         {
                             AddForcedChromiumExt("cjpalhdlnbpafiamejdnhcphjbkeiagm", BrowserExtensionParser.ChromeUpdateUrl);
                         }
-                        break;
-                    case "Plucky Lite":
-                        AddForcedChromiumExt("mbiehjpcjnckjbpegnahbjgeddpmeigj", BrowserExtensionParser.EdgeUpdateUrl);
                         break;
                 }
             }

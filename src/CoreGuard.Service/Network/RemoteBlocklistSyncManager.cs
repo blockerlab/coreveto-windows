@@ -14,8 +14,7 @@ public sealed record RemoteSyncSnapshot(
     DateTimeOffset? LastSyncedUtc);
 
 /// <summary>
-/// Downloads, caches, and compiles the shared 14-feed CoreDPC blocklist catalog
-/// (https://gitlab.com/blockerguy/coredpc/-/raw/main/lists) plus HaGeZi's DoH bypass IP list.
+/// Downloads, caches, and compiles the shared 14-feed community blocklist catalog plus DoH bypass IPs.
 /// Retries quickly (2m) when offline at boot instead of waiting 6h, and safely parses hosts,
 /// Adblock (skipping @@ exceptions &amp; ! comments), and wildcard formats.
 /// </summary>

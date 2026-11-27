@@ -1,6 +1,6 @@
 # CoreGuard for Windows
 
-Open-source native Windows self-control, DNS/WFP firewall enforcement, browser hardening, and Pluckeye-style asymmetric cooldown locker—part of the **CoreDPC / CoreGuard** ecosystem alongside [CoreDPC (Android)](https://gitlab.com/blockerguy/coredpc) and [CoreGuard for macOS](https://gitlab.com/blockerguy/coreguard-mac).
+Open-source native Windows self-control, DNS/WFP firewall enforcement, browser hardening, and asymmetric cooldown locker—part of the **CoreDPC / CoreGuard** ecosystem alongside [CoreDPC (Android)](https://gitlab.com/blockerguy/coredpc) and [CoreGuard for macOS](https://gitlab.com/blockerguy/coreguard-mac).
 
 Licensed under the **Apache License 2.0**.
 

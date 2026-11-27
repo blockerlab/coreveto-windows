@@ -14,8 +14,7 @@ public sealed record RemoteBlocklistFeed(
 }
 
 /// <summary>
-/// Shared 14-feed catalog hosted in https://gitlab.com/blockerguy/coredpc/-/raw/main/lists
-/// so CoreDPC (Android), CoreGuard (macOS), and CoreGuard (Windows) stay in sync.
+/// Shared 14-feed community blocklist catalog synchronized with CoreGuard for macOS.
 /// </summary>
 public static class RemoteBlocklistCatalog
 {
@@ -38,7 +37,7 @@ public static class RemoteBlocklistCatalog
     ];
 
     /// <summary>
-    /// Maps Android package IDs from coredpc's unmanaged_proxy_browsers.txt to Windows executable tokens.
+    /// Maps mobile browser identifiers from the remote unmanaged browser feed to Windows executable tokens.
     /// </summary>
     public static IReadOnlyList<string> MapBrowserIdentifierToWindowsTokens(string entry)
     {

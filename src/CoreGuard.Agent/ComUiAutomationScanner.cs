@@ -30,6 +30,7 @@ public sealed class ComUiAutomationScanner
     private static IUIAutomation? t_automation;
 
     private readonly ConcurrentDictionary<int, (string Name, string? FullPath, long TickMs)> _processNameCache = new();
+    private readonly ConcurrentDictionary<nint, (bool IsSettings, long TickMs)> _appFrameCache = new();
 
     private static IUIAutomation? GetThreadAutomation()
     {
@@ -140,8 +141,57 @@ public sealed class ComUiAutomationScanner
         }
 
         windowTitle = ReadWindowTitle(hwnd);
+        if (string.Equals(processName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase) &&
+            !IsApplicationFrameSettingsWindow(hwnd, windowTitle))
+        {
+            return false;
+        }
+
         targetHwnd = (nint)hwnd.Value;
         return true;
+    }
+
+    private unsafe bool IsApplicationFrameSettingsWindow(HWND frameHwnd, string windowTitle)
+    {
+        if (string.Equals(windowTitle, "Settings", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var now = Environment.TickCount64;
+        if (_appFrameCache.TryGetValue((nint)frameHwnd.Value, out var cached) && now - cached.TickMs < 5_000)
+        {
+            return cached.IsSettings;
+        }
+
+        var isSettings = false;
+        var visited = 0;
+        PInvoke.EnumChildWindows(frameHwnd, (child, _) =>
+        {
+            if (++visited > 64)
+            {
+                return false;
+            }
+
+            uint childPid = 0;
+            PInvoke.GetWindowThreadProcessId(child, &childPid);
+            if (childPid != 0 &&
+                string.Equals(ResolveProcessName((int)childPid), "SystemSettings", StringComparison.OrdinalIgnoreCase))
+            {
+                isSettings = true;
+                return false;
+            }
+
+            return true;
+        }, default);
+
+        if (_appFrameCache.Count >= 128)
+        {
+            _appFrameCache.Clear();
+        }
+
+        _appFrameCache[(nint)frameHwnd.Value] = (isSettings, now);
+        return isSettings;
     }
 
     public unsafe SettingsUiElementInfo? InspectFocusedSettingsElement(string processName, string windowTitle)
@@ -156,24 +206,7 @@ public sealed class ComUiAutomationScanner
         try
         {
             element = uia.GetFocusedElement();
-            if (element is null)
-            {
-                return null;
-            }
-
-            var elementName = SafeBstr(element.CurrentName);
-            var automationId = SafeBstr(element.CurrentAutomationId);
-            var toggleState = TryReadTogglePattern(element);
-            var currentValue = TryReadValuePattern(element);
-
-            return new SettingsUiElementInfo(
-                ProcessName: processName,
-                WindowTitle: windowTitle,
-                ElementName: elementName,
-                AutomationId: automationId,
-                ControlType: null,
-                ToggleIsOn: toggleState,
-                CurrentValue: currentValue);
+            return InspectElementWithAncestorWalk(uia, element, processName, windowTitle);
         }
         catch (Exception)
         {
@@ -197,24 +230,7 @@ public sealed class ComUiAutomationScanner
         try
         {
             element = uia.ElementFromPoint(new Point(x, y));
-            if (element is null)
-            {
-                return null;
-            }
-
-            var elementName = SafeBstr(element.CurrentName);
-            var automationId = SafeBstr(element.CurrentAutomationId);
-            var toggleState = TryReadTogglePattern(element);
-            var currentValue = TryReadValuePattern(element);
-
-            return new SettingsUiElementInfo(
-                ProcessName: processName,
-                WindowTitle: windowTitle,
-                ElementName: elementName,
-                AutomationId: automationId,
-                ControlType: null,
-                ToggleIsOn: toggleState,
-                CurrentValue: currentValue);
+            return InspectElementWithAncestorWalk(uia, element, processName, windowTitle);
         }
         catch (Exception)
         {
@@ -223,6 +239,100 @@ public sealed class ComUiAutomationScanner
         finally
         {
             ReleaseCom(element);
+        }
+    }
+
+    private static SettingsUiElementInfo? InspectElementWithAncestorWalk(
+        IUIAutomation uia,
+        IUIAutomationElement? leaf,
+        string processName,
+        string windowTitle)
+    {
+        if (leaf is null)
+        {
+            return null;
+        }
+
+        string? bestName = null;
+        string? bestAutoId = null;
+        bool? bestToggle = null;
+        string? bestValue = null;
+
+        IUIAutomationTreeWalker? walker = null;
+        IUIAutomationElement? current = leaf;
+        var ownsCurrent = false;
+
+        try
+        {
+            walker = uia.ControlViewWalker;
+            for (var depth = 0; depth < 5 && current is not null; depth++)
+            {
+                var name = SafeBstr(current.CurrentName);
+                var autoId = SafeBstr(current.CurrentAutomationId);
+                var toggle = TryReadTogglePattern(current);
+                var val = TryReadValuePattern(current);
+
+                if (string.IsNullOrWhiteSpace(bestName) && !string.IsNullOrWhiteSpace(name))
+                {
+                    bestName = name;
+                }
+
+                if (string.IsNullOrWhiteSpace(bestAutoId) && !string.IsNullOrWhiteSpace(autoId))
+                {
+                    bestAutoId = autoId;
+                }
+
+                bestToggle ??= toggle;
+
+                if (string.IsNullOrWhiteSpace(bestValue) && !string.IsNullOrWhiteSpace(val))
+                {
+                    bestValue = val;
+                }
+
+                if ((!string.IsNullOrWhiteSpace(bestName) || !string.IsNullOrWhiteSpace(bestAutoId)) &&
+                    (bestToggle is not null || !string.IsNullOrWhiteSpace(bestValue)))
+                {
+                    break;
+                }
+
+                if (walker is null)
+                {
+                    break;
+                }
+
+                var parent = walker.GetParentElement(current);
+                if (ownsCurrent)
+                {
+                    ReleaseCom(current);
+                }
+
+                current = parent;
+                ownsCurrent = true;
+            }
+
+            return new SettingsUiElementInfo(
+                ProcessName: processName,
+                WindowTitle: windowTitle,
+                ElementName: bestName,
+                AutomationId: bestAutoId,
+                ControlType: null,
+                ToggleIsOn: bestToggle,
+                CurrentValue: bestValue);
+        }
+        catch (Exception)
+        {
+            return bestName is not null || bestAutoId is not null || bestToggle is not null || bestValue is not null
+                ? new SettingsUiElementInfo(processName, windowTitle, bestName, bestAutoId, null, bestToggle, bestValue)
+                : null;
+        }
+        finally
+        {
+            if (ownsCurrent)
+            {
+                ReleaseCom(current);
+            }
+
+            ReleaseCom(walker);
         }
     }
 

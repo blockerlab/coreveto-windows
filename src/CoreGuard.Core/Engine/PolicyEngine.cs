@@ -166,7 +166,7 @@ public sealed class PolicyEngine
     }
 
     /// <summary>
-    /// Engages or extends a Cold Turkey-style Focus Commitment Lock.
+    /// Engages or extends a Focus Commitment Lock.
     /// Automatically activates Focus Mode and pushes any earlier PendingChange forward to LockedUntil.
     /// </summary>
     public ChangeSubmissionResult LockFocusSession(DateTimeOffset until, DateTimeOffset now)

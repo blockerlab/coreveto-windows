@@ -30,18 +30,14 @@ public static class BrowserExtensionParser
     private static readonly Dictionary<string, string> BuiltInPresets = new(StringComparer.OrdinalIgnoreCase)
     {
         ["ublock origin"] = "uBlock Origin",
-        ["ublock origin lite"] = "uBlock Origin Lite",
-        ["plucky lite"] = "Plucky Lite",
-        ["plucky"] = "Plucky Lite"
+        ["ublock origin lite"] = "uBlock Origin Lite"
     };
 
     private static readonly Dictionary<string, IReadOnlyList<string>> BuiltInChromiumExtensionIds =
         new(StringComparer.OrdinalIgnoreCase)
         {
             ["ublock origin"] = ["cjpalhdlnbpafiamejdnhcphjbkeiagm", "odfafepnkmbhccpbejgmiehpchacaeak"],
-            ["ublock origin lite"] = ["ddkjiahejlhfcafbddmgiahcphecmpfh", "ddkjannfhhnihujecfhbmklehcfjeoed"],
-            ["plucky lite"] = ["mbiehjpcjnckjbpegnahbjgeddpmeigj"],
-            ["plucky"] = ["mbiehjpcjnckjbpegnahbjgeddpmeigj"]
+            ["ublock origin lite"] = ["ddkjiahejlhfcafbddmgiahcphecmpfh"]
         };
 
     private static readonly HashSet<string> ChromeIgnoredSlugs = new(StringComparer.OrdinalIgnoreCase)

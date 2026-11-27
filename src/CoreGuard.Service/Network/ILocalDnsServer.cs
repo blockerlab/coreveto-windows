@@ -5,7 +5,7 @@ namespace CoreGuard.Service.Network;
 
 /// <summary>
 /// Built-in Apache-2.0-clean loopback DNS server listening on 127.0.0.1:53 and [::1]:53 (UDP + TCP).
-/// Enforces bulk coredpc/HaGeZi blocklists, SafeSearch &amp; custom DNS overrides,
+/// Enforces bulk community DNS blocklists, SafeSearch &amp; custom DNS overrides,
 /// and forwards permitted queries upstream via RFC 8484 encrypted DoH.
 /// </summary>
 public interface ILocalDnsServer : IAsyncDisposable

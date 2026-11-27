@@ -72,28 +72,42 @@ public static class SettingsGuardRules
 
         if (shields.SystemTimeAndAuthProtectionEnabled)
         {
-            uris.Add("dateandtime");
-        }
+            var hasSpecificTimeToggleRule = shields.ProtectSensitiveSettingsPanesWhenLocked &&
+                shields.BlockedSettingsItems.Any(r =>
+                {
+                    var p = ParseRule(r);
+                    return p is not null &&
+                           p.Mode is SettingsControlLockMode.LockOn or SettingsControlLockMode.LockOff or SettingsControlLockMode.LockValue &&
+                           p.TargetTerm.Contains("time", StringComparison.OrdinalIgnoreCase);
+                });
 
-        if (config.Dns.Enabled)
-        {
-            uris.Add("network-proxy");
-            uris.Add("network-vpn");
-        }
-
-        if (shields.DemoteAdminWhileLocked)
-        {
-            uris.Add("accounts-otherusers");
-            uris.Add("recovery");
+            if (!hasSpecificTimeToggleRule)
+            {
+                uris.Add("dateandtime");
+            }
         }
 
         if (shields.ProtectSensitiveSettingsPanesWhenLocked)
         {
+            if (config.Dns.Enabled)
+            {
+                uris.Add("network-proxy");
+                uris.Add("network-vpn");
+            }
+
+            if (shields.DemoteAdminWhileLocked)
+            {
+                uris.Add("accounts-otherusers");
+                uris.Add("recovery");
+            }
+
             foreach (var raw in shields.BlockedSettingsItems)
             {
                 var parsed = ParseRule(raw);
-                if (parsed is null)
+                if (parsed is null || parsed.Mode is not (SettingsControlLockMode.Block or SettingsControlLockMode.TrapClose))
                 {
+                    // Control-level rules (LockOn/LockOff/LockValue) must keep the parent Settings page openable
+                    // so the user can still restore a toggle back ON or view unrelated settings on the same page.
                     continue;
                 }
 
@@ -200,7 +214,16 @@ public static class SettingsGuardRules
             return new SettingsGuardDecision(false, false, null, null);
         }
 
-        var haystacks = new[]
+        var controlHaystacks = new[]
+        {
+            element.ElementName,
+            element.AutomationId
+        }
+        .Where(s => !string.IsNullOrWhiteSpace(s))
+        .Select(s => s!.Trim().ToLowerInvariant())
+        .ToArray();
+
+        var pageHaystacks = new[]
         {
             element.ElementName,
             element.AutomationId,
@@ -210,7 +233,7 @@ public static class SettingsGuardRules
         .Select(s => s!.Trim().ToLowerInvariant())
         .ToArray();
 
-        if (haystacks.Length == 0)
+        if (pageHaystacks.Length == 0)
         {
             return new SettingsGuardDecision(false, false, null, null);
         }
@@ -223,7 +246,13 @@ public static class SettingsGuardRules
                 continue;
             }
 
-            if (!haystacks.Any(h => h.Contains(rule.TargetTerm, StringComparison.Ordinal)))
+            // Control-level rules (LockOn/LockOff/LockValue) must only match the targeted control itself
+            // (ElementName or AutomationId), never WindowTitle, or unrelated toggles on the same page get blocked.
+            var haystacks = rule.Mode is SettingsControlLockMode.Block or SettingsControlLockMode.TrapClose
+                ? pageHaystacks
+                : controlHaystacks;
+
+            if (haystacks.Length == 0 || !haystacks.Any(h => h.Contains(rule.TargetTerm, StringComparison.Ordinal)))
             {
                 continue;
             }

@@ -7,7 +7,7 @@ namespace CoreGuard.Core.Tests;
 public sealed class RemoteBlocklistFeedsTests
 {
     [Fact]
-    public void Catalog_ContainsAllFourteenSharedCoreDpcFeeds()
+    public void Catalog_ContainsAllFourteenRemoteFeeds()
     {
         Assert.Equal(14, RemoteBlocklistCatalog.AllFeeds.Count);
         Assert.All(RemoteBlocklistCatalog.AllFeeds, feed =>

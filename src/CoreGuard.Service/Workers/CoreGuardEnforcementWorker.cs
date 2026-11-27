@@ -527,8 +527,7 @@ public sealed class CoreGuardEnforcementWorker(
         RunIsolated("SessionAgentWatchdog", () =>
         {
             var agentRequired = config.Shields.ProtectSensitiveSettingsPanesWhenLocked ||
-                                config.WebFilter.BlockedKeywords.Count > 0 ||
-                                config.RemoteLists.Enabled;
+                                config.WebFilter.BlockedKeywords.Count > 0;
             agentWatchdog.EnsureAgentRunningIfNeeded(now, agentRequired);
         });
     }

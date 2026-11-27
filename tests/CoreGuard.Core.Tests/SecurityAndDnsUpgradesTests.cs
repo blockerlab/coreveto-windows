@@ -6,6 +6,7 @@ using CoreGuard.Core.Ipc;
 using CoreGuard.Core.Models;
 using CoreGuard.Core.Network;
 using CoreGuard.Core.Processes;
+using CoreGuard.Core.Security;
 using Xunit;
 
 namespace CoreGuard.Core.Tests;
@@ -280,5 +281,82 @@ public sealed class SecurityAndDnsUpgradesTests
         Assert.False(WebFilterPolicy.IsTrustedScannerProcess("evil", @"C:\Windows\Temp\evil.exe", wf));
         Assert.False(WebFilterPolicy.IsTrustedScannerProcess("chrome", @"C:\Program Files\Google\Chrome\Application\chrome.exe", wf));
         Assert.True(WebFilterPolicy.IsTrustedScannerProcess("KeePassXC", @"C:\Program Files\KeePassXC\KeePassXC.exe", wf));
+    }
+
+    [Fact]
+    public void SettingsGuardRules_BuildSettingsPageVisibilityValue_KeepsTimePageVisibleForControlRule_AndHidesProxy()
+    {
+        var configWithTimeToggleRule = new PolicyConfiguration
+        {
+            Dns = new DnsPolicy { Enabled = true },
+            Shields = new ShieldProtectionPolicy
+            {
+                SystemTimeAndAuthProtectionEnabled = true,
+                ProtectSensitiveSettingsPanesWhenLocked = true,
+                BlockedSettingsItems = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    "lock_on:set time automatically",
+                    "proxy"
+                }
+            }
+        };
+
+        var vis = SettingsGuardRules.BuildSettingsPageVisibilityValue(configWithTimeToggleRule);
+        Assert.NotNull(vis);
+        Assert.DoesNotContain("dateandtime", vis, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("network-proxy", vis, StringComparison.OrdinalIgnoreCase);
+
+        var configWithPageBlockOnly = new PolicyConfiguration
+        {
+            Dns = new DnsPolicy { Enabled = false },
+            Shields = new ShieldProtectionPolicy
+            {
+                SystemTimeAndAuthProtectionEnabled = true,
+                ProtectSensitiveSettingsPanesWhenLocked = false,
+                BlockedSettingsItems = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            }
+        };
+
+        var timeOnlyVis = SettingsGuardRules.BuildSettingsPageVisibilityValue(configWithPageBlockOnly);
+        Assert.NotNull(timeOnlyVis);
+        Assert.Contains("dateandtime", timeOnlyVis, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("network-proxy", timeOnlyVis, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void SettingsGuardRules_EvaluateUiInteraction_ControlLevelRulesDoNotMatchWindowTitle()
+    {
+        var shields = new ShieldProtectionPolicy
+        {
+            ProtectSensitiveSettingsPanesWhenLocked = true,
+            BlockedSettingsItems = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "lock_on:time"
+            }
+        };
+
+        // Unrelated control on the "Date & time" Settings page must NOT be blocked just because WindowTitle contains "time".
+        var syncNowButton = new SettingsUiElementInfo(
+            ProcessName: "SystemSettings",
+            WindowTitle: "Date & time",
+            ElementName: "Sync now",
+            AutomationId: "SyncButton",
+            ControlType: "Button",
+            ToggleIsOn: null);
+        Assert.False(SettingsGuardRules.EvaluateUiInteraction(syncNowButton, shields, isEnforcementActive: true).BlockInput);
+
+        // Targeted control matching ElementName IS evaluated (blocked if currently ON).
+        var setTimeAutoOn = new SettingsUiElementInfo(
+            ProcessName: "SystemSettings",
+            WindowTitle: "Date & time",
+            ElementName: "Set time automatically",
+            AutomationId: "AutoTimeToggle",
+            ControlType: "ToggleSwitch",
+            ToggleIsOn: true);
+        Assert.True(SettingsGuardRules.EvaluateUiInteraction(setTimeAutoOn, shields, isEnforcementActive: true).BlockInput);
+
+        // If toggle is currently OFF under lock_on, clicking it BACK ON is allowed!
+        var setTimeAutoOff = setTimeAutoOn with { ToggleIsOn = false };
+        Assert.False(SettingsGuardRules.EvaluateUiInteraction(setTimeAutoOff, shields, isEnforcementActive: true).BlockInput);
     }
 }
