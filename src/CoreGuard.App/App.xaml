@@ -58,7 +58,7 @@
                                             Width="3"
                                             Height="16"
                                             HorizontalAlignment="Left"
-                                            Margin="-10,0,0,0"
+                                            Margin="-8,0,0,0"
                                             CornerRadius="2"
                                             Background="{StaticResource CoreGuardAccentBrush}"
                                             Visibility="Collapsed" />
@@ -82,7 +82,39 @@
                 </Setter>
             </Style>
 
-            <!-- Reusable styled card border (avoids WPF-UI Card alignment quirks and guarantees solid dark fill) -->
+            <!-- Fluent dark ListBoxItem style (eliminates legacy Windows #0078D7 selection clash) -->
+            <Style x:Key="CoreGuardListItemStyle" TargetType="ListBoxItem">
+                <Setter Property="Foreground" Value="{StaticResource CoreGuardTextPrimary}" />
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="Padding" Value="8,6" />
+                <Setter Property="Margin" Value="2" />
+                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="ListBoxItem">
+                            <Border x:Name="Row"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="Transparent"
+                                    BorderThickness="1"
+                                    CornerRadius="6"
+                                    Padding="{TemplateBinding Padding}">
+                                <ContentPresenter />
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="Row" Property="Background" Value="#1E2534" />
+                                </Trigger>
+                                <Trigger Property="IsSelected" Value="True">
+                                    <Setter TargetName="Row" Property="Background" Value="#252E42" />
+                                    <Setter TargetName="Row" Property="BorderBrush" Value="{StaticResource CoreGuardAccentBrush}" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- Reusable styled card border -->
             <Style x:Key="CoreGuardCardStyle" TargetType="Border">
                 <Setter Property="Background" Value="{StaticResource CoreGuardSurfaceBackground}" />
                 <Setter Property="BorderBrush" Value="{StaticResource CoreGuardBorderBrush}" />

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using CoreGuard.Core.Models;
@@ -8,80 +9,104 @@ namespace CoreGuard.Service.Network;
 
 /// <summary>
 /// Windows equivalent of macOS NetworkSetupManager.swift.
-/// Points active IPv4 &amp; IPv6 physical/VPN network interfaces to CoreGuard's LocalDnsServer
-/// (127.0.0.1 and ::1) using immutable numeric InterfaceIndex values (100% locale-independent),
-/// and automatically restores DHCP DNS when disabled, if LocalDnsServer failed to bind,
-/// during captive portal grace, or on uninstall.
+/// Points active IPv4 &amp; IPv6 network interfaces to CoreGuard's LocalDnsServer (127.0.0.1 and ::1)
+/// using immutable numeric InterfaceIndex values (100% locale-independent), verifies actual adapter DNS
+/// on every reconcile (healing DHCP renewals or manual tampering), only binds protocols whose loopback
+/// socket is actively listening, and restores DHCP DNS when disabled, during captive portal grace, or on uninstall.
 /// </summary>
 public sealed class WindowsInterfaceDnsManager(ILogger<WindowsInterfaceDnsManager> logger)
 {
-    private string? _lastAppliedStateKey;
+    private sealed record ActiveNicInfo(int V4Index, int V6Index, bool HasLoopbackV4, bool HasLoopbackV6);
 
-    public void InvalidateCache() => _lastAppliedStateKey = null;
+    private bool? _lastBoundState;
+
+    public void InvalidateCache() => _lastBoundState = null;
 
     public void Reconcile(
         DnsPolicy dnsPolicy,
         bool captivePortalGraceActive,
         bool isUninstallAuthorized,
-        bool localDnsActive = true)
+        bool ipv4DnsActive = true,
+        bool ipv6DnsActive = true)
     {
-        var shouldBindLoopback = dnsPolicy.Enabled &&
-                                 dnsPolicy.AutoBindInterfaceDns &&
-                                 localDnsActive &&
-                                 !captivePortalGraceActive &&
-                                 !isUninstallAuthorized;
+        var wantLoopbackV4 = dnsPolicy.Enabled &&
+                             dnsPolicy.AutoBindInterfaceDns &&
+                             ipv4DnsActive &&
+                             !captivePortalGraceActive &&
+                             !isUninstallAuthorized;
 
-        var activeInterfaces = GetActiveInterfaceIndices();
-        var stateKey = $"{shouldBindLoopback}|{string.Join(',', activeInterfaces.Select(i => $"{i.V4Index}:{i.V6Index}"))}";
-        if (string.Equals(stateKey, _lastAppliedStateKey, StringComparison.Ordinal))
-        {
-            return;
-        }
+        var wantLoopbackV6 = dnsPolicy.Enabled &&
+                             dnsPolicy.AutoBindInterfaceDns &&
+                             ipv6DnsActive &&
+                             !captivePortalGraceActive &&
+                             !isUninstallAuthorized;
 
+        var activeInterfaces = GetActiveInterfaces();
         if (activeInterfaces.Count == 0)
         {
             return;
         }
 
+        var wantAnyLoopback = wantLoopbackV4 || wantLoopbackV6;
+
+        // If we are NOT binding loopback and we never bound loopback (or already restored), skip netsh.
+        if (!wantAnyLoopback && _lastBoundState is null or false)
+        {
+            var anyStillPointingToLoopback = activeInterfaces.Any(n => n.HasLoopbackV4 || n.HasLoopbackV6);
+            if (!anyStillPointingToLoopback)
+            {
+                _lastBoundState = false;
+                return;
+            }
+        }
+
         try
         {
             var allSucceeded = true;
+            var changedCount = 0;
+
             foreach (var nic in activeInterfaces)
             {
-                if (shouldBindLoopback)
+                if (nic.V4Index > 0)
                 {
-                    if (nic.V4Index > 0)
+                    if (wantLoopbackV4 && !nic.HasLoopbackV4)
                     {
                         allSucceeded &= RunNetsh($"interface ipv4 set dnsservers name={nic.V4Index} source=static address=127.0.0.1 validate=no");
+                        changedCount++;
                     }
-
-                    if (nic.V6Index > 0)
-                    {
-                        allSucceeded &= RunNetsh($"interface ipv6 set dnsservers name={nic.V6Index} source=static address=::1 validate=no");
-                    }
-                }
-                else
-                {
-                    if (nic.V4Index > 0)
+                    else if (!wantLoopbackV4 && (nic.HasLoopbackV4 || _lastBoundState == true))
                     {
                         allSucceeded &= RunNetsh($"interface ipv4 set dnsservers name={nic.V4Index} source=dhcp");
+                        changedCount++;
                     }
+                }
 
-                    if (nic.V6Index > 0)
+                if (nic.V6Index > 0)
+                {
+                    if (wantLoopbackV6 && !nic.HasLoopbackV6)
+                    {
+                        allSucceeded &= RunNetsh($"interface ipv6 set dnsservers name={nic.V6Index} source=static address=::1 validate=no");
+                        changedCount++;
+                    }
+                    else if (!wantLoopbackV6 && (nic.HasLoopbackV6 || _lastBoundState == true))
                     {
                         allSucceeded &= RunNetsh($"interface ipv6 set dnsservers name={nic.V6Index} source=dhcp");
+                        changedCount++;
                     }
                 }
             }
 
             if (allSucceeded)
             {
-                _lastAppliedStateKey = stateKey;
-                logger.LogInformation(
-                    shouldBindLoopback
-                        ? "Bound {Count} active network interface(s) to CoreGuard loopback DNS (127.0.0.1 / ::1)."
-                        : "Restored DHCP DNS on {Count} active network interface(s).",
-                    activeInterfaces.Count);
+                _lastBoundState = wantAnyLoopback;
+                if (changedCount > 0)
+                {
+                    logger.LogInformation(
+                        wantAnyLoopback
+                            ? "Bound {Count} network adapter DNS config(s) to CoreGuard loopback (v4={V4}, v6={V6})."
+                            : "Restored DHCP DNS on {Count} network adapter config(s).",
+                        changedCount, wantLoopbackV4, wantLoopbackV6);
+                }
             }
             else
             {
@@ -98,9 +123,9 @@ public sealed class WindowsInterfaceDnsManager(ILogger<WindowsInterfaceDnsManage
         }
     }
 
-    private static List<(int V4Index, int V6Index)> GetActiveInterfaceIndices()
+    private static List<ActiveNicInfo> GetActiveInterfaces()
     {
-        var list = new List<(int, int)>();
+        var list = new List<ActiveNicInfo>();
         try
         {
             foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
@@ -135,10 +160,18 @@ public sealed class WindowsInterfaceDnsManager(ILogger<WindowsInterfaceDnsManage
                     catch (NetworkInformationException) { v6 = 0; }
                 }
 
-                if (v4 > 0 || v6 > 0)
+                if (v4 <= 0 && v6 <= 0)
                 {
-                    list.Add((v4, v6));
+                    continue;
                 }
+
+                var v4Servers = props.DnsAddresses.Where(a => a.AddressFamily == AddressFamily.InterNetwork).ToList();
+                var v6Servers = props.DnsAddresses.Where(a => a.AddressFamily == AddressFamily.InterNetworkV6).ToList();
+
+                var hasLoopbackV4 = v4Servers.Count == 1 && v4Servers[0].Equals(IPAddress.Loopback);
+                var hasLoopbackV6 = v6Servers.Count == 1 && v6Servers[0].Equals(IPAddress.IPv6Loopback);
+
+                list.Add(new ActiveNicInfo(v4, v6, hasLoopbackV4, hasLoopbackV6));
             }
         }
         catch (Exception)
@@ -165,23 +198,31 @@ public sealed class WindowsInterfaceDnsManager(ILogger<WindowsInterfaceDnsManage
             return false;
         }
 
-        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
-        var stderrTask = proc.StandardError.ReadToEndAsync();
-        if (!proc.WaitForExit(5000))
+        CoreGuard.Service.Processes.WindowsProcessEnforcer.RegisterServiceOwnedPid(proc.Id);
+        try
         {
-            try { proc.Kill(entireProcessTree: true); } catch { /* ignore */ }
-            logger.LogWarning("netsh {Args} timed out.", arguments);
-            return false;
-        }
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            var stderrTask = proc.StandardError.ReadToEndAsync();
+            if (!proc.WaitForExit(5000))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { /* ignore */ }
+                logger.LogWarning("netsh {Args} timed out.", arguments);
+                return false;
+            }
 
-        Task.WaitAll([stdoutTask, stderrTask], millisecondsTimeout: 1000);
-        if (proc.ExitCode != 0)
+            Task.WaitAll([stdoutTask, stderrTask], millisecondsTimeout: 1000);
+            if (proc.ExitCode != 0)
+            {
+                logger.LogDebug("netsh {Args} exited with {Code}: {Err}",
+                    arguments, proc.ExitCode, stderrTask.IsCompletedSuccessfully ? stderrTask.Result.Trim() : string.Empty);
+                return false;
+            }
+
+            return true;
+        }
+        finally
         {
-            logger.LogDebug("netsh {Args} exited with {Code}: {Err}",
-                arguments, proc.ExitCode, stderrTask.IsCompletedSuccessfully ? stderrTask.Result.Trim() : string.Empty);
-            return false;
+            CoreGuard.Service.Processes.WindowsProcessEnforcer.UnregisterServiceOwnedPid(proc.Id);
         }
-
-        return true;
     }
 }

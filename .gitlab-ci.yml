@@ -56,14 +56,15 @@ windows_release_package:
   script:
     - |
       $ver = $env:CI_COMMIT_TAG -replace '^v',''
+      $buildNum = if ($env:CI_PIPELINE_IID) { [int]$env:CI_PIPELINE_IID } else { 1 }
       $keyTmp = $null
       try {
         if ($env:COREGUARD_RELEASE_ED25519_KEY) {
           $keyTmp = [System.IO.Path]::GetTempFileName()
           Set-Content -Path $keyTmp -Value $env:COREGUARD_RELEASE_ED25519_KEY -NoNewline
-          pwsh -File ./scripts/package-release.ps1 -Version $ver -KeyFile $keyTmp
+          pwsh -File ./scripts/package-release.ps1 -Version $ver -BuildNumber $buildNum -KeyFile $keyTmp -RequireInstaller
         } else {
-          pwsh -File ./scripts/package-release.ps1 -Version $ver
+          pwsh -File ./scripts/package-release.ps1 -Version $ver -BuildNumber $buildNum -RequireInstaller
         }
       } finally {
         if ($keyTmp -and (Test-Path $keyTmp)) { Remove-Item -Force $keyTmp }

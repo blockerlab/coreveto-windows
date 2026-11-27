@@ -70,7 +70,7 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
         try
         {
             EnsureAppIdServiceRunning();
-            var mergedXml = MergeWithExistingLocalPolicy(desiredXml);
+            var mergedXml = MergeWithExistingLocalPolicy(desiredXml, isDisabling: !effectiveConfig.Shields.AppLocker.IsEnabled);
 
             var tmpFile = Path.Combine(Path.GetTempPath(), $"coreguard-applocker-{Guid.NewGuid():N}.xml");
             File.WriteAllText(tmpFile, mergedXml);
@@ -104,7 +104,7 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
         }
     }
 
-    private string MergeWithExistingLocalPolicy(string coreGuardXml)
+    private string MergeWithExistingLocalPolicy(string coreGuardXml, bool isDisabling)
     {
         var (ok, existingRaw, stderr) = RunPowerShell("Get-AppLockerPolicy -Local -Xml");
         if (!ok)
@@ -129,6 +129,21 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
                      .ToList())
         {
             el.Remove();
+        }
+
+        if (isDisabling)
+        {
+            // CRITICAL SAFETY: Never leave an empty RuleCollection with EnforcementMode="EnforceRules",
+            // which causes Windows AppLocker to default-deny ALL non-admin executable launches!
+            foreach (var coll in existingRoot.Elements("RuleCollection").ToList())
+            {
+                if (!coll.HasElements)
+                {
+                    coll.SetAttributeValue("EnforcementMode", "NotConfigured");
+                }
+            }
+
+            return existingDoc.ToString();
         }
 
         foreach (var inColl in incomingRoot.Elements("RuleCollection"))
@@ -182,19 +197,27 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
         }
 
         // Drain both stdout and stderr concurrently to prevent pipe buffer deadlocks.
-        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
-        var stderrTask = proc.StandardError.ReadToEndAsync();
-
-        if (!proc.WaitForExit(15_000))
+        CoreGuard.Service.Processes.WindowsProcessEnforcer.RegisterServiceOwnedPid(proc.Id);
+        try
         {
-            try { proc.Kill(entireProcessTree: true); } catch { /* ignore */ }
-            return (false, string.Empty, "PowerShell AppLocker command timed out after 15s.");
-        }
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            var stderrTask = proc.StandardError.ReadToEndAsync();
 
-        Task.WaitAll([stdoutTask, stderrTask], millisecondsTimeout: 2_000);
-        var stdout = stdoutTask.IsCompletedSuccessfully ? stdoutTask.Result : string.Empty;
-        var stderr = stderrTask.IsCompletedSuccessfully ? stderrTask.Result : string.Empty;
-        return (proc.ExitCode == 0, stdout, stderr);
+            if (!proc.WaitForExit(15_000))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { /* ignore */ }
+                return (false, string.Empty, "PowerShell AppLocker command timed out after 15s.");
+            }
+
+            Task.WaitAll([stdoutTask, stderrTask], millisecondsTimeout: 2_000);
+            var stdout = stdoutTask.IsCompletedSuccessfully ? stdoutTask.Result : string.Empty;
+            var stderr = stderrTask.IsCompletedSuccessfully ? stderrTask.Result : string.Empty;
+            return (proc.ExitCode == 0, stdout, stderr);
+        }
+        finally
+        {
+            CoreGuard.Service.Processes.WindowsProcessEnforcer.UnregisterServiceOwnedPid(proc.Id);
+        }
     }
 
     private static void RunProcess(string file, string args)
@@ -209,9 +232,17 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
             CreateNoWindow = true
         });
         if (proc is null) return;
-        var o = proc.StandardOutput.ReadToEndAsync();
-        var e = proc.StandardError.ReadToEndAsync();
-        proc.WaitForExit(5000);
-        Task.WaitAll([o, e], millisecondsTimeout: 1000);
+        CoreGuard.Service.Processes.WindowsProcessEnforcer.RegisterServiceOwnedPid(proc.Id);
+        try
+        {
+            var o = proc.StandardOutput.ReadToEndAsync();
+            var e = proc.StandardError.ReadToEndAsync();
+            proc.WaitForExit(5000);
+            Task.WaitAll([o, e], millisecondsTimeout: 1000);
+        }
+        finally
+        {
+            CoreGuard.Service.Processes.WindowsProcessEnforcer.UnregisterServiceOwnedPid(proc.Id);
+        }
     }
 }

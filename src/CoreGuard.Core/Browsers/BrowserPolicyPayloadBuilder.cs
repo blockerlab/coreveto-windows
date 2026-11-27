@@ -55,6 +55,13 @@ public static class BrowserPolicyPayloadBuilder
 
         if (!bh.ManagedBrowsersEnabled)
         {
+            // Even if managed browser UI hardening is off, disable browser-level external DoH bypass
+            // whenever CoreGuard Loopback DNS is active so Chrome/Edge/Brave cannot silently route around 127.0.0.1.
+            if (config.Dns.Enabled)
+            {
+                strings["DnsOverHttpsMode"] = "off";
+            }
+
             return new ChromiumPolicyPlan(dwords, strings, [], [], [], [], [], null);
         }
 

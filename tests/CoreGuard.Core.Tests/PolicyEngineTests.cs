@@ -91,12 +91,13 @@ public sealed class PolicyEngineTests
     public void EmergencyPasscode_HandlesInitialSet_VerifiedRotation_AndOverride()
     {
         var engine = new PolicyEngine();
-        engine.SetDnsEnabled(true, BaseTime);
 
-        // Initial passcode sets immediately.
+        // Initial passcode sets immediately during setup (before restrictions are locked).
         var initial = engine.SetPasscode("First-Secret-123", null, BaseTime);
         Assert.True(initial.AppliedImmediately);
         Assert.NotNull(engine.PasscodeDigest);
+
+        engine.SetDnsEnabled(true, BaseTime);
 
         // Changing without current passcode queues at Critical.
         var unauthChange = engine.SetPasscode("New-Secret-456", null, BaseTime.AddMinutes(1));

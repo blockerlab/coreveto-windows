@@ -82,7 +82,9 @@ public static class WfpFilterPlanBuilder
             }
         }
 
-        var strictDohBlock = dnsPolicy.FirewallMode >= FirewallMode.StrictAntiBypass || dnsPolicy.BlockQuicAndDohBypassIps;
+        var strictDohBlock = blackout ||
+                             dnsPolicy.FirewallMode >= FirewallMode.StrictAntiBypass ||
+                             dnsPolicy.BlockQuicAndDohBypassIps;
         var blockedV4 = new List<IPAddress>();
         var blockedV6 = new List<IPAddress>();
 
@@ -119,7 +121,7 @@ public static class WfpFilterPlanBuilder
         return new WfpFilterPlan(
             EnforcementActive: true,
             PermitLoopbackAndDhcp: true,
-            BlockExternalDnsPorts: dnsPolicy.Enabled || dnsPolicy.WfpPortBlockEnabled,
+            BlockExternalDnsPorts: dnsPolicy.Enabled || dnsPolicy.WfpPortBlockEnabled || blackout || allowlistOnly,
             BlockQuicUdp443: strictDohBlock,
             BlockAllOutboundWeb: blackout,
             AllowlistOnlyWeb: allowlistOnly,

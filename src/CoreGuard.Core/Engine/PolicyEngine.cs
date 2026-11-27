@@ -116,8 +116,8 @@ public sealed class PolicyEngine
         }
 
         var canApplyImmediately =
-            PasscodeDigest is null ||
-            (!string.IsNullOrEmpty(currentPasscode) && PasscodeDigest.Verify(currentPasscode));
+            (PasscodeDigest is null && !Configuration.HasActiveRestrictions) ||
+            (PasscodeDigest is not null && !string.IsNullOrEmpty(currentPasscode) && PasscodeDigest.Verify(currentPasscode));
 
         var nextDigest = PasscodeDigest.Create(newPasscode);
         if (canApplyImmediately)
@@ -169,6 +169,12 @@ public sealed class PolicyEngine
     public ChangeSubmissionResult LockFocusSession(DateTimeOffset until, DateTimeOffset now)
     {
         PruneExpiredPendingChanges(now);
+        var maxUntil = DateTimeOffset.MaxValue - CooldownSettings.ConfirmationWindow - TimeSpan.FromDays(1);
+        if (until > maxUntil)
+        {
+            until = maxUntil;
+        }
+
         var currentFloor = Configuration.AppBlocker.LockedUntil ?? now;
         if (until <= currentFloor)
         {
@@ -292,17 +298,20 @@ public sealed class PolicyEngine
         bool autoBindInterfaceDns,
         bool enforceSafeSearchAtDns,
         bool remoteListsEnabled,
-        DateTimeOffset now)
+        DateTimeOffset now,
+        bool? blockQuicAndDohBypassIps = null)
     {
         PruneExpiredPendingChanges(now);
         var currentDns = Configuration.Dns;
         var currentRemote = Configuration.RemoteLists;
+        var nextBlockQuic = blockQuicAndDohBypassIps ?? currentDns.BlockQuicAndDohBypassIps;
 
         var isLoosening =
             (currentDns.DisableSmartMultiHomedNameResolution && !disableSmhnr) ||
             (!currentDns.CaptivePortalBypassAllowed && captivePortalBypassAllowed) ||
             (currentDns.AutoBindInterfaceDns && !autoBindInterfaceDns) ||
             (currentDns.EnforceSafeSearchAtDns && !enforceSafeSearchAtDns) ||
+            (currentDns.BlockQuicAndDohBypassIps && !nextBlockQuic) ||
             (currentRemote.Enabled && !remoteListsEnabled);
 
         var nextDns = currentDns with
@@ -310,7 +319,8 @@ public sealed class PolicyEngine
             DisableSmartMultiHomedNameResolution = disableSmhnr,
             CaptivePortalBypassAllowed = captivePortalBypassAllowed,
             AutoBindInterfaceDns = autoBindInterfaceDns,
-            EnforceSafeSearchAtDns = enforceSafeSearchAtDns
+            EnforceSafeSearchAtDns = enforceSafeSearchAtDns,
+            BlockQuicAndDohBypassIps = nextBlockQuic
         };
         var nextRemote = currentRemote with { Enabled = remoteListsEnabled };
 
@@ -323,7 +333,7 @@ public sealed class PolicyEngine
         }
 
         var payload = JsonSerializer.Serialize(
-            new Ipc.DnsOptionsDto(disableSmhnr, captivePortalBypassAllowed, autoBindInterfaceDns, enforceSafeSearchAtDns, remoteListsEnabled),
+            new Ipc.DnsOptionsDto(disableSmhnr, captivePortalBypassAllowed, autoBindInterfaceDns, enforceSafeSearchAtDns, remoteListsEnabled, nextBlockQuic),
             PolicyEngineJson.Options);
         return QueuePending(
             "dns.options",
@@ -337,26 +347,34 @@ public sealed class PolicyEngine
     {
         PruneExpiredPendingChanges(now);
         var current = Configuration.BrowserHardening;
+        var normalized = next with
+        {
+            ForcedExtensions = new HashSet<string>(next.ForcedExtensions, StringComparer.OrdinalIgnoreCase),
+            BlockedBrowserNames = new HashSet<string>(next.BlockedBrowserNames, StringComparer.OrdinalIgnoreCase),
+            AllowedManagedBrowsers = new HashSet<ManagedBrowserKind>(next.AllowedManagedBrowsers)
+        };
 
         var isLoosening =
-            (current.ManagedBrowsersEnabled && !next.ManagedBrowsersEnabled) ||
-            (current.DisableIncognito && !next.DisableIncognito) ||
-            (current.DisableHistoryDeletion && !next.DisableHistoryDeletion) ||
-            (current.DisableGuestAndProfileCreation && !next.DisableGuestAndProfileCreation) ||
-            (current.DisableDeveloperTools && !next.DisableDeveloperTools) ||
-            (current.TextOnlyNoImagesMode && !next.TextOnlyNoImagesMode) ||
-            (current.ForceBrowserDoH && !next.ForceBrowserDoH) ||
-            (current.BlockUnmanagedBrowsers && !next.BlockUnmanagedBrowsers) ||
-            (current.BlockInternalBrowserEscapeRoutes && !next.BlockInternalBrowserEscapeRoutes) ||
-            (current.BlockInstallerDownloads && !next.BlockInstallerDownloads) ||
-            (current.LockSafeSearchUrlParameters && !next.LockSafeSearchUrlParameters) ||
-            (current.BlockUnapprovedExtensions && !next.BlockUnapprovedExtensions) ||
-            next.YouTubeMode < current.YouTubeMode ||
-            current.ForcedExtensions.Any(e => !next.ForcedExtensions.Contains(e));
+            (current.ManagedBrowsersEnabled && !normalized.ManagedBrowsersEnabled) ||
+            (current.DisableIncognito && !normalized.DisableIncognito) ||
+            (current.DisableHistoryDeletion && !normalized.DisableHistoryDeletion) ||
+            (current.DisableGuestAndProfileCreation && !normalized.DisableGuestAndProfileCreation) ||
+            (current.DisableDeveloperTools && !normalized.DisableDeveloperTools) ||
+            (current.TextOnlyNoImagesMode && !normalized.TextOnlyNoImagesMode) ||
+            (current.ForceBrowserDoH && !normalized.ForceBrowserDoH) ||
+            (current.BlockUnmanagedBrowsers && !normalized.BlockUnmanagedBrowsers) ||
+            (current.BlockInternalBrowserEscapeRoutes && !normalized.BlockInternalBrowserEscapeRoutes) ||
+            (current.BlockInstallerDownloads && !normalized.BlockInstallerDownloads) ||
+            (current.LockSafeSearchUrlParameters && !normalized.LockSafeSearchUrlParameters) ||
+            (current.BlockUnapprovedExtensions && !normalized.BlockUnapprovedExtensions) ||
+            normalized.YouTubeMode < current.YouTubeMode ||
+            current.ForcedExtensions.Any(e => !normalized.ForcedExtensions.Contains(e)) ||
+            (current.ManagedBrowsersEnabled && normalized.AllowedManagedBrowsers.Any(b => !current.AllowedManagedBrowsers.Contains(b))) ||
+            (current.BlockUnmanagedBrowsers && current.BlockedBrowserNames.Any(b => !normalized.BlockedBrowserNames.Contains(b)));
 
         if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
         {
-            Configuration = Configuration with { BrowserHardening = next };
+            Configuration = Configuration with { BrowserHardening = normalized };
             CancelPendingByKey("browser.hardening", now);
             AppendAudit(now, AuditActionKind.AppliedImmediately, "Updated Browser Hardening policy");
             return new ChangeSubmissionResult(true, null, "Browser Hardening applied immediately.");
@@ -366,7 +384,7 @@ public sealed class PolicyEngine
             "browser.hardening",
             "Relax Browser Hardening policy",
             PolicyChangeSeverity.Critical,
-            JsonSerializer.Serialize(next, PolicyEngineJson.Options),
+            JsonSerializer.Serialize(normalized, PolicyEngineJson.Options),
             now);
     }
 
@@ -374,18 +392,48 @@ public sealed class PolicyEngine
     {
         PruneExpiredPendingChanges(now);
         var current = Configuration.WebFilter;
+        var normalized = next with
+        {
+            BlockedDomains = new HashSet<string>(next.BlockedDomains, StringComparer.OrdinalIgnoreCase),
+            AllowedWebPatterns = new HashSet<string>(next.AllowedWebPatterns, StringComparer.OrdinalIgnoreCase),
+            BlockedKeywords = new HashSet<string>(next.BlockedKeywords, StringComparer.OrdinalIgnoreCase),
+            IgnoredKeywords = new HashSet<string>(next.IgnoredKeywords, StringComparer.OrdinalIgnoreCase),
+            TrustedScannerAppIdentifiers = new HashSet<string>(next.TrustedScannerAppIdentifiers, StringComparer.OrdinalIgnoreCase),
+            ApprovedSearchEngineIds = new HashSet<string>(next.ApprovedSearchEngineIds, StringComparer.OrdinalIgnoreCase),
+            EnabledCategoryPacks = new HashSet<BlocklistCategoryPack>(next.EnabledCategoryPacks),
+            MixedServiceBlocks = [.. next.MixedServiceBlocks]
+        };
+
+        var currentMixedMap = current.MixedServiceBlocks.ToDictionary(m => m.Service, m => m.Scope);
+        var nextMixedMap = normalized.MixedServiceBlocks.ToDictionary(m => m.Service, m => m.Scope);
+        var mixedLoosened = currentMixedMap.Any(kv =>
+        {
+            if (kv.Value == MixedServiceScope.Off) return false;
+            if (!nextMixedMap.TryGetValue(kv.Key, out var nextScope) || nextScope == MixedServiceScope.Off) return true;
+            if (kv.Value == MixedServiceScope.AppAndWeb && nextScope != MixedServiceScope.AppAndWeb) return true;
+            return kv.Value != nextScope && nextScope != MixedServiceScope.AppAndWeb;
+        });
 
         var isLoosening =
-            (current.SafeSearchEnforced && !next.SafeSearchEnforced) ||
-            (current.HostsProtectionEnabled && !next.HostsProtectionEnabled) ||
-            current.BlockedDomains.Any(d => !next.BlockedDomains.Contains(d)) ||
-            current.BlockedKeywords.Any(k => !next.BlockedKeywords.Contains(k)) ||
-            next.AllowedWebPatterns.Any(a => !current.AllowedWebPatterns.Contains(a)) ||
-            current.EnabledCategoryPacks.Any(p => !next.EnabledCategoryPacks.Contains(p));
+            (current.SafeSearchEnforced && !normalized.SafeSearchEnforced) ||
+            (current.HostsProtectionEnabled && !normalized.HostsProtectionEnabled) ||
+            (!current.AllowlistExemptsKeywords && normalized.AllowlistExemptsKeywords) ||
+            (!current.AutoTrustSafeWindowsApps && normalized.AutoTrustSafeWindowsApps) ||
+            normalized.KeywordScope < current.KeywordScope ||
+            normalized.SearchEngineMode < current.SearchEngineMode ||
+            (current.SearchEngineMode != SearchEngineEnforcementMode.Unrestricted &&
+             normalized.ApprovedSearchEngineIds.Any(id => !current.ApprovedSearchEngineIds.Contains(id))) ||
+            current.BlockedDomains.Any(d => !normalized.BlockedDomains.Contains(d)) ||
+            current.BlockedKeywords.Any(k => !normalized.BlockedKeywords.Contains(k)) ||
+            normalized.IgnoredKeywords.Any(k => !current.IgnoredKeywords.Contains(k)) ||
+            normalized.AllowedWebPatterns.Any(a => !current.AllowedWebPatterns.Contains(a)) ||
+            normalized.TrustedScannerAppIdentifiers.Any(t => !current.TrustedScannerAppIdentifiers.Contains(t)) ||
+            current.EnabledCategoryPacks.Any(p => !normalized.EnabledCategoryPacks.Contains(p)) ||
+            mixedLoosened;
 
         if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
         {
-            Configuration = Configuration with { WebFilter = next };
+            Configuration = Configuration with { WebFilter = normalized };
             CancelPendingByKey("web.filter", now);
             AppendAudit(now, AuditActionKind.AppliedImmediately, "Updated Web & Keyword Filter rules");
             return new ChangeSubmissionResult(true, null, "Web & Keyword Filter applied immediately.");
@@ -395,7 +443,74 @@ public sealed class PolicyEngine
             "web.filter",
             "Relax Web & Keyword Filter rules",
             PolicyChangeSeverity.Standard,
+            JsonSerializer.Serialize(normalized, PolicyEngineJson.Options),
+            now);
+    }
+
+    public ChangeSubmissionResult SetDailySchedule(DailyScheduleWindow next, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var current = Configuration.AppBlocker.DailySchedule;
+
+        var isLoosening =
+            (current.Enabled && !next.Enabled) ||
+            (current.Enabled && current.EnforcesInternetBlackout && !next.EnforcesInternetBlackout) ||
+            (current.Enabled && current.EnforcesFocusAppsAndWeb && !next.EnforcesFocusAppsAndWeb) ||
+            (current.Enabled && current.EnforcesScreenLock && !next.EnforcesScreenLock) ||
+            (current.Enabled && current.ActiveWeekdays.Any(d => !next.ActiveWeekdays.Contains(d))) ||
+            (current.Enabled && next.StartHour * 60 + next.StartMinute != current.StartHour * 60 + current.StartMinute) ||
+            (current.Enabled && next.EndHour * 60 + next.EndMinute != current.EndHour * 60 + current.EndMinute);
+
+        if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
+        {
+            Configuration = Configuration with
+            {
+                AppBlocker = Configuration.AppBlocker with { DailySchedule = next }
+            };
+            CancelPendingByKey("appBlocker.dailySchedule", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, next.Enabled
+                ? $"Enabled Daily Schedule ({next.StartHour:D2}:{next.StartMinute:D2}-{next.EndHour:D2}:{next.EndMinute:D2})"
+                : "Updated Daily Schedule");
+            return new ChangeSubmissionResult(true, null, "Daily Schedule applied immediately.");
+        }
+
+        return QueuePending(
+            "appBlocker.dailySchedule",
+            next.Enabled ? "Modify active Daily Schedule window" : "Disable active Daily Schedule",
+            PolicyChangeSeverity.Standard,
             JsonSerializer.Serialize(next, PolicyEngineJson.Options),
+            now);
+    }
+
+    public ChangeSubmissionResult UnprotectFolder(string folderPath, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var trimmed = folderPath.Trim();
+        var existing = Configuration.ResourceProtection.ProtectedFolders
+            .FirstOrDefault(f => string.Equals(f.Path, trimmed, StringComparison.OrdinalIgnoreCase));
+        if (existing is null)
+        {
+            return new ChangeSubmissionResult(true, null, "Folder is not currently protected.");
+        }
+
+        if (!Configuration.HasActiveRestrictions)
+        {
+            var remaining = Configuration.ResourceProtection.ProtectedFolders
+                .Where(f => !string.Equals(f.Path, trimmed, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            Configuration = Configuration with
+            {
+                ResourceProtection = Configuration.ResourceProtection with { ProtectedFolders = remaining }
+            };
+            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Unprotected folder {trimmed}");
+            return new ChangeSubmissionResult(true, null, "Folder unprotected immediately.");
+        }
+
+        return QueuePending(
+            $"resource.folder.remove.{trimmed.ToLowerInvariant()}",
+            $"Remove NTFS protection from {trimmed}",
+            PolicyChangeSeverity.Critical,
+            JsonSerializer.Serialize(trimmed, PolicyEngineJson.Options),
             now);
     }
 
@@ -810,6 +925,9 @@ public sealed class PolicyEngine
         return new ConfirmationResult(true, pending, "Pending change confirmed.");
     }
 
+    private int _failedPasscodeAttempts;
+    private DateTimeOffset? _passcodeLockoutUntil;
+
     public ConfirmationResult OverridePendingChangeWithPasscode(Guid changeId, string passcode, DateTimeOffset now)
     {
         PruneExpiredPendingChanges(now);
@@ -819,11 +937,29 @@ public sealed class PolicyEngine
             return new ConfirmationResult(false, null, "No emergency passcode is configured.");
         }
 
+        if (_passcodeLockoutUntil is { } lockUntil && now < lockUntil)
+        {
+            var remainingMins = Math.Max(1, (int)Math.Ceiling((lockUntil - now).TotalMinutes));
+            return new ConfirmationResult(false, null, $"Too many failed passcode attempts. Try again in {remainingMins} min.");
+        }
+
         if (!PasscodeDigest.Verify(passcode))
         {
+            _failedPasscodeAttempts++;
+            if (_failedPasscodeAttempts >= 5)
+            {
+                _passcodeLockoutUntil = now.AddMinutes(15);
+                _failedPasscodeAttempts = 0;
+                AppendAudit(now, AuditActionKind.OverrideFailedInvalidPasscode, "Locked emergency passcode overrides for 15 minutes after 5 failed attempts");
+                return new ConfirmationResult(false, null, "Invalid emergency passcode. Override locked for 15 minutes.");
+            }
+
             AppendAudit(now, AuditActionKind.OverrideFailedInvalidPasscode, $"Failed override attempt for {changeId}");
             return new ConfirmationResult(false, null, "Invalid emergency passcode.");
         }
+
+        _failedPasscodeAttempts = 0;
+        _passcodeLockoutUntil = null;
 
         var index = PendingChanges.FindIndex(c => c.Id == changeId);
         if (index < 0)
@@ -1198,12 +1334,23 @@ public sealed class PolicyEngine
                             DisableSmartMultiHomedNameResolution = dnsOpts.DisableSmartMultiHomedNameResolution,
                             CaptivePortalBypassAllowed = dnsOpts.CaptivePortalBypassAllowed,
                             AutoBindInterfaceDns = dnsOpts.AutoBindInterfaceDns,
-                            EnforceSafeSearchAtDns = dnsOpts.EnforceSafeSearchAtDns
+                            EnforceSafeSearchAtDns = dnsOpts.EnforceSafeSearchAtDns,
+                            BlockQuicAndDohBypassIps = dnsOpts.BlockQuicAndDohBypassIps
                         },
                         RemoteLists = Configuration.RemoteLists with
                         {
                             Enabled = dnsOpts.RemoteListsEnabled
                         }
+                    };
+                }
+                break;
+
+            case "appBlocker.dailySchedule":
+                if (JsonSerializer.Deserialize<DailyScheduleWindow>(pending.PayloadJson, PolicyEngineJson.Options) is { } sched)
+                {
+                    Configuration = Configuration with
+                    {
+                        AppBlocker = Configuration.AppBlocker with { DailySchedule = sched }
                     };
                 }
                 break;
@@ -1325,7 +1472,18 @@ public sealed class PolicyEngine
                 break;
 
             default:
-                if (pending.DeduplicationKey.StartsWith("resource.folder.", StringComparison.Ordinal) &&
+                if (pending.DeduplicationKey.StartsWith("resource.folder.remove.", StringComparison.Ordinal) &&
+                    JsonSerializer.Deserialize<string>(pending.PayloadJson, PolicyEngineJson.Options) is { } removePath)
+                {
+                    var remaining = Configuration.ResourceProtection.ProtectedFolders
+                        .Where(f => !string.Equals(f.Path, removePath, StringComparison.OrdinalIgnoreCase))
+                        .ToList();
+                    Configuration = Configuration with
+                    {
+                        ResourceProtection = Configuration.ResourceProtection with { ProtectedFolders = remaining }
+                    };
+                }
+                else if (pending.DeduplicationKey.StartsWith("resource.folder.", StringComparison.Ordinal) &&
                     JsonSerializer.Deserialize<ProtectedFolderEntry>(pending.PayloadJson, PolicyEngineJson.Options) is { } folder)
                 {
                     var next = Configuration.ResourceProtection.ProtectedFolders

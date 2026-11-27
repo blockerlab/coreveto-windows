@@ -77,8 +77,7 @@ public sealed class SettingsInputHook : IDisposable
                 var config = _policyProvider();
                 if (config is not null &&
                     config.Shields.ProtectSensitiveSettingsPanesWhenLocked &&
-                    PInvoke.GetCursorPos(out var pt) &&
-                    ShouldSwallowAtPoint(pt.X, pt.Y, useForegroundWindow: true, config))
+                    ShouldSwallowAtPoint(0, 0, useForegroundWindow: true, config))
                 {
                     return new LRESULT(1);
                 }
@@ -90,13 +89,16 @@ public sealed class SettingsInputHook : IDisposable
 
     private bool ShouldSwallowAtPoint(int x, int y, bool useForegroundWindow, PolicyConfiguration config)
     {
-        // Fast Win32 check first (~0.02ms, zero COM): skip all non-Settings/MMC apps immediately.
+        // Fast Win32 check first (~0.02ms, zero COM): skip all non-Settings/MMC/CPL apps immediately.
         if (!_scanner.TryResolveSettingsWindow(x, y, useForegroundWindow, out var targetHwnd, out var processName, out var windowTitle))
         {
             return false;
         }
 
-        var element = _scanner.InspectSettingsPoint(x, y, processName, windowTitle);
+        // For keyboard Space/Enter, inspect the focused UIA element (prevents Tab+Space bypass while mouse is elsewhere).
+        var element = useForegroundWindow
+            ? _scanner.InspectFocusedSettingsElement(processName, windowTitle)
+            : _scanner.InspectSettingsPoint(x, y, processName, windowTitle);
         if (element is null)
         {
             return false;

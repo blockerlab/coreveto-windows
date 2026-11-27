@@ -9,9 +9,14 @@ namespace CoreGuard.Service.Network;
 /// <summary>
 /// Manages the surgical # BEGIN/END COREGUARD HOSTS block in C:\Windows\System32\drivers\etc\hosts
 /// and flushes the Windows DNS client resolver cache immediately after updates.
+/// Caps hosts entries to prevent Windows Dnscache CPU/RAM thrashing (100k+ remote domains are enforced
+/// in O(1) memory inside LocalDnsServer instead of bloating the hosts file).
 /// </summary>
 public sealed partial class WindowsHostsFileManager(ILogger<WindowsHostsFileManager> logger)
 {
+    private const int MaxHostsDomainsWhenLocalDnsActive = 5_000;
+    private const int MaxHostsDomainsFallback = 20_000;
+
     public string HostsFilePath { get; init; } = CoreGuardConstants.Paths.HostsFile;
 
     [LibraryImport("dnsapi.dll", EntryPoint = "DnsFlushResolverCache")]
@@ -21,7 +26,9 @@ public sealed partial class WindowsHostsFileManager(ILogger<WindowsHostsFileMana
     public async Task ReconcileAsync(
         WebFilterPolicy webFilter,
         IReadOnlySet<string>? remoteDomains,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool localDnsActive = false,
+        IReadOnlySet<string>? highPriorityRemoteDomains = null)
     {
         try
         {
@@ -30,7 +37,10 @@ public sealed partial class WindowsHostsFileManager(ILogger<WindowsHostsFileMana
                 : string.Empty;
 
             var combined = webFilter.EffectiveHostBlockedDomains();
-            if (remoteDomains is not null && webFilter.HostsProtectionEnabled)
+            var cap = localDnsActive ? MaxHostsDomainsWhenLocalDnsActive : MaxHostsDomainsFallback;
+
+            // When LocalDnsServer is NOT running, fold high-priority remote domains up to a safe Dnscache cap.
+            if (!localDnsActive && webFilter.HostsProtectionEnabled && combined.Count < cap)
             {
                 var exceptionHosts = webFilter.AllowedWebPatterns
                     .Select(WebFilterPolicy.ExtractHost)
@@ -38,13 +48,23 @@ public sealed partial class WindowsHostsFileManager(ILogger<WindowsHostsFileMana
                     .Select(h => h!)
                     .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-                foreach (var d in remoteDomains)
+                var source = (highPriorityRemoteDomains is { Count: > 0 } ? highPriorityRemoteDomains : remoteDomains);
+                if (source is not null)
                 {
-                    if (!WebFilterPolicy.IsHostSparedByExceptions(d, exceptionHosts))
+                    foreach (var d in source)
                     {
-                        combined.Add(d);
+                        if (combined.Count >= cap) break;
+                        if (!WebFilterPolicy.IsHostSparedByExceptions(d, exceptionHosts))
+                        {
+                            combined.Add(d);
+                        }
                     }
                 }
+            }
+
+            if (combined.Count > cap)
+            {
+                combined = combined.Take(cap).ToHashSet(StringComparer.OrdinalIgnoreCase);
             }
 
             var updated = HostsFileFormatter.MergeHostsContent(

@@ -3,10 +3,22 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
     <RootNamespace>CoreGuard.App</RootNamespace>
     <AssemblyName>CoreGuard.App</AssemblyName>
     <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
+    <ApplicationIcon>Assets\CoreGuard.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Prevent WinForms/Drawing implicit usings from colliding with WPF types -->
+    <Using Remove="System.Windows.Forms" />
+    <Using Remove="System.Drawing" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\CoreGuard.ico" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\CoreGuard.Core\CoreGuard.Core.csproj" />

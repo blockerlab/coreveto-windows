@@ -16,6 +16,7 @@ public sealed class StateStore(ILogger<StateStore> logger)
     private readonly SemaphoreSlim _gate = new(1, 1);
     private PolicyEngine _engine = new();
 
+    public string BootSessionId { get; } = Guid.NewGuid().ToString("N");
     public DateTimeOffset? LastAgentHeartbeatUtc { get; private set; }
     public bool WfpActive { get; set; }
     public bool LocalDnsActive { get; set; }

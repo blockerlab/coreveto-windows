@@ -53,17 +53,34 @@ public sealed class WindowsAdminDemotionManager(
                 }
             }
 
+            var demotedAny = false;
             foreach (var sid in plan.SidsToDemote)
             {
+                // Persist BEFORE NetLocalGroupDelMembers so a crash mid-demotion can NEVER orphan the SID.
+                await stateStore.MutateAsync(e =>
+                {
+                    e.DemotedAdminUserSids.Add(sid);
+                    return true;
+                }, cancellationToken);
+
                 if (await DemoteUserAsync(sid, cancellationToken))
+                {
+                    demotedAny = true;
+                    logger.LogInformation("Temporarily demoted Administrator SID {Sid} to Standard User.", sid);
+                }
+                else
                 {
                     await stateStore.MutateAsync(e =>
                     {
-                        e.DemotedAdminUserSids.Add(sid);
+                        e.DemotedAdminUserSids.Remove(sid);
                         return true;
                     }, cancellationToken);
-                    logger.LogInformation("Temporarily demoted Administrator SID {Sid} to Standard User.", sid);
                 }
+            }
+
+            if (demotedAny && plan.KillElevatedShells)
+            {
+                TerminateStaleInteractiveShells();
             }
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or PlatformNotSupportedException)
@@ -92,6 +109,32 @@ public sealed class WindowsAdminDemotionManager(
 
     public Task<IReadOnlyList<string>> GetCurrentAdminMemberSidsAsync(CancellationToken cancellationToken) =>
         Task.FromResult(EnumerateLocalAdminMemberSidsInternal());
+
+    private void TerminateStaleInteractiveShells()
+    {
+        // Close lingering interactive Session 1+ admin shells opened prior to demotion (never touch Session 0/SSH).
+        string[] shellNames = ["cmd", "powershell", "pwsh", "wt", "regedit", "mmc"];
+        foreach (var name in shellNames)
+        {
+            try
+            {
+                foreach (var proc in System.Diagnostics.Process.GetProcessesByName(name))
+                {
+                    using (proc)
+                    {
+                        if (proc.SessionId > 0)
+                        {
+                            try { proc.Kill(entireProcessTree: true); } catch { /* ignore */ }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore enumeration error.
+            }
+        }
+    }
 
     private static string ResolveLocalizedAdminGroupName()
     {

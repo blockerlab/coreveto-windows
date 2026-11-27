@@ -7,6 +7,7 @@ using CoreGuard.Core;
 using CoreGuard.Core.Engine;
 using CoreGuard.Core.Ipc;
 using CoreGuard.Core.Models;
+using CoreGuard.Service.Network;
 using CoreGuard.Service.Storage;
 using CoreGuard.Service.Workers;
 using Microsoft.Extensions.Logging;
@@ -16,15 +17,21 @@ using Windows.Win32.System.Threading;
 namespace CoreGuard.Service.Ipc;
 
 /// <summary>
-/// Hardened Named Pipe IPC server (\\.\pipe\CoreGuard.IPC) secured with explicit PipeSecurity ACLs
-/// and Win32 GetNamedPipeClientProcessId + QueryFullProcessImageName executable path verification.
+/// Hardened Named Pipe IPC server (\\.\pipe\CoreGuard.IPC) secured with explicit PipeSecurity ACLs,
+/// Win32 GetNamedPipeClientProcessId + QueryFullProcessImageName verification, role-based least privilege
+/// (CoreGuard.Agent is restricted to read/heartbeat/report with PasscodeDigest redacted), and synchronous
+/// clock-tamper defense before cooldown confirmations.
 /// </summary>
 public sealed class NamedPipeIpcServer(
     StateStore stateStore,
     TamperWatcherService tamperWatcher,
+    ILocalDnsServer localDnsServer,
+    DohBootstrapResolver dohBootstrapResolver,
+    RemoteBlocklistSyncManager remoteSyncManager,
     ILogger<NamedPipeIpcServer> logger)
 {
-    private static readonly string[] AllowedClientBinaries = ["CoreGuard.App.exe", "CoreGuard.Agent.exe"];
+    private enum ClientRole { App, Agent }
+
     private static readonly string[] RejectedPathFragments = [@"\temp\", @"\downloads\", @"\appdata\local\temp\"];
 
     public async Task RunAsync(CancellationToken cancellationToken)
@@ -89,7 +96,7 @@ public sealed class NamedPipeIpcServer(
     {
         await using (pipe)
         {
-            if (!TryAuthorizeClient(pipe, out var clientProcessId, out var rejectReason))
+            if (!TryAuthorizeClient(pipe, out var clientProcessId, out var role, out var rejectReason))
             {
                 logger.LogWarning("Rejected unauthorized IPC connection (PID={Pid}): {Reason}", clientProcessId, rejectReason);
                 return;
@@ -105,7 +112,7 @@ public sealed class NamedPipeIpcServer(
                         break;
                     }
 
-                    var response = await DispatchAsync(request, cancellationToken);
+                    var response = await DispatchAsync(request, role, cancellationToken);
                     await IpcFraming.WriteFrameAsync(pipe, response, cancellationToken);
                 }
             }
@@ -120,9 +127,10 @@ public sealed class NamedPipeIpcServer(
         }
     }
 
-    private bool TryAuthorizeClient(NamedPipeServerStream pipe, out uint clientPid, out string? rejectReason)
+    private bool TryAuthorizeClient(NamedPipeServerStream pipe, out uint clientPid, out ClientRole role, out string? rejectReason)
     {
         clientPid = 0;
+        role = ClientRole.App;
         rejectReason = null;
 
         if (!PInvoke.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out clientPid) || clientPid == 0)
@@ -154,14 +162,25 @@ public sealed class NamedPipeIpcServer(
             }
 
             var fileName = Path.GetFileName(exePath);
-            if (!AllowedClientBinaries.Any(b => string.Equals(b, fileName, StringComparison.OrdinalIgnoreCase)))
+            if (string.Equals(fileName, "CoreGuard.App.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                role = ClientRole.App;
+            }
+            else if (string.Equals(fileName, "CoreGuard.Agent.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                role = ClientRole.Agent;
+            }
+            else
             {
                 rejectReason = $"Unexpected client executable name: {fileName}";
                 return false;
             }
 
-            var serviceRoot = Directory.GetParent(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar))?.FullName;
-            if (!string.IsNullOrEmpty(serviceRoot))
+            var baseDir = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
+            var serviceRoot = Directory.GetParent(baseDir)?.FullName;
+            // Guard against installing directly in Program Files where parent would be C:\Program Files\.
+            if (!string.IsNullOrEmpty(serviceRoot) &&
+                !string.Equals(serviceRoot.TrimEnd('\\'), Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
             {
                 var rootWithSep = serviceRoot.EndsWith(Path.DirectorySeparatorChar)
                     ? serviceRoot
@@ -200,8 +219,32 @@ public sealed class NamedPipeIpcServer(
         return null;
     }
 
-    private async Task<IpcResponse> DispatchAsync(IpcRequest request, CancellationToken cancellationToken)
+    private static bool IsAllowedForAgent(IpcCommandType command) => command is
+        IpcCommandType.GetStatus or
+        IpcCommandType.GetPolicySnapshot or
+        IpcCommandType.AgentHeartbeat or
+        IpcCommandType.ReportBlockedEvent;
+
+    private void DefendClockBeforeAction(PolicyEngine engine, DateTimeOffset nowUtc)
     {
+        try
+        {
+            var tick64 = checked((long)PInvoke.GetTickCount64());
+            engine.DefendClockTamper(new SystemBootClockReading(stateStore.BootSessionId, tick64, nowUtc));
+        }
+        catch
+        {
+            // Non-Windows host test environment.
+        }
+    }
+
+    private async Task<IpcResponse> DispatchAsync(IpcRequest request, ClientRole role, CancellationToken cancellationToken)
+    {
+        if (role == ClientRole.Agent && !IsAllowedForAgent(request.Command))
+        {
+            return new IpcResponse(request.RequestId, Ok: false, Message: $"Agent not authorized for command {request.Command}.");
+        }
+
         var now = DateTimeOffset.UtcNow;
         try
         {
@@ -209,6 +252,8 @@ public sealed class NamedPipeIpcServer(
             {
                 case IpcCommandType.GetStatus:
                 {
+                    var concreteDns = localDnsServer as LocalDnsServer;
+                    var remoteSnap = remoteSyncManager.CurrentSnapshot;
                     var status = await stateStore.ReadAsync(engine => new ServiceStatusSnapshot(
                         Version: typeof(NamedPipeIpcServer).Assembly.GetName().Version?.ToString(3) ?? "0.1.0",
                         ServiceHealthy: true,
@@ -217,7 +262,11 @@ public sealed class NamedPipeIpcServer(
                         AgentConnected: stateStore.IsAgentConnected(now),
                         PendingChangeCount: engine.PendingChanges.Count,
                         LockedUntil: engine.Configuration.AppBlocker.LockedUntil,
-                        TimestampUtc: now), cancellationToken);
+                        TimestampUtc: now,
+                        LastDnsLatencyMs: concreteDns?.LastUpstreamLatencyMs ?? 0,
+                        DnsUpstreamHealthy: concreteDns?.IsUpstreamHealthy ?? true,
+                        RemoteDomainCount: remoteSnap.RuleBundle.Domains.Count,
+                        LastRemoteSyncUtc: remoteSnap.LastSyncedUtc), cancellationToken);
 
                     return new IpcResponse(
                         request.RequestId,
@@ -227,7 +276,17 @@ public sealed class NamedPipeIpcServer(
 
                 case IpcCommandType.GetPolicySnapshot:
                 {
-                    var json = await stateStore.ReadAsync(PolicyEngineJson.SerializeState, cancellationToken);
+                    var json = await stateStore.ReadAsync(engine =>
+                    {
+                        if (role == ClientRole.Agent)
+                        {
+                            // Redact PasscodeDigest for least-privilege Session 1+ Agent.
+                            var copy = new PolicyEngine { Configuration = engine.Configuration, Cooldown = engine.Cooldown };
+                            return PolicyEngineJson.SerializeState(copy);
+                        }
+
+                        return PolicyEngineJson.SerializeState(engine);
+                    }, cancellationToken);
                     return new IpcResponse(request.RequestId, Ok: true, PayloadJson: json);
                 }
 
@@ -235,6 +294,32 @@ public sealed class NamedPipeIpcServer(
                 {
                     stateStore.RecordAgentHeartbeat(now);
                     return new IpcResponse(request.RequestId, Ok: true, Message: "Heartbeat recorded.");
+                }
+
+                case IpcCommandType.TestDnsProvider:
+                {
+                    var provider = DeserializePayload<DnsProvider>(request.PayloadJson);
+                    var probe = await dohBootstrapResolver.ProbeProviderAsync(provider, cancellationToken);
+                    var dto = new DnsProviderProbeDto(probe.ProviderName, probe.Reachable, probe.LatencyMs, probe.Message);
+                    return new IpcResponse(
+                        request.RequestId,
+                        Ok: probe.Reachable,
+                        Message: probe.Message,
+                        PayloadJson: JsonSerializer.Serialize(dto, PolicyEngineJson.Options));
+                }
+
+                case IpcCommandType.ForceSyncRemoteLists:
+                {
+                    var remotePolicy = await stateStore.ReadAsync(e => e.Configuration.RemoteLists, cancellationToken);
+                    var effective = remotePolicy with { Enabled = true };
+                    var snap = await remoteSyncManager.SyncIfDueAsync(effective, forceRefresh: true, cancellationToken);
+                    tamperWatcher.RequestImmediateReconcile("IPC ForceSyncRemoteLists");
+                    return new IpcResponse(
+                        request.RequestId,
+                        Ok: snap.LastSyncedUtc is not null,
+                        Message: snap.LastSyncedUtc is not null
+                            ? $"Synced {snap.RuleBundle.Domains.Count:N0} domains & {snap.DohBypassIps.Count:N0} DoH bypass IPs."
+                            : "Remote blocklist sync failed (check internet connectivity).");
                 }
 
                 case IpcCommandType.SubmitPolicyChange:
@@ -292,7 +377,8 @@ public sealed class NamedPipeIpcServer(
                             dto.AutoBindInterfaceDns,
                             dto.EnforceSafeSearchAtDns,
                             dto.RemoteListsEnabled,
-                            now),
+                            now,
+                            dto.BlockQuicAndDohBypassIps),
                         cancellationToken);
                     if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetDnsOptions");
                     return BuildChangeResponse(request.RequestId, res);
@@ -319,6 +405,14 @@ public sealed class NamedPipeIpcServer(
                     var dto = DeserializePayload<AppBlockerUpdateDto>(request.PayloadJson);
                     var res = await stateStore.MutateAsync(e => e.SetAppBlocker(dto, now), cancellationToken);
                     if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetAppBlocker");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.SetDailySchedule:
+                {
+                    var sched = DeserializePayload<DailyScheduleWindow>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e => e.SetDailySchedule(sched, now), cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetDailySchedule");
                     return BuildChangeResponse(request.RequestId, res);
                 }
 
@@ -372,6 +466,15 @@ public sealed class NamedPipeIpcServer(
                     return BuildChangeResponse(request.RequestId, res);
                 }
 
+                case IpcCommandType.ClearPasscode:
+                {
+                    var currentPasscode = string.IsNullOrWhiteSpace(request.PayloadJson)
+                        ? null
+                        : JsonSerializer.Deserialize<string?>(request.PayloadJson, PolicyEngineJson.Options);
+                    var res = await stateStore.MutateAsync(e => e.ClearPasscode(currentPasscode, now), cancellationToken);
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
                 case IpcCommandType.SetDemoteAdminWhileLocked:
                 {
                     var enabled = DeserializePayload<bool>(request.PayloadJson);
@@ -405,6 +508,14 @@ public sealed class NamedPipeIpcServer(
                     return BuildChangeResponse(request.RequestId, res);
                 }
 
+                case IpcCommandType.UnprotectFolder:
+                {
+                    var folderPath = DeserializePayload<string>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e => e.UnprotectFolder(folderPath, now), cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC UnprotectFolder");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
                 case IpcCommandType.RequestUninstall:
                 {
                     var res = await stateStore.MutateAsync(e => e.RequestUninstall(now), cancellationToken);
@@ -427,7 +538,11 @@ public sealed class NamedPipeIpcServer(
                 case IpcCommandType.ConfirmPendingChange:
                 {
                     var changeId = DeserializePayload<Guid>(request.PayloadJson);
-                    var res = await stateStore.MutateAsync(e => e.ConfirmPendingChange(changeId, now), cancellationToken);
+                    var res = await stateStore.MutateAsync(e =>
+                    {
+                        DefendClockBeforeAction(e, now);
+                        return e.ConfirmPendingChange(changeId, now);
+                    }, cancellationToken);
                     if (res.Succeeded) tamperWatcher.RequestImmediateReconcile("IPC ConfirmPendingChange");
                     return new IpcResponse(
                         request.RequestId,
@@ -449,8 +564,11 @@ public sealed class NamedPipeIpcServer(
                 case IpcCommandType.OverridePendingChange:
                 {
                     var dto = DeserializePayload<OverridePendingChangeDto>(request.PayloadJson);
-                    var res = await stateStore.MutateAsync(
-                        e => e.OverridePendingChangeWithPasscode(dto.ChangeId, dto.Passcode, now), cancellationToken);
+                    var res = await stateStore.MutateAsync(e =>
+                    {
+                        DefendClockBeforeAction(e, now);
+                        return e.OverridePendingChangeWithPasscode(dto.ChangeId, dto.Passcode, now);
+                    }, cancellationToken);
                     if (res.Succeeded) tamperWatcher.RequestImmediateReconcile("IPC OverridePendingChange");
                     return new IpcResponse(
                         request.RequestId,

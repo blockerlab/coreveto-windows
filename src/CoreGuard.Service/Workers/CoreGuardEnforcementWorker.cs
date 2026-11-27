@@ -42,8 +42,8 @@ public sealed class CoreGuardEnforcementWorker(
 {
     private static readonly TimeSpan FastLoopInterval = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan ReconcileInterval = TimeSpan.FromSeconds(15);
-    private readonly string _bootSessionId = Guid.NewGuid().ToString("N");
     private DateTimeOffset _lastOnlineClockCheckUtc = DateTimeOffset.MinValue;
+    private bool _pendingOnlineClockVerification;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -148,8 +148,7 @@ public sealed class CoreGuardEnforcementWorker(
             var tick64 = checked((long)PInvoke.GetTickCount64());
             (config, clockEval, isUninstallAuthorized) = await stateStore.MutateAsync(engine =>
             {
-                var eval = engine.DefendClockTamper(new SystemBootClockReading(_bootSessionId, tick64, now));
-                engine.PruneExpiredPendingChanges(now);
+                var eval = engine.DefendClockTamper(new SystemBootClockReading(stateStore.BootSessionId, tick64, now));
                 return (engine.Configuration, eval, engine.IsUninstallAuthorized);
             }, cancellationToken);
         }
@@ -159,43 +158,83 @@ public sealed class CoreGuardEnforcementWorker(
             return;
         }
 
+        if (clockEval.RequiresOnlineVerification)
+        {
+            _pendingOnlineClockVerification = true;
+        }
+
         // Hybrid cross-reboot clock-tamper verification via multi-source HTTPS Date headers.
-        if (clockEval.RequiresOnlineVerification && now - _lastOnlineClockCheckUtc > TimeSpan.FromMinutes(2))
+        // Retries every 2m if offline on boot tick #1 until HTTPS consensus succeeds, BEFORE pruning pending changes.
+        if (_pendingOnlineClockVerification && now - _lastOnlineClockCheckUtc > TimeSpan.FromMinutes(2))
         {
             _lastOnlineClockCheckUtc = now;
             await RunIsolatedAsync("OnlineClockVerifier", async () =>
             {
                 var onlineResult = await OnlineClockVerifier.ProbeAsync(httpClient, now, cancellationToken);
-                if (onlineResult.ClockTamperConfirmed && onlineResult.ConsensusUtc is { } realUtc)
+                if (onlineResult.ConsensusUtc is { } realUtc)
                 {
-                    logger.LogWarning("Confirmed cross-reboot clock tamper via HTTPS consensus (skew={Skew:F0}s).",
-                        onlineResult.SkewFromLocalWall.TotalSeconds);
-                    await stateStore.MutateAsync(engine =>
+                    _pendingOnlineClockVerification = false;
+                    if (onlineResult.ClockTamperConfirmed)
                     {
-                        for (var i = 0; i < engine.PendingChanges.Count; i++)
+                        logger.LogWarning("Confirmed cross-reboot clock tamper via HTTPS consensus (skew={Skew:F0}s).",
+                            onlineResult.SkewFromLocalWall.TotalSeconds);
+                        await stateStore.MutateAsync(engine =>
                         {
-                            engine.PendingChanges[i] = engine.PendingChanges[i].ShiftBy(onlineResult.SkewFromLocalWall);
-                        }
+                            for (var i = 0; i < engine.PendingChanges.Count; i++)
+                            {
+                                engine.PendingChanges[i] = engine.PendingChanges[i].ShiftBy(onlineResult.SkewFromLocalWall);
+                            }
 
-                        if (engine.Configuration.AppBlocker.LockedUntil is { } lockedUntil)
-                        {
+                            var nextAppBlocker = engine.Configuration.AppBlocker;
+                            if (nextAppBlocker.LockedUntil is { } lockedUntil)
+                            {
+                                nextAppBlocker = nextAppBlocker with { LockedUntil = lockedUntil + onlineResult.SkewFromLocalWall };
+                            }
+
+                            if (nextAppBlocker.ActiveAllowanceLease.ActiveUntil is { } leaseUntil)
+                            {
+                                nextAppBlocker = nextAppBlocker with
+                                {
+                                    ActiveAllowanceLease = nextAppBlocker.ActiveAllowanceLease with
+                                    {
+                                        ActiveUntil = leaseUntil + onlineResult.SkewFromLocalWall
+                                    }
+                                };
+                            }
+
+                            var nextShields = engine.Configuration.Shields;
+                            if (nextShields.TemporaryAdminWindowUntil is { } tempAdminUntil)
+                            {
+                                nextShields = nextShields with { TemporaryAdminWindowUntil = tempAdminUntil + onlineResult.SkewFromLocalWall };
+                            }
+
                             engine.Configuration = engine.Configuration with
                             {
-                                AppBlocker = engine.Configuration.AppBlocker with
-                                {
-                                    LockedUntil = lockedUntil + onlineResult.SkewFromLocalWall
-                                }
+                                AppBlocker = nextAppBlocker,
+                                Shields = nextShields
                             };
-                        }
 
-                        engine.Stats.Record(new BlockedEventRecord(
-                            Guid.NewGuid(), realUtc, BlockedEventKind.TamperAttempt, "SystemClock",
-                            $"Neutralized cross-reboot clock jump of {onlineResult.SkewFromLocalWall.TotalSeconds:F0}s via online consensus."));
-                        return true;
-                    }, cancellationToken);
+                            engine.Stats.Record(new BlockedEventRecord(
+                                Guid.NewGuid(), realUtc, BlockedEventKind.TamperAttempt, "SystemClock",
+                                $"Neutralized cross-reboot clock jump of {onlineResult.SkewFromLocalWall.TotalSeconds:F0}s via online consensus."));
+                            return true;
+                        }, cancellationToken);
+                    }
                 }
             }, cancellationToken);
         }
+
+        // Prune expired pending changes AFTER clock-tamper defense & online verification.
+        await RunIsolatedAsync("PrunePendingChanges", async () =>
+        {
+            await stateStore.MutateAsync(engine =>
+            {
+                engine.PruneExpiredPendingChanges(now);
+                config = engine.Configuration;
+                isUninstallAuthorized = engine.IsUninstallAuthorized;
+                return true;
+            }, cancellationToken);
+        }, cancellationToken);
 
         // Milestone 5 anti-tamper & safety reconciliation (each isolated so one failure never skips another).
         RunIsolated("ServiceDaclHardener", () => serviceDaclHardener.Reconcile(config.Shields, isUninstallAuthorized));
@@ -207,7 +246,7 @@ public sealed class CoreGuardEnforcementWorker(
         if (isUninstallAuthorized)
         {
             RunIsolated("WindowsInterfaceDnsManager(Uninstall)", () =>
-                interfaceDnsManager.Reconcile(config.Dns, captivePortalGraceActive: false, isUninstallAuthorized: true, localDnsActive: false));
+                interfaceDnsManager.Reconcile(config.Dns, captivePortalGraceActive: false, isUninstallAuthorized: true, ipv4DnsActive: false, ipv6DnsActive: false));
             await RunIsolatedAsync("WfpFirewallManager(Clear)", async () =>
             {
                 await wfpFirewallManager.ClearAllFiltersAsync(cancellationToken);
@@ -265,12 +304,16 @@ public sealed class CoreGuardEnforcementWorker(
             }
         }, cancellationToken);
 
+        var ipv4Running = localDnsServer is LocalDnsServer concreteDns ? concreteDns.IsIpv4Running : localDnsServer.IsRunning;
+        var ipv6Running = localDnsServer is LocalDnsServer concreteDns6 ? concreteDns6.IsIpv6Running : localDnsServer.IsRunning;
+
         RunIsolated("WindowsInterfaceDnsManager", () =>
             interfaceDnsManager.Reconcile(
                 config.Dns,
                 captiveGraceActive,
                 isUninstallAuthorized: false,
-                localDnsActive: localDnsServer.IsRunning));
+                ipv4DnsActive: ipv4Running,
+                ipv6DnsActive: ipv6Running));
 
         await RunIsolatedAsync("WfpFirewallManager", async () =>
         {
@@ -287,7 +330,13 @@ public sealed class CoreGuardEnforcementWorker(
         }, cancellationToken);
 
         await RunIsolatedAsync("WindowsBrowserPolicyWriter", () => browserPolicyWriter.ApplyAsync(config, cancellationToken), cancellationToken);
-        await RunIsolatedAsync("WindowsHostsFileManager", () => hostsFileManager.ReconcileAsync(config.WebFilter, remoteSnapshot.RuleBundle.Domains, cancellationToken), cancellationToken);
+        await RunIsolatedAsync("WindowsHostsFileManager", () =>
+            hostsFileManager.ReconcileAsync(
+                config.WebFilter,
+                remoteSnapshot.RuleBundle.Domains,
+                cancellationToken,
+                localDnsActive: localDnsServer.IsRunning,
+                highPriorityRemoteDomains: remoteSnapshot.RuleBundle.HighPriorityDomains), cancellationToken);
         RunIsolated("WindowsSettingsVisibilityWriter", () => settingsVisibilityWriter.Reconcile(config));
 
         RunIsolated("SessionAgentWatchdog", () =>

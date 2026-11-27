@@ -1,6 +1,9 @@
+using CoreGuard.Core.Browsers;
 using CoreGuard.Core.Engine;
 using CoreGuard.Core.Ipc;
 using CoreGuard.Core.Models;
+using CoreGuard.Core.Network;
+using CoreGuard.Core.Processes;
 using CoreGuard.Core.Security;
 using Xunit;
 
@@ -120,9 +123,11 @@ public sealed class AuditFixRegressionTests
             autoBindInterfaceDns: true,
             enforceSafeSearchAtDns: true,
             remoteListsEnabled: true,
-            now: T0);
+            now: T0,
+            blockQuicAndDohBypassIps: true);
         Assert.True(optRes.AppliedImmediately);
         Assert.True(engine.Configuration.RemoteLists.Enabled);
+        Assert.True(engine.Configuration.Dns.BlockQuicAndDohBypassIps);
 
         var enRes = engine.SetDnsEnabled(true, T0);
         Assert.True(enRes.AppliedImmediately);
@@ -148,5 +153,166 @@ public sealed class AuditFixRegressionTests
         var xml = AppLockerPolicyBuilder.BuildXml(config);
         Assert.Contains("powershell.exe", xml, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("cmd.exe", xml, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void PolicyEngine_BlocksPasscodeBackdoorWhileLocked_AndRateLimitsBruteForce()
+    {
+        var engine = new PolicyEngine();
+        Assert.True(engine.SetDnsEnabled(true, T0).AppliedImmediately);
+
+        // Restrictions are active and no passcode exists yet -> setting one MUST queue cooldown!
+        var backdoor = engine.SetPasscode("backdoor123", null, T0);
+        Assert.False(backdoor.AppliedImmediately);
+        Assert.Null(engine.PasscodeDigest);
+
+        // Fresh engine: configure passcode before locking, then test 5-strike brute-force lockout
+        var lockedEngine = new PolicyEngine();
+        Assert.True(lockedEngine.SetPasscode("real-secret", null, T0).AppliedImmediately);
+        Assert.True(lockedEngine.SetDnsEnabled(true, T0).AppliedImmediately);
+        var disableRes = lockedEngine.SetDnsEnabled(false, T0.AddMinutes(1));
+        Assert.False(disableRes.AppliedImmediately);
+        var pending = Assert.Single(lockedEngine.PendingChanges);
+
+        for (var i = 0; i < 5; i++)
+        {
+            var bad = lockedEngine.OverridePendingChangeWithPasscode(pending.Id, "wrong", T0.AddMinutes(2));
+            Assert.False(bad.Succeeded);
+        }
+
+        // 6th attempt even with CORRECT passcode is rejected during 15-minute lockout
+        var lockedOut = lockedEngine.OverridePendingChangeWithPasscode(pending.Id, "real-secret", T0.AddMinutes(3));
+        Assert.False(lockedOut.Succeeded);
+        Assert.Contains("Too many failed passcode attempts", lockedOut.Message, StringComparison.OrdinalIgnoreCase);
+
+        // After 15 minutes lockout expires, correct passcode succeeds
+        var ok = lockedEngine.OverridePendingChangeWithPasscode(pending.Id, "real-secret", T0.AddMinutes(18));
+        Assert.True(ok.Succeeded);
+    }
+
+    [Fact]
+    public void ProcessPolicyEvaluator_DefeatsSpoofedExplorerName_TorFirefoxDisguise_AndWindowsTempQuarantine()
+    {
+        var config = new PolicyConfiguration
+        {
+            BrowserHardening = new BrowserHardeningPolicy
+            {
+                ManagedBrowsersEnabled = true,
+                BlockUnmanagedBrowsers = true,
+                AllowedManagedBrowsers = [ManagedBrowserKind.Firefox, ManagedBrowserKind.Chrome]
+            },
+            AppBlocker = new AppBlockerPolicy
+            {
+                AlwaysBlockedAppIdentifiers = new HashSet<string>(["tor"], StringComparer.OrdinalIgnoreCase),
+                NewAppGuard = NewAppGuardMode.LockCompletely
+            }
+        };
+
+        // 1. Blocked app renamed to explorer.exe inside Downloads MUST be blocked (NOT protected!)
+        var spoofedExplorer = new ProcessInspectionInfo(
+            ProcessId: 4001,
+            ProcessName: "explorer",
+            ExecutablePath: @"C:\Users\you\Downloads\explorer.exe",
+            FileDescription: "Windows Explorer",
+            OriginalFileName: "tor.exe");
+        Assert.True(ProcessPolicyEvaluator.Evaluate(spoofedExplorer, config, T0).ShouldTerminate);
+
+        // 2. Genuine Windows explorer.exe in C:\Windows\ MUST stay protected
+        var realExplorer = new ProcessInspectionInfo(
+            ProcessId: 4002,
+            ProcessName: "explorer",
+            ExecutablePath: @"C:\Windows\explorer.exe",
+            FileDescription: "Windows Explorer");
+        Assert.False(ProcessPolicyEvaluator.Evaluate(realExplorer, config, T0).ShouldTerminate);
+
+        // 3. Tor Browser disguised as firefox.exe MUST be blocked even when Firefox is allowed!
+        var torAsFirefox = new ProcessInspectionInfo(
+            ProcessId: 4003,
+            ProcessName: "firefox",
+            ExecutablePath: @"C:\Users\you\Desktop\Tor Browser\Browser\firefox.exe",
+            OriginalFileName: "firefox.exe",
+            ProductName: "Tor Browser");
+        Assert.True(ProcessPolicyEvaluator.Evaluate(torAsFirefox, config, T0).ShouldTerminate);
+
+        // 4. Unapproved app inside world-writable C:\Windows\Temp\ MUST NOT bypass Smart Quarantine!
+        var tempBypass = new ProcessInspectionInfo(
+            ProcessId: 4004,
+            ProcessName: "roguegame",
+            ExecutablePath: @"C:\Windows\Temp\roguegame.exe");
+        Assert.True(ProcessPolicyEvaluator.Evaluate(tempBypass, config, T0).ShouldTerminate);
+    }
+
+    [Fact]
+    public void PolicyEngine_SetWebFilter_QueuesLooseningOnIgnoredKeywordsMixedServicesAndSearchMode()
+    {
+        var engine = new PolicyEngine();
+        var tighten = engine.SetWebFilter(new WebFilterPolicy
+        {
+            BlockedKeywords = new HashSet<string>(["gambling"], StringComparer.OrdinalIgnoreCase),
+            SearchEngineMode = SearchEngineEnforcementMode.StrictAllowlist,
+            KeywordScope = KeywordBlockingScope.BrowsersAndWindowContent,
+            MixedServiceBlocks = [new MixedServiceBlock(MixedService.Discord, MixedServiceScope.AppAndWeb)]
+        }, T0);
+        Assert.True(tighten.AppliedImmediately);
+
+        // Adding an IgnoredKeyword MUST queue cooldown!
+        var ignoreRes = engine.SetWebFilter(engine.Configuration.WebFilter with
+        {
+            IgnoredKeywords = new HashSet<string>(["gambling"], StringComparer.OrdinalIgnoreCase)
+        }, T0.AddMinutes(1));
+        Assert.False(ignoreRes.AppliedImmediately);
+
+        // Downgrading MixedServiceScope from AppAndWeb to WebOnly MUST queue cooldown!
+        var mixedRes = engine.SetWebFilter(engine.Configuration.WebFilter with
+        {
+            MixedServiceBlocks = [new MixedServiceBlock(MixedService.Discord, MixedServiceScope.WebOnly)]
+        }, T0.AddMinutes(1));
+        Assert.False(mixedRes.AppliedImmediately);
+    }
+
+    [Fact]
+    public void PolicyEngine_SetDailySchedule_And_UnprotectFolder_EnforceCooldownAsymmetry()
+    {
+        var engine = new PolicyEngine();
+        var sched = new DailyScheduleWindow
+        {
+            Enabled = true,
+            StartHour = 22,
+            StartMinute = 0,
+            EndHour = 7,
+            EndMinute = 0,
+            EnforcesInternetBlackout = true
+        };
+
+        Assert.True(engine.SetDailySchedule(sched, T0).AppliedImmediately);
+        Assert.False(engine.SetDailySchedule(sched with { Enabled = false }, T0.AddMinutes(1)).AppliedImmediately);
+
+        Assert.True(engine.ProtectFolder(@"C:\Users\Public\Vault", "Vault", FolderProtectionMode.StrictImmutableVault, T0).AppliedImmediately);
+        var unprotect = engine.UnprotectFolder(@"C:\Users\Public\Vault", T0.AddMinutes(1));
+        Assert.False(unprotect.AppliedImmediately);
+        var pending = engine.PendingChanges.Single(p => p.DeduplicationKey.StartsWith("resource.folder.remove."));
+        Assert.True(engine.ConfirmPendingChange(pending.Id, pending.ReadyAt.AddSeconds(1)).Succeeded);
+        Assert.Empty(engine.Configuration.ResourceProtection.ProtectedFolders);
+    }
+
+    [Fact]
+    public void BrowserPolicyBuilder_DisablesExternalDohWhenDnsEnabled_AndWfpBlackoutBlocksQuic()
+    {
+        var config = new PolicyConfiguration
+        {
+            Dns = new DnsPolicy { Enabled = true, FirewallMode = FirewallMode.Standard },
+            BrowserHardening = new BrowserHardeningPolicy { ManagedBrowsersEnabled = false }
+        };
+
+        var chromePlan = BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Chrome);
+        Assert.Equal("off", chromePlan.StringPolicies["DnsOverHttpsMode"]);
+
+        var blackoutPlan = WfpFilterPlanBuilder.Build(config.Dns, [], captivePortalGraceActive: false, scheduleBlackoutActive: true);
+        Assert.True(blackoutPlan.BlockAllOutboundWeb);
+        Assert.True(blackoutPlan.BlockQuicUdp443);
+        Assert.True(blackoutPlan.BlockExternalDnsPorts);
+
+        Assert.True(AdminDemotionPlanner.IsEligibleUserAdminSid("S-1-12-1-1234567890-1234567890-1234567890-1234567890"));
+        Assert.False(AdminDemotionPlanner.IsEligibleUserAdminSid("S-1-5-21-100-200-300-500"));
     }
 }

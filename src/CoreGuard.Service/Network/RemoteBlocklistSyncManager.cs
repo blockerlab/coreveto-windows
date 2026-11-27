@@ -16,12 +16,17 @@ public sealed record RemoteSyncSnapshot(
 /// <summary>
 /// Downloads, caches, and compiles the shared 14-feed CoreDPC blocklist catalog
 /// (https://gitlab.com/blockerguy/coredpc/-/raw/main/lists) plus HaGeZi's DoH bypass IP list.
+/// Retries quickly (2m) when offline at boot instead of waiting 6h, and safely parses hosts,
+/// Adblock (skipping @@ exceptions &amp; ! comments), and wildcard formats.
 /// </summary>
 public sealed class RemoteBlocklistSyncManager(
     HttpClient httpClient,
     ILogger<RemoteBlocklistSyncManager> logger)
 {
     private const int MaxFeedBytes = 15 * 1024 * 1024;
+    private static readonly TimeSpan FailedRetryBackoff = TimeSpan.FromMinutes(2);
+
+    private DateTimeOffset _lastAttemptUtc = DateTimeOffset.MinValue;
 
     public string CacheDirectory { get; init; } = CoreGuardConstants.Paths.RemoteListsDirectory;
 
@@ -48,41 +53,67 @@ public sealed class RemoteBlocklistSyncManager(
             return CurrentSnapshot;
         }
 
+        var now = DateTimeOffset.UtcNow;
         var interval = TimeSpan.FromHours(Math.Clamp(policy.AutoSyncIntervalHours, 1, 168));
         var shouldFetch = forceRefresh ||
-                          CurrentSnapshot.LastSyncedUtc is null ||
-                          (policy.AutoSyncEnabled && DateTimeOffset.UtcNow - CurrentSnapshot.LastSyncedUtc >= interval);
+                          (CurrentSnapshot.LastSyncedUtc is null && now - _lastAttemptUtc >= FailedRetryBackoff) ||
+                          (policy.AutoSyncEnabled && CurrentSnapshot.LastSyncedUtc is { } last && now - last >= interval);
 
+        DateTimeOffset? syncedAt = CurrentSnapshot.LastSyncedUtc;
         if (shouldFetch)
         {
-            await FetchEnabledFeedsAsync(policy, cancellationToken);
+            _lastAttemptUtc = now;
+            var anySucceeded = await FetchEnabledFeedsAsync(policy, cancellationToken);
+            if (anySucceeded)
+            {
+                syncedAt = DateTimeOffset.UtcNow;
+            }
         }
 
-        CurrentSnapshot = await CompileFromCacheAsync(policy, cancellationToken);
+        CurrentSnapshot = await CompileFromCacheAsync(policy, syncedAt, cancellationToken);
         return CurrentSnapshot;
     }
 
-    private async Task FetchEnabledFeedsAsync(RemoteBlocklistsPolicy policy, CancellationToken cancellationToken)
+    private async Task<bool> FetchEnabledFeedsAsync(RemoteBlocklistsPolicy policy, CancellationToken cancellationToken)
     {
+        var succeeded = 0;
         foreach (var feed in SelectEnabledFeeds(policy))
         {
             var uri = feed.ResolveUri(policy.BaseUrl);
             var targetPath = Path.Combine(CacheDirectory, feed.FileName);
-            await TryDownloadFeedAsync(uri, targetPath, cancellationToken);
+            if (await TryDownloadFeedAsync(uri, targetPath, cancellationToken))
+            {
+                succeeded++;
+            }
         }
 
         if (policy.SyncHageziDohBypassIps)
         {
             var dohPath = Path.Combine(CacheDirectory, "doh_bypass_ips.txt");
-            await TryDownloadFeedAsync(new Uri(CoreGuardConstants.HageziDohBypassIpsUrl), dohPath, cancellationToken);
+            if (await TryDownloadFeedAsync(new Uri(CoreGuardConstants.HageziDohBypassIpsUrl), dohPath, cancellationToken))
+            {
+                succeeded++;
+            }
         }
 
-        var manifestPath = Path.Combine(CacheDirectory, "manifest.json");
-        var manifestJson = JsonSerializer.Serialize(new { lastSyncedUtc = DateTimeOffset.UtcNow });
-        await File.WriteAllTextAsync(manifestPath, manifestJson, cancellationToken);
+        if (succeeded > 0)
+        {
+            try
+            {
+                var manifestPath = Path.Combine(CacheDirectory, "manifest.json");
+                var manifestJson = JsonSerializer.Serialize(new { lastSyncedUtc = DateTimeOffset.UtcNow, feedsSynced = succeeded });
+                await File.WriteAllTextAsync(manifestPath, manifestJson, cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(ex, "Could not write remote-lists manifest.json.");
+            }
+        }
+
+        return succeeded > 0;
     }
 
-    private async Task TryDownloadFeedAsync(Uri uri, string destinationPath, CancellationToken cancellationToken)
+    private async Task<bool> TryDownloadFeedAsync(Uri uri, string destinationPath, CancellationToken cancellationToken)
     {
         try
         {
@@ -90,33 +121,36 @@ public sealed class RemoteBlocklistSyncManager(
             if (!resp.IsSuccessStatusCode)
             {
                 logger.LogWarning("Feed download returned {Status} for {Uri}.", resp.StatusCode, uri);
-                return;
+                return false;
             }
 
             if (resp.Content.Headers.ContentLength is > MaxFeedBytes)
             {
                 logger.LogWarning("Skipping oversized feed {Uri} ({Bytes} bytes).", uri, resp.Content.Headers.ContentLength);
-                return;
+                return false;
             }
 
             var content = await resp.Content.ReadAsStringAsync(cancellationToken);
             if (content.Length > MaxFeedBytes)
             {
-                return;
+                return false;
             }
 
             var tmp = destinationPath + ".tmp";
             await File.WriteAllTextAsync(tmp, content, cancellationToken);
             File.Move(tmp, destinationPath, overwrite: true);
+            return true;
         }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Failed to sync remote feed {Uri}; using cached copy if present.", uri);
+            return false;
         }
     }
 
     private async Task<RemoteSyncSnapshot> CompileFromCacheAsync(
         RemoteBlocklistsPolicy policy,
+        DateTimeOffset? lastSyncedUtc,
         CancellationToken cancellationToken)
     {
         var domains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -133,11 +167,21 @@ public sealed class RemoteBlocklistSyncManager(
                 continue;
             }
 
-            var lines = await File.ReadAllLinesAsync(path, cancellationToken);
+            string[] lines;
+            try
+            {
+                lines = await File.ReadAllLinesAsync(path, cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(ex, "Skipping unreadable cached feed {Path}.", path);
+                continue;
+            }
+
             foreach (var raw in lines)
             {
                 var line = raw.Trim();
-                if (string.IsNullOrEmpty(line) || line.StartsWith('#'))
+                if (string.IsNullOrEmpty(line) || line.StartsWith('#') || line.StartsWith('!'))
                 {
                     continue;
                 }
@@ -154,7 +198,10 @@ public sealed class RemoteBlocklistSyncManager(
                 {
                     foreach (var token in RemoteBlocklistCatalog.MapBrowserIdentifierToWindowsTokens(line))
                     {
-                        browserTokens.Add(token);
+                        if (!token.Contains('\\') && !token.Contains('/'))
+                        {
+                            browserTokens.Add(token);
+                        }
                     }
                 }
                 else
@@ -178,13 +225,20 @@ public sealed class RemoteBlocklistSyncManager(
         var dohPath = Path.Combine(CacheDirectory, "doh_bypass_ips.txt");
         if (policy.SyncHageziDohBypassIps && File.Exists(dohPath))
         {
-            foreach (var raw in await File.ReadAllLinesAsync(dohPath, cancellationToken))
+            try
             {
-                var token = raw.Split('#')[0].Trim();
-                if (IPAddress.TryParse(token, out var ip))
+                foreach (var raw in await File.ReadAllLinesAsync(dohPath, cancellationToken))
                 {
-                    dohIps.Add(ip.ToString());
+                    var token = raw.Split('#')[0].Trim();
+                    if (IPAddress.TryParse(token, out var ip))
+                    {
+                        dohIps.Add(ip.ToString());
+                    }
                 }
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(ex, "Could not parse cached doh_bypass_ips.txt.");
             }
         }
 
@@ -198,7 +252,7 @@ public sealed class RemoteBlocklistSyncManager(
             },
             dohIps,
             browserTokens,
-            DateTimeOffset.UtcNow);
+            lastSyncedUtc);
     }
 
     private static IEnumerable<RemoteBlocklistFeed> SelectEnabledFeeds(RemoteBlocklistsPolicy policy)
@@ -224,25 +278,53 @@ public sealed class RemoteBlocklistSyncManager(
         }
     }
 
-    private static string? ParseDomainLine(string line)
+    public static string? ParseDomainLine(string line)
     {
-        var withoutComment = line.Split('#')[0].Trim();
+        var trimmed = line.Trim();
+        if (string.IsNullOrEmpty(trimmed) ||
+            trimmed.StartsWith('#') ||
+            trimmed.StartsWith('!') ||
+            trimmed.StartsWith("@@", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        var withoutComment = trimmed.Split('#')[0].Trim();
         if (string.IsNullOrEmpty(withoutComment))
         {
             return null;
         }
 
         var parts = withoutComment.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
-        var candidate = parts.Length >= 2 && (parts[0] is "0.0.0.0" or "127.0.0.1" or "::")
+        var candidate = parts.Length >= 2 && (parts[0] is "0.0.0.0" or "127.0.0.1" or "127.0.1.1" or "::" or "::1")
             ? parts[1]
             : parts[0];
 
-        candidate = candidate.Trim().TrimEnd('.').ToLowerInvariant();
-        if (candidate.StartsWith("||", StringComparison.Ordinal))
+        // Strip Adblock modifiers ($third-party, $important, etc.)
+        var dollarIdx = candidate.IndexOf('$');
+        if (dollarIdx >= 0)
         {
-            candidate = candidate[2..].TrimEnd('^');
+            candidate = candidate[..dollarIdx];
         }
 
-        return candidate.Contains('.') && !candidate.Contains('/') ? candidate : null;
+        candidate = candidate.Trim().ToLowerInvariant();
+        if (candidate.StartsWith("||", StringComparison.Ordinal))
+        {
+            candidate = candidate[2..];
+        }
+
+        var caretIdx = candidate.IndexOf('^');
+        if (caretIdx >= 0)
+        {
+            candidate = candidate[..caretIdx];
+        }
+
+        if (candidate.StartsWith("*.", StringComparison.Ordinal))
+        {
+            candidate = candidate[2..];
+        }
+
+        candidate = candidate.Trim().TrimEnd('.');
+        return candidate.Contains('.') && !candidate.Contains('/') && !candidate.Contains('*') ? candidate : null;
     }
 }

@@ -1,10 +1,22 @@
 ; CoreGuard for Windows — Production Inno Setup 6 Installer Script
 ; Compiles on Windows with Inno Setup 6:
-;   ISCC.exe /DMyAppVersion=1.0.0 installer\CoreGuard.iss
-; Produces a single 1-click GUI .exe installer (zero .bat/.ps1 prompts for end users).
+;   ISCC.exe /DMyAppVersion=1.0.0 /DMyAppArch=x64compatible installer\CoreGuard.iss
+;   ISCC.exe /DMyAppVersion=1.0.0 /DMyAppArch=arm64 /DMyAppRid=win-arm64 installer\CoreGuard.iss
 
 #ifndef MyAppVersion
   #define MyAppVersion "0.1.0"
+#endif
+
+#ifndef MyAppRid
+  #define MyAppRid "win-x64"
+#endif
+
+#ifndef MyAppArch
+  #if MyAppRid == "win-arm64"
+    #define MyAppArch "arm64"
+  #else
+    #define MyAppArch "x64compatible"
+  #endif
 #endif
 
 #define MyAppName "CoreGuard"
@@ -23,10 +35,12 @@ AppPublisherURL={#MyAppURL}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 PrivilegesRequired=admin
-ArchitecturesAllowed=x64compatible arm64
-ArchitecturesInstallIn64BitMode=x64compatible arm64
+ArchitecturesAllowed={#MyAppArch}
+ArchitecturesInstallIn64BitMode={#MyAppArch}
 OutputDir=Output
-OutputBaseFilename=CoreGuard-Windows-Setup-{#MyAppVersion}
+OutputBaseFilename=CoreGuard-Windows-{#MyAppRid}-Setup-{#MyAppVersion}
+SetupIconFile=..\src\CoreGuard.App\Assets\CoreGuard.ico
+UninstallDisplayIcon={app}\App\{#MyAppExeName}
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -34,13 +48,13 @@ DisableProgramGroupPage=yes
 CloseApplications=yes
 
 [Files]
-Source: "..\dist\publish\App\*";     DestDir: "{app}\App";     Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\dist\publish\Agent\*";   DestDir: "{app}\Agent";   Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\dist\publish\Service\*"; DestDir: "{app}\Service"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\publish\App\*";     DestDir: "{app}\App";     Excludes: "*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\publish\Agent\*";   DestDir: "{app}\Agent";   Excludes: "*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\publish\Service\*"; DestDir: "{app}\Service"; Excludes: "*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\LICENSE";                DestDir: "{app}";         Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\App\{#MyAppExeName}"
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\App\{#MyAppExeName}"; IconFilename: "{app}\App\{#MyAppExeName}"
 
 [Run]
 ; Install/update CoreGuard LocalSystem service with automatic crash recovery (1s / 1s / 5s)
@@ -58,5 +72,23 @@ Filename: "{app}\App\{#MyAppExeName}"; Description: "Launch CoreGuard"; Flags: n
 [UninstallRun]
 ; Service DACL & Admin Demotion automatically restore once CoreGuard authorizes uninstall via cooldown or passcode.
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /F /TN ""{#MyWatchdogTaskName}"""; Flags: runhidden waituntilterminated; RunOnceId: "DeleteWatchdogTask"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM CoreGuard.App.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillCoreGuardApp"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM CoreGuard.Agent.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillCoreGuardAgent"
+Filename: "{sys}\sc.exe"; Parameters: "failure {#MyServiceName} reset= 0 actions= """""; Flags: runhidden waituntilterminated; RunOnceId: "ResetCoreGuardFailure"
 Filename: "{sys}\sc.exe"; Parameters: "stop {#MyServiceName}"; Flags: runhidden waituntilterminated; RunOnceId: "StopCoreGuardService"
 Filename: "{sys}\sc.exe"; Parameters: "delete {#MyServiceName}"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteCoreGuardService"
+
+[Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Result := '';
+  // Cleanly stop watchdog, UI, Agent, and Service prior to overwriting DLLs on upgrade.
+  Exec(ExpandConstant('{sys}\schtasks.exe'), '/Change /TN "{#MyWatchdogTaskName}" /DISABLE', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM CoreGuard.App.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM CoreGuard.Agent.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\sc.exe'), 'failure {#MyServiceName} reset= 0 actions= ""', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop {#MyServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(2500);
+end;

@@ -46,14 +46,16 @@ public sealed record ProcessEnforcementDecision(
 
 /// <summary>
 /// Pure policy evaluator deciding whether a running Windows process should be terminated.
-/// Inspects both executable name and PE VersionInfo metadata (OriginalFileName, ProductName, FileDescription)
-/// so renaming a blocked browser, shell, or VPN .exe cannot bypass enforcement.
+/// Inspects both executable path/name and PE VersionInfo metadata (OriginalFileName, ProductName, FileDescription)
+/// so renaming a blocked browser, shell, or VPN .exe cannot bypass enforcement — while validating authentic
+/// system/CoreGuard paths before honoring protected-process exemptions (defeating spoofed explorer.exe bypasses).
 /// </summary>
 public static class ProcessPolicyEvaluator
 {
     private static readonly HashSet<string> AdminAndShellTokens = new(StringComparer.OrdinalIgnoreCase)
     {
-        "cmd", "powershell", "pwsh", "windowsterminal", "wt", "regedit", "regedt32",
+        "cmd", "powershell", "pwsh", "windowsterminal", "wt", "regedit", "regedt32", "reg",
+        "sc", "taskkill", "bcdedit", "wbadmin", "takeown", "icacls",
         "taskmgr", "mmc", "procexp", "procexp64", "procmon", "procmon64",
         "processhacker", "systeminformer", "wireshark", "fiddler", "charles", "proxyman", "mitmproxy",
         "windowspowershell", "registryeditor", "taskmanager"
@@ -76,6 +78,13 @@ public static class ProcessPolicyEvaluator
         [ManagedBrowserKind.Firefox] = ["firefox", "mozillafirefox"]
     };
 
+    private static readonly string[] UnmanagedPathIndicators =
+    [
+        @"\tor browser\", @"\torbrowser\", @"\librewolf\", @"\waterfox\", @"\floorp\",
+        @"\zen browser\", @"\thorium\", @"\ungoogled-chromium\", @"\mullvad browser\",
+        @"\opera\", @"\opera gx\", @"\vivaldi\", @"\yandexbrowser\"
+    ];
+
     public static ProcessEnforcementDecision Evaluate(
         ProcessInspectionInfo proc,
         PolicyConfiguration config,
@@ -88,13 +97,11 @@ public static class ProcessPolicyEvaluator
             return new ProcessEnforcementDecision(false, null);
         }
 
-        // Absolute safety wall: NEVER terminate Windows OS critical processes or CoreGuard binaries.
-        foreach (var raw in rawCandidates)
+        // Authentic safety wall: ONLY exempt real OS system executables (inside C:\Windows\ outside Temp/Tasks)
+        // or CoreGuard binaries — NEVER allow a user-space binary with spoofed name/PE metadata to evade blocking.
+        if (IsAuthenticallyProtectedProcess(proc))
         {
-            if (PolicyConfiguration.IsProtectedFromBlocking(raw))
-            {
-                return new ProcessEnforcementDecision(false, null);
-            }
+            return new ProcessEnforcementDecision(false, null);
         }
 
         var canonicalTokens = rawCandidates
@@ -143,23 +150,19 @@ public static class ProcessPolicyEvaluator
             }
         }
 
-        // 3. Browser Hardening: Single-Browser Mode & Unmanaged Browsers.
-        if (config.BrowserHardening.ManagedBrowsersEnabled)
-        {
-            foreach (var (kind, tokens) in ManagedBrowserTokens)
-            {
-                if (!config.BrowserHardening.AllowedManagedBrowsers.Contains(kind) &&
-                    tokens.Any(canonicalTokens.Contains))
-                {
-                    return new ProcessEnforcementDecision(
-                        true,
-                        $"Blocked disallowed managed browser ({kind} not in AllowedManagedBrowsers).");
-                }
-            }
-        }
-
+        // 3. Browser Hardening: Single-Browser Mode & Unmanaged Browsers (check Tor/fork path BEFORE allowing Firefox/Chrome).
         if (config.BrowserHardening.BlockUnmanagedBrowsers)
         {
+            var normalizedPath = (proc.ExecutablePath ?? string.Empty).Replace('/', '\\');
+            var pathIndicatorHit = UnmanagedPathIndicators.FirstOrDefault(ind =>
+                normalizedPath.Contains(ind, StringComparison.OrdinalIgnoreCase));
+            if (pathIndicatorHit is not null)
+            {
+                return new ProcessEnforcementDecision(
+                    true,
+                    $"Blocked unmanaged browser fork detected via path ({pathIndicatorHit.Trim('\\')}).");
+            }
+
             var unmanagedCanonical = config.BrowserHardening.BlockedBrowserNames
                 .Select(PolicyConfiguration.CanonicalAppToken)
                 .Where(t => !string.IsNullOrEmpty(t))
@@ -177,19 +180,30 @@ public static class ProcessPolicyEvaluator
                 }
             }
 
-            // Never misclassify an allowed managed browser as unmanaged.
+            var explicitUnmanagedHit = canonicalTokens.FirstOrDefault(unmanagedCanonical.Contains);
             var isAllowedManaged = config.BrowserHardening.AllowedManagedBrowsers
                 .SelectMany(k => ManagedBrowserTokens.TryGetValue(k, out var t) ? t : [])
                 .Any(canonicalTokens.Contains);
 
-            if (!isAllowedManaged)
+            // If a process matches an unmanaged browser token (e.g. Tor Browser / Waterfox / Opera), block it even if it also carries firefox/chrome metadata!
+            if (explicitUnmanagedHit is not null && (!isAllowedManaged || !ManagedBrowserTokens.Values.SelectMany(v => v).Contains(explicitUnmanagedHit, StringComparer.OrdinalIgnoreCase)))
             {
-                var browserHit = canonicalTokens.FirstOrDefault(unmanagedCanonical.Contains);
-                if (browserHit is not null)
+                return new ProcessEnforcementDecision(
+                    true,
+                    $"Blocked unmanaged browser ({explicitUnmanagedHit}).");
+            }
+        }
+
+        if (config.BrowserHardening.ManagedBrowsersEnabled)
+        {
+            foreach (var (kind, tokens) in ManagedBrowserTokens)
+            {
+                if (!config.BrowserHardening.AllowedManagedBrowsers.Contains(kind) &&
+                    tokens.Any(canonicalTokens.Contains))
                 {
                     return new ProcessEnforcementDecision(
                         true,
-                        $"Blocked unmanaged browser ({browserHit}).");
+                        $"Blocked disallowed managed browser ({kind} not in AllowedManagedBrowsers).");
                 }
             }
         }
@@ -264,6 +278,31 @@ public static class ProcessPolicyEvaluator
         return new ProcessEnforcementDecision(false, null);
     }
 
+    private static bool IsAuthenticallyProtectedProcess(ProcessInspectionInfo proc)
+    {
+        var procToken = PolicyConfiguration.CanonicalAppToken(proc.ProcessName);
+        if (!PolicyConfiguration.IsProtectedFromBlocking(procToken))
+        {
+            return false;
+        }
+
+        // If ExecutablePath is unavailable (kernel/PPL process where MainModule is inaccessible), trust ProcessName.
+        if (string.IsNullOrWhiteSpace(proc.ExecutablePath))
+        {
+            return true;
+        }
+
+        // CoreGuard's own binaries are protected inside Program Files\CoreGuard or CoreGuard build dirs.
+        if (procToken.StartsWith("coreguard", StringComparison.OrdinalIgnoreCase))
+        {
+            var norm = proc.ExecutablePath.Trim().Replace('/', '\\');
+            return norm.Contains(@"\CoreGuard\", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Windows OS critical binaries (explorer, svchost, lsass, etc.) are ONLY protected inside C:\Windows\ (excluding Temp/Tasks).
+        return IsWindowsSystemExecutablePath(proc.ExecutablePath);
+    }
+
     private static string? MatchesConfiguredApps(
         IReadOnlyList<string> rawCandidates,
         HashSet<string> canonicalTokens,
@@ -296,10 +335,23 @@ public static class ProcessPolicyEvaluator
     {
         if (string.IsNullOrWhiteSpace(executablePath))
         {
-            return true;
+            return false;
         }
 
         var normalized = executablePath.Trim().Replace('/', '\\');
-        return normalized.StartsWith(@"C:\Windows\", StringComparison.OrdinalIgnoreCase);
+        if (!normalized.StartsWith(@"C:\Windows\", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        // World-writable folders inside C:\Windows\ must NEVER be trusted as OS system paths.
+        if (normalized.StartsWith(@"C:\Windows\Temp\", StringComparison.OrdinalIgnoreCase) ||
+            normalized.StartsWith(@"C:\Windows\Tasks\", StringComparison.OrdinalIgnoreCase) ||
+            normalized.StartsWith(@"C:\Windows\Tracing\", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return true;
     }
 }

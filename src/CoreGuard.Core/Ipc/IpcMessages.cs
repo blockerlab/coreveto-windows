@@ -32,7 +32,12 @@ public enum IpcCommandType
     SetShieldsCore,
     SetDailyAllowance,
     StartAllowanceBreak,
-    EndAllowanceBreakEarly
+    EndAllowanceBreakEarly,
+    ClearPasscode,
+    SetDailySchedule,
+    UnprotectFolder,
+    TestDnsProvider,
+    ForceSyncRemoteLists
 }
 
 public sealed record SubmitGenericChangeDto(
@@ -53,7 +58,14 @@ public sealed record DnsOptionsDto(
     bool CaptivePortalBypassAllowed,
     bool AutoBindInterfaceDns,
     bool EnforceSafeSearchAtDns,
-    bool RemoteListsEnabled);
+    bool RemoteListsEnabled,
+    bool BlockQuicAndDohBypassIps = false);
+
+public sealed record DnsProviderProbeDto(
+    string ProviderName,
+    bool Reachable,
+    long LatencyMs,
+    string Message);
 
 public sealed record AppBlockerUpdateDto(
     NewAppGuardMode NewAppGuard,
@@ -91,4 +103,8 @@ public sealed record ServiceStatusSnapshot(
     bool AgentConnected,
     int PendingChangeCount,
     DateTimeOffset? LockedUntil,
-    DateTimeOffset TimestampUtc);
+    DateTimeOffset TimestampUtc,
+    long LastDnsLatencyMs = 0,
+    bool DnsUpstreamHealthy = true,
+    int RemoteDomainCount = 0,
+    DateTimeOffset? LastRemoteSyncUtc = null);

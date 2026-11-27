@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using CoreGuard.Core.Models;
 using CoreGuard.Core.Processes;
@@ -8,10 +9,16 @@ namespace CoreGuard.Service.Processes;
 /// <summary>
 /// Scans running Windows processes every 1s, inspects PE VersionInfo metadata
 /// (OriginalFileName, ProductName, FileDescription) to defeat renamed-.exe bypasses,
-/// and terminates disallowed browsers, VPNs, shells, and focus-blocked apps.
+/// exempts CoreGuard.Service's own short-lived helper child processes (netsh/powershell/sc),
+/// and terminates entire process trees for disallowed browsers, VPNs, shells, and focus-blocked apps.
 /// </summary>
 public sealed class WindowsProcessEnforcer(ILogger<WindowsProcessEnforcer> logger)
 {
+    private static readonly ConcurrentDictionary<int, byte> ServiceOwnedChildPids = new();
+
+    public static void RegisterServiceOwnedPid(int pid) => ServiceOwnedChildPids[pid] = 1;
+    public static void UnregisterServiceOwnedPid(int pid) => ServiceOwnedChildPids.TryRemove(pid, out _);
+
     public List<BlockedEventRecord> EnforceOnce(
         PolicyConfiguration config,
         DateTimeOffset localNow,
@@ -35,7 +42,7 @@ public sealed class WindowsProcessEnforcer(ILogger<WindowsProcessEnforcer> logge
         {
             using (proc)
             {
-                if (proc.Id == currentPid || proc.Id <= 4)
+                if (proc.Id == currentPid || proc.Id <= 4 || ServiceOwnedChildPids.ContainsKey(proc.Id))
                 {
                     continue;
                 }
@@ -54,7 +61,7 @@ public sealed class WindowsProcessEnforcer(ILogger<WindowsProcessEnforcer> logge
 
                 try
                 {
-                    proc.Kill(entireProcessTree: false);
+                    proc.Kill(entireProcessTree: true);
                     var record = new BlockedEventRecord(
                         Guid.NewGuid(),
                         localNow,
@@ -62,7 +69,7 @@ public sealed class WindowsProcessEnforcer(ILogger<WindowsProcessEnforcer> logge
                         info.ProcessName,
                         decision.Reason ?? "Terminated by CoreGuard Process Enforcer.");
                     events.Add(record);
-                    logger.LogInformation("Terminated PID={Pid} ({Name}): {Reason}",
+                    logger.LogInformation("Terminated process tree PID={Pid} ({Name}): {Reason}",
                         proc.Id, info.ProcessName, record.Reason);
                 }
                 catch (Exception ex)

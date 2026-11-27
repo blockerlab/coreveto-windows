@@ -70,6 +70,7 @@ New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
 try {
     function Install-Component([string]$Name, [string]$DestDir) {
+        Remove-Item -Force -ErrorAction SilentlyContinue "$DestDir\*.pdb"
         $Zips = Get-ChildItem -Path $SourceRoot -Filter "$Name*.zip" -File | Sort-Object Name
         if ($Zips.Count -gt 0) {
             foreach ($z in $Zips) {

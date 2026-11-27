@@ -7,17 +7,29 @@ namespace CoreGuard.Agent;
 
 /// <summary>
 /// Interactive user-session (Session 1+) companion agent monitored by CoreGuard.Service.
-/// Hosts native COM UI Automation (IUIAutomation) keyword/window scanning, Element Picker inspection,
-/// WH_MOUSE_LL / WH_KEYBOARD_LL Settings Guard, and 15s IPC heartbeats on a dedicated Win32 STA pump.
+/// Enforces single-instance Mutex per user session, hosts native COM UI Automation (IUIAutomation)
+/// keyword/window scanning (honoring KeywordBlockingScope), WH_MOUSE_LL / WH_KEYBOARD_LL Settings Guard,
+/// and 15s IPC heartbeats on a dedicated Win32 STA pump.
 /// </summary>
 internal static class Program
 {
+    private static readonly HashSet<string> BrowserProcessNames = new(
+        ["chrome", "msedge", "brave", "firefox", "opera", "vivaldi", "arc", "zen", "waterfox", "librewolf"],
+        StringComparer.OrdinalIgnoreCase);
+
     private static volatile PolicyConfiguration? _activePolicy;
     private static volatile CompiledKeywordMatcher? _keywordMatcher;
 
     [STAThread]
     private static void Main(string[] args)
     {
+        // Prevent SessionAgentWatchdog from ever running duplicate agent instances in the same desktop session.
+        using var singleInstance = new Mutex(initiallyOwned: true, @"Local\CoreGuard.Agent.SingleInstance", out var createdNew);
+        if (!createdNew)
+        {
+            return;
+        }
+
         using var cts = new CancellationTokenSource();
         AppDomain.CurrentDomain.ProcessExit += (_, _) => cts.Cancel();
 
@@ -96,6 +108,13 @@ internal static class Program
 
                 var fg = scanner.CaptureForegroundWindow();
                 if (fg is null || PolicyConfiguration.IsProtectedFromBlocking(fg.ProcessName))
+                {
+                    continue;
+                }
+
+                // Honor KeywordScope.BrowsersOnly so non-browser apps aren't closed when scope is BrowsersOnly.
+                if (policy.WebFilter.KeywordScope == KeywordBlockingScope.BrowsersOnly &&
+                    !BrowserProcessNames.Contains(fg.ProcessName))
                 {
                     continue;
                 }

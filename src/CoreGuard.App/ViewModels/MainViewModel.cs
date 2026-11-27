@@ -7,8 +7,40 @@ using CoreGuard.Core;
 using CoreGuard.Core.Engine;
 using CoreGuard.Core.Ipc;
 using CoreGuard.Core.Models;
+using CoreGuard.Core.Security;
 
 namespace CoreGuard.App.ViewModels;
+
+public sealed partial class CategoryPackItem : ObservableObject
+{
+    public BlocklistCategoryPack Pack { get; }
+    public string DisplayName => Pack.ToString();
+
+    [ObservableProperty]
+    private bool _isEnabled;
+
+    public CategoryPackItem(BlocklistCategoryPack pack, bool isEnabled = false)
+    {
+        Pack = pack;
+        _isEnabled = isEnabled;
+    }
+}
+
+public sealed partial class MixedServiceItem : ObservableObject
+{
+    public MixedService Service { get; }
+    public string DisplayName => Service.ToString();
+    public IReadOnlyList<MixedServiceScope> Scopes { get; } = Enum.GetValues<MixedServiceScope>();
+
+    [ObservableProperty]
+    private MixedServiceScope _scope;
+
+    public MixedServiceItem(MixedService service, MixedServiceScope scope = MixedServiceScope.Off)
+    {
+        Service = service;
+        _scope = scope;
+    }
+}
 
 public sealed partial class MainViewModel : ObservableObject
 {
@@ -38,21 +70,27 @@ public sealed partial class MainViewModel : ObservableObject
     public IReadOnlyList<CommandPromptLockMode> CommandPromptLockModes { get; } = Enum.GetValues<CommandPromptLockMode>();
     public IReadOnlyList<AppLockerEnforcementMode> AppLockerModes { get; } = Enum.GetValues<AppLockerEnforcementMode>();
     public IReadOnlyList<FolderProtectionMode> FolderProtectionModes { get; } = Enum.GetValues<FolderProtectionMode>();
+    public IReadOnlyList<SearchEngineEnforcementMode> SearchEngineModes { get; } = Enum.GetValues<SearchEngineEnforcementMode>();
+    public IReadOnlyList<KeywordBlockingScope> KeywordScopes { get; } = Enum.GetValues<KeywordBlockingScope>();
+    public IReadOnlyList<SettingsControlLockMode> ControlLockModes { get; } = Enum.GetValues<SettingsControlLockMode>();
     public IReadOnlyList<RemoteBlocklistFeed> RemoteFeeds => RemoteBlocklistCatalog.AllFeeds;
-    public IReadOnlyList<BlocklistCategoryPack> CategoryPacks { get; } = Enum.GetValues<BlocklistCategoryPack>();
-    public IReadOnlyList<MixedService> MixedServices { get; } = Enum.GetValues<MixedService>();
+
+    public ObservableCollection<CategoryPackItem> CategoryPackItems { get; } =
+        new(Enum.GetValues<BlocklistCategoryPack>().Select(p => new CategoryPackItem(p)));
+
+    public ObservableCollection<MixedServiceItem> MixedServiceItems { get; } =
+        new(Enum.GetValues<MixedService>().Select(s => new MixedServiceItem(s)));
 
     public ObservableCollection<PendingChange> PendingChanges { get; } = [];
     public ObservableCollection<AuditEntry> AuditEntries { get; } = [];
     public ObservableCollection<BlockedEventRecord> RecentBlockedEvents { get; } = [];
-    public ObservableCollection<string> BlockedSettingsItems { get; } = new(ShieldProtectionPolicy.DefaultBlockedSettingsItems);
     public ObservableCollection<ProtectedFolderEntry> ProtectedFolders { get; } = [];
 
     [ObservableProperty]
     private int _selectedTabIndex;
 
     [ObservableProperty]
-    private string _selectedTab = "Dashboard";
+    private bool _isBusy;
 
     [ObservableProperty]
     private bool _isServiceConnected;
@@ -68,10 +106,13 @@ public sealed partial class MainViewModel : ObservableObject
     private string _wfpStatusText = "Inactive";
 
     [ObservableProperty]
-    private string _dnsStatusText = "Inactive";
+    private string _dnsStatusText = "Off";
 
     [ObservableProperty]
     private string _agentStatusText = "Idle";
+
+    [ObservableProperty]
+    private string _remoteListsStatusText = "Disabled (0 domains)";
 
     [ObservableProperty]
     private string _commitmentLockStatusText = "Unlocked";
@@ -85,12 +126,19 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty]
     private int _totalTamperBlocks;
 
-    // Cooldown & Override state
     [ObservableProperty]
-    private double _standardDelayMinutes = 15;
+    private string _actionFeedbackMessage = "Ready. Connect or modify any policy below.";
+
+    // "Info", "Success", "Warning", "Error"
+    [ObservableProperty]
+    private string _feedbackTone = "Info";
+
+    // Cooldown & Anti-Tampering (Tab 1)
+    [ObservableProperty]
+    private string _standardDelayMinutesText = "15";
 
     [ObservableProperty]
-    private double _criticalDelayHours = 4;
+    private string _criticalDelayHoursText = "4";
 
     [ObservableProperty]
     private bool _permitDirectTightening = true;
@@ -99,12 +147,14 @@ public sealed partial class MainViewModel : ObservableObject
     private bool _demoteAdminWhileLocked;
 
     [ObservableProperty]
+    private string _tempAdminStatusText = string.Empty;
+
+    [ObservableProperty]
     private bool _hasEmergencyPasscode;
 
     [ObservableProperty]
-    private string _passcodeStatusText = "No emergency passcode configured";
+    private string _passcodeStatusText = "No emergency passcode configured yet";
 
-    // Optional & customizable OS Tamper Locks + AppLocker
     [ObservableProperty]
     private bool _disableTaskManager;
 
@@ -122,6 +172,9 @@ public sealed partial class MainViewModel : ObservableObject
 
     [ObservableProperty]
     private string _exemptShellTokensInput = string.Empty;
+
+    [ObservableProperty]
+    private string _customBlockedProcessTokensInput = string.Empty;
 
     [ObservableProperty]
     private AppLockerEnforcementMode _selectedAppLockerMode = AppLockerEnforcementMode.Off;
@@ -142,16 +195,7 @@ public sealed partial class MainViewModel : ObservableObject
     private string _appLockerCustomAllowPathsInput = string.Empty;
 
     [ObservableProperty]
-    private string _overridePasscodeInput = string.Empty;
-
-    [ObservableProperty]
-    private string _newPasscodeInput = string.Empty;
-
-    [ObservableProperty]
     private PendingChange? _selectedPendingChange;
-
-    [ObservableProperty]
-    private string _actionFeedbackMessage = "Ready. Connect or modify any policy below.";
 
     // System Shields & Settings Guard (Tab 2)
     [ObservableProperty]
@@ -178,9 +222,34 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty]
     private string _blockedSettingsItemsInput = string.Join(", ", ShieldProtectionPolicy.DefaultBlockedSettingsItems);
 
+    // Element Picker / Settings Control Rule Builder (Tab 3)
+    [ObservableProperty]
+    private string _pickerTargetNameInput = "Set time automatically";
+
+    [ObservableProperty]
+    private SettingsControlLockMode _selectedControlLockMode = SettingsControlLockMode.LockOn;
+
+    [ObservableProperty]
+    private string _pickerLockValueInput = string.Empty;
+
     // DNS & Firewall (Tab 4)
     [ObservableProperty]
     private DnsProvider _selectedDnsProvider = DnsProvider.CleanBrowsingFamily;
+
+    [ObservableProperty]
+    private bool _useCustomDohProvider;
+
+    [ObservableProperty]
+    private string _customDohNameInput = "My Custom DoH";
+
+    [ObservableProperty]
+    private string _customDohUrlInput = "https://dns.example.com/dns-query";
+
+    [ObservableProperty]
+    private string _customDohIpsInput = "1.1.1.3, 1.0.0.3";
+
+    [ObservableProperty]
+    private string _dnsProbeResultText = "Click 'Test Selected DNS Provider' to verify ISP reachability before locking DNS.";
 
     [ObservableProperty]
     private FirewallMode _selectedFirewallMode = FirewallMode.Standard;
@@ -193,6 +262,9 @@ public sealed partial class MainViewModel : ObservableObject
 
     [ObservableProperty]
     private bool _enforceSafeSearchAtDns = true;
+
+    [ObservableProperty]
+    private bool _blockQuicAndDohBypassIps;
 
     [ObservableProperty]
     private bool _disableSmhnr = true;
@@ -208,7 +280,7 @@ public sealed partial class MainViewModel : ObservableObject
     private string _urlTestInput = "https://www.google.com/search?q=test&safe=off";
 
     [ObservableProperty]
-    private string _urlTestResultSummary = "Click 'Test URL' to evaluate across Firewall, Hosts, Browser, SafeSearch, and Keyword rules.";
+    private string _urlTestResultSummary = "Click 'Test URL' to evaluate against your active CoreGuard policy.";
 
     [ObservableProperty]
     private string _blockedDomainsInput = string.Empty;
@@ -220,10 +292,19 @@ public sealed partial class MainViewModel : ObservableObject
     private string _blockedKeywordsInput = string.Empty;
 
     [ObservableProperty]
+    private string _ignoredKeywordsInput = string.Empty;
+
+    [ObservableProperty]
     private bool _safeSearchEnforced;
 
     [ObservableProperty]
     private bool _hostsProtectionEnabled;
+
+    [ObservableProperty]
+    private SearchEngineEnforcementMode _selectedSearchEngineMode = SearchEngineEnforcementMode.Unrestricted;
+
+    [ObservableProperty]
+    private KeywordBlockingScope _selectedKeywordScope = KeywordBlockingScope.BrowsersAndApps;
 
     // Browser Hardening (Tab 6)
     [ObservableProperty]
@@ -254,6 +335,12 @@ public sealed partial class MainViewModel : ObservableObject
     private bool _forceBrowserDoH;
 
     [ObservableProperty]
+    private bool _blockInstallerDownloads;
+
+    [ObservableProperty]
+    private bool _lockSafeSearchUrlParameters;
+
+    [ObservableProperty]
     private YouTubeRestrictionMode _selectedYouTubeMode = YouTubeRestrictionMode.Unrestricted;
 
     [ObservableProperty]
@@ -282,13 +369,40 @@ public sealed partial class MainViewModel : ObservableObject
     private string _approvedAppsInput = string.Empty;
 
     [ObservableProperty]
+    private string _customFocusLockMinutesText = "120";
+
+    [ObservableProperty]
+    private bool _scheduleEnabled;
+
+    [ObservableProperty]
+    private string _scheduleStartHourText = "22";
+
+    [ObservableProperty]
+    private string _scheduleStartMinuteText = "0";
+
+    [ObservableProperty]
+    private string _scheduleEndHourText = "7";
+
+    [ObservableProperty]
+    private string _scheduleEndMinuteText = "0";
+
+    [ObservableProperty]
+    private bool _scheduleInternetBlackout = true;
+
+    [ObservableProperty]
+    private bool _scheduleFocusAppsAndWeb = true;
+
+    [ObservableProperty]
     private bool _dailyAllowanceEnabled;
 
     [ObservableProperty]
-    private int _dailyAllowanceBudgetMinutes = 15;
+    private string _dailyAllowanceBudgetMinutesText = "15";
 
     [ObservableProperty]
     private string _dailyAllowanceEligibleAppsInput = string.Empty;
+
+    [ObservableProperty]
+    private string _dailyAllowanceStatusText = "Daily Allowance is inactive.";
 
     // Folder Protector (Tab 9)
     [ObservableProperty]
@@ -300,17 +414,15 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty]
     private string _folderValidationMessage = "Valid protectable path (safe for NTFS protection).";
 
+    [ObservableProperty]
+    private ProtectedFolderEntry? _selectedProtectedFolder;
+
     // Recovery & Backups (Tab 10)
     [ObservableProperty]
     private string _backupPreviewJson = string.Empty;
 
-    partial void OnSelectedTabIndexChanged(int value)
-    {
-        if (value >= 0 && value < NavigationTabs.Count)
-        {
-            SelectedTab = NavigationTabs[value];
-        }
-    }
+    [ObservableProperty]
+    private string _recoveryCardPayloadText = string.Empty;
 
     partial void OnExtensionRuleInputChanged(string value)
     {
@@ -331,24 +443,46 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task RefreshStatusAsync(CancellationToken cancellationToken)
     {
+        await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+    }
+
+    public Task AutoRefreshStatusAsync(CancellationToken cancellationToken) =>
+        RefreshInternalAsync(isAutoRefresh: true, cancellationToken);
+
+    private async Task RefreshInternalAsync(bool isAutoRefresh, CancellationToken cancellationToken)
+    {
         try
         {
             var status = await _ipcClient.GetStatusAsync(cancellationToken);
             if (status is null)
             {
-                IsServiceConnected = false;
-                ServiceStatusBadge = "Service Offline";
-                ServiceStatusSummary = "CoreGuard.Service returned an empty status payload.";
+                MarkOffline("CoreGuard.Service returned an empty status payload.");
                 return;
             }
 
             IsServiceConnected = status.ServiceHealthy;
             ServiceStatusBadge = status.ServiceHealthy ? $"Connected (v{status.Version})" : "Degraded";
             WfpStatusText = status.WfpActive ? "Active (IPv4 + IPv6)" : "Inactive";
-            DnsStatusText = status.LocalDnsActive ? "Listening (127.0.0.1:53 & [::1]:53)" : "Off";
+
+            if (status.LocalDnsActive)
+            {
+                var health = status.DnsUpstreamHealthy
+                    ? (status.LastDnsLatencyMs > 0 ? $" • {status.LastDnsLatencyMs} ms" : " • Healthy")
+                    : " • Upstream Unreachable";
+                DnsStatusText = $"Listening (127.0.0.1 / ::1){health}";
+            }
+            else
+            {
+                DnsStatusText = "Off";
+            }
+
             AgentStatusText = status.AgentConnected ? "Connected (Session 1+)" : "Idle";
+            RemoteListsStatusText = status.LastRemoteSyncUtc is { } synced
+                ? $"{status.RemoteDomainCount:N0} domains • Synced {synced.ToLocalTime():t}"
+                : (status.RemoteDomainCount > 0 ? $"{status.RemoteDomainCount:N0} cached domains" : "Not synced yet");
+
             CommitmentLockStatusText = status.LockedUntil is { } until && until > DateTimeOffset.UtcNow
-                ? $"Locked until {until.ToLocalTime():g}"
+                ? $"Locked until {until.ToLocalTime():g} ({FormatRemaining(until - DateTimeOffset.UtcNow)})"
                 : "Unlocked";
 
             ServiceStatusSummary =
@@ -357,45 +491,102 @@ public sealed partial class MainViewModel : ObservableObject
             var snapshot = await _ipcClient.GetPolicySnapshotAsync(cancellationToken);
             if (snapshot is not null)
             {
-                ApplyPolicySnapshot(snapshot);
+                ApplyPolicySnapshot(snapshot, overwriteUserEdits: !isAutoRefresh);
             }
         }
         catch (Exception ex)
         {
-            IsServiceConnected = false;
-            ServiceStatusBadge = "Service Offline (Local Preview)";
-            ServiceStatusSummary = $"CoreGuard.Service unreachable ({ex.Message}).";
+            MarkOffline($"CoreGuard.Service unreachable ({ex.Message}).");
+        }
+    }
+
+    private void MarkOffline(string summary)
+    {
+        IsServiceConnected = false;
+        ServiceStatusBadge = "Service Offline";
+        ServiceStatusSummary = summary;
+        WfpStatusText = "Unknown (Offline)";
+        DnsStatusText = "Unknown (Offline)";
+        AgentStatusText = "Unknown (Offline)";
+        CommitmentLockStatusText = "Service Offline";
+    }
+
+    private static string FormatRemaining(TimeSpan ts)
+    {
+        if (ts.TotalHours >= 1)
+            return $"{(int)ts.TotalHours}h {ts.Minutes}m left";
+        return $"{Math.Max(1, (int)Math.Ceiling(ts.TotalMinutes))}m left";
+    }
+
+    private DnsProvider ResolveEffectiveDnsProvider()
+    {
+        if (!UseCustomDohProvider)
+        {
+            return SelectedDnsProvider;
+        }
+
+        var ips = SplitTokens(CustomDohIpsInput).ToArray();
+        return DnsProvider.Custom(CustomDohNameInput, CustomDohUrlInput, ips);
+    }
+
+    [RelayCommand]
+    private async Task TestDnsProviderAsync(CancellationToken cancellationToken)
+    {
+        if (IsBusy) return;
+        IsBusy = true;
+        try
+        {
+            var provider = ResolveEffectiveDnsProvider();
+            if (!provider.TryValidate(out var err))
+            {
+                DnsProbeResultText = err ?? "Invalid DNS provider configuration.";
+                SetFeedback(DnsProbeResultText, "Error");
+                return;
+            }
+
+            DnsProbeResultText = $"Testing {provider.DisplayName} over direct-IP DoH...";
+            var resp = await SendSingleAsync(IpcCommandType.TestDnsProvider, provider, cancellationToken);
+            DnsProbeResultText = resp.Message ?? (resp.Ok ? "Reachable." : "Unreachable.");
+            SetFeedback(DnsProbeResultText, resp.Ok ? "Success" : "Warning");
+        }
+        catch (Exception ex)
+        {
+            DnsProbeResultText = $"Probe failed: {ex.Message}";
+            SetFeedback(DnsProbeResultText, "Error");
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    [RelayCommand]
+    private async Task ForceSyncRemoteListsAsync(CancellationToken cancellationToken)
+    {
+        if (IsBusy) return;
+        IsBusy = true;
+        try
+        {
+            SetFeedback("Syncing 14 CoreDPC feeds + HaGeZi DoH IPs...", "Info");
+            var resp = await SendSingleAsync(IpcCommandType.ForceSyncRemoteLists, true, cancellationToken);
+            SetFeedback(resp.Message ?? (resp.Ok ? "Synced." : "Sync failed."), resp.Ok ? "Success" : "Error");
+            await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            SetFeedback($"Sync error: {ex.Message}", "Error");
+        }
+        finally
+        {
+            IsBusy = false;
         }
     }
 
     [RelayCommand]
     private void TestUrl()
     {
-        var effectiveConfig = _localPolicy.Configuration with
-        {
-            Dns = _localPolicy.Configuration.Dns with
-            {
-                Enabled = DnsEnforcementEnabled,
-                Provider = SelectedDnsProvider,
-                FirewallMode = SelectedFirewallMode
-            },
-            WebFilter = _localPolicy.Configuration.WebFilter with
-            {
-                SafeSearchEnforced = SafeSearchEnforced || _localPolicy.Configuration.WebFilter.SafeSearchEnforced,
-                BlockedDomains = SplitTokens(BlockedDomainsInput),
-                AllowedWebPatterns = SplitTokens(AllowedWebPatternsInput),
-                BlockedKeywords = SplitTokens(BlockedKeywordsInput)
-            },
-            BrowserHardening = _localPolicy.Configuration.BrowserHardening with
-            {
-                ManagedBrowsersEnabled = true,
-                LockSafeSearchUrlParameters = true,
-                BlockInstallerDownloads = true,
-                YouTubeMode = SelectedYouTubeMode
-            }
-        };
-
-        var result = RuleEvaluator.EvaluateUrl(UrlTestInput, effectiveConfig, DateTimeOffset.Now);
+        // Evaluate strictly against the user's ACTUAL configured policy (no hardcoded overrides!).
+        var result = RuleEvaluator.EvaluateUrl(UrlTestInput, _localPolicy.Configuration, DateTimeOffset.Now);
         UrlTestResultSummary = result.IsBlocked
             ? $"BLOCKED — {result.Summary}"
             : $"ALLOWED — {result.Summary}";
@@ -407,7 +598,7 @@ public sealed partial class MainViewModel : ObservableObject
         var parsed = BrowserExtensionParser.Parse(ExtensionRuleInput);
         if (parsed is null)
         {
-            ActionFeedbackMessage = "Could not parse extension URL/ID. Try a Chrome/Edge/Firefox store link or preset name.";
+            SetFeedback("Could not parse extension URL/ID. Try a Chrome/Edge/Firefox store link or preset name.", "Warning");
             return;
         }
 
@@ -415,7 +606,28 @@ public sealed partial class MainViewModel : ObservableObject
         current.Add(parsed.NormalizedRule);
         ForcedExtensionsInput = string.Join(", ", current.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
         ExtensionRuleInput = string.Empty;
-        ActionFeedbackMessage = $"Added '{parsed.NormalizedRule}' to Forced Extensions (click Apply Browser Hardening to save).";
+        SetFeedback($"Added '{parsed.NormalizedRule}' to Forced Extensions (click Apply Browser Hardening to save).", "Info");
+    }
+
+    [RelayCommand]
+    private async Task AddEncodedSettingsRuleAsync(CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(PickerTargetNameInput))
+        {
+            SetFeedback("Enter a Windows Settings page or control label first.", "Warning");
+            return;
+        }
+
+        var encoded = SettingsGuardRules.EncodeRule(
+            SelectedControlLockMode,
+            PickerTargetNameInput.Trim(),
+            SelectedControlLockMode == SettingsControlLockMode.LockValue ? PickerLockValueInput.Trim() : null);
+
+        var items = SplitTokens(BlockedSettingsItemsInput);
+        items.Add(encoded);
+        BlockedSettingsItemsInput = string.Join(", ", items.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        ProtectSensitiveSettingsPanesWhenLocked = true;
+        await ApplyShieldsCoreAsync(cancellationToken);
     }
 
     [RelayCommand]
@@ -423,7 +635,7 @@ public sealed partial class MainViewModel : ObservableObject
     {
         var backup = _localPolicy.ExportBackup(DateTimeOffset.UtcNow);
         BackupPreviewJson = PolicyEngineJson.SerializeBackup(backup);
-        ActionFeedbackMessage = "Generated secret-free JSON backup preview (passcodes & lockbox excluded).";
+        SetFeedback("Generated secret-free JSON backup preview (passcodes & lockbox excluded).", "Success");
     }
 
     [RelayCommand]
@@ -431,7 +643,7 @@ public sealed partial class MainViewModel : ObservableObject
     {
         if (string.IsNullOrWhiteSpace(BackupPreviewJson))
         {
-            ActionFeedbackMessage = "Paste a CoreGuard JSON backup payload before importing.";
+            SetFeedback("Paste a CoreGuard JSON backup payload before importing.", "Warning");
             return;
         }
 
@@ -442,17 +654,74 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            ActionFeedbackMessage = $"Invalid backup JSON: {ex.Message}";
+            SetFeedback($"Invalid backup JSON: {ex.Message}", "Error");
         }
+    }
+
+    public void GenerateEncryptedRecoveryCard(string passphrase)
+    {
+        if (string.IsNullOrWhiteSpace(passphrase) || passphrase.Length < 6)
+        {
+            SetFeedback("Enter a recovery passphrase of at least 6 characters.", "Warning");
+            return;
+        }
+
+        try
+        {
+            var recoveryCode = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(12));
+            var payload = new ProfileRecoveryCardPayload(
+                CreatedAt: DateTimeOffset.UtcNow,
+                DnsRemovalPasscode: null,
+                BrowserRemovalPasscode: null,
+                EmergencyAdminRecoveryCode: recoveryCode);
+            var envelope = ProfileRecoveryCardCrypto.Encrypt(payload, passphrase);
+            RecoveryCardPayloadText = JsonSerializer.Serialize(envelope, PolicyEngineJson.Options);
+            SetFeedback("Generated AES-256-GCM encrypted Profile Recovery Card (compatible with CoreGuard macOS).", "Success");
+        }
+        catch (Exception ex)
+        {
+            SetFeedback($"Failed to encrypt recovery card: {ex.Message}", "Error");
+        }
+    }
+
+    public Task ImportEncryptedRecoveryCardAsync(string passphrase, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(RecoveryCardPayloadText) || string.IsNullOrWhiteSpace(passphrase))
+        {
+            SetFeedback("Provide both the encrypted Recovery Card JSON and its passphrase.", "Warning");
+            return Task.CompletedTask;
+        }
+
+        try
+        {
+            var envelope = JsonSerializer.Deserialize<EncryptedProfileRecoveryCard>(RecoveryCardPayloadText, PolicyEngineJson.Options)
+                ?? throw new System.IO.InvalidDataException("Invalid encrypted recovery card JSON.");
+            var decrypted = ProfileRecoveryCardCrypto.Decrypt(envelope, passphrase);
+            RecoveryCardPayloadText = JsonSerializer.Serialize(decrypted, PolicyEngineJson.Options);
+            SetFeedback($"Decrypted Recovery Card created {decrypted.CreatedAt.ToLocalTime():g}.", "Success");
+        }
+        catch (Exception ex)
+        {
+            SetFeedback($"Recovery card decryption failed: {ex.Message}", "Error");
+        }
+
+        return Task.CompletedTask;
     }
 
     [RelayCommand]
     private async Task ApplyCooldownSettingsAsync(CancellationToken cancellationToken)
     {
+        if (!double.TryParse(StandardDelayMinutesText, out var stdMins) || stdMins < 1 ||
+            !double.TryParse(CriticalDelayHoursText, out var critHours) || critHours < 1)
+        {
+            SetFeedback("Enter valid positive numbers for Standard Delay (min) and Critical Floor (hr).", "Warning");
+            return;
+        }
+
         var settings = new CooldownSettings
         {
-            StandardDelay = CooldownSettings.Clamp(TimeSpan.FromMinutes(Math.Max(1, StandardDelayMinutes))),
-            CriticalMinimumDelay = CooldownSettings.Clamp(TimeSpan.FromHours(Math.Max(1, CriticalDelayHours))),
+            StandardDelay = CooldownSettings.Clamp(TimeSpan.FromMinutes(stdMins)),
+            CriticalMinimumDelay = CooldownSettings.Clamp(TimeSpan.FromHours(critHours)),
             PermitDirectTightening = PermitDirectTightening
         };
         await SendMutationAsync(IpcCommandType.SetCooldownSettings, settings, cancellationToken);
@@ -463,7 +732,7 @@ public sealed partial class MainViewModel : ObservableObject
     {
         if (SelectedPendingChange is null)
         {
-            ActionFeedbackMessage = "Select a pending change to confirm.";
+            SetFeedback("Select a pending change to confirm.", "Warning");
             return;
         }
 
@@ -475,7 +744,7 @@ public sealed partial class MainViewModel : ObservableObject
     {
         if (SelectedPendingChange is null)
         {
-            ActionFeedbackMessage = "Select a pending change to cancel.";
+            SetFeedback("Select a pending change to cancel.", "Warning");
             return;
         }
 
@@ -485,47 +754,93 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task ApplyDnsAndFirewallAsync(CancellationToken cancellationToken)
     {
+        if (IsBusy) return;
+        IsBusy = true;
         var messages = new List<string>();
+        var anyQueued = false;
         try
         {
+            var provider = ResolveEffectiveDnsProvider();
+            if (!provider.TryValidate(out var err))
+            {
+                SetFeedback(err ?? "Invalid DNS provider.", "Error");
+                return;
+            }
+
             // Order matters: set provider BEFORE enabling DNS so initial provider choice applies immediately without cooldown!
-            var providerResp = await SendSingleAsync(IpcCommandType.SetDnsProvider, SelectedDnsProvider, cancellationToken);
-            if (!string.IsNullOrWhiteSpace(providerResp.Message)) messages.Add(providerResp.Message);
+            var providerResp = await SendSingleAsync(IpcCommandType.SetDnsProvider, provider, cancellationToken);
+            if (!string.IsNullOrWhiteSpace(providerResp.Message))
+            {
+                messages.Add(providerResp.Message);
+                if (providerResp.Message.Contains("queued", StringComparison.OrdinalIgnoreCase)) anyQueued = true;
+            }
 
             var optionsDto = new DnsOptionsDto(
                 DisableSmartMultiHomedNameResolution: DisableSmhnr,
                 CaptivePortalBypassAllowed: CaptivePortalBypassAllowed,
                 AutoBindInterfaceDns: AutoBindInterfaceDns,
                 EnforceSafeSearchAtDns: EnforceSafeSearchAtDns,
-                RemoteListsEnabled: RemoteListsEnabled);
+                RemoteListsEnabled: RemoteListsEnabled,
+                BlockQuicAndDohBypassIps: BlockQuicAndDohBypassIps);
             var optResp = await SendSingleAsync(IpcCommandType.SetDnsOptions, optionsDto, cancellationToken);
-            if (!string.IsNullOrWhiteSpace(optResp.Message)) messages.Add(optResp.Message);
+            if (!string.IsNullOrWhiteSpace(optResp.Message))
+            {
+                messages.Add(optResp.Message);
+                if (optResp.Message.Contains("queued", StringComparison.OrdinalIgnoreCase)) anyQueued = true;
+            }
 
             var enableResp = await SendSingleAsync(IpcCommandType.SetDnsEnabled, DnsEnforcementEnabled, cancellationToken);
-            if (!string.IsNullOrWhiteSpace(enableResp.Message)) messages.Add(enableResp.Message);
+            if (!string.IsNullOrWhiteSpace(enableResp.Message))
+            {
+                messages.Add(enableResp.Message);
+                if (enableResp.Message.Contains("queued", StringComparison.OrdinalIgnoreCase)) anyQueued = true;
+            }
 
             var fwResp = await SendSingleAsync(IpcCommandType.SetFirewallMode, SelectedFirewallMode, cancellationToken);
-            if (!string.IsNullOrWhiteSpace(fwResp.Message)) messages.Add(fwResp.Message);
+            if (!string.IsNullOrWhiteSpace(fwResp.Message))
+            {
+                messages.Add(fwResp.Message);
+                if (fwResp.Message.Contains("queued", StringComparison.OrdinalIgnoreCase)) anyQueued = true;
+            }
 
-            ActionFeedbackMessage = string.Join(" | ", messages.Distinct());
-            await RefreshStatusAsync(cancellationToken);
+            SetFeedback(string.Join(" | ", messages.Distinct()), anyQueued ? "Warning" : "Success");
+            await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
         }
         catch (Exception ex)
         {
-            ActionFeedbackMessage = $"IPC error: {ex.Message}";
+            SetFeedback($"IPC error: {ex.Message}", "Error");
+        }
+        finally
+        {
+            IsBusy = false;
         }
     }
 
     [RelayCommand]
     private Task ApplyWebFilterAsync(CancellationToken cancellationToken)
     {
+        var enabledPacks = CategoryPackItems
+            .Where(i => i.IsEnabled)
+            .Select(i => i.Pack)
+            .ToHashSet();
+
+        var mixedBlocks = MixedServiceItems
+            .Where(i => i.Scope != MixedServiceScope.Off)
+            .Select(i => new MixedServiceBlock(i.Service, i.Scope))
+            .ToList();
+
         var next = _localPolicy.Configuration.WebFilter with
         {
             BlockedDomains = SplitTokens(BlockedDomainsInput),
             AllowedWebPatterns = SplitTokens(AllowedWebPatternsInput),
             BlockedKeywords = SplitTokens(BlockedKeywordsInput),
+            IgnoredKeywords = SplitTokens(IgnoredKeywordsInput),
             SafeSearchEnforced = SafeSearchEnforced,
-            HostsProtectionEnabled = HostsProtectionEnabled
+            HostsProtectionEnabled = HostsProtectionEnabled,
+            EnabledCategoryPacks = enabledPacks,
+            MixedServiceBlocks = mixedBlocks,
+            SearchEngineMode = SelectedSearchEngineMode,
+            KeywordScope = SelectedKeywordScope
         };
         return SendMutationAsync(IpcCommandType.SetWebFilter, next, cancellationToken);
     }
@@ -534,20 +849,9 @@ public sealed partial class MainViewModel : ObservableObject
     private Task ApplyBrowserHardeningAsync(CancellationToken cancellationToken)
     {
         var forced = SplitTokens(ForcedExtensionsInput);
-        var autoEnableManaged = ManagedBrowsersEnabled ||
-                                DisableIncognito ||
-                                DisableHistoryDeletion ||
-                                DisableGuestAndProfileCreation ||
-                                DisableDeveloperTools ||
-                                BlockInternalEscapeRoutes ||
-                                TextOnlyNoImagesMode ||
-                                ForceBrowserDoH ||
-                                SelectedYouTubeMode != YouTubeRestrictionMode.Unrestricted ||
-                                forced.Count > 0;
-
         var next = _localPolicy.Configuration.BrowserHardening with
         {
-            ManagedBrowsersEnabled = autoEnableManaged,
+            ManagedBrowsersEnabled = ManagedBrowsersEnabled,
             DisableIncognito = DisableIncognito,
             DisableHistoryDeletion = DisableHistoryDeletion,
             DisableGuestAndProfileCreation = DisableGuestAndProfileCreation,
@@ -556,6 +860,8 @@ public sealed partial class MainViewModel : ObservableObject
             BlockUnmanagedBrowsers = BlockUnmanagedBrowsers,
             TextOnlyNoImagesMode = TextOnlyNoImagesMode,
             ForceBrowserDoH = ForceBrowserDoH,
+            BlockInstallerDownloads = BlockInstallerDownloads,
+            LockSafeSearchUrlParameters = LockSafeSearchUrlParameters,
             YouTubeMode = SelectedYouTubeMode,
             ForcedExtensions = forced
         };
@@ -590,15 +896,46 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private Task ApplyDailyAllowanceAsync(CancellationToken cancellationToken)
+    private async Task ApplyDailyScheduleAsync(CancellationToken cancellationToken)
     {
+        if (!int.TryParse(ScheduleStartHourText, out var sh) || sh is < 0 or > 23 ||
+            !int.TryParse(ScheduleStartMinuteText, out var sm) || sm is < 0 or > 59 ||
+            !int.TryParse(ScheduleEndHourText, out var eh) || eh is < 0 or > 23 ||
+            !int.TryParse(ScheduleEndMinuteText, out var em) || em is < 0 or > 59)
+        {
+            SetFeedback("Enter valid schedule hours (0-23) and minutes (0-59).", "Warning");
+            return;
+        }
+
+        var next = _localPolicy.Configuration.AppBlocker.DailySchedule with
+        {
+            Enabled = ScheduleEnabled,
+            StartHour = sh,
+            StartMinute = sm,
+            EndHour = eh,
+            EndMinute = em,
+            EnforcesInternetBlackout = ScheduleInternetBlackout,
+            EnforcesFocusAppsAndWeb = ScheduleFocusAppsAndWeb
+        };
+        await SendMutationAsync(IpcCommandType.SetDailySchedule, next, cancellationToken);
+    }
+
+    [RelayCommand]
+    private async Task ApplyDailyAllowanceAsync(CancellationToken cancellationToken)
+    {
+        if (!int.TryParse(DailyAllowanceBudgetMinutesText, out var budget) || budget < 1)
+        {
+            SetFeedback("Enter a valid Daily Allowance budget (1-240 minutes).", "Warning");
+            return;
+        }
+
         var cfg = _localPolicy.Configuration.AppBlocker.DailyAllowance with
         {
             Enabled = DailyAllowanceEnabled,
-            DailyBudgetMinutes = Math.Clamp(DailyAllowanceBudgetMinutes, 1, 240),
+            DailyBudgetMinutes = Math.Clamp(budget, 1, 240),
             EligibleAppIdentifiers = SplitTokens(DailyAllowanceEligibleAppsInput)
         };
-        return SendMutationAsync(IpcCommandType.SetDailyAllowance, cfg, cancellationToken);
+        await SendMutationAsync(IpcCommandType.SetDailyAllowance, cfg, cancellationToken);
     }
 
     [RelayCommand]
@@ -618,6 +955,18 @@ public sealed partial class MainViewModel : ObservableObject
         SendMutationAsync(IpcCommandType.LockFocusSession, DateTimeOffset.UtcNow.AddHours(4), cancellationToken);
 
     [RelayCommand]
+    private async Task LockFocusCustomAsync(CancellationToken cancellationToken)
+    {
+        if (!int.TryParse(CustomFocusLockMinutesText, out var mins) || mins < 5 || mins > 43_200)
+        {
+            SetFeedback("Enter a custom focus lock duration between 5 and 43200 minutes (30 days).", "Warning");
+            return;
+        }
+
+        await SendMutationAsync(IpcCommandType.LockFocusSession, DateTimeOffset.UtcNow.AddMinutes(mins), cancellationToken);
+    }
+
+    [RelayCommand]
     private Task ApplyAdminDemotionAsync(CancellationToken cancellationToken) =>
         SendMutationAsync(IpcCommandType.SetDemoteAdminWhileLocked, DemoteAdminWhileLocked, cancellationToken);
 
@@ -631,7 +980,8 @@ public sealed partial class MainViewModel : ObservableObject
             CommandPromptLock = SelectedCommandPromptLock,
             HideRunDialog = HideRunDialog,
             DisableControlPanelAndSettings = DisableControlPanelAndSettings,
-            ExemptShellAndAdminTokens = SplitTokens(ExemptShellTokensInput)
+            ExemptShellAndAdminTokens = SplitTokens(ExemptShellTokensInput),
+            CustomBlockedProcessTokens = SplitTokens(CustomBlockedProcessTokensInput)
         };
         return SendMutationAsync(IpcCommandType.SetOsTamperLocks, opts, cancellationToken);
     }
@@ -670,34 +1020,61 @@ public sealed partial class MainViewModel : ObservableObject
             cancellationToken);
 
     [RelayCommand]
-    private async Task SetEmergencyPasscodeAsync(CancellationToken cancellationToken)
+    private async Task UnprotectSelectedFolderAsync(CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(NewPasscodeInput) || NewPasscodeInput.Trim().Length < 4)
+        if (SelectedProtectedFolder is null)
         {
-            ActionFeedbackMessage = "Enter a new emergency passcode of at least 4 characters.";
+            SetFeedback("Select a protected folder in the list first.", "Warning");
             return;
         }
 
-        await SendMutationAsync(
-            IpcCommandType.SetPasscode,
-            new SetPasscodeDto(NewPasscodeInput, string.IsNullOrWhiteSpace(OverridePasscodeInput) ? null : OverridePasscodeInput),
-            cancellationToken);
-        NewPasscodeInput = string.Empty;
+        await SendMutationAsync(IpcCommandType.UnprotectFolder, SelectedProtectedFolder.Path, cancellationToken);
     }
 
-    [RelayCommand]
-    private async Task OverrideSelectedPendingAsync(CancellationToken cancellationToken)
+    public async Task<bool> SetEmergencyPasscodeAsync(string newPasscode, string? currentPasscode, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(newPasscode) || newPasscode.Trim().Length < 4)
+        {
+            SetFeedback("Enter a new emergency passcode of at least 4 characters.", "Warning");
+            return false;
+        }
+
+        return await SendMutationAsync(
+            IpcCommandType.SetPasscode,
+            new SetPasscodeDto(newPasscode, string.IsNullOrWhiteSpace(currentPasscode) ? null : currentPasscode),
+            cancellationToken);
+    }
+
+    public Task<bool> ClearEmergencyPasscodeAsync(string? currentPasscode, CancellationToken cancellationToken) =>
+        SendMutationAsync(
+            IpcCommandType.ClearPasscode,
+            string.IsNullOrWhiteSpace(currentPasscode) ? null : currentPasscode,
+            cancellationToken);
+
+    public async Task<bool> OverrideSelectedPendingAsync(string passcode, CancellationToken cancellationToken)
     {
         if (SelectedPendingChange is null)
         {
-            ActionFeedbackMessage = "Select a pending change to override.";
-            return;
+            SetFeedback("Select a pending change to override.", "Warning");
+            return false;
         }
 
-        await SendMutationAsync(
+        if (string.IsNullOrWhiteSpace(passcode))
+        {
+            SetFeedback("Enter your emergency passcode to override.", "Warning");
+            return false;
+        }
+
+        return await SendMutationAsync(
             IpcCommandType.OverridePendingChange,
-            new OverridePendingChangeDto(SelectedPendingChange.Id, OverridePasscodeInput),
+            new OverridePendingChangeDto(SelectedPendingChange.Id, passcode),
             cancellationToken);
+    }
+
+    private void SetFeedback(string message, string tone)
+    {
+        ActionFeedbackMessage = message;
+        FeedbackTone = tone;
     }
 
     private Task<IpcResponse> SendSingleAsync<T>(IpcCommandType command, T payload, CancellationToken cancellationToken) =>
@@ -705,17 +1082,31 @@ public sealed partial class MainViewModel : ObservableObject
             new IpcRequest(Guid.NewGuid(), command, JsonSerializer.Serialize(payload, PolicyEngineJson.Options)),
             cancellationToken);
 
-    private async Task SendMutationAsync<T>(IpcCommandType command, T payload, CancellationToken cancellationToken)
+    private async Task<bool> SendMutationAsync<T>(IpcCommandType command, T payload, CancellationToken cancellationToken)
     {
+        if (IsBusy) return false;
+        IsBusy = true;
         try
         {
             var resp = await SendSingleAsync(command, payload, cancellationToken);
-            ActionFeedbackMessage = resp.Message ?? (resp.Ok ? "Applied." : "Failed.");
-            await RefreshStatusAsync(cancellationToken);
+            var msg = resp.Message ?? (resp.Ok ? "Applied." : "Failed.");
+            var tone = !resp.Ok
+                ? "Error"
+                : msg.Contains("queued", StringComparison.OrdinalIgnoreCase) || msg.Contains("cooldown", StringComparison.OrdinalIgnoreCase)
+                    ? "Warning"
+                    : "Success";
+            SetFeedback(msg, tone);
+            await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+            return resp.Ok;
         }
         catch (Exception ex)
         {
-            ActionFeedbackMessage = $"IPC error: {ex.Message}";
+            SetFeedback($"IPC error: {ex.Message}", "Error");
+            return false;
+        }
+        finally
+        {
+            IsBusy = false;
         }
     }
 
@@ -723,105 +1114,54 @@ public sealed partial class MainViewModel : ObservableObject
         raw.Split([',', ';', '\n', '\r'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-    private void ApplyPolicySnapshot(PolicyEngine snapshot)
+    private void ApplyPolicySnapshot(PolicyEngine snapshot, bool overwriteUserEdits)
     {
         _localPolicy = snapshot;
-        StandardDelayMinutes = snapshot.Cooldown.StandardDelay.TotalMinutes;
-        CriticalDelayHours = snapshot.Cooldown.CriticalMinimumDelay.TotalHours;
-        PermitDirectTightening = snapshot.Cooldown.PermitDirectTightening;
 
         HasEmergencyPasscode = snapshot.PasscodeDigest is not null;
         PasscodeStatusText = HasEmergencyPasscode
-            ? "Emergency passcode is configured (required to override cooldowns)"
+            ? "Emergency passcode configured (5-attempt lockout protection active)"
             : "No emergency passcode configured yet";
 
         var shields = snapshot.Configuration.Shields;
-        DemoteAdminWhileLocked = shields.DemoteAdminWhileLocked;
-        ServiceDaclHardeningEnabled = shields.ServiceDaclHardeningEnabled;
-        SafeModeRegistrationEnabled = shields.SafeModeRegistrationEnabled;
-        SystemTimeAndAuthProtectionEnabled = shields.SystemTimeAndAuthProtectionEnabled;
-        BlockShellsAndAdminToolsWhenLocked = shields.BlockShellsAndAdminToolsWhenLocked;
-        LockEnforcementFilesImmutable = shields.LockEnforcementFilesImmutable;
-        BlockVpnAndProxyAppsWhenLocked = shields.BlockVpnAndProxyAppsWhenLocked;
-        ProtectSensitiveSettingsPanesWhenLocked = shields.ProtectSensitiveSettingsPanesWhenLocked;
-
-        BlockedSettingsItems.Clear();
-        foreach (var item in shields.BlockedSettingsItems.OrderBy(s => s, StringComparer.OrdinalIgnoreCase))
-        {
-            BlockedSettingsItems.Add(item);
-        }
-        BlockedSettingsItemsInput = string.Join(", ", BlockedSettingsItems);
-
-        var osLocks = shields.OsTamperLocks;
-        DisableTaskManager = osLocks.DisableTaskManager;
-        DisableRegistryTools = osLocks.DisableRegistryTools;
-        SelectedCommandPromptLock = osLocks.CommandPromptLock;
-        HideRunDialog = osLocks.HideRunDialog;
-        DisableControlPanelAndSettings = osLocks.DisableControlPanelAndSettings;
-        ExemptShellTokensInput = string.Join(", ", osLocks.ExemptShellAndAdminTokens);
-
-        var appLocker = shields.AppLocker;
-        SelectedAppLockerMode = appLocker.Mode;
-        AppLockerBlockUnmanagedBrowsers = appLocker.BlockUnmanagedBrowsers;
-        AppLockerBlockAlwaysBlockedApps = appLocker.BlockAlwaysBlockedApps;
-        AppLockerBlockShells = appLocker.BlockShellsAndAdminTools;
-        AppLockerCustomDenyPathsInput = string.Join(", ", appLocker.CustomDenyPaths);
-        AppLockerCustomAllowPathsInput = string.Join(", ", appLocker.CustomAllowPaths);
-
-        var dns = snapshot.Configuration.Dns;
-        DnsEnforcementEnabled = dns.Enabled;
-        SelectedDnsProvider = DnsPresets.FirstOrDefault(p => p.Kind == dns.Provider.Kind) ?? dns.Provider;
-        SelectedFirewallMode = dns.FirewallMode;
-        AutoBindInterfaceDns = dns.AutoBindInterfaceDns;
-        EnforceSafeSearchAtDns = dns.EnforceSafeSearchAtDns;
-        DisableSmhnr = dns.DisableSmartMultiHomedNameResolution;
-        CaptivePortalBypassAllowed = dns.CaptivePortalBypassAllowed;
-        RemoteListsEnabled = snapshot.Configuration.RemoteLists.Enabled;
-
-        var wf = snapshot.Configuration.WebFilter;
-        BlockedDomainsInput = string.Join(", ", wf.BlockedDomains.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
-        AllowedWebPatternsInput = string.Join(", ", wf.AllowedWebPatterns.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
-        BlockedKeywordsInput = string.Join(", ", wf.BlockedKeywords.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
-        SafeSearchEnforced = wf.SafeSearchEnforced;
-        HostsProtectionEnabled = wf.HostsProtectionEnabled;
-
-        var bh = snapshot.Configuration.BrowserHardening;
-        ManagedBrowsersEnabled = bh.ManagedBrowsersEnabled;
-        DisableIncognito = bh.DisableIncognito;
-        DisableHistoryDeletion = bh.DisableHistoryDeletion;
-        DisableGuestAndProfileCreation = bh.DisableGuestAndProfileCreation;
-        DisableDeveloperTools = bh.DisableDeveloperTools;
-        BlockInternalEscapeRoutes = bh.BlockInternalBrowserEscapeRoutes;
-        BlockUnmanagedBrowsers = bh.BlockUnmanagedBrowsers;
-        TextOnlyNoImagesMode = bh.TextOnlyNoImagesMode;
-        ForceBrowserDoH = bh.ForceBrowserDoH;
-        SelectedYouTubeMode = bh.YouTubeMode;
-        ForcedExtensionsInput = string.Join(", ", bh.ForcedExtensions.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        TempAdminStatusText = shields.TemporaryAdminWindowUntil is { } adminUntil && adminUntil > DateTimeOffset.UtcNow
+            ? $"Temporary Admin Window active ({FormatRemaining(adminUntil - DateTimeOffset.UtcNow)})"
+            : string.Empty;
 
         var ab = snapshot.Configuration.AppBlocker;
-        SelectedNewAppGuard = ab.NewAppGuard;
-        FocusModeEnabled = ab.FocusModeEnabled;
-        AlwaysBlockedAppsInput = string.Join(", ", ab.AlwaysBlockedAppIdentifiers.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
-        FocusBlockedAppsInput = string.Join(", ", ab.BlockedAppIdentifiers.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
-        ApprovedAppsInput = string.Join(", ", ab.ApprovedAppIdentifiers.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
-        DailyAllowanceEnabled = ab.DailyAllowance.Enabled;
-        DailyAllowanceBudgetMinutes = ab.DailyAllowance.DailyBudgetMinutes;
-        DailyAllowanceEligibleAppsInput = string.Join(", ", ab.DailyAllowance.EligibleAppIdentifiers.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
-
-        ProtectedFolders.Clear();
-        foreach (var f in snapshot.Configuration.ResourceProtection.ProtectedFolders)
-        {
-            ProtectedFolders.Add(f);
-        }
+        var remainingBudgetSecs = Math.Max(0, ab.DailyAllowance.DailyBudgetMinutes * 60 - ab.ActiveAllowanceLease.SecondsUsedToday);
+        DailyAllowanceStatusText = !ab.DailyAllowance.Enabled
+            ? "Daily Allowance is disabled."
+            : ab.ActiveAllowanceLease.IsActive(DateTimeOffset.UtcNow)
+                ? $"Allowance Break ACTIVE ({FormatRemaining(ab.ActiveAllowanceLease.ActiveUntil!.Value - DateTimeOffset.UtcNow)})"
+                : $"Budget remaining today: {remainingBudgetSecs / 60}m {remainingBudgetSecs % 60}s of {ab.DailyAllowance.DailyBudgetMinutes}m";
 
         TotalProcessBlocks = snapshot.Stats.TotalProcessBlocks;
         TotalKeywordBlocks = snapshot.Stats.TotalKeywordBlocks;
         TotalTamperBlocks = snapshot.Stats.TotalTamperBlocks;
 
+        // Always update live read-only collections (preserving selection by Id/Path when possible).
+        var selectedPendingId = SelectedPendingChange?.Id;
         PendingChanges.Clear();
         foreach (var item in snapshot.PendingChanges)
         {
             PendingChanges.Add(item);
+        }
+        if (selectedPendingId is { } pid)
+        {
+            SelectedPendingChange = PendingChanges.FirstOrDefault(p => p.Id == pid);
+        }
+
+        var selectedFolderPath = SelectedProtectedFolder?.Path;
+        ProtectedFolders.Clear();
+        foreach (var f in snapshot.Configuration.ResourceProtection.ProtectedFolders)
+        {
+            ProtectedFolders.Add(f);
+        }
+        if (selectedFolderPath is not null)
+        {
+            SelectedProtectedFolder = ProtectedFolders.FirstOrDefault(f =>
+                string.Equals(f.Path, selectedFolderPath, StringComparison.OrdinalIgnoreCase));
         }
 
         AuditEntries.Clear();
@@ -835,5 +1175,118 @@ public sealed partial class MainViewModel : ObservableObject
         {
             RecentBlockedEvents.Add(evt);
         }
+
+        // During background 5s auto-refresh, don't clobber unsaved form inputs the user is actively typing!
+        if (!overwriteUserEdits)
+        {
+            return;
+        }
+
+        StandardDelayMinutesText = ((int)Math.Round(snapshot.Cooldown.StandardDelay.TotalMinutes)).ToString();
+        CriticalDelayHoursText = snapshot.Cooldown.CriticalMinimumDelay.TotalHours.ToString("0.#");
+        PermitDirectTightening = snapshot.Cooldown.PermitDirectTightening;
+
+        DemoteAdminWhileLocked = shields.DemoteAdminWhileLocked;
+        ServiceDaclHardeningEnabled = shields.ServiceDaclHardeningEnabled;
+        SafeModeRegistrationEnabled = shields.SafeModeRegistrationEnabled;
+        SystemTimeAndAuthProtectionEnabled = shields.SystemTimeAndAuthProtectionEnabled;
+        BlockShellsAndAdminToolsWhenLocked = shields.BlockShellsAndAdminToolsWhenLocked;
+        LockEnforcementFilesImmutable = shields.LockEnforcementFilesImmutable;
+        BlockVpnAndProxyAppsWhenLocked = shields.BlockVpnAndProxyAppsWhenLocked;
+        ProtectSensitiveSettingsPanesWhenLocked = shields.ProtectSensitiveSettingsPanesWhenLocked;
+        BlockedSettingsItemsInput = string.Join(", ", shields.BlockedSettingsItems.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+
+        var osLocks = shields.OsTamperLocks;
+        DisableTaskManager = osLocks.DisableTaskManager;
+        DisableRegistryTools = osLocks.DisableRegistryTools;
+        SelectedCommandPromptLock = osLocks.CommandPromptLock;
+        HideRunDialog = osLocks.HideRunDialog;
+        DisableControlPanelAndSettings = osLocks.DisableControlPanelAndSettings;
+        ExemptShellTokensInput = string.Join(", ", osLocks.ExemptShellAndAdminTokens);
+        CustomBlockedProcessTokensInput = string.Join(", ", osLocks.CustomBlockedProcessTokens);
+
+        var appLocker = shields.AppLocker;
+        SelectedAppLockerMode = appLocker.Mode;
+        AppLockerBlockUnmanagedBrowsers = appLocker.BlockUnmanagedBrowsers;
+        AppLockerBlockAlwaysBlockedApps = appLocker.BlockAlwaysBlockedApps;
+        AppLockerBlockShells = appLocker.BlockShellsAndAdminTools;
+        AppLockerCustomDenyPathsInput = string.Join(", ", appLocker.CustomDenyPaths);
+        AppLockerCustomAllowPathsInput = string.Join(", ", appLocker.CustomAllowPaths);
+
+        var dns = snapshot.Configuration.Dns;
+        DnsEnforcementEnabled = dns.Enabled;
+        if (dns.Provider.Kind == DnsProviderKind.CustomDoH)
+        {
+            UseCustomDohProvider = true;
+            CustomDohNameInput = dns.Provider.DisplayName;
+            CustomDohUrlInput = dns.Provider.ServerUrl;
+            CustomDohIpsInput = string.Join(", ", dns.Provider.ServerAddresses);
+        }
+        else
+        {
+            UseCustomDohProvider = false;
+            SelectedDnsProvider = DnsPresets.FirstOrDefault(p => p.Kind == dns.Provider.Kind) ?? DnsProvider.CleanBrowsingFamily;
+        }
+        SelectedFirewallMode = dns.FirewallMode;
+        AutoBindInterfaceDns = dns.AutoBindInterfaceDns;
+        EnforceSafeSearchAtDns = dns.EnforceSafeSearchAtDns;
+        BlockQuicAndDohBypassIps = dns.BlockQuicAndDohBypassIps;
+        DisableSmhnr = dns.DisableSmartMultiHomedNameResolution;
+        CaptivePortalBypassAllowed = dns.CaptivePortalBypassAllowed;
+        RemoteListsEnabled = snapshot.Configuration.RemoteLists.Enabled;
+
+        var wf = snapshot.Configuration.WebFilter;
+        BlockedDomainsInput = string.Join(", ", wf.BlockedDomains.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        AllowedWebPatternsInput = string.Join(", ", wf.AllowedWebPatterns.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        BlockedKeywordsInput = string.Join(", ", wf.BlockedKeywords.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        IgnoredKeywordsInput = string.Join(", ", wf.IgnoredKeywords.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        SafeSearchEnforced = wf.SafeSearchEnforced;
+        HostsProtectionEnabled = wf.HostsProtectionEnabled;
+        SelectedSearchEngineMode = wf.SearchEngineMode;
+        SelectedKeywordScope = wf.KeywordScope;
+
+        foreach (var item in CategoryPackItems)
+        {
+            item.IsEnabled = wf.EnabledCategoryPacks.Contains(item.Pack);
+        }
+
+        var mixedLookup = wf.MixedServiceBlocks.ToDictionary(m => m.Service, m => m.Scope);
+        foreach (var item in MixedServiceItems)
+        {
+            item.Scope = mixedLookup.TryGetValue(item.Service, out var sc) ? sc : MixedServiceScope.Off;
+        }
+
+        var bh = snapshot.Configuration.BrowserHardening;
+        ManagedBrowsersEnabled = bh.ManagedBrowsersEnabled;
+        DisableIncognito = bh.DisableIncognito;
+        DisableHistoryDeletion = bh.DisableHistoryDeletion;
+        DisableGuestAndProfileCreation = bh.DisableGuestAndProfileCreation;
+        DisableDeveloperTools = bh.DisableDeveloperTools;
+        BlockInternalEscapeRoutes = bh.BlockInternalBrowserEscapeRoutes;
+        BlockUnmanagedBrowsers = bh.BlockUnmanagedBrowsers;
+        TextOnlyNoImagesMode = bh.TextOnlyNoImagesMode;
+        ForceBrowserDoH = bh.ForceBrowserDoH;
+        BlockInstallerDownloads = bh.BlockInstallerDownloads;
+        LockSafeSearchUrlParameters = bh.LockSafeSearchUrlParameters;
+        SelectedYouTubeMode = bh.YouTubeMode;
+        ForcedExtensionsInput = string.Join(", ", bh.ForcedExtensions.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+
+        SelectedNewAppGuard = ab.NewAppGuard;
+        FocusModeEnabled = ab.FocusModeEnabled;
+        AlwaysBlockedAppsInput = string.Join(", ", ab.AlwaysBlockedAppIdentifiers.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        FocusBlockedAppsInput = string.Join(", ", ab.BlockedAppIdentifiers.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        ApprovedAppsInput = string.Join(", ", ab.ApprovedAppIdentifiers.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+
+        ScheduleEnabled = ab.DailySchedule.Enabled;
+        ScheduleStartHourText = ab.DailySchedule.StartHour.ToString();
+        ScheduleStartMinuteText = ab.DailySchedule.StartMinute.ToString();
+        ScheduleEndHourText = ab.DailySchedule.EndHour.ToString();
+        ScheduleEndMinuteText = ab.DailySchedule.EndMinute.ToString();
+        ScheduleInternetBlackout = ab.DailySchedule.EnforcesInternetBlackout;
+        ScheduleFocusAppsAndWeb = ab.DailySchedule.EnforcesFocusAppsAndWeb;
+
+        DailyAllowanceEnabled = ab.DailyAllowance.Enabled;
+        DailyAllowanceBudgetMinutesText = ab.DailyAllowance.DailyBudgetMinutes.ToString();
+        DailyAllowanceEligibleAppsInput = string.Join(", ", ab.DailyAllowance.EligibleAppIdentifiers.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
     }
 }

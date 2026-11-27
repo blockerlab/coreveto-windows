@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
@@ -10,19 +11,27 @@ using Microsoft.Extensions.Logging;
 namespace CoreGuard.Service.Network;
 
 /// <summary>
-/// Dual-stack (127.0.0.1 &amp; [::1], UDP + TCP) loopback DNS server with RFC 8484 DoH upstream forwarding,
-/// direct-IP DoH bootstrap resolution (preventing 127.0.0.1 DNS deadlocks), in-memory SafeSearch CNAME/VIP
-/// resolution, and zero-restart blocklist reloads.
+/// Dual-stack (127.0.0.1 &amp; [::1], UDP + persistent RFC 7766 TCP) loopback DNS server with:
+/// - Direct-IP RFC 8484 DoH upstream forwarding (preventing 127.0.0.1 DNS deadlocks)
+/// - Bounded TTL-respecting in-memory DNS response cache (drops repeat queries to &lt;1ms)
+/// - Concurrency-capped UDP workers and FORMERR handling
+/// - In-memory SafeSearch CNAME/VIP resolution and zero-restart blocklist reloads
 /// </summary>
 public sealed class LocalDnsServer : ILocalDnsServer
 {
     private sealed record CachedTargetIps(IReadOnlyList<IPAddress> Addresses, DateTimeOffset ExpiresUtc);
+    private sealed record CachedDnsResponse(byte[] WireBytes, DateTimeOffset ExpiresUtc);
+
+    private const int MaxResponseCacheEntries = 4096;
+    private const int MaxConcurrentUdpQueries = 64;
 
     private readonly HttpClient _httpClient;
     private readonly DohBootstrapResolver? _bootstrapResolver;
     private readonly ILogger<LocalDnsServer> _logger;
     private readonly DnsFilterEngine _filterEngine = new();
     private readonly ConcurrentDictionary<string, CachedTargetIps> _safeSearchTargetCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, CachedDnsResponse> _responseCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _udpConcurrency = new(MaxConcurrentUdpQueries, MaxConcurrentUdpQueries);
 
     private CancellationTokenSource? _runCts;
     private UdpClient? _udpV4;
@@ -32,6 +41,8 @@ public sealed class LocalDnsServer : ILocalDnsServer
     private Task? _loopTask;
 
     private volatile string _upstreamDohUrl = DnsProvider.CleanBrowsingFamily.ServerUrl;
+    private long _lastUpstreamLatencyMs;
+    private int _upstreamHealthy = 1;
 
     public LocalDnsServer(
         HttpClient httpClient,
@@ -44,8 +55,11 @@ public sealed class LocalDnsServer : ILocalDnsServer
     }
 
     public int ListenPort { get; init; } = 53;
-    public bool IsRunning => _runCts is { IsCancellationRequested: false } &&
-                             (_udpV4 is not null || _udpV6 is not null || _tcpV4 is not null || _tcpV6 is not null);
+    public bool IsIpv4Running => _runCts is { IsCancellationRequested: false } && (_udpV4 is not null || _tcpV4 is not null);
+    public bool IsIpv6Running => _runCts is { IsCancellationRequested: false } && (_udpV6 is not null || _tcpV6 is not null);
+    public bool IsRunning => IsIpv4Running || IsIpv6Running;
+    public long LastUpstreamLatencyMs => Interlocked.Read(ref _lastUpstreamLatencyMs);
+    public bool IsUpstreamHealthy => Volatile.Read(ref _upstreamHealthy) == 1;
     public Action<string, string>? OnQueryBlocked { get; set; }
 
     public Task StartAsync(
@@ -121,7 +135,7 @@ public sealed class LocalDnsServer : ILocalDnsServer
             runCts.Cancel();
             runCts.Dispose();
             _runCts = null;
-            _logger.LogError("LocalDnsServer could not bind ANY loopback socket on port {Port}. DNS enforcement will remain inactive to prevent blackholing traffic.", ListenPort);
+            _logger.LogError("LocalDnsServer could not bind ANY loopback socket on port {Port}. DNS enforcement will remain inactive.", ListenPort);
             return Task.CompletedTask;
         }
 
@@ -138,13 +152,18 @@ public sealed class LocalDnsServer : ILocalDnsServer
         IReadOnlySet<string>? remoteDomains,
         bool captivePortalGraceActive = false)
     {
-        if (!string.IsNullOrWhiteSpace(config.Dns.Provider.ServerUrl))
+        if (!string.IsNullOrWhiteSpace(config.Dns.Provider.ServerUrl) &&
+            !string.Equals(_upstreamDohUrl, config.Dns.Provider.ServerUrl, StringComparison.OrdinalIgnoreCase))
         {
             _upstreamDohUrl = config.Dns.Provider.ServerUrl;
+            _responseCache.Clear();
+            _safeSearchTargetCache.Clear();
         }
 
         _bootstrapResolver?.SetActiveProvider(config.Dns.Provider);
         _filterEngine.UpdateSnapshot(config, remoteDomains, captivePortalGraceActive);
+        // Clear cached allow responses so newly blocked domains take effect immediately.
+        _responseCache.Clear();
     }
 
     public async Task StopAsync(CancellationToken cancellationToken)
@@ -180,11 +199,13 @@ public sealed class LocalDnsServer : ILocalDnsServer
         _tcpV4 = null;
         _tcpV6 = null;
         _loopTask = null;
+        _responseCache.Clear();
     }
 
     public async ValueTask DisposeAsync()
     {
         await StopAsync(CancellationToken.None);
+        _udpConcurrency.Dispose();
     }
 
     private async Task RunUdpLoopAsync(UdpClient udp, string label, CancellationToken ct)
@@ -194,6 +215,11 @@ public sealed class LocalDnsServer : ILocalDnsServer
             try
             {
                 var received = await udp.ReceiveAsync(ct);
+                if (!_udpConcurrency.Wait(0))
+                {
+                    continue; // Shed excess burst load cleanly rather than spawning unbounded tasks.
+                }
+
                 _ = Task.Run(async () =>
                 {
                     try
@@ -207,6 +233,10 @@ public sealed class LocalDnsServer : ILocalDnsServer
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
                         _logger.LogDebug(ex, "Error processing UDP DNS query on {Label}.", label);
+                    }
+                    finally
+                    {
+                        _udpConcurrency.Release();
                     }
                 }, ct);
             }
@@ -257,31 +287,45 @@ public sealed class LocalDnsServer : ILocalDnsServer
             var lenBuf = new byte[2];
             try
             {
-                await ReadExactAsync(stream, lenBuf, ct);
-                var msgLen = BinaryPrimitives.ReadUInt16BigEndian(lenBuf);
-                if (msgLen < 12 || msgLen > 4096)
+                // RFC 7766: handle multiple sequential DNS queries over one TCP connection with idle timeout.
+                for (var queries = 0; queries < 32 && !ct.IsCancellationRequested; queries++)
                 {
-                    return;
+                    using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    idleCts.CancelAfter(TimeSpan.FromSeconds(10));
+
+                    if (!await TryReadExactAsync(stream, lenBuf, idleCts.Token))
+                    {
+                        break;
+                    }
+
+                    var msgLen = BinaryPrimitives.ReadUInt16BigEndian(lenBuf);
+                    if (msgLen < 12 || msgLen > 4096)
+                    {
+                        break;
+                    }
+
+                    var queryBuf = new byte[msgLen];
+                    if (!await TryReadExactAsync(stream, queryBuf, idleCts.Token))
+                    {
+                        break;
+                    }
+
+                    var response = await HandleDnsPacketAsync(queryBuf, ct);
+                    if (response is null || response.Length > ushort.MaxValue)
+                    {
+                        continue;
+                    }
+
+                    var respLenBuf = new byte[2];
+                    BinaryPrimitives.WriteUInt16BigEndian(respLenBuf, (ushort)response.Length);
+                    await stream.WriteAsync(respLenBuf, ct);
+                    await stream.WriteAsync(response, ct);
+                    await stream.FlushAsync(ct);
                 }
-
-                var queryBuf = new byte[msgLen];
-                await ReadExactAsync(stream, queryBuf, ct);
-
-                var response = await HandleDnsPacketAsync(queryBuf, ct);
-                if (response is null || response.Length > ushort.MaxValue)
-                {
-                    return;
-                }
-
-                var respLenBuf = new byte[2];
-                BinaryPrimitives.WriteUInt16BigEndian(respLenBuf, (ushort)response.Length);
-                await stream.WriteAsync(respLenBuf, ct);
-                await stream.WriteAsync(response, ct);
-                await stream.FlushAsync(ct);
             }
             catch (Exception ex) when (ex is IOException or OperationCanceledException)
             {
-                // Client disconnected.
+                // Client disconnected or idle timeout elapsed.
             }
         }
     }
@@ -290,6 +334,17 @@ public sealed class LocalDnsServer : ILocalDnsServer
     {
         if (!DnsWireCodec.TryParseQuery(packet, out var query) || query is null)
         {
+            // Return minimal FORMERR when a 12-byte DNS header is present rather than blackholing.
+            if (packet.Length >= 12)
+            {
+                var formErr = new byte[12];
+                formErr[0] = packet[0];
+                formErr[1] = packet[1];
+                formErr[2] = 0x80; // QR=1
+                formErr[3] = (byte)DnsResponseCode.FormatError;
+                return formErr;
+            }
+
             return null;
         }
 
@@ -303,8 +358,6 @@ public sealed class LocalDnsServer : ILocalDnsServer
 
             case DnsDecisionKind.RewriteSafeSearchCname when !string.IsNullOrEmpty(decision.SafeSearchTarget):
             {
-                // For HTTPS/SVCB queries on SafeSearch domains, return NODATA so browsers fall back
-                // cleanly to A/AAAA against the SafeSearch VIP rather than bypassing via SVCB hints.
                 if (query.Question.Type is DnsRecordType.HTTPS or DnsRecordType.SVCB)
                 {
                     return DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.NoError);
@@ -315,8 +368,105 @@ public sealed class LocalDnsServer : ILocalDnsServer
             }
 
             default:
-                return await ForwardViaDohAsync(query, ct);
+                return await ForwardWithCacheAsync(query, ct);
         }
+    }
+
+    private async Task<byte[]> ForwardWithCacheAsync(DnsQueryPacket query, CancellationToken ct)
+    {
+        var cacheKey = $"{query.Question.Name.ToLowerInvariant()}:{(ushort)query.Question.Type}:{(ushort)query.Question.Class}";
+        var now = DateTimeOffset.UtcNow;
+
+        if (_responseCache.TryGetValue(cacheKey, out var cached) && cached.ExpiresUtc > now)
+        {
+            return DnsWireCodec.RewriteTransactionId(cached.WireBytes, query.TransactionId);
+        }
+
+        var raw = await ForwardViaDohAsync(query, ct);
+        // Only cache clean NOERROR responses with at least 1 answer/authority record (never cache SERVFAIL).
+        if (raw.Length >= 12 && (raw[3] & 0x0F) == (byte)DnsResponseCode.NoError)
+        {
+            if (_responseCache.Count >= MaxResponseCacheEntries)
+            {
+                EvictExpiredCacheEntries(now);
+            }
+
+            var ttlSeconds = ExtractMinAnswerTtlSeconds(raw, defaultSeconds: 60);
+            _responseCache[cacheKey] = new CachedDnsResponse(raw, now.AddSeconds(ttlSeconds));
+        }
+
+        return raw;
+    }
+
+    private void EvictExpiredCacheEntries(DateTimeOffset now)
+    {
+        var removed = 0;
+        foreach (var kv in _responseCache)
+        {
+            if (kv.Value.ExpiresUtc <= now)
+            {
+                if (_responseCache.TryRemove(kv.Key, out _))
+                {
+                    removed++;
+                }
+            }
+        }
+
+        if (removed < MaxResponseCacheEntries / 4)
+        {
+            _responseCache.Clear();
+        }
+    }
+
+    private static int ExtractMinAnswerTtlSeconds(byte[] packet, int defaultSeconds)
+    {
+        try
+        {
+            if (packet.Length < 12) return defaultSeconds;
+            var qdCount = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(4, 2));
+            var anCount = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(6, 2));
+            if (anCount == 0) return 30;
+
+            var offset = 12;
+            for (var q = 0; q < qdCount; q++)
+            {
+                offset = SkipDnsName(packet, offset);
+                if (offset < 0 || offset + 4 > packet.Length) return defaultSeconds;
+                offset += 4; // QTYPE + QCLASS
+            }
+
+            var minTtl = int.MaxValue;
+            for (var a = 0; a < anCount; a++)
+            {
+                offset = SkipDnsName(packet, offset);
+                if (offset < 0 || offset + 10 > packet.Length) break;
+                var ttl = (int)Math.Min(int.MaxValue, BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(offset + 4, 4)));
+                var rdLen = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(offset + 8, 2));
+                if (ttl < minTtl) minTtl = ttl;
+                offset += 10 + rdLen;
+            }
+
+            if (minTtl == int.MaxValue) return defaultSeconds;
+            return Math.Clamp(minTtl, 15, 1800);
+        }
+        catch
+        {
+            return defaultSeconds;
+        }
+    }
+
+    private static int SkipDnsName(byte[] packet, int offset)
+    {
+        var guard = 0;
+        while (offset < packet.Length && guard++ < 128)
+        {
+            var len = packet[offset];
+            if (len == 0) return offset + 1;
+            if ((len & 0xC0) == 0xC0) return offset + 2;
+            offset += 1 + len;
+        }
+
+        return -1;
     }
 
     private async Task<IReadOnlyList<IPAddress>> ResolveSafeSearchTargetAsync(
@@ -349,6 +499,7 @@ public sealed class LocalDnsServer : ILocalDnsServer
 
     private async Task<byte[]> ForwardViaDohAsync(DnsQueryPacket query, CancellationToken ct)
     {
+        var sw = Stopwatch.StartNew();
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Post, _upstreamDohUrl)
@@ -364,29 +515,38 @@ public sealed class LocalDnsServer : ILocalDnsServer
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
 
             using var resp = await _httpClient.SendAsync(req, timeoutCts.Token);
+            sw.Stop();
             if (!resp.IsSuccessStatusCode)
             {
+                Volatile.Write(ref _upstreamHealthy, 0);
                 return DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.ServerFailure);
             }
 
             var bytes = await resp.Content.ReadAsByteArrayAsync(timeoutCts.Token);
-            return bytes.Length >= 12
-                ? DnsWireCodec.RewriteTransactionId(bytes, query.TransactionId)
-                : DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.ServerFailure);
+            if (bytes.Length >= 12)
+            {
+                Interlocked.Exchange(ref _lastUpstreamLatencyMs, sw.ElapsedMilliseconds);
+                Volatile.Write(ref _upstreamHealthy, 1);
+                return DnsWireCodec.RewriteTransactionId(bytes, query.TransactionId);
+            }
+
+            return DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.ServerFailure);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
+            Volatile.Write(ref _upstreamHealthy, 0);
             _logger.LogDebug("DoH upstream timed out for {QName}.", query.Question.Name);
             return DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.ServerFailure);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            Volatile.Write(ref _upstreamHealthy, 0);
             _logger.LogDebug(ex, "DoH upstream forward failed for {QName}.", query.Question.Name);
             return DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.ServerFailure);
         }
     }
 
-    private static async Task ReadExactAsync(Stream stream, byte[] buffer, CancellationToken ct)
+    private static async Task<bool> TryReadExactAsync(Stream stream, byte[] buffer, CancellationToken ct)
     {
         var readTotal = 0;
         while (readTotal < buffer.Length)
@@ -394,10 +554,12 @@ public sealed class LocalDnsServer : ILocalDnsServer
             var n = await stream.ReadAsync(buffer.AsMemory(readTotal, buffer.Length - readTotal), ct);
             if (n == 0)
             {
-                throw new EndOfStreamException();
+                return false;
             }
 
             readTotal += n;
         }
+
+        return true;
     }
 }

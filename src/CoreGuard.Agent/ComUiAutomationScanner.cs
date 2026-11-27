@@ -50,7 +50,9 @@ public sealed class ComUiAutomationScanner
     public static bool IsSettingsHostProcess(string processName) =>
         string.Equals(processName, "SystemSettings", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(processName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(processName, "mmc", StringComparison.OrdinalIgnoreCase);
+        string.Equals(processName, "mmc", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(processName, "control", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(processName, "rundll32", StringComparison.OrdinalIgnoreCase);
 
     public unsafe ForegroundWindowSnapshot? CaptureForegroundWindow()
     {
@@ -128,6 +130,42 @@ public sealed class ComUiAutomationScanner
         windowTitle = ReadWindowTitle(hwnd);
         targetHwnd = (nint)hwnd.Value;
         return true;
+    }
+
+    public unsafe SettingsUiElementInfo? InspectFocusedSettingsElement(string processName, string windowTitle)
+    {
+        var uia = GetThreadAutomation();
+        if (uia is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            var element = uia.GetFocusedElement();
+            if (element is null)
+            {
+                return null;
+            }
+
+            var elementName = SafeBstr(element.CurrentName);
+            var automationId = SafeBstr(element.CurrentAutomationId);
+            var toggleState = TryReadTogglePattern(element);
+            var currentValue = TryReadValuePattern(element);
+
+            return new SettingsUiElementInfo(
+                ProcessName: processName,
+                WindowTitle: windowTitle,
+                ElementName: elementName,
+                AutomationId: automationId,
+                ControlType: null,
+                ToggleIsOn: toggleState,
+                CurrentValue: currentValue);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
     }
 
     public unsafe SettingsUiElementInfo? InspectSettingsPoint(int x, int y, string processName, string windowTitle)

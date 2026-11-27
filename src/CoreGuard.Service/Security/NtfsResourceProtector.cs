@@ -1,5 +1,4 @@
 using System.Security.AccessControl;
-using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 using CoreGuard.Core.Models;
 using Microsoft.Extensions.Logging;
@@ -9,12 +8,30 @@ namespace CoreGuard.Service.Security;
 /// <summary>
 /// Windows NTFS App &amp; Folder Protector mirroring coreguard-mac ResourceProtectorManager.swift.
 /// Applies SYSTEM-managed Deny-Delete / Deny-Write NTFS ACLs on user-chosen folders &amp; executables
-/// while rejecting OS/profile roots and supporting Authenticode signer thumbprint verification.
+/// while rejecting OS/profile roots and automatically restoring ACLs when folders are unprotected or uninstalled.
 /// </summary>
 public sealed class NtfsResourceProtector(ILogger<NtfsResourceProtector> logger)
 {
+    private readonly HashSet<string> _trackedProtectedFolders = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _trackedProtectedApps = new(StringComparer.OrdinalIgnoreCase);
+
     public void Reconcile(ResourceProtectionPolicy policy, DateTimeOffset nowUtc, bool isUninstallAuthorized)
     {
+        var currentFolderPaths = policy.ProtectedFolders
+            .Select(f => f.Path)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        // Automatically clear NTFS Deny rules for any folder removed from ProtectedFolders.
+        foreach (var removed in _trackedProtectedFolders.Where(p => !currentFolderPaths.Contains(p)).ToList())
+        {
+            if (Directory.Exists(removed))
+            {
+                TryClearFolderDenyRules(removed);
+            }
+
+            _trackedProtectedFolders.Remove(removed);
+        }
+
         foreach (var folder in policy.ProtectedFolders)
         {
             if (!ResourceProtectionPolicy.IsSafeProtectableFolderPath(folder.Path) || !Directory.Exists(folder.Path))
@@ -25,11 +42,27 @@ public sealed class NtfsResourceProtector(ILogger<NtfsResourceProtector> logger)
             if (isUninstallAuthorized)
             {
                 TryClearFolderDenyRules(folder.Path);
+                _trackedProtectedFolders.Remove(folder.Path);
             }
             else
             {
                 TryApplyFolderProtection(folder.Path, folder.Mode);
+                _trackedProtectedFolders.Add(folder.Path);
             }
+        }
+
+        var currentAppPaths = policy.ProtectedApps
+            .Select(a => a.ExecutablePath)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var removedApp in _trackedProtectedApps.Where(p => !currentAppPaths.Contains(p)).ToList())
+        {
+            if (File.Exists(removedApp))
+            {
+                TryClearFileDenyRules(removedApp);
+            }
+
+            _trackedProtectedApps.Remove(removedApp);
         }
 
         foreach (var app in policy.ProtectedApps)
@@ -47,25 +80,8 @@ public sealed class NtfsResourceProtector(ILogger<NtfsResourceProtector> logger)
             else
             {
                 TryApplyExecutableProtection(app.ExecutablePath);
+                _trackedProtectedApps.Add(app.ExecutablePath);
             }
-        }
-    }
-
-    public static string? TryReadAuthenticodeThumbprint(string executablePath)
-    {
-        try
-        {
-            if (!File.Exists(executablePath))
-            {
-                return null;
-            }
-
-            using var cert = X509CertificateLoader.LoadCertificateFromFile(executablePath);
-            return cert.Thumbprint;
-        }
-        catch (Exception)
-        {
-            return null;
         }
     }
 
@@ -81,24 +97,45 @@ public sealed class NtfsResourceProtector(ILogger<NtfsResourceProtector> logger)
             RemoveExistingDenyRules(acl, usersSid);
             RemoveExistingDenyRules(acl, adminsSid);
 
-            var denyRights = mode switch
+            switch (mode)
             {
-                FolderProtectionMode.StrictImmutableVault =>
-                    FileSystemRights.Write | FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles,
-                FolderProtectionMode.PreserveContentsAppendFriendly =>
-                    FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.WriteData,
-                _ => FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles
-            };
+                case FolderProtectionMode.StrictImmutableVault:
+                {
+                    const FileSystemRights denyAll = FileSystemRights.Write | FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles;
+                    const InheritanceFlags inheritAll = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+                    acl.AddAccessRule(new FileSystemAccessRule(usersSid, denyAll, inheritAll, PropagationFlags.None, AccessControlType.Deny));
+                    acl.AddAccessRule(new FileSystemAccessRule(adminsSid, denyAll, inheritAll, PropagationFlags.None, AccessControlType.Deny));
+                    break;
+                }
 
-            var inheritance = mode == FolderProtectionMode.PreventFolderDeleteAllowAppWrites
-                ? InheritanceFlags.None
-                : InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+                case FolderProtectionMode.PreserveContentsAppendFriendly:
+                {
+                    // Allow creating new files in the directory (do NOT deny WriteData/CreateFiles on folders),
+                    // while denying deletion everywhere AND denying overwriting existing child files.
+                    const FileSystemRights denyDelete = FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles;
+                    const InheritanceFlags inheritAll = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+                    acl.AddAccessRule(new FileSystemAccessRule(usersSid, denyDelete, inheritAll, PropagationFlags.None, AccessControlType.Deny));
+                    acl.AddAccessRule(new FileSystemAccessRule(adminsSid, denyDelete, inheritAll, PropagationFlags.None, AccessControlType.Deny));
 
-            acl.AddAccessRule(new FileSystemAccessRule(usersSid, denyRights, inheritance, PropagationFlags.None, AccessControlType.Deny));
-            acl.AddAccessRule(new FileSystemAccessRule(adminsSid, denyRights, inheritance, PropagationFlags.None, AccessControlType.Deny));
+                    acl.AddAccessRule(new FileSystemAccessRule(usersSid, FileSystemRights.WriteData, InheritanceFlags.ObjectInherit, PropagationFlags.InheritOnly, AccessControlType.Deny));
+                    acl.AddAccessRule(new FileSystemAccessRule(adminsSid, FileSystemRights.WriteData, InheritanceFlags.ObjectInherit, PropagationFlags.InheritOnly, AccessControlType.Deny));
+                    break;
+                }
+
+                default: // PreventFolderDeleteAllowAppWrites
+                {
+                    // Apps can create and edit files, while deleting the folder or its files/subfolders is denied.
+                    const FileSystemRights denyDelete = FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles;
+                    const InheritanceFlags inheritAll = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+                    acl.AddAccessRule(new FileSystemAccessRule(usersSid, denyDelete, inheritAll, PropagationFlags.None, AccessControlType.Deny));
+                    acl.AddAccessRule(new FileSystemAccessRule(adminsSid, denyDelete, inheritAll, PropagationFlags.None, AccessControlType.Deny));
+                    break;
+                }
+            }
+
             dirInfo.SetAccessControl(acl);
         }
-        catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException)
+        catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException or PrivilegeNotHeldException)
         {
             logger.LogDebug(ex, "Skipping NTFS folder ACL lock on {Path}.", folderPath);
         }
@@ -141,7 +178,7 @@ public sealed class NtfsResourceProtector(ILogger<NtfsResourceProtector> logger)
             acl.AddAccessRule(new FileSystemAccessRule(adminsSid, denyRights, AccessControlType.Deny));
             fileInfo.SetAccessControl(acl);
         }
-        catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException)
+        catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException or PrivilegeNotHeldException)
         {
             logger.LogDebug(ex, "Skipping NTFS executable ACL lock on {Path}.", executablePath);
         }

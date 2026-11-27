@@ -20,8 +20,13 @@ public static class AdminDemotionPlanner
     public static bool IsEligibleUserAdminSid(string sid)
     {
         var trimmed = sid.Trim();
-        // Domain / local user SIDs start with S-1-5-21-... and end with RID >= 1000.
-        // Built-in RID-500 Administrator (-500) is NEVER eligible so WinRE/emergency recovery isn't broken.
+        // Local/AD domain user SIDs start with S-1-5-21-... (RID >= 1000; built-in RID-500 NEVER eligible).
+        // Microsoft Entra ID (Azure AD) user SIDs start with S-1-12-1-... (always non-built-in user accounts).
+        if (trimmed.StartsWith("S-1-12-1-", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
         if (!trimmed.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase))
         {
             return false;

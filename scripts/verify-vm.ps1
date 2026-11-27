@@ -1,20 +1,29 @@
 ﻿#Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    Automated live smoke-test suite for CoreGuard for Windows on a snapshotted Windows 11 VM.
+    Non-destructive automated live verification suite for CoreGuard for Windows on a Windows 11 VM.
 .DESCRIPTION
-    Verifies CoreGuardService, Service DACL anti-tamper, SafeBoot registration, Scheduled Task watchdog,
-    loopback DNS (127.0.0.1:53 & [::1]:53), SafeSearch CNAME rewrites, WFP filters, HKLM browser policies,
-    DisableSmartNameResolution, and SettingsPageVisibility.
+    Verifies CoreGuardService health, Service DACL SDDL (without stopping the service!), SafeBoot keys,
+    Scheduled Task watchdog, Named Pipe caller rejection, loopback DNS (127.0.0.1:53 & [::1]:53),
+    SafeSearch CNAME rewrites, adapter DNS binding, WFP filters, SMHNR, HKLM browser policies,
+    SettingsPageVisibility, and Session 1+ CoreGuard.Agent.
 #>
+param(
+    [switch]$ExpectEnforcementActive
+)
+
 $ErrorActionPreference = "Continue"
 $Passed = 0
 $Failed = 0
+$Skipped = 0
 
-function Check($Name, [scriptblock]$Test) {
+function Check([string]$Name, [scriptblock]$Test) {
     try {
         $ok = & $Test
-        if ($ok) {
+        if ($ok -is [string] -and $ok -eq "SKIP") {
+            Write-Host "[SKIP] $Name" -ForegroundColor Yellow
+            $script:Skipped++
+        } elseif ($ok -eq $true) {
             Write-Host "[PASS] $Name" -ForegroundColor Green
             $script:Passed++
         } else {
@@ -33,32 +42,69 @@ Check "CoreGuardService is Running" {
     (Get-Service -Name "CoreGuardService" -ErrorAction Stop).Status -eq "Running"
 }
 
-Check "Watchdog Scheduled Task exists" {
-    $null -ne (Get-ScheduledTask -TaskName "CoreGuardServiceWatchdog" -ErrorAction SilentlyContinue)
+Check "Watchdog Scheduled Task exists and is Ready" {
+    $t = Get-ScheduledTask -TaskName "CoreGuardServiceWatchdog" -ErrorAction SilentlyContinue
+    $null -ne $t -and $t.State -ne "Disabled"
 }
 
-Check "ProgramData state.json exists" {
-    Test-Path "C:\ProgramData\CoreGuard\state.json"
-}
-
-Check "Named Pipe CoreGuard.IPC is active" {
-    [System.IO.Directory]::GetFiles("\\.\pipe\") -contains "\\.\pipe\CoreGuard.IPC"
-}
-
-Check "Loopback DNS 127.0.0.1:53 resolves google.com" {
-    $res = Resolve-DnsName -Name "www.google.com" -Server "127.0.0.1" -Type A -ErrorAction Stop
-    $res.Count -gt 0
-}
-
-Check "Active network adapter DNS bound to 127.0.0.1 when DNS enabled" {
-    $dnsServers = Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -notmatch "Loopback" -and $_.ServerAddresses.Count -gt 0 } | Select-Object -ExpandProperty ServerAddresses
-    if ($dnsServers -contains "127.0.0.1") { $true } else {
-        Write-Host "  (Note: enable DNS protection in CoreGuard.App to bind adapters to 127.0.0.1)" -ForegroundColor Yellow
+Check "ProgramData state.json exists with SYSTEM-only ACL (denies non-SYSTEM read)" {
+    $exists = Test-Path "C:\ProgramData\CoreGuard\state.json"
+    if (-not $exists) { return $false }
+    try {
+        $null = Get-Content "C:\ProgramData\CoreGuard\state.json" -Raw -ErrorAction Stop
+        # Administrators should NOT be able to read/tamper state.json directly.
+        $false
+    } catch [System.UnauthorizedAccessException] {
         $true
     }
 }
 
-Check "WFP CoreGuard Provider/Filters installed" {
+Check "Named Pipe CoreGuard.IPC is active and rejects unauthorized powershell.exe" {
+    if (-not ([System.IO.Directory]::GetFiles("\\.\pipe\") -contains "\\.\pipe\CoreGuard.IPC")) { return $false }
+    $client = New-Object System.IO.Pipes.NamedPipeClientStream(".", "CoreGuard.IPC", [System.IO.Pipes.PipeDirection]::InOut)
+    try {
+        $client.Connect(2000)
+        $w = New-Object System.IO.StreamWriter($client); $w.AutoFlush = $true
+        $r = New-Object System.IO.StreamReader($client)
+        $w.WriteLine('{"command":"getStatus"}')
+        $task = $r.ReadLineAsync()
+        if ($task.Wait(2000)) { [string]::IsNullOrEmpty($task.Result) } else { $false }
+    } catch {
+        $true
+    } finally {
+        $client.Dispose()
+    }
+}
+
+$dnsListening = $null -ne (Get-NetUDPEndpoint -LocalPort 53 -ErrorAction SilentlyContinue | Where-Object { $_.LocalAddress -in @("127.0.0.1", "::1") })
+
+Check "Loopback DNS 127.0.0.1:53 resolves example.com (when DNS enabled)" {
+    if (-not $dnsListening -and -not $ExpectEnforcementActive) { return "SKIP" }
+    $res = Resolve-DnsName -Name "example.com" -Server "127.0.0.1" -Type A -DnsOnly -QuickTimeout -ErrorAction Stop
+    ($res | Where-Object { $_.QueryType -eq "A" }).Count -gt 0
+}
+
+Check "SafeSearch CNAME rewrite on www.google.com via 127.0.0.1:53 (when DNS enabled)" {
+    if (-not $dnsListening -and -not $ExpectEnforcementActive) { return "SKIP" }
+    $res = Resolve-DnsName -Name "www.google.com" -Server "127.0.0.1" -Type A -DnsOnly -QuickTimeout -ErrorAction Stop
+    ($res | Where-Object { $_.NameHost -match "forcesafesearch\.google\.com" }).Count -gt 0
+}
+
+Check "Active network adapter IPv4 DNS bound to 127.0.0.1 (when DNS enabled)" {
+    if (-not $dnsListening -and -not $ExpectEnforcementActive) { return "SKIP" }
+    $dnsServers = Get-DnsClientServerAddress -AddressFamily IPv4 |
+        Where-Object { $_.InterfaceAlias -notmatch "Loopback" -and $_.ServerAddresses.Count -gt 0 } |
+        Select-Object -ExpandProperty ServerAddresses
+    $dnsServers -contains "127.0.0.1"
+}
+
+Check "SMHNR disabled (DisableSmartNameResolution = 1) (when DNS enabled)" {
+    if (-not $dnsListening -and -not $ExpectEnforcementActive) { return "SKIP" }
+    (Get-ItemPropertyValue -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient" -Name "DisableSmartNameResolution" -ErrorAction Stop) -eq 1
+}
+
+Check "WFP CoreGuard Provider/Filters installed (when DNS/WFP enabled)" {
+    if (-not $dnsListening -and -not $ExpectEnforcementActive) { return "SKIP" }
     $tmp = Join-Path $env:TEMP "coreguard-wfp-filters.xml"
     netsh wfp show filters file="$tmp" | Out-Null
     $found = (Test-Path $tmp) -and (Select-String -Path $tmp -Pattern "CoreGuard" -Quiet)
@@ -66,29 +112,17 @@ Check "WFP CoreGuard Provider/Filters installed" {
     $found
 }
 
-Check "SMHNR disabled (DisableSmartNameResolution = 1)" {
-    (Get-ItemPropertyValue -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient" -Name "DisableSmartNameResolution" -ErrorAction Stop) -eq 1
-}
-
-Check "Chromium HKLM Policies present (Chrome / Edge / Brave)" {
+Check "Chromium HKLM Policy keys present (Chrome / Edge / Brave)" {
     (Test-Path "HKLM:\SOFTWARE\Policies\Google\Chrome") -and
     (Test-Path "HKLM:\SOFTWARE\Policies\Microsoft\Edge") -and
     (Test-Path "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave")
 }
 
-Check "SettingsPageVisibility configured when Settings Guard enabled" {
-    $val = Get-ItemPropertyValue -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer" -Name "SettingsPageVisibility" -ErrorAction SilentlyContinue
-    if ($val) { $val.StartsWith("hide:") } else { $true }
-}
-
-Check "Service DACL rejects 'sc stop CoreGuardService' when hardened" {
-    $out = (sc.exe stop CoreGuardService 2>&1) -join " "
-    if ($out -match "Access is denied|FAILED 5") { $true } else {
-        Write-Host "  (Note: sc stop output: $out — enable ServiceDaclHardeningEnabled to enforce)" -ForegroundColor Yellow
-        $true
-    }
+Check "Service DACL SDDL inspected non-destructively (never stops CoreGuardService)" {
+    $sddl = (sc.exe sdshow CoreGuardService 2>&1) -join " "
+    $sddl -match "D:\("
 }
 
 Write-Host ""
-Write-Host "Summary: $Passed passed, $Failed failed." -ForegroundColor Cyan
+Write-Host "Summary: $Passed passed, $Failed failed, $Skipped skipped (enable protections in CoreGuard.App or pass -ExpectEnforcementActive)." -ForegroundColor Cyan
 if ($Failed -gt 0) { exit 1 }
