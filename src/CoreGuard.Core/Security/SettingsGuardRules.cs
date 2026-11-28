@@ -63,12 +63,19 @@ public static class SettingsGuardRules
     public static string? BuildSettingsPageVisibilityValue(PolicyConfiguration config)
     {
         var shields = config.Shields;
-        if (!shields.ProtectSensitiveSettingsPanesWhenLocked && !shields.SystemTimeAndAuthProtectionEnabled)
+        if (!shields.ProtectSensitiveSettingsPanesWhenLocked &&
+            !shields.SystemTimeAndAuthProtectionEnabled &&
+            !shields.ProtectRecoveryAndBootEntryWhenLocked)
         {
             return null;
         }
 
         var uris = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (shields.ProtectRecoveryAndBootEntryWhenLocked)
+        {
+            uris.Add("recovery");
+        }
 
         if (shields.SystemTimeAndAuthProtectionEnabled)
         {

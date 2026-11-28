@@ -83,7 +83,24 @@ public static class ProcessPolicyEvaluator
     {
         "wsl", "wslhost", "wslservice", "windowssandbox", "windowssandboxclient",
         "virtualbox", "virtualboxvm", "vboxheadless", "vmware", "vmwarevmx",
-        "qemusystemx8664", "qemusystemaarch64", "vmconnect"
+        "qemusystemx8664", "qemusystemaarch64", "qemusystemi386", "qemu",
+        "vmconnect", "virtmgmt", "vmcreate",
+        "dockerdesktop", "comdockerbackend", "podmandesktop", "rancherdesktop", "utm",
+        "bluestacks", "hdplayer", "nox", "ldplayer", "dnplayer", "memu", "genymotion",
+        "sandboxie", "sandman", "sbiecontrol"
+    };
+
+    private static readonly HashSet<string> UsbBootAndDiskToolTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "rufus", "balenaetcher", "etcher", "ventoy2disk", "ventoyplugson",
+        "unetbootin", "mediacreationtool", "easybcd", "easyuefi",
+        "diskpart", "bcdedit", "reagentc", "bootrec", "diskmgmt",
+        "aomeipartition", "minitoolpartition", "win32diskimager", "poweriso", "ultraiso"
+    };
+
+    private static readonly HashSet<string> RecoveryEscapeToolTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "reagentc", "bcdedit", "msconfig", "rstrui", "bootrec", "easybcd", "easyuefi", "wbadmin"
     };
 
     private static readonly HashSet<string> StrictCliInterpreterTokens = new(StringComparer.OrdinalIgnoreCase)
@@ -163,7 +180,7 @@ public static class ProcessPolicyEvaluator
             }
         }
 
-        // 1b. Shields: Virtualization, Windows Sandbox & WSL escape hatches when locked.
+        // 1b. Shields: Virtualization, Windows Sandbox, WSL & emulators when locked.
         if (config.Shields.BlockVirtualizationAndWslWhenLocked && shieldsLocked)
         {
             var virtHit = canonicalTokens.FirstOrDefault(VirtualizationAndWslTokens.Contains);
@@ -172,6 +189,32 @@ public static class ProcessPolicyEvaluator
                 return new ProcessEnforcementDecision(
                     true,
                     $"Blocked virtualization/WSL tool while locked ({virtHit}).",
+                    BlockedEventKind.TamperAttempt);
+            }
+        }
+
+        // 1c. Shields: USB Boot-Creator & Disk/Partition Tools when locked.
+        if (config.Shields.BlockUsbBootAndDiskToolsWhenLocked && shieldsLocked)
+        {
+            var usbBootHit = canonicalTokens.FirstOrDefault(UsbBootAndDiskToolTokens.Contains);
+            if (usbBootHit is not null)
+            {
+                return new ProcessEnforcementDecision(
+                    true,
+                    $"Blocked USB boot/disk tool while locked ({usbBootHit}).",
+                    BlockedEventKind.TamperAttempt);
+            }
+        }
+
+        // 1d. Shields: Recovery & Boot-Entry Escape Tools when locked (protects WinRE/SafeBoot safely without disabling OS recovery).
+        if (config.Shields.ProtectRecoveryAndBootEntryWhenLocked && shieldsLocked)
+        {
+            var recHit = canonicalTokens.FirstOrDefault(RecoveryEscapeToolTokens.Contains);
+            if (recHit is not null)
+            {
+                return new ProcessEnforcementDecision(
+                    true,
+                    $"Blocked recovery/boot-entry modification tool while locked ({recHit}).",
                     BlockedEventKind.TamperAttempt);
             }
         }

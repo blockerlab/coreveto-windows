@@ -562,10 +562,31 @@
                                                Style="{StaticResource CoreGuardCheckboxHintStyle}" />
 
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                        <CheckBox Content="Block Virtualization, WSL &amp; Windows Sandbox When Locked" IsChecked="{Binding BlockVirtualizationAndWslWhenLocked}" />
+                                        <CheckBox Content="Block Virtualization, WSL, Emulators &amp; Containers When Locked" IsChecked="{Binding BlockVirtualizationAndWslWhenLocked}" />
                                         <Border Style="{StaticResource AdvancedBadgeBorderStyle}"><TextBlock Text="ADVANCED" Style="{StaticResource AdvancedBadgeTextStyle}" /></Border>
                                     </StackPanel>
-                                    <TextBlock Text="Blocks WSL, VMware, VirtualBox, and Windows Sandbox so an unfiltered secondary OS cannot be launched to bypass rules."
+                                    <TextBlock Text="Blocks WSL, Hyper-V, VMware, VirtualBox, QEMU, Docker, Sandboxie, Windows Sandbox, and Android emulators (BlueStacks/LDPlayer/Nox) while locked so guest OSes cannot bypass CoreGuard."
+                                               Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Block USB Boot-Creator &amp; Disk/Partition Tools When Locked" IsChecked="{Binding BlockUsbBootAndDiskToolsWhenLocked}" />
+                                        <Border Style="{StaticResource AdvancedBadgeBorderStyle}"><TextBlock Text="ADVANCED" Style="{StaticResource AdvancedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Blocks Rufus, Ventoy, Etcher, Media Creation Tool, EasyBCD, DiskPart, and Disk Management while locked so dual-boot or live-USB installers cannot be flashed."
+                                               Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Block Removable USB Storage Writes &amp; Executables When Locked" IsChecked="{Binding BlockRemovableUsbStorageWhenLocked}" />
+                                        <Border Style="{StaticResource CautionBadgeBorderStyle}"><TextBlock Text="CAUTION" Style="{StaticResource CautionBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Denies writing files to or running apps from USB flash drives and external drives while locked (USB keyboards, mice, audio, and monitors still work normally)."
+                                               Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Safe Recovery &amp; Boot-Entry Protection (Safe Mode + Recovery Guard)" IsChecked="{Binding ProtectRecoveryAndBootEntryWhenLocked}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                    </StackPanel>
+                                    <TextBlock Text="Keeps CoreGuard active in Windows Safe Mode, hides Windows Settings Recovery reset controls, and blocks bcdedit/reagentc/msconfig/rstrui without disabling WinRE or risking BitLocker lockouts."
                                                Style="{StaticResource CoreGuardCheckboxHintStyle}" />
 
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -590,6 +611,65 @@
                                     <TextBlock Text="Supports plain page names (proxy, vpn) or control-level rules created in the Element Picker tab (lock_on:..., lock_off:..., lock_value:...)."
                                                Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,12" />
                                     <ui:Button Content="Apply System Shields &amp; Settings Locks" Appearance="Primary" Command="{Binding ApplyShieldsCoreCommand}" />
+                                </StackPanel>
+                            </Border>
+
+                            <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,14,0,0">
+                                <StackPanel>
+                                    <DockPanel Margin="0,0,0,6">
+                                        <ui:Button DockPanel.Dock="Right" Content="Refresh Hardware Audit" Appearance="Secondary" IsEnabled="{Binding CanSubmitActions}" Command="{Binding RefreshHardwareAuditCommand}" />
+                                        <TextBlock Text="Hardware, Firmware &amp; Safe Recovery Audit" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" VerticalAlignment="Center" />
+                                    </DockPanel>
+                                    <TextBlock Text="CoreGuard inspects UEFI/Windows protections safely without running destructive boot edits (reagentc /disable or bcdedit), so Windows Updates and BitLocker stay healthy."
+                                               Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,10" />
+
+                                    <UniformGrid Columns="3" Margin="0,0,0,10">
+                                        <Border Background="{StaticResource CoreGuardWindowBackground}" BorderBrush="{StaticResource CoreGuardBorderBrush}" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,6,6">
+                                            <StackPanel>
+                                                <TextBlock Text="UEFI Secure Boot" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                                <TextBlock Text="{Binding HardwareAuditSecureBoot}" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
+                                            </StackPanel>
+                                        </Border>
+                                        <Border Background="{StaticResource CoreGuardWindowBackground}" BorderBrush="{StaticResource CoreGuardBorderBrush}" BorderThickness="1" CornerRadius="6" Padding="10" Margin="3,0,3,6">
+                                            <StackPanel>
+                                                <TextBlock Text="TPM 2.0 Security Chip" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                                <TextBlock Text="{Binding HardwareAuditTpm}" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
+                                            </StackPanel>
+                                        </Border>
+                                        <Border Background="{StaticResource CoreGuardWindowBackground}" BorderBrush="{StaticResource CoreGuardBorderBrush}" BorderThickness="1" CornerRadius="6" Padding="10" Margin="6,0,0,6">
+                                            <StackPanel>
+                                                <TextBlock Text="BitLocker Encryption (C:)" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                                <TextBlock Text="{Binding HardwareAuditBitLocker}" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
+                                            </StackPanel>
+                                        </Border>
+                                        <Border Background="{StaticResource CoreGuardWindowBackground}" BorderBrush="{StaticResource CoreGuardBorderBrush}" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,6,0">
+                                            <StackPanel>
+                                                <TextBlock Text="Safe Mode Shield Registration" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                                <TextBlock Text="{Binding HardwareAuditSafeBoot}" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
+                                            </StackPanel>
+                                        </Border>
+                                        <Border Background="{StaticResource CoreGuardWindowBackground}" BorderBrush="{StaticResource CoreGuardBorderBrush}" BorderThickness="1" CornerRadius="6" Padding="10" Margin="3,0,3,0">
+                                            <StackPanel>
+                                                <TextBlock Text="Windows Recovery (WinRE)" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                                <TextBlock Text="{Binding HardwareAuditWinRe}" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
+                                            </StackPanel>
+                                        </Border>
+                                        <Border Background="{StaticResource CoreGuardWindowBackground}" BorderBrush="{StaticResource CoreGuardBorderBrush}" BorderThickness="1" CornerRadius="6" Padding="10" Margin="6,0,0,0">
+                                            <StackPanel>
+                                                <TextBlock Text="Removable USB Storage Policy" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                                <TextBlock Text="{Binding HardwareAuditUsbLock}" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
+                                            </StackPanel>
+                                        </Border>
+                                    </UniformGrid>
+
+                                    <Border Background="{StaticResource CoreGuardWindowBackground}" BorderBrush="{StaticResource CoreGuardBorderBrush}" BorderThickness="1" CornerRadius="6" Padding="10">
+                                        <StackPanel>
+                                            <TextBlock Text="Firmware Anti-Bypass Checklist (Set Once in BIOS / UEFI):" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,4" />
+                                            <TextBlock Text="1. Set a BIOS / UEFI Administrator Password so boot order and Safe Mode options cannot be altered at power-on." FontSize="11.5" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" Margin="0,0,0,2" />
+                                            <TextBlock Text="2. Disable External USB / PXE Boot in UEFI so a live Linux or installer USB stick cannot boot another OS." FontSize="11.5" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" Margin="0,0,0,2" />
+                                            <TextBlock Text="3. Keep BitLocker + UEFI Secure Boot enabled so WinRE/offline disks cannot read or overwrite Windows system files." FontSize="11.5" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                    </Border>
                                 </StackPanel>
                             </Border>
                         </StackPanel>
@@ -716,6 +796,10 @@
                                     </StackPanel>
                                     <TextBlock Text="Routes all Windows DNS lookups through CoreGuard's encrypted local DNS filter on Windows 10 and 11 (supports 32-bit and ARM64)."
                                                Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <Border Background="{StaticResource CoreGuardWindowBackground}" BorderBrush="{StaticResource CoreGuardBorderBrush}" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,0,10">
+                                        <TextBlock Text="{Binding ActiveDnsProviderStatusText}" TextWrapping="Wrap" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                    </Border>
 
                                     <TextBlock Text="Upstream Filtering DNS Preset (Direct-IP DoH Bootstrap)" FontWeight="SemiBold" Margin="0,0,0,4" />
                                     <ComboBox ItemsSource="{Binding DnsPresets}" DisplayMemberPath="DisplayName" SelectedItem="{Binding SelectedDnsProvider}" AutomationProperties.Name="Upstream Filtering DNS Preset" Margin="0,0,0,10" />

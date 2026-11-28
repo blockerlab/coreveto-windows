@@ -349,6 +349,39 @@ public sealed partial class MainViewModel : ObservableObject
     private bool _blockVirtualizationAndWslWhenLocked;
 
     [ObservableProperty]
+    private bool _blockUsbBootAndDiskToolsWhenLocked;
+
+    [ObservableProperty]
+    private bool _blockRemovableUsbStorageWhenLocked;
+
+    [ObservableProperty]
+    private bool _protectRecoveryAndBootEntryWhenLocked;
+
+    [ObservableProperty]
+    private string _hardwareAuditSecureBoot = "Checking...";
+
+    [ObservableProperty]
+    private string _hardwareAuditTpm = "Checking...";
+
+    [ObservableProperty]
+    private string _hardwareAuditBitLocker = "Checking...";
+
+    [ObservableProperty]
+    private string _hardwareAuditSafeBoot = "Checking...";
+
+    [ObservableProperty]
+    private string _hardwareAuditWinRe = "Checking...";
+
+    [ObservableProperty]
+    private string _hardwareAuditUsbLock = "Off";
+
+    [ObservableProperty]
+    private string _hardwareAuditSummary = "Click 'Refresh Hardware Audit' to inspect UEFI Secure Boot, TPM, BitLocker, WinRE, and SafeBoot readiness.";
+
+    [ObservableProperty]
+    private string _activeDnsProviderStatusText = "Currently Active Upstream DNS: CleanBrowsing Family (185.228.168.168)";
+
+    [ObservableProperty]
     private CliSelfProtectionLevel _selectedCliSelfProtectionLevel = CliSelfProtectionLevel.Balanced;
 
     [ObservableProperty]
@@ -778,14 +811,20 @@ public sealed partial class MainViewModel : ObservableObject
                 ApplyPolicySnapshot(snapshot, overwriteUserEdits: !isAutoRefresh);
             }
 
+            if (!isAutoRefresh)
+            {
+                await RefreshHardwareAuditInternalAsync(cancellationToken);
+            }
+
             var cfg = snapshot?.Configuration ?? _localPolicy.Configuration;
             var agentNeeded = cfg.Shields.ProtectSensitiveSettingsPanesWhenLocked ||
-                              cfg.WebFilter.BlockedKeywords.Count > 0;
+                              cfg.WebFilter.BlockedKeywords.Count > 0 ||
+                              cfg.RemoteLists.Enabled;
             AgentStatusText = status.AgentConnected
                 ? "Connected (Session 1+)"
                 : (agentNeeded
                     ? "Starting / Reconnecting..."
-                    : "Standby (starts when Settings Guard or Keywords are enabled)");
+                    : "Standby (starts when Settings Guard, Keywords, or Remote Lists are enabled)");
 
             ServiceStatusSummary =
                 $"CoreGuard v{status.Version} | DNS: {DnsStatusText} | WFP: {WfpStatusText} | ETW: {(status.EtwProcessMonitorActive ? "On" : "Poll")} | Pending: {status.PendingChangeCount}";
@@ -823,6 +862,41 @@ public sealed partial class MainViewModel : ObservableObject
 
         var ips = SplitTokens(CustomDohIpsInput).ToArray();
         return DnsProvider.Custom(CustomDohNameInput, CustomDohUrlInput, ips);
+    }
+
+    [RelayCommand]
+    private async Task RefreshHardwareAuditAsync(CancellationToken cancellationToken)
+    {
+        if (IsBusy) return;
+        await _ipcGate.WaitAsync(cancellationToken);
+        IsBusy = true;
+        try
+        {
+            await RefreshHardwareAuditInternalAsync(cancellationToken);
+            SetFeedback("Refreshed hardware, firmware, and safe recovery security audit.", "Info");
+        }
+        finally
+        {
+            IsBusy = false;
+            _ipcGate.Release();
+        }
+    }
+
+    private async Task RefreshHardwareAuditInternalAsync(CancellationToken cancellationToken)
+    {
+        var audit = await _ipcClient.GetHardwareSecurityAuditAsync(cancellationToken);
+        if (audit is null)
+        {
+            return;
+        }
+
+        HardwareAuditSecureBoot = audit.SecureBootStatus;
+        HardwareAuditTpm = audit.TpmStatus;
+        HardwareAuditBitLocker = audit.BitLockerStatus;
+        HardwareAuditSafeBoot = audit.SafeBootRegistered ? "Registered (Minimal + Network)" : "Not Registered";
+        HardwareAuditWinRe = audit.WinReStatus;
+        HardwareAuditUsbLock = audit.UsbStorageLockActive ? "Active (Deny Write + Execute)" : "Off";
+        HardwareAuditSummary = audit.Summary;
     }
 
     [RelayCommand]
@@ -1049,7 +1123,10 @@ public sealed partial class MainViewModel : ObservableObject
             ProtectSensitiveSettingsPanesWhenLocked: currentShields.ProtectSensitiveSettingsPanesWhenLocked,
             BlockedSettingsItems: nextItems,
             BlockVirtualizationAndWslWhenLocked: currentShields.BlockVirtualizationAndWslWhenLocked,
-            CliSelfProtectionLevel: currentShields.CliSelfProtectionLevel);
+            CliSelfProtectionLevel: currentShields.CliSelfProtectionLevel,
+            BlockUsbBootAndDiskToolsWhenLocked: currentShields.BlockUsbBootAndDiskToolsWhenLocked,
+            BlockRemovableUsbStorageWhenLocked: currentShields.BlockRemovableUsbStorageWhenLocked,
+            ProtectRecoveryAndBootEntryWhenLocked: currentShields.ProtectRecoveryAndBootEntryWhenLocked);
         return SendMutationAsync(IpcCommandType.SetShieldsCore, dto, cancellationToken);
     }
 
@@ -1077,7 +1154,10 @@ public sealed partial class MainViewModel : ObservableObject
             ProtectSensitiveSettingsPanesWhenLocked: true,
             BlockedSettingsItems: nextItems,
             BlockVirtualizationAndWslWhenLocked: currentShields.BlockVirtualizationAndWslWhenLocked,
-            CliSelfProtectionLevel: currentShields.CliSelfProtectionLevel);
+            CliSelfProtectionLevel: currentShields.CliSelfProtectionLevel,
+            BlockUsbBootAndDiskToolsWhenLocked: currentShields.BlockUsbBootAndDiskToolsWhenLocked,
+            BlockRemovableUsbStorageWhenLocked: currentShields.BlockRemovableUsbStorageWhenLocked,
+            ProtectRecoveryAndBootEntryWhenLocked: currentShields.ProtectRecoveryAndBootEntryWhenLocked);
         return SendMutationAsync(IpcCommandType.SetShieldsCore, dto, cancellationToken);
     }
 
@@ -1155,7 +1235,10 @@ public sealed partial class MainViewModel : ObservableObject
                     BlockVirtualizationAndWslWhenLocked: curShields.BlockVirtualizationAndWslWhenLocked,
                     CliSelfProtectionLevel: curShields.CliSelfProtectionLevel == CliSelfProtectionLevel.Strict
                         ? CliSelfProtectionLevel.Strict
-                        : CliSelfProtectionLevel.Balanced))
+                        : CliSelfProtectionLevel.Balanced,
+                    BlockUsbBootAndDiskToolsWhenLocked: curShields.BlockUsbBootAndDiskToolsWhenLocked,
+                    BlockRemovableUsbStorageWhenLocked: curShields.BlockRemovableUsbStorageWhenLocked,
+                    ProtectRecoveryAndBootEntryWhenLocked: curShields.ProtectRecoveryAndBootEntryWhenLocked))
             };
 
             foreach (var (cmd, payload) in commands)
@@ -1700,7 +1783,10 @@ public sealed partial class MainViewModel : ObservableObject
             ProtectSensitiveSettingsPanesWhenLocked: ProtectSensitiveSettingsPanesWhenLocked,
             BlockedSettingsItems: [.. SplitTokens(BlockedSettingsItemsInput)],
             BlockVirtualizationAndWslWhenLocked: BlockVirtualizationAndWslWhenLocked,
-            CliSelfProtectionLevel: SelectedCliSelfProtectionLevel);
+            CliSelfProtectionLevel: SelectedCliSelfProtectionLevel,
+            BlockUsbBootAndDiskToolsWhenLocked: BlockUsbBootAndDiskToolsWhenLocked,
+            BlockRemovableUsbStorageWhenLocked: BlockRemovableUsbStorageWhenLocked,
+            ProtectRecoveryAndBootEntryWhenLocked: ProtectRecoveryAndBootEntryWhenLocked);
         await SendMutationAsync(IpcCommandType.SetShieldsCore, dto, cancellationToken);
     }
 
@@ -2232,6 +2318,15 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         var dnsConfig = snapshot.Configuration.Dns;
+        var pendingProviderChange = snapshot.PendingChanges.FirstOrDefault(p =>
+            string.Equals(p.DeduplicationKey, "dns.provider", StringComparison.OrdinalIgnoreCase));
+        var activeIps = dnsConfig.Provider.ServerAddresses.Count > 0
+            ? string.Join(", ", dnsConfig.Provider.ServerAddresses.Take(2))
+            : "none";
+        ActiveDnsProviderStatusText = pendingProviderChange is null
+            ? $"Currently Enforced Upstream DNS: {dnsConfig.Provider.DisplayName} ({dnsConfig.Provider.ServerUrl} • Bootstrap: {activeIps})"
+            : $"Currently Enforced Upstream DNS: {dnsConfig.Provider.DisplayName} (Pending switch in Cooldown: '{pendingProviderChange.Summary}' ready at {pendingProviderChange.ReadyAt.ToLocalTime():t})";
+
         var webConfig = snapshot.Configuration.WebFilter;
         var bhConfig = snapshot.Configuration.BrowserHardening;
         Step1DnsStatus = dnsConfig.Enabled
@@ -2341,6 +2436,9 @@ public sealed partial class MainViewModel : ObservableObject
         BlockVpnAndProxyAppsWhenLocked = shields.BlockVpnAndProxyAppsWhenLocked;
         ProtectSensitiveSettingsPanesWhenLocked = shields.ProtectSensitiveSettingsPanesWhenLocked;
         BlockVirtualizationAndWslWhenLocked = shields.BlockVirtualizationAndWslWhenLocked;
+        BlockUsbBootAndDiskToolsWhenLocked = shields.BlockUsbBootAndDiskToolsWhenLocked;
+        BlockRemovableUsbStorageWhenLocked = shields.BlockRemovableUsbStorageWhenLocked;
+        ProtectRecoveryAndBootEntryWhenLocked = shields.ProtectRecoveryAndBootEntryWhenLocked;
         SelectedCliSelfProtectionLevel = shields.CliSelfProtectionLevel;
         BlockedSettingsItemsInput = string.Join(", ", shields.BlockedSettingsItems.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
 

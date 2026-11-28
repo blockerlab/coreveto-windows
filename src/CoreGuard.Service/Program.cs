@@ -46,6 +46,7 @@ builder.Services.AddSingleton<SessionAgentWatchdog>();
 builder.Services.AddSingleton<ServiceDaclHardener>();
 builder.Services.AddSingleton<WindowsAdminDemotionManager>();
 builder.Services.AddSingleton<IAdminDemotionManager>(sp => sp.GetRequiredService<WindowsAdminDemotionManager>());
+builder.Services.AddSingleton<HardwareSecurityAuditor>();
 builder.Services.AddSingleton<NtfsResourceProtector>();
 builder.Services.AddSingleton<TamperWatcherService>();
 builder.Services.AddHostedService<CoreGuardEnforcementWorker>();

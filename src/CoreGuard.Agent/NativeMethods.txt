@@ -24,6 +24,7 @@ Windows.Win32.UI.Accessibility.IUIAutomationTogglePattern
 Windows.Win32.UI.Accessibility.IUIAutomationValuePattern
 Windows.Win32.UI.Accessibility.UIA_PATTERN_ID
 Windows.Win32.UI.Accessibility.IUIAutomationTreeWalker
+Windows.Win32.UI.Accessibility.UIA_CONTROLTYPE_ID
 EnumChildWindows
 GetClassName
 

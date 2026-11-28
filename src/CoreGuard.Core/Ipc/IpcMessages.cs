@@ -45,7 +45,9 @@ public enum IpcCommandType
     UnprotectApp,
     GrantAppUpdateWindow,
     ApprovePendingNewApp,
-    DismissPendingNewApp
+    DismissPendingNewApp,
+    GetRemoteKeywords,
+    GetHardwareSecurityAudit
 }
 
 public sealed record SubmitGenericChangeDto(
@@ -101,7 +103,19 @@ public sealed record ShieldsCoreUpdateDto(
     bool ProtectSensitiveSettingsPanesWhenLocked,
     IReadOnlyList<string> BlockedSettingsItems,
     bool BlockVirtualizationAndWslWhenLocked = false,
-    CliSelfProtectionLevel CliSelfProtectionLevel = CliSelfProtectionLevel.Balanced);
+    CliSelfProtectionLevel CliSelfProtectionLevel = CliSelfProtectionLevel.Balanced,
+    bool BlockUsbBootAndDiskToolsWhenLocked = false,
+    bool BlockRemovableUsbStorageWhenLocked = false,
+    bool ProtectRecoveryAndBootEntryWhenLocked = false);
+
+public sealed record HardwareSecurityAuditDto(
+    string SecureBootStatus,
+    string TpmStatus,
+    string BitLockerStatus,
+    bool SafeBootRegistered,
+    string WinReStatus,
+    bool UsbStorageLockActive,
+    string Summary);
 
 public sealed record IpcRequest(
     Guid RequestId,

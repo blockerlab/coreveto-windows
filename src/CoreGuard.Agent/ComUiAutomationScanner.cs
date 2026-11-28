@@ -17,7 +17,8 @@ public sealed record ForegroundWindowSnapshot(
     string ProcessName,
     string WindowTitle,
     string? FocusedElementText,
-    string? ExecutablePath = null);
+    string? ExecutablePath = null,
+    string? BrowserAddressBarUrl = null);
 
 /// <summary>
 /// High-speed native COM UI Automation (IUIAutomation via CsWin32) scanner for Session 1+.
@@ -59,7 +60,8 @@ public sealed class ComUiAutomationScanner
 
     public unsafe ForegroundWindowSnapshot? CaptureForegroundWindow(
         bool includeFocusedText = true,
-        Func<string, string?, bool>? shouldSkipUia = null)
+        Func<string, string?, bool>? shouldSkipUia = null,
+        bool scanBrowserAddressBar = false)
     {
         var hwnd = PInvoke.GetForegroundWindow();
         if (hwnd.IsNull)
@@ -77,19 +79,28 @@ public sealed class ComUiAutomationScanner
         var title = ReadWindowTitle(hwnd);
         var (processName, exePath) = ResolveProcessIdentity((int)pid);
         string? focusedText = null;
+        string? addressBarUrl = null;
 
-        if (includeFocusedText && shouldSkipUia?.Invoke(processName, exePath) != true)
+        if ((includeFocusedText || scanBrowserAddressBar) && shouldSkipUia?.Invoke(processName, exePath) != true)
         {
             IUIAutomationElement? focused = null;
             try
             {
                 var uia = GetThreadAutomation();
-                focused = uia?.GetFocusedElement();
-                if (focused is not null)
+                if (includeFocusedText && uia is not null)
                 {
-                    var name = SafeBstr(focused.CurrentName);
-                    var value = TryReadValuePattern(focused);
-                    focusedText = string.IsNullOrWhiteSpace(value) ? name : $"{name} {value}".Trim();
+                    focused = uia.GetFocusedElement();
+                    if (focused is not null)
+                    {
+                        var name = SafeBstr(focused.CurrentName);
+                        var value = TryReadValuePattern(focused);
+                        focusedText = string.IsNullOrWhiteSpace(value) ? name : $"{name} {value}".Trim();
+                    }
+                }
+
+                if (scanBrowserAddressBar && uia is not null)
+                {
+                    addressBarUrl = TryReadBrowserAddressBar(uia, hwnd);
                 }
             }
             catch (Exception)
@@ -102,7 +113,99 @@ public sealed class ComUiAutomationScanner
             }
         }
 
-        return new ForegroundWindowSnapshot((nint)hwnd.Value, (int)pid, processName, title, focusedText, exePath);
+        return new ForegroundWindowSnapshot((nint)hwnd.Value, (int)pid, processName, title, focusedText, exePath, addressBarUrl);
+    }
+
+    private static string? TryReadBrowserAddressBar(IUIAutomation uia, HWND hwnd)
+    {
+        IUIAutomationElement? root = null;
+        IUIAutomationTreeWalker? walker = null;
+        var queue = new Queue<IUIAutomationElement>();
+        try
+        {
+            root = uia.ElementFromHandle(hwnd);
+            walker = uia.ControlViewWalker;
+            if (root is null || walker is null)
+            {
+                return null;
+            }
+
+            queue.Enqueue(root);
+            root = null; // Ownership transferred to queue.
+            var visited = 0;
+
+            while (queue.Count > 0 && visited < 96)
+            {
+                var current = queue.Dequeue();
+                visited++;
+                try
+                {
+                    var ctrlType = current.CurrentControlType;
+                    if (ctrlType == UIA_CONTROLTYPE_ID.UIA_DocumentControlTypeId)
+                    {
+                        // Never traverse webpage DOM nodes.
+                        continue;
+                    }
+
+                    if (ctrlType == UIA_CONTROLTYPE_ID.UIA_EditControlTypeId)
+                    {
+                        var name = SafeBstr(current.CurrentName) ?? string.Empty;
+                        var autoId = SafeBstr(current.CurrentAutomationId) ?? string.Empty;
+                        var looksLikeAddressBar =
+                            name.Contains("address", StringComparison.OrdinalIgnoreCase) ||
+                            name.Contains("search with", StringComparison.OrdinalIgnoreCase) ||
+                            autoId.Equals("urlbar-input", StringComparison.OrdinalIgnoreCase) ||
+                            autoId.Equals("view_1022", StringComparison.OrdinalIgnoreCase) ||
+                            autoId.Equals("OmniboxViewViews", StringComparison.OrdinalIgnoreCase);
+
+                        if (looksLikeAddressBar)
+                        {
+                            var val = TryReadValuePattern(current);
+                            if (!string.IsNullOrWhiteSpace(val))
+                            {
+                                return val;
+                            }
+                        }
+                    }
+
+                    var child = walker.GetFirstChildElement(current);
+                    while (child is not null)
+                    {
+                        var next = walker.GetNextSiblingElement(child);
+                        if (queue.Count < 160)
+                        {
+                            queue.Enqueue(child);
+                        }
+                        else
+                        {
+                            ReleaseCom(child);
+                        }
+
+                        child = next;
+                    }
+                }
+                finally
+                {
+                    ReleaseCom(current);
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // Transient UIA cross-process error.
+        }
+        finally
+        {
+            while (queue.Count > 0)
+            {
+                ReleaseCom(queue.Dequeue());
+            }
+
+            ReleaseCom(root);
+            ReleaseCom(walker);
+        }
+
+        return null;
     }
 
     /// <summary>

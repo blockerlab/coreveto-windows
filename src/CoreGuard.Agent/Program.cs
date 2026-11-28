@@ -138,6 +138,8 @@ internal static class Program
         var lastHeartbeatUtc = DateTimeOffset.MinValue;
         var isConnected = false;
         string? lastWebFilterJson = null;
+        var lastRemoteKeywordsFingerprint = string.Empty;
+        string[] cachedRemoteKeywords = [];
         var tabCloseAttempts = new Dictionary<nint, (string Title, int Attempts, long LastTickMs)>();
         using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(750));
 
@@ -146,7 +148,7 @@ internal static class Program
             while (await timer.WaitForNextTickAsync(ct))
             {
                 var now = DateTimeOffset.UtcNow;
-                var syncInterval = isConnected ? TimeSpan.FromSeconds(15) : TimeSpan.FromSeconds(3);
+                var syncInterval = isConnected ? TimeSpan.FromSeconds(4) : TimeSpan.FromSeconds(2);
                 if (now - lastHeartbeatUtc >= syncInterval)
                 {
                     lastHeartbeatUtc = now;
@@ -158,12 +160,27 @@ internal static class Program
                         if (snapshot is not null)
                         {
                             _activePolicy = snapshot.Configuration;
+                            var remoteKeywords = snapshot.Configuration.RemoteLists.Enabled
+                                ? await ipc.FetchRemoteKeywordsAsync(ct)
+                                : [];
+                            cachedRemoteKeywords = remoteKeywords;
+                            var remoteFp = remoteKeywords.Length == 0
+                                ? string.Empty
+                                : $"{remoteKeywords.Length}:{remoteKeywords[0]}:{remoteKeywords[^1]}";
                             var webFilterJson = JsonSerializer.Serialize(snapshot.Configuration.WebFilter, PolicyEngineJson.Options);
-                            if (!string.Equals(webFilterJson, lastWebFilterJson, StringComparison.Ordinal))
+
+                            if (!string.Equals(webFilterJson, lastWebFilterJson, StringComparison.Ordinal) ||
+                                !string.Equals(remoteFp, lastRemoteKeywordsFingerprint, StringComparison.Ordinal))
                             {
                                 lastWebFilterJson = webFilterJson;
-                                _keywordMatcher = new CompiledKeywordMatcher(
+                                lastRemoteKeywordsFingerprint = remoteFp;
+                                var combinedKeywords = new HashSet<string>(
                                     snapshot.Configuration.WebFilter.BlockedKeywords,
+                                    StringComparer.OrdinalIgnoreCase);
+                                combinedKeywords.UnionWith(cachedRemoteKeywords);
+
+                                _keywordMatcher = new CompiledKeywordMatcher(
+                                    combinedKeywords,
                                     snapshot.Configuration.WebFilter.IgnoredKeywords,
                                     snapshot.Configuration.WebFilter.AllowedWebPatterns,
                                     snapshot.Configuration.WebFilter.AllowlistExemptsKeywords);
@@ -184,7 +201,8 @@ internal static class Program
                     includeFocusedText,
                     shouldSkipUia: (name, exePath) =>
                         PolicyConfiguration.IsProtectedFromBlocking(name) ||
-                        WebFilterPolicy.IsTrustedScannerProcess(name, exePath, policy.WebFilter));
+                        WebFilterPolicy.IsTrustedScannerProcess(name, exePath, policy.WebFilter),
+                    scanBrowserAddressBar: true);
                 if (fg is null ||
                     PolicyConfiguration.IsProtectedFromBlocking(fg.ProcessName) ||
                     WebFilterPolicy.IsTrustedScannerProcess(fg.ProcessName, fg.ExecutablePath, policy.WebFilter))
@@ -200,11 +218,18 @@ internal static class Program
                     continue;
                 }
 
-                var texts = includeFocusedText && !string.IsNullOrWhiteSpace(fg.FocusedElementText)
-                    ? new[] { fg.WindowTitle, fg.FocusedElementText! }
-                    : new[] { fg.WindowTitle };
+                var textList = new List<string>(3) { fg.WindowTitle };
+                if (isBrowser && !string.IsNullOrWhiteSpace(fg.BrowserAddressBarUrl))
+                {
+                    textList.Add(fg.BrowserAddressBarUrl);
+                }
 
-                var hit = matcher.FindMatch(texts);
+                if (includeFocusedText && !string.IsNullOrWhiteSpace(fg.FocusedElementText))
+                {
+                    textList.Add(fg.FocusedElementText);
+                }
+
+                var hit = matcher.FindMatch(textList);
                 if (hit is null)
                 {
                     continue;

@@ -590,6 +590,9 @@ public sealed class PolicyEngine
             (current.BlockVpnAndProxyAppsWhenLocked && !dto.BlockVpnAndProxyAppsWhenLocked) ||
             (current.ProtectSensitiveSettingsPanesWhenLocked && !dto.ProtectSensitiveSettingsPanesWhenLocked) ||
             (current.BlockVirtualizationAndWslWhenLocked && !dto.BlockVirtualizationAndWslWhenLocked) ||
+            (current.BlockUsbBootAndDiskToolsWhenLocked && !dto.BlockUsbBootAndDiskToolsWhenLocked) ||
+            (current.BlockRemovableUsbStorageWhenLocked && !dto.BlockRemovableUsbStorageWhenLocked) ||
+            (current.ProtectRecoveryAndBootEntryWhenLocked && !dto.ProtectRecoveryAndBootEntryWhenLocked) ||
             dto.CliSelfProtectionLevel < current.CliSelfProtectionLevel ||
             (current.ProtectSensitiveSettingsPanesWhenLocked && current.BlockedSettingsItems.Any(i => !nextItems.Contains(i)));
 
@@ -608,6 +611,9 @@ public sealed class PolicyEngine
                     ProtectSensitiveSettingsPanesWhenLocked = dto.ProtectSensitiveSettingsPanesWhenLocked,
                     BlockedSettingsItems = nextItems,
                     BlockVirtualizationAndWslWhenLocked = dto.BlockVirtualizationAndWslWhenLocked,
+                    BlockUsbBootAndDiskToolsWhenLocked = dto.BlockUsbBootAndDiskToolsWhenLocked,
+                    BlockRemovableUsbStorageWhenLocked = dto.BlockRemovableUsbStorageWhenLocked,
+                    ProtectRecoveryAndBootEntryWhenLocked = dto.ProtectRecoveryAndBootEntryWhenLocked,
                     CliSelfProtectionLevel = dto.CliSelfProtectionLevel
                 }
             };
@@ -1833,6 +1839,9 @@ public sealed class PolicyEngine
                             ProtectSensitiveSettingsPanesWhenLocked = shieldDto.ProtectSensitiveSettingsPanesWhenLocked,
                             BlockedSettingsItems = shieldDto.BlockedSettingsItems.ToHashSet(StringComparer.OrdinalIgnoreCase),
                             BlockVirtualizationAndWslWhenLocked = shieldDto.BlockVirtualizationAndWslWhenLocked,
+                            BlockUsbBootAndDiskToolsWhenLocked = shieldDto.BlockUsbBootAndDiskToolsWhenLocked,
+                            BlockRemovableUsbStorageWhenLocked = shieldDto.BlockRemovableUsbStorageWhenLocked,
+                            ProtectRecoveryAndBootEntryWhenLocked = shieldDto.ProtectRecoveryAndBootEntryWhenLocked,
                             CliSelfProtectionLevel = shieldDto.CliSelfProtectionLevel
                         }
                     };

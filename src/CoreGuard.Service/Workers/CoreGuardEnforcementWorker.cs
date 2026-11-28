@@ -372,8 +372,13 @@ public sealed class CoreGuardEnforcementWorker(
         }, cancellationToken);
 
         // Milestone 5 anti-tamper & safety reconciliation (each isolated so one failure never skips another).
+        var shieldsLocked = config.AppBlocker.IsLocked(localNow) || config.Shields.ServiceDaclHardeningEnabled;
         RunIsolated("ServiceDaclHardener", () => serviceDaclHardener.Reconcile(config.Shields, isUninstallAuthorized));
-        RunIsolated("WindowsOsPolicyHardener", () => osPolicyHardener.Reconcile(config.Shields.OsTamperLocks, isUninstallAuthorized));
+        RunIsolated("WindowsOsPolicyHardener", () =>
+        {
+            osPolicyHardener.Reconcile(config.Shields.OsTamperLocks, isUninstallAuthorized);
+            osPolicyHardener.ReconcileHardwareAntiBypass(config.Shields, shieldsLocked, isUninstallAuthorized);
+        });
         RunIsolated("WindowsAppLockerManager", () => appLockerManager.Reconcile(config, isUninstallAuthorized));
         await RunIsolatedAsync("WindowsAdminDemotionManager", () => adminDemotionManager.ReconcileAsync(now, cancellationToken), cancellationToken);
         var appVerifications = new List<(string AppId, string? PinnedThumb, string? Warning)>();
@@ -527,7 +532,8 @@ public sealed class CoreGuardEnforcementWorker(
         RunIsolated("SessionAgentWatchdog", () =>
         {
             var agentRequired = config.Shields.ProtectSensitiveSettingsPanesWhenLocked ||
-                                config.WebFilter.BlockedKeywords.Count > 0;
+                                config.WebFilter.BlockedKeywords.Count > 0 ||
+                                (config.RemoteLists.Enabled && remoteSnapshot.RuleBundle.Keywords.Count > 0);
             agentWatchdog.EnsureAgentRunningIfNeeded(now, agentRequired);
         });
     }

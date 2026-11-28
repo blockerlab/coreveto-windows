@@ -4,6 +4,7 @@ public enum DnsProviderKind
 {
     CleanBrowsingFamily,
     CleanBrowsingAdult,
+    CleanBrowsingSecurity,
     CloudflareFamily,
     AdGuardFamily,
     ControlDFamily,
@@ -31,7 +32,15 @@ public sealed record DnsProvider
         Kind = DnsProviderKind.CleanBrowsingAdult,
         DisplayName = "CleanBrowsing Adult",
         ServerUrl = "https://doh.cleanbrowsing.org/doh/adult-filter/",
-        ServerAddresses = ["185.228.168.10", "185.228.169.11", "2a0d:2a00:1::1", "2a0d:2a00:2::1"]
+        ServerAddresses = ["185.228.168.168", "185.228.169.168", "2a0d:2a00:1::1", "2a0d:2a00:2::1"]
+    };
+
+    public static DnsProvider CleanBrowsingSecurity { get; } = new()
+    {
+        Kind = DnsProviderKind.CleanBrowsingSecurity,
+        DisplayName = "CleanBrowsing Security",
+        ServerUrl = "https://doh.cleanbrowsing.org/doh/security-filter/",
+        ServerAddresses = ["185.228.168.168", "185.228.169.168", "185.228.169.9", "2a0d:2a00:1::2", "2a0d:2a00:2::2"]
     };
 
     public static DnsProvider CloudflareFamily { get; } = new()
@@ -70,6 +79,7 @@ public sealed record DnsProvider
     [
         CleanBrowsingFamily,
         CleanBrowsingAdult,
+        CleanBrowsingSecurity,
         CloudflareFamily,
         AdGuardFamily,
         ControlDFamily,

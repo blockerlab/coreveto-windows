@@ -38,6 +38,17 @@ public sealed class NamedPipeIpcClient
         return PolicyEngineJson.DeserializeState(resp.PayloadJson);
     }
 
+    public async Task<HardwareSecurityAuditDto?> GetHardwareSecurityAuditAsync(CancellationToken cancellationToken = default)
+    {
+        var resp = await SendAsync(new IpcRequest(Guid.NewGuid(), IpcCommandType.GetHardwareSecurityAudit), cancellationToken);
+        if (!resp.Ok || string.IsNullOrWhiteSpace(resp.PayloadJson))
+        {
+            return null;
+        }
+
+        return JsonSerializer.Deserialize<HardwareSecurityAuditDto>(resp.PayloadJson, PolicyEngineJson.Options);
+    }
+
     public async Task<IpcResponse> SendAsync(IpcRequest request, CancellationToken cancellationToken = default)
     {
         Exception? lastError = null;

@@ -359,4 +359,100 @@ public sealed class SecurityAndDnsUpgradesTests
         var setTimeAutoOff = setTimeAutoOn with { ToggleIsOn = false };
         Assert.False(SettingsGuardRules.EvaluateUiInteraction(setTimeAutoOff, shields, isEnforcementActive: true).BlockInput);
     }
+
+    [Fact]
+    public void DnsProvider_CleanBrowsingSecurityAndAdult_UseReachableDohBootstrapIp()
+    {
+        Assert.Contains("185.228.168.168", DnsProvider.CleanBrowsingSecurity.ServerAddresses);
+        Assert.Contains("185.228.168.168", DnsProvider.CleanBrowsingAdult.ServerAddresses);
+        Assert.Contains(DnsProvider.CleanBrowsingSecurity, DnsProvider.BuiltInPresets);
+        Assert.Equal("https://doh.cleanbrowsing.org/doh/security-filter/", DnsProvider.CleanBrowsingSecurity.ServerUrl);
+    }
+
+    [Fact]
+    public void ProcessPolicyEvaluator_BlocksUsbBootCreators_AndroidEmulators_HyperV_AndRecoveryTools()
+    {
+        var now = new DateTimeOffset(2026, 6, 1, 12, 0, 0, TimeSpan.Zero);
+        var config = new PolicyConfiguration
+        {
+            AppBlocker = new AppBlockerPolicy { LockedUntil = now.AddHours(1) },
+            Shields = new ShieldProtectionPolicy
+            {
+                BlockVirtualizationAndWslWhenLocked = true,
+                BlockUsbBootAndDiskToolsWhenLocked = true,
+                ProtectRecoveryAndBootEntryWhenLocked = true
+            }
+        };
+
+        Assert.True(ProcessPolicyEvaluator.Evaluate(new ProcessInspectionInfo(1, "rufus", @"C:\Tools\rufus.exe"), config, now).ShouldTerminate);
+        Assert.True(ProcessPolicyEvaluator.Evaluate(new ProcessInspectionInfo(2, "ventoy2disk", @"C:\Tools\Ventoy2Disk.exe"), config, now).ShouldTerminate);
+        Assert.True(ProcessPolicyEvaluator.Evaluate(new ProcessInspectionInfo(3, "bluestacks", @"C:\Program Files\BlueStacks\HD-Player.exe"), config, now).ShouldTerminate);
+        Assert.True(ProcessPolicyEvaluator.Evaluate(new ProcessInspectionInfo(4, "virtmgmt", @"C:\Windows\System32\virtmgmt.exe"), config, now).ShouldTerminate);
+        Assert.True(ProcessPolicyEvaluator.Evaluate(new ProcessInspectionInfo(5, "bcdedit", @"C:\Windows\System32\bcdedit.exe"), config, now).ShouldTerminate);
+        Assert.True(ProcessPolicyEvaluator.Evaluate(new ProcessInspectionInfo(6, "reagentc", @"C:\Windows\System32\reagentc.exe"), config, now).ShouldTerminate);
+        Assert.True(ProcessPolicyEvaluator.Evaluate(new ProcessInspectionInfo(7, "msconfig", @"C:\Windows\System32\msconfig.exe"), config, now).ShouldTerminate);
+        Assert.True(ProcessPolicyEvaluator.Evaluate(new ProcessInspectionInfo(8, "rstrui", @"C:\Windows\System32\rstrui.exe"), config, now).ShouldTerminate);
+    }
+
+    [Fact]
+    public void SettingsGuardRules_HidesRecoveryPage_WhenSafeRecoveryProtectionEnabled()
+    {
+        var config = new PolicyConfiguration
+        {
+            Shields = new ShieldProtectionPolicy
+            {
+                ProtectSensitiveSettingsPanesWhenLocked = false,
+                ProtectRecoveryAndBootEntryWhenLocked = true
+            }
+        };
+
+        var vis = SettingsGuardRules.BuildSettingsPageVisibilityValue(config);
+        Assert.NotNull(vis);
+        Assert.Contains("recovery", vis, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void PolicyEngine_SetShieldsCore_TightensImmediatelyAndQueuesLoosening_ForHardwareBootAndRecoveryShields()
+    {
+        var t0 = new DateTimeOffset(2026, 6, 1, 10, 0, 0, TimeSpan.Zero);
+        var engine = new PolicyEngine();
+
+        var tighten = engine.SetShieldsCore(new ShieldsCoreUpdateDto(
+            ServiceDaclHardeningEnabled: false,
+            SafeModeRegistrationEnabled: false,
+            SystemTimeAndAuthProtectionEnabled: false,
+            BlockShellsAndAdminToolsWhenLocked: false,
+            LockEnforcementFilesImmutable: false,
+            BlockVpnAndProxyAppsWhenLocked: false,
+            ProtectSensitiveSettingsPanesWhenLocked: false,
+            BlockedSettingsItems: [],
+            BlockVirtualizationAndWslWhenLocked: false,
+            CliSelfProtectionLevel: CliSelfProtectionLevel.Balanced,
+            BlockUsbBootAndDiskToolsWhenLocked: true,
+            BlockRemovableUsbStorageWhenLocked: true,
+            ProtectRecoveryAndBootEntryWhenLocked: true), t0);
+
+        Assert.True(tighten.AppliedImmediately);
+        Assert.True(engine.Configuration.Shields.BlockUsbBootAndDiskToolsWhenLocked);
+        Assert.True(engine.Configuration.Shields.BlockRemovableUsbStorageWhenLocked);
+        Assert.True(engine.Configuration.Shields.ProtectRecoveryAndBootEntryWhenLocked);
+
+        var loosen = engine.SetShieldsCore(new ShieldsCoreUpdateDto(
+            ServiceDaclHardeningEnabled: false,
+            SafeModeRegistrationEnabled: false,
+            SystemTimeAndAuthProtectionEnabled: false,
+            BlockShellsAndAdminToolsWhenLocked: false,
+            LockEnforcementFilesImmutable: false,
+            BlockVpnAndProxyAppsWhenLocked: false,
+            ProtectSensitiveSettingsPanesWhenLocked: false,
+            BlockedSettingsItems: [],
+            BlockVirtualizationAndWslWhenLocked: false,
+            CliSelfProtectionLevel: CliSelfProtectionLevel.Balanced,
+            BlockUsbBootAndDiskToolsWhenLocked: false,
+            BlockRemovableUsbStorageWhenLocked: false,
+            ProtectRecoveryAndBootEntryWhenLocked: false), t0.AddMinutes(1));
+
+        Assert.False(loosen.AppliedImmediately);
+        Assert.NotEmpty(engine.PendingChanges);
+    }
 }

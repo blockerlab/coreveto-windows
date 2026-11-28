@@ -560,6 +560,9 @@ public sealed record ShieldProtectionPolicy
     public bool ProtectSensitiveSettingsPanesWhenLocked { get; init; }
     public bool DemoteAdminWhileLocked { get; init; }
     public bool BlockVirtualizationAndWslWhenLocked { get; init; }
+    public bool BlockUsbBootAndDiskToolsWhenLocked { get; init; }
+    public bool BlockRemovableUsbStorageWhenLocked { get; init; }
+    public bool ProtectRecoveryAndBootEntryWhenLocked { get; init; }
     public OsTamperLockOptions OsTamperLocks { get; init; } = new();
     public AppLockerOptions AppLocker { get; init; } = new();
     public TimeSpan? AdminPrivilegeCustomDelay { get; init; }
@@ -573,7 +576,9 @@ public sealed record ShieldProtectionPolicy
         ServiceDaclHardeningEnabled || SafeModeRegistrationEnabled || SystemTimeAndAuthProtectionEnabled ||
         BlockShellsAndAdminToolsWhenLocked || LockEnforcementFilesImmutable ||
         BlockVpnAndProxyAppsWhenLocked || ProtectSensitiveSettingsPanesWhenLocked || DemoteAdminWhileLocked ||
-        BlockVirtualizationAndWslWhenLocked || OsTamperLocks.HasAnyLock || AppLocker.IsEnabled;
+        BlockVirtualizationAndWslWhenLocked || BlockUsbBootAndDiskToolsWhenLocked ||
+        BlockRemovableUsbStorageWhenLocked || ProtectRecoveryAndBootEntryWhenLocked ||
+        OsTamperLocks.HasAnyLock || AppLocker.IsEnabled;
 
     public TimeSpan EffectiveMinimumDelayForSettingsRule(string ruleKey, TimeSpan baseCriticalDelay)
     {

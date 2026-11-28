@@ -12,7 +12,7 @@ public sealed class CatalogAndSecurityTests
     [Fact]
     public void DnsProvider_ValidatesCustomDoHRequirements()
     {
-        Assert.Equal(6, DnsProvider.BuiltInPresets.Count);
+        Assert.Equal(7, DnsProvider.BuiltInPresets.Count);
         Assert.True(DnsProvider.CleanBrowsingFamily.TryValidate(out _));
 
         var invalidHttp = DnsProvider.Custom("Bad", "http://insecure.example/dns-query", ["1.2.3.4"]);

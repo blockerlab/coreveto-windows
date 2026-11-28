@@ -22,16 +22,49 @@ public sealed class WindowsOsPolicyHardener(ILogger<WindowsOsPolicyHardener> log
     private const string SystemPoliciesPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
     private const string CmdPoliciesPath = @"SOFTWARE\Policies\Microsoft\Windows\System";
     private const string ExplorerPoliciesPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer";
+    private const string UsbStoragePoliciesPath =
+        @"SOFTWARE\Policies\Microsoft\Windows\RemovableStorageDevices\{53f5630d-b6bf-11d0-94f2-00a0c91efb8b}";
 
     private OsTamperLockOptions? _lastApplied;
     private bool? _lastUninstallState;
     private string? _lastUserHivesKey;
+    private bool? _lastUsbStorageLocked;
 
     public void InvalidateCache()
     {
         _lastApplied = null;
         _lastUninstallState = null;
         _lastUserHivesKey = null;
+        _lastUsbStorageLocked = null;
+    }
+
+    public void ReconcileHardwareAntiBypass(ShieldProtectionPolicy shields, bool shieldsLocked, bool isUninstallAuthorized)
+    {
+        var lockUsb = shields.BlockRemovableUsbStorageWhenLocked && shieldsLocked && !isUninstallAuthorized;
+        if (_lastUsbStorageLocked == lockUsb)
+        {
+            return;
+        }
+
+        try
+        {
+            int? policyVal = lockUsb ? 1 : null;
+            var hklm = NativeRegistry.LocalMachine();
+            SetOptionalDword(hklm, UsbStoragePoliciesPath, "Deny_Write", policyVal);
+            SetOptionalDword(hklm, UsbStoragePoliciesPath, "Deny_Execute", policyVal);
+            _lastUsbStorageLocked = lockUsb;
+            logger.LogInformation(
+                "Reconciled removable USB storage policy lock (Deny_Write & Deny_Execute = {Locked}).",
+                lockUsb);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            logger.LogDebug(ex, "Skipping USB storage policy update (requires LocalSystem on Windows).");
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Failed to update removable USB storage policy.");
+        }
     }
 
     public void Reconcile(OsTamperLockOptions options, bool isUninstallAuthorized)

@@ -34,6 +34,7 @@ public sealed class NamedPipeIpcServer(
     EtwProcessStartMonitor etwProcessMonitor,
     WindowsAppLockerManager appLockerManager,
     WindowsHostsFileManager hostsFileManager,
+    HardwareSecurityAuditor hardwareSecurityAuditor,
     ILogger<NamedPipeIpcServer> logger)
 {
     private enum ClientRole { App, Agent }
@@ -247,6 +248,7 @@ public sealed class NamedPipeIpcServer(
     private static bool IsAllowedForAgent(IpcCommandType command) => command is
         IpcCommandType.GetStatus or
         IpcCommandType.GetPolicySnapshot or
+        IpcCommandType.GetRemoteKeywords or
         IpcCommandType.AgentHeartbeat or
         IpcCommandType.ReportBlockedEvent;
 
@@ -327,6 +329,28 @@ public sealed class NamedPipeIpcServer(
                 {
                     stateStore.RecordAgentHeartbeat(now);
                     return new IpcResponse(request.RequestId, Ok: true, Message: "Heartbeat recorded.");
+                }
+
+                case IpcCommandType.GetRemoteKeywords:
+                {
+                    var remoteEnabled = await stateStore.ReadAsync(e => e.Configuration.RemoteLists.Enabled, cancellationToken);
+                    var keywords = remoteEnabled
+                        ? remoteSyncManager.CurrentSnapshot.RuleBundle.Keywords.ToArray()
+                        : [];
+                    return new IpcResponse(
+                        request.RequestId,
+                        Ok: true,
+                        PayloadJson: JsonSerializer.Serialize(keywords, PolicyEngineJson.Options));
+                }
+
+                case IpcCommandType.GetHardwareSecurityAudit:
+                {
+                    var audit = hardwareSecurityAuditor.Inspect();
+                    return new IpcResponse(
+                        request.RequestId,
+                        Ok: true,
+                        Message: audit.Summary,
+                        PayloadJson: JsonSerializer.Serialize(audit, PolicyEngineJson.Options));
                 }
 
                 case IpcCommandType.TestDnsProvider:

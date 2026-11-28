@@ -54,7 +54,9 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
             }
         }
 
-        var shouldRegisterSafeBoot = shields.SafeModeRegistrationEnabled && !isUninstallAuthorized;
+        var shouldRegisterSafeBoot =
+            (shields.SafeModeRegistrationEnabled || shields.ProtectRecoveryAndBootEntryWhenLocked) &&
+            !isUninstallAuthorized;
         var wantSafeBootHardened = shouldHarden && shouldRegisterSafeBoot;
         if (_lastSafeBootState != shouldRegisterSafeBoot || _lastSafeBootHardened != wantSafeBootHardened)
         {
