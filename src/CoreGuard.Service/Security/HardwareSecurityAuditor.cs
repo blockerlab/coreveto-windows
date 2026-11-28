@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.Versioning;
+using System.Security.AccessControl;
 using System.Text.RegularExpressions;
 using CoreGuard.Core.Ipc;
 using CoreGuard.Core.Security;
@@ -14,6 +15,8 @@ namespace CoreGuard.Service.Security;
 public sealed partial class HardwareSecurityAuditor
 {
     private const string SecureBootStateKey = @"SYSTEM\CurrentControlSet\Control\SecureBoot\State";
+    private const string FirmwareTypeKey = @"SYSTEM\CurrentControlSet\Control";
+    private const string HvciKey = @"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity";
     private const string TpmWmiKey = @"SYSTEM\CurrentControlSet\Services\TPM\WMI";
     private const string TpmServiceKey = @"SYSTEM\CurrentControlSet\Services\TPM";
     private const string BitLockerBootStatusKey = @"SYSTEM\CurrentControlSet\Control\BitLocker\Status";
@@ -38,18 +41,26 @@ public sealed partial class HardwareSecurityAuditor
                 SafeBootRegistered: false,
                 WinReStatus: "Windows only",
                 UsbStorageLockActive: false,
-                Summary: "Hardware security audit runs on Windows hosts.");
+                Summary: "Hardware security audit runs on Windows hosts.",
+                BootMode: "Windows only",
+                MemoryIntegrityStatus: "Windows only",
+                SafeBootAclHardened: false,
+                ActionableRecommendations: "Run Hardware Audit on the target Windows machine.");
         }
 
+        var bootMode = ReadBootMode();
         var secureBoot = ReadSecureBootStatus();
         var tpm = ReadTpmStatus();
         var bitLocker = ReadBitLockerStatus();
+        var hvci = ReadMemoryIntegrityStatus();
         var safeBoot = ReadSafeBootRegistered();
+        var safeBootAcl = ReadSafeBootAclHardened();
         var winRe = ReadWinReStatus();
         var usbLock = ReadUsbStorageLockActive();
 
+        var recs = BuildRecommendations(secureBoot, bitLocker, hvci, safeBoot, safeBootAcl, usbLock);
         var summary =
-            $"Secure Boot: {secureBoot} | TPM: {tpm} | BitLocker: {bitLocker} | Safe Mode Shield: {(safeBoot ? "Registered" : "Not Registered")} | WinRE: {winRe} | USB Storage Lock: {(usbLock ? "Active" : "Off")}";
+            $"Boot: {bootMode} | Secure Boot: {secureBoot} | TPM: {tpm} | BitLocker: {bitLocker} | HVCI: {hvci} | SafeBoot: {(safeBoot ? (safeBootAcl ? "Registered + ACL Locked" : "Registered") : "Not Registered")} | WinRE: {winRe} | USB Storage Lock: {(usbLock ? "Active" : "Off")}";
 
         return new HardwareSecurityAuditDto(
             SecureBootStatus: secureBoot,
@@ -58,7 +69,55 @@ public sealed partial class HardwareSecurityAuditor
             SafeBootRegistered: safeBoot,
             WinReStatus: winRe,
             UsbStorageLockActive: usbLock,
-            Summary: summary);
+            Summary: summary,
+            BootMode: bootMode,
+            MemoryIntegrityStatus: hvci,
+            SafeBootAclHardened: safeBootAcl,
+            ActionableRecommendations: recs);
+    }
+
+    private static string BuildRecommendations(
+        string secureBoot,
+        string bitLocker,
+        string hvci,
+        bool safeBoot,
+        bool safeBootAcl,
+        bool usbLock)
+    {
+        var items = new List<string>();
+        if (!safeBoot)
+        {
+            items.Add("Enable 'Keep Running in Windows Safe Mode' so Safe Mode cannot skip CoreGuard.");
+        }
+        else if (!safeBootAcl)
+        {
+            items.Add("Enable 'Protect CoreGuard Service Permissions' to lock SafeBoot registry keys against tampering.");
+        }
+
+        if (bitLocker.Contains("Disabled", StringComparison.OrdinalIgnoreCase) ||
+            bitLocker.Contains("Not Active", StringComparison.OrdinalIgnoreCase))
+        {
+            items.Add("Enable BitLocker Device Encryption in Windows Security to protect offline disks and WinRE access.");
+        }
+
+        if (secureBoot.Contains("Disabled", StringComparison.OrdinalIgnoreCase))
+        {
+            items.Add("Turn ON UEFI Secure Boot + set a BIOS/UEFI supervisor password to block unauthorized USB boot.");
+        }
+
+        if (hvci.Contains("Disabled", StringComparison.OrdinalIgnoreCase))
+        {
+            items.Add("Turn ON Core Isolation / Memory Integrity in Windows Security for kernel driver protection.");
+        }
+
+        if (!usbLock)
+        {
+            items.Add("Optional: enable 'Block Removable USB Storage' or 'Block USB Boot-Creator Tools' below when locked.");
+        }
+
+        return items.Count == 0
+            ? "Strong posture: Safe Mode survival, ACL locks, and platform integrity look solid. Set a BIOS/UEFI password to finish offline protection."
+            : string.Join(" ", items.Take(3));
     }
 
     [SupportedOSPlatform("windows")]
@@ -234,6 +293,79 @@ public sealed partial class HardwareSecurityAuditor
         {
             using var key = NativeRegistry.LocalMachine().OpenSubKey(UsbStoragePolicyKey, writable: false);
             return key?.GetValue("Deny_Write") is int w && w == 1;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static string ReadBootMode()
+    {
+        try
+        {
+            using var key = NativeRegistry.LocalMachine().OpenSubKey(FirmwareTypeKey, writable: false);
+            if (key?.GetValue("PEFirmwareType") is int f)
+            {
+                return f switch
+                {
+                    2 => "UEFI",
+                    1 => "Legacy BIOS",
+                    _ => $"Firmware Type {f}"
+                };
+            }
+
+            using var sb = NativeRegistry.LocalMachine().OpenSubKey(SecureBootStateKey, writable: false);
+            return sb is not null ? "UEFI" : "Unknown";
+        }
+        catch
+        {
+            return "Unknown";
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static string ReadMemoryIntegrityStatus()
+    {
+        try
+        {
+            using var key = NativeRegistry.LocalMachine().OpenSubKey(HvciKey, writable: false);
+            if (key?.GetValue("Enabled") is int v)
+            {
+                return v == 1 ? "Enabled (HVCI On)" : "Disabled";
+            }
+
+            return "Not Configured / VM";
+        }
+        catch
+        {
+            return "Unknown";
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static bool ReadSafeBootAclHardened()
+    {
+        try
+        {
+            using var key = NativeRegistry.LocalMachine().OpenSubKey(ServiceHardeningDefinitions.SafeBootMinimalKeyPath, writable: false);
+            if (key is null)
+            {
+                return false;
+            }
+
+            var acl = key.GetAccessControl(AccessControlSections.Access);
+            foreach (RegistryAccessRule rule in acl.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)))
+            {
+                if (rule.AccessControlType == AccessControlType.Deny &&
+                    (rule.RegistryRights & RegistryRights.SetValue) != 0)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
         catch
         {

@@ -1,4 +1,5 @@
 using System.Net;
+using CoreGuard.Core.Browsers;
 using CoreGuard.Core.Dns;
 using CoreGuard.Core.Engine;
 using CoreGuard.Core.Hosts;
@@ -454,5 +455,167 @@ public sealed class SecurityAndDnsUpgradesTests
 
         Assert.False(loosen.AppliedImmediately);
         Assert.NotEmpty(engine.PendingChanges);
+    }
+
+    [Fact]
+    public void PolicyEngine_CreateRecommendedInitialState_EnablesSafeEssentialsWithoutIntrusiveLockouts()
+    {
+        var recommended = PolicyEngine.CreateRecommendedInitialState();
+        var cfg = recommended.Configuration;
+
+        Assert.True(recommended.Cooldown.PermitDirectTightening);
+        Assert.Equal(DnsProviderKind.CleanBrowsingFamily, cfg.Dns.Provider.Kind);
+        Assert.True(cfg.RemoteLists.Enabled);
+        Assert.True(cfg.RemoteLists.AutoSyncEnabled);
+        Assert.True(cfg.WebFilter.SafeSearchEnforced);
+        Assert.True(cfg.WebFilter.HostsProtectionEnabled);
+        Assert.True(cfg.WebFilter.AutoTrustSafeWindowsApps);
+        Assert.True(cfg.Shields.SafeModeRegistrationEnabled);
+        Assert.True(cfg.Shields.SystemTimeAndAuthProtectionEnabled);
+        Assert.True(cfg.Shields.LockEnforcementFilesImmutable);
+
+        // DNS routing & intrusive lockouts stay off by default until opted in or starter setup is clicked.
+        Assert.False(cfg.Dns.Enabled);
+        Assert.False(cfg.BrowserHardening.ManagedBrowsersEnabled);
+        Assert.False(cfg.Shields.DemoteAdminWhileLocked);
+        Assert.False(cfg.Shields.BlockShellsAndAdminToolsWhenLocked);
+        Assert.False(cfg.AppBlocker.BlockUnsignedOrTamperedApps);
+        Assert.False(cfg.Shields.OsTamperLocks.DisableTaskManager);
+        Assert.False(cfg.Shields.OsTamperLocks.DisableRegistryTools);
+    }
+
+    [Fact]
+    public void SettingsGuardRules_SupportsAppScopedRules_AndDoesNotImplicitlyHideProxyOrVpn()
+    {
+        var encoded = SettingsGuardRules.EncodeRule(SettingsControlLockMode.Block, "Extensions", null, "discord");
+        Assert.Equal("block@discord:extensions", encoded);
+
+        var parsed = SettingsGuardRules.ParseRule(encoded);
+        Assert.NotNull(parsed);
+        Assert.Equal("discord", parsed!.ProcessName);
+        Assert.Equal(SettingsControlLockMode.Block, parsed.Mode);
+        Assert.Equal("extensions", parsed.TargetTerm);
+
+        var config = new PolicyConfiguration
+        {
+            Dns = new DnsPolicy { Enabled = true },
+            Shields = new ShieldProtectionPolicy
+            {
+                ProtectSensitiveSettingsPanesWhenLocked = true,
+                SystemTimeAndAuthProtectionEnabled = false,
+                ProtectRecoveryAndBootEntryWhenLocked = false,
+                BlockedSettingsItems = [encoded]
+            }
+        };
+
+        // App-scoped rules must NOT hide Windows Settings pages and Dns.Enabled must NOT implicitly hide Proxy/VPN.
+        var vis = SettingsGuardRules.BuildSettingsPageVisibilityValue(config);
+        Assert.Null(vis);
+
+        // Matching target process is blocked; other processes are left alone.
+        var matchDecision = SettingsGuardRules.EvaluateUiInteraction(
+            new SettingsUiElementInfo("Discord", "Discord Settings", "Extensions", null, "Button"),
+            config.Shields,
+            isEnforcementActive: true);
+        Assert.True(matchDecision.BlockInput);
+
+        var otherProcDecision = SettingsGuardRules.EvaluateUiInteraction(
+            new SettingsUiElementInfo("chrome", "Extensions", "Extensions", null, "Button"),
+            config.Shields,
+            isEnforcementActive: true);
+        Assert.False(otherProcDecision.BlockInput);
+    }
+
+    [Fact]
+    public void ProcessPolicyEvaluator_MatchesSha256SignerThumbprintAndPathRules_AcrossRenamedExecutables()
+    {
+        const string sampleSha = "a3f5c0123456789abcdef0123456789abcdef0123456789abcdef0123456789b";
+        const string sampleThumb = "0123456789abcdef0123456789abcdef01234567";
+
+        var config = new PolicyConfiguration
+        {
+            AppBlocker = new AppBlockerPolicy
+            {
+                AlwaysBlockedAppIdentifiers =
+                [
+                    $"sha256:{sampleSha}",
+                    "signer:Acme Corp",
+                    $"thumbprint:{sampleThumb}",
+                    @"path:C:\Games\*\client*.exe"
+                ],
+                FocusModeEnabled = true,
+                BlockedAppIdentifiers = ["signer:Spotify AB"],
+                NewAppGuard = NewAppGuardMode.DelayBeforeLaunch,
+                ApprovedAppIdentifiers = [@"path:C:\Program Files\MyTool\*"]
+            }
+        };
+
+        Assert.True(ProcessPolicyEvaluator.NeedsSha256Hashing(config));
+
+        var now = DateTimeOffset.UtcNow;
+        var renamedBySha = new ProcessInspectionInfo(10, "calc_copy", @"C:\Temp\calc_copy.exe", Sha256Hash: sampleSha);
+        Assert.True(ProcessPolicyEvaluator.Evaluate(renamedBySha, config, now).ShouldTerminate);
+
+        var renamedBySigner = new ProcessInspectionInfo(
+            11,
+            "totally_innocent_name",
+            @"C:\Temp\renamed.exe",
+            AuthenticodeValid: true,
+            AuthenticodeSigner: "CN=Acme Corp, O=Acme Corp, C=US",
+            AuthenticodeThumbprint: "other");
+        Assert.True(ProcessPolicyEvaluator.Evaluate(renamedBySigner, config, now).ShouldTerminate);
+
+        var renamedByThumb = new ProcessInspectionInfo(
+            12,
+            "another_name",
+            @"C:\Temp\another.exe",
+            AuthenticodeValid: true,
+            AuthenticodeSigner: "CN=Different Name",
+            AuthenticodeThumbprint: sampleThumb);
+        Assert.True(ProcessPolicyEvaluator.Evaluate(renamedByThumb, config, now).ShouldTerminate);
+
+        var matchedByPath = new ProcessInspectionInfo(13, "renamed", @"C:\Games\Launcher\client64.exe");
+        Assert.True(ProcessPolicyEvaluator.Evaluate(matchedByPath, config, now).ShouldTerminate);
+
+        var focusMatchedSigner = new ProcessInspectionInfo(
+            14,
+            "music",
+            @"C:\Users\me\music.exe",
+            AuthenticodeValid: true,
+            AuthenticodeSigner: "CN=Spotify AB");
+        Assert.True(ProcessPolicyEvaluator.Evaluate(focusMatchedSigner, config, now).ShouldTerminate);
+
+        var approvedByFolder = new ProcessInspectionInfo(15, "devtool", @"C:\Program Files\MyTool\devtool.exe");
+        var approvedEval = ProcessPolicyEvaluator.Evaluate(approvedByFolder, config, now);
+        Assert.False(approvedEval.ShouldTerminate);
+        Assert.False(approvedEval.ShouldQueuePendingApproval);
+    }
+
+    [Fact]
+    public void WfpFilterPlanBuilder_And_BrowserExtensionParser_PropagateVpnPortsAndFirefoxAmo()
+    {
+        var wfpPlan = WfpFilterPlanBuilder.Build(
+            new DnsPolicy { Enabled = true, BlockVpnTunnelPorts = true },
+            [],
+            captivePortalGraceActive: false);
+        Assert.True(wfpPlan.BlockVpnTunnelPorts);
+
+        var parsed = BrowserExtensionParser.Parse("https://addons.mozilla.org/en-US/firefox/addon/ublock-origin/");
+        Assert.NotNull(parsed);
+        Assert.Equal(ExtensionStoreKind.FirefoxAddons, parsed!.Store);
+        Assert.Equal("firefox:ublock-origin;https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi", parsed.NormalizedRule);
+        Assert.Equal("Firefox only", BrowserExtensionParser.DescribeTargetBrowsers(parsed));
+
+        var fxConfig = new PolicyConfiguration
+        {
+            BrowserHardening = new BrowserHardeningPolicy
+            {
+                ManagedBrowsersEnabled = true,
+                ForcedExtensions = [parsed.NormalizedRule]
+            }
+        };
+        var fxJson = BrowserPolicyPayloadBuilder.BuildFirefoxPoliciesJson(fxConfig);
+        Assert.Contains("https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi", fxJson);
+        Assert.Contains("Install", fxJson);
     }
 }

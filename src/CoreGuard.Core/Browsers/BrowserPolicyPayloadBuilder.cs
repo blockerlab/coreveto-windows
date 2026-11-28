@@ -356,6 +356,7 @@ public static class BrowserPolicyPayloadBuilder
             }
 
             var extSettings = new Dictionary<string, object>(StringComparer.Ordinal);
+            var firefoxInstallUrls = new List<string>();
             if (bh.BlockUnapprovedExtensions)
             {
                 extSettings["*"] = new { installation_mode = "blocked" };
@@ -378,13 +379,28 @@ public static class BrowserPolicyPayloadBuilder
                         install_url = "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi"
                     };
                 }
-                else if (parsed.Store == ExtensionStoreKind.FirefoxAddons && parsed.ExtensionId is { } geckoId)
+                else if (parsed.Store == ExtensionStoreKind.FirefoxAddons)
                 {
-                    extSettings[geckoId] = new
+                    if (!string.IsNullOrWhiteSpace(parsed.UpdateUrl))
                     {
-                        installation_mode = "force_installed"
-                    };
+                        firefoxInstallUrls.Add(parsed.UpdateUrl);
+                    }
+                    else if (parsed.ExtensionId is { } geckoId)
+                    {
+                        extSettings[geckoId] = new
+                        {
+                            installation_mode = "force_installed"
+                        };
+                    }
                 }
+            }
+
+            if (firefoxInstallUrls.Count > 0)
+            {
+                policies["Extensions"] = new
+                {
+                    Install = firefoxInstallUrls.Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
+                };
             }
 
             if (extSettings.Count > 0)

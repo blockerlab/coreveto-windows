@@ -77,7 +77,8 @@ public sealed record DnsOptionsDto(
     bool AutoBindInterfaceDns,
     bool EnforceSafeSearchAtDns,
     bool RemoteListsEnabled,
-    bool BlockQuicAndDohBypassIps = false);
+    bool BlockQuicAndDohBypassIps = false,
+    bool BlockVpnTunnelPorts = false);
 
 public sealed record DnsProviderProbeDto(
     string ProviderName,
@@ -115,7 +116,11 @@ public sealed record HardwareSecurityAuditDto(
     bool SafeBootRegistered,
     string WinReStatus,
     bool UsbStorageLockActive,
-    string Summary);
+    string Summary,
+    string BootMode = "Unknown",
+    string MemoryIntegrityStatus = "Unknown",
+    bool SafeBootAclHardened = false,
+    string ActionableRecommendations = "");
 
 public sealed record IpcRequest(
     Guid RequestId,

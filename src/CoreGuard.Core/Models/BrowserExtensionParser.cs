@@ -140,6 +140,42 @@ public static class BrowserExtensionParser
                         FriendlyName: match.Value.FriendlyName);
                 }
             }
+            else if (host is "addons.mozilla.org")
+            {
+                var addonIdx = Array.FindIndex(segments, s => string.Equals(s, "addon", StringComparison.OrdinalIgnoreCase));
+                if (addonIdx >= 0 && addonIdx + 1 < segments.Length)
+                {
+                    var slug = segments[addonIdx + 1].Trim().ToLowerInvariant();
+                    if (!string.IsNullOrWhiteSpace(slug))
+                    {
+                        var xpiUrl = $"https://addons.mozilla.org/firefox/downloads/latest/{slug}/latest.xpi";
+                        var friendly = CultureInfo.InvariantCulture.TextInfo.ToTitleCase(slug.Replace('-', ' '));
+                        return new ParsedBrowserExtension(
+                            NormalizedRule: $"firefox:{slug};{xpiUrl}",
+                            ExtensionId: slug,
+                            UpdateUrl: xpiUrl,
+                            Store: ExtensionStoreKind.FirefoxAddons,
+                            FriendlyName: friendly);
+                    }
+                }
+            }
+        }
+
+        if (trimmed.StartsWith("firefox:", StringComparison.OrdinalIgnoreCase))
+        {
+            var body = trimmed["firefox:".Length..];
+            var semi = body.IndexOf(';');
+            var slug = semi > 0 ? body[..semi].Trim() : body.Trim();
+            var url = semi > 0 ? body[(semi + 1)..].Trim() : $"https://addons.mozilla.org/firefox/downloads/latest/{slug}/latest.xpi";
+            if (!string.IsNullOrEmpty(slug))
+            {
+                return new ParsedBrowserExtension(
+                    NormalizedRule: $"firefox:{slug};{url}",
+                    ExtensionId: slug,
+                    UpdateUrl: url,
+                    Store: ExtensionStoreKind.FirefoxAddons,
+                    FriendlyName: CultureInfo.InvariantCulture.TextInfo.ToTitleCase(slug.Replace('-', ' ')));
+            }
         }
 
         var lower = trimmed.ToLowerInvariant();
@@ -172,6 +208,17 @@ public static class BrowserExtensionParser
             Store: ExtensionStoreKind.Custom,
             FriendlyName: null);
     }
+
+    public static string DescribeTargetBrowsers(ParsedBrowserExtension parsed) => parsed.Store switch
+    {
+        ExtensionStoreKind.ChromeWebStore => "Chrome / Brave / Edge (Chromium store policy)",
+        ExtensionStoreKind.EdgeAddons => "Microsoft Edge only",
+        ExtensionStoreKind.FirefoxAddons => "Firefox only",
+        ExtensionStoreKind.BuiltInPreset => parsed.FriendlyName is "uBlock Origin" or "uBlock Origin Lite"
+            ? "Chrome / Edge / Brave / Firefox"
+            : "Chrome / Edge / Brave",
+        _ => "Chromium (Chrome / Edge / Brave) or Custom"
+    };
 
     public static IReadOnlyList<string> KnownExtensionIds(string rawInput)
     {

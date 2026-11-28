@@ -111,9 +111,9 @@ public sealed class StateStore(ILogger<StateStore> logger)
             }
             else
             {
-                _engine = new PolicyEngine();
+                _engine = PolicyEngine.CreateRecommendedInitialState();
                 await PersistLockedAsync(cancellationToken);
-                logger.LogInformation("Initialized fresh CoreGuard state at {Path}.", StateFilePath);
+                logger.LogInformation("Initialized fresh CoreGuard state with recommended safe defaults at {Path}.", StateFilePath);
             }
         }
         finally

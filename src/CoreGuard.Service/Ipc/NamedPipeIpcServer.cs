@@ -435,7 +435,8 @@ public sealed class NamedPipeIpcServer(
                             dto.EnforceSafeSearchAtDns,
                             dto.RemoteListsEnabled,
                             now,
-                            dto.BlockQuicAndDohBypassIps),
+                            dto.BlockQuicAndDohBypassIps,
+                            dto.BlockVpnTunnelPorts),
                         cancellationToken);
                     if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetDnsOptions");
                     return BuildChangeResponse(request.RequestId, res);

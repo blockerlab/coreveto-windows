@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Security.Cryptography;
 using CoreGuard.Core.Models;
 using CoreGuard.Core.Processes;
 using CoreGuard.Service.Security;
@@ -29,6 +30,8 @@ public sealed class WindowsProcessEnforcer(
 
     private static readonly ConcurrentDictionary<int, byte> ServiceOwnedChildPids = new();
     private static readonly ConcurrentDictionary<(string Path, DateTime LastWriteUtc), CachedVersionInfo> VersionInfoCache = new();
+    private static readonly ConcurrentDictionary<(string Path, DateTime LastWriteUtc, long Length), string> Sha256Cache = new();
+    private const long MaxHashableFileBytes = 250L * 1024 * 1024;
 
     public static void RegisterServiceOwnedPid(int pid) => ServiceOwnedChildPids[pid] = 1;
     public static void UnregisterServiceOwnedPid(int pid) => ServiceOwnedChildPids.TryRemove(pid, out _);
@@ -189,6 +192,7 @@ public sealed class WindowsProcessEnforcer(
         string? packageFamilyName = null;
         var hasBrowserEngine = false;
         var hasWebView2 = false;
+        string? sha256Hash = null;
 
         try
         {
@@ -218,12 +222,20 @@ public sealed class WindowsProcessEnforcer(
                 var isNonTempWindows = IsNonTempWindowsBinary(exePath);
                 if (!isNonTempWindows)
                 {
-                    if (config.AppBlocker.BlockUnsignedOrTamperedApps)
+                    var needsSignatureCheck =
+                        config.AppBlocker.BlockUnsignedOrTamperedApps ||
+                        NeedsSignatureRule(config);
+                    if (needsSignatureCheck)
                     {
                         var sig = authenticodeVerifier.VerifyFile(exePath);
                         authenticodeValid = sig.IsValidSignature;
                         authenticodeSigner = sig.SignerSubject;
                         authenticodeThumbprint = sig.ThumbprintSha1;
+                    }
+
+                    if (ProcessPolicyEvaluator.NeedsSha256Hashing(config))
+                    {
+                        sha256Hash = TryComputeCachedSha256(exePath, lastWrite);
                     }
 
                     if (config.BrowserHardening.BlockEmbeddedWebViewApps ||
@@ -255,7 +267,53 @@ public sealed class WindowsProcessEnforcer(
             authenticodeThumbprint,
             packageFamilyName,
             hasBrowserEngine,
-            hasWebView2);
+            hasWebView2,
+            sha256Hash);
+    }
+
+    private static bool NeedsSignatureRule(PolicyConfiguration config)
+    {
+        static bool HasSigPrefix(IEnumerable<string> items) =>
+            items.Any(s =>
+                s.StartsWith("signer:", StringComparison.OrdinalIgnoreCase) ||
+                s.StartsWith("thumbprint:", StringComparison.OrdinalIgnoreCase));
+
+        return HasSigPrefix(config.AppBlocker.AlwaysBlockedAppIdentifiers) ||
+               HasSigPrefix(config.AppBlocker.BlockedAppIdentifiers) ||
+               HasSigPrefix(config.AppBlocker.ApprovedAppIdentifiers);
+    }
+
+    private static string? TryComputeCachedSha256(string exePath, DateTime lastWriteUtc)
+    {
+        try
+        {
+            var length = new FileInfo(exePath).Length;
+            if (length <= 0 || length > MaxHashableFileBytes)
+            {
+                return null;
+            }
+
+            var key = (exePath, lastWriteUtc, length);
+            if (Sha256Cache.TryGetValue(key, out var cached))
+            {
+                return cached;
+            }
+
+            using var stream = new FileStream(exePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var hash = SHA256.HashData(stream);
+            var hex = Convert.ToHexStringLower(hash);
+            if (Sha256Cache.Count > 2048)
+            {
+                Sha256Cache.Clear();
+            }
+
+            Sha256Cache[key] = hex;
+            return hex;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static bool IsNonTempWindowsBinary(string exePath)

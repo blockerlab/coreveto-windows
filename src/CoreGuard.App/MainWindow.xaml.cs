@@ -26,6 +26,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _countdownTimer;
     private readonly DispatcherTimer _pickerTimer;
     private readonly ScreenElementPickerService _screenPicker = new();
+    private PickerHighlightWindow? _highlightOverlay;
     private Forms.NotifyIcon? _trayIcon;
     private Drawing.Icon? _trayCustomIcon;
     private Forms.ContextMenuStrip? _trayMenu;
@@ -196,6 +197,21 @@ public partial class MainWindow : Window
     {
         if (!_allowExit && _trayIcon is not null)
         {
+            if (_viewModel.HasUnsavedChanges)
+            {
+                var choice = System.Windows.MessageBox.Show(
+                    this,
+                    $"{_viewModel.UnsavedChangesBannerText}\n\nHide CoreGuard to the system tray anyway (keeping unsaved edits), or stay to Save & Apply?",
+                    "CoreGuard — Unsaved Changes",
+                    System.Windows.MessageBoxButton.YesNo,
+                    System.Windows.MessageBoxImage.Warning);
+                if (choice != System.Windows.MessageBoxResult.Yes)
+                {
+                    e.Cancel = true;
+                    return;
+                }
+            }
+
             NewPasscodeBox.Password = string.Empty;
             OverridePasscodeBox.Password = string.Empty;
             RecoveryPassphraseBox.Password = string.Empty;
@@ -207,6 +223,8 @@ public partial class MainWindow : Window
 
     private void OnWindowClosed(object? sender, EventArgs e)
     {
+        _highlightOverlay?.Close();
+        _highlightOverlay = null;
         _autoRefreshTimer.Stop();
         _autoRefreshTimer.Tick -= OnAutoRefreshTick;
         _countdownTimer.Stop();
@@ -402,6 +420,26 @@ public partial class MainWindow : Window
         }
     }
 
+    private void OnBrowsePickedAppExeClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            using var dlg = new Forms.OpenFileDialog
+            {
+                Title = "Select Executable to Inspect for Tamper-Proof App Blocker Rule",
+                Filter = "Executables (*.exe)|*.exe|All Files (*.*)|*.*"
+            };
+            if (dlg.ShowDialog() == Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.FileName))
+            {
+                _viewModel.InspectAppExecutable(dlg.FileName);
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
+    }
+
     private void OnExportAuditJsonClick(object sender, RoutedEventArgs e)
     {
         try
@@ -522,10 +560,11 @@ public partial class MainWindow : Window
 
         _viewModel.IsElementPickerActive = true;
         _viewModel.PickerLivePreviewText =
-            "Screen picker ACTIVE — hover over any Windows Settings toggle or control and press F8 to capture (Esc to cancel).";
+            "Screen picker ACTIVE — hover over any Settings toggle or desktop app button and press F8 or Ctrl+Shift+Click to capture (Esc to cancel).";
         _viewModel.SetPickerStatusMessage(
-            "Screen picker started. Hover over the target control (for example in Windows Settings) and press F8.",
+            "Screen picker started. Hover over the target button or toggle in any app and press F8 or Ctrl+Shift+Click.",
             "Info");
+        _highlightOverlay ??= new PickerHighlightWindow();
         _pickerTimer.Start();
     }
 
@@ -534,6 +573,7 @@ public partial class MainWindow : Window
         if (!_viewModel.IsElementPickerActive)
         {
             _pickerTimer.Stop();
+            HideHighlightOverlay();
             return;
         }
 
@@ -550,12 +590,32 @@ public partial class MainWindow : Window
             if (hovered is not null)
             {
                 _viewModel.UpdatePickerHoverPreview(hovered);
+                if (!hovered.BoundingRectangle.IsEmpty)
+                {
+                    _highlightOverlay ??= new PickerHighlightWindow();
+                    if (!_highlightOverlay.IsVisible)
+                    {
+                        _highlightOverlay.Show();
+                    }
+
+                    var label = string.IsNullOrWhiteSpace(hovered.ElementName) ? hovered.ControlType : hovered.ElementName;
+                    _highlightOverlay.UpdateTarget(hovered.BoundingRectangle, $"{hovered.ProcessName}: {label}", this);
+                }
+                else
+                {
+                    HideHighlightOverlay();
+                }
+            }
+            else
+            {
+                HideHighlightOverlay();
             }
 
             if (_screenPicker.IsCaptureHotkeyPressed())
             {
                 _pickerTimer.Stop();
                 _viewModel.IsElementPickerActive = false;
+                HideHighlightOverlay();
                 if (hovered is not null)
                 {
                     _viewModel.ApplyPickedElement(hovered);
@@ -563,7 +623,7 @@ public partial class MainWindow : Window
                 else
                 {
                     _viewModel.SetPickerStatusMessage(
-                        "No external control found under cursor. Move cursor onto Windows Settings and press F8.",
+                        "No UI control found under cursor. Move cursor onto the target window control and press F8 or Ctrl+Shift+Click.",
                         "Warning");
                 }
 
@@ -580,7 +640,16 @@ public partial class MainWindow : Window
     {
         _pickerTimer.Stop();
         _viewModel.IsElementPickerActive = false;
+        HideHighlightOverlay();
         _viewModel.SetPickerStatusMessage(statusMessage, isError ? "Error" : "Info");
+    }
+
+    private void HideHighlightOverlay()
+    {
+        if (_highlightOverlay is not null && _highlightOverlay.IsVisible)
+        {
+            _highlightOverlay.Hide();
+        }
     }
 
     [DllImport("dwmapi.dll")]

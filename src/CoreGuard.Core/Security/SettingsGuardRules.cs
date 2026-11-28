@@ -6,7 +6,8 @@ public sealed record ParsedSettingsRule(
     string RawRule,
     SettingsControlLockMode Mode,
     string TargetTerm,
-    string? LockedValue = null);
+    string? LockedValue = null,
+    string? ProcessName = null);
 
 public sealed record SettingsUiElementInfo(
     string ProcessName,
@@ -96,25 +97,15 @@ public static class SettingsGuardRules
 
         if (shields.ProtectSensitiveSettingsPanesWhenLocked)
         {
-            if (config.Dns.Enabled)
-            {
-                uris.Add("network-proxy");
-                uris.Add("network-vpn");
-            }
-
-            if (shields.DemoteAdminWhileLocked)
-            {
-                uris.Add("accounts-otherusers");
-                uris.Add("recovery");
-            }
-
             foreach (var raw in shields.BlockedSettingsItems)
             {
                 var parsed = ParseRule(raw);
-                if (parsed is null || parsed.Mode is not (SettingsControlLockMode.Block or SettingsControlLockMode.TrapClose))
+                if (parsed is null ||
+                    !string.IsNullOrWhiteSpace(parsed.ProcessName) ||
+                    parsed.Mode is not (SettingsControlLockMode.Block or SettingsControlLockMode.TrapClose))
                 {
-                    // Control-level rules (LockOn/LockOff/LockValue) must keep the parent Settings page openable
-                    // so the user can still restore a toggle back ON or view unrelated settings on the same page.
+                    // Control-level rules (LockOn/LockOff/LockValue) and app-scoped rules must keep
+                    // Windows Settings pages openable so only explicit Settings-page blocks hide URIs.
                     continue;
                 }
 
@@ -142,18 +133,44 @@ public static class SettingsGuardRules
         return "hide:" + string.Join(';', ordered);
     }
 
-    public static string EncodeRule(SettingsControlLockMode mode, string targetTerm, string? lockedValue = null)
+    public static string EncodeRule(
+        SettingsControlLockMode mode,
+        string targetTerm,
+        string? lockedValue = null,
+        string? processName = null)
     {
         var cleanedTarget = targetTerm.Trim().ToLowerInvariant();
+        var cleanProc = NormalizeProcessToken(processName);
+        var procSuffix = string.IsNullOrEmpty(cleanProc) ? string.Empty : $"@{cleanProc}";
         return mode switch
         {
-            SettingsControlLockMode.Block => cleanedTarget,
-            SettingsControlLockMode.LockOn => $"lock_on:{cleanedTarget}",
-            SettingsControlLockMode.LockOff => $"lock_off:{cleanedTarget}",
-            SettingsControlLockMode.TrapClose => $"trap_close:{cleanedTarget}",
-            SettingsControlLockMode.LockValue => $"lock_value:{cleanedTarget}={(lockedValue ?? string.Empty).Trim().ToLowerInvariant()}",
+            SettingsControlLockMode.Block => string.IsNullOrEmpty(procSuffix) ? cleanedTarget : $"block{procSuffix}:{cleanedTarget}",
+            SettingsControlLockMode.LockOn => $"lock_on{procSuffix}:{cleanedTarget}",
+            SettingsControlLockMode.LockOff => $"lock_off{procSuffix}:{cleanedTarget}",
+            SettingsControlLockMode.TrapClose => $"trap_close{procSuffix}:{cleanedTarget}",
+            SettingsControlLockMode.LockValue => $"lock_value{procSuffix}:{cleanedTarget}={(lockedValue ?? string.Empty).Trim().ToLowerInvariant()}",
             _ => cleanedTarget
         };
+    }
+
+    public static HashSet<string> GetMonitoredCustomProcesses(ShieldProtectionPolicy shields)
+    {
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!shields.ProtectSensitiveSettingsPanesWhenLocked)
+        {
+            return result;
+        }
+
+        foreach (var raw in shields.BlockedSettingsItems)
+        {
+            var parsed = ParseRule(raw);
+            if (!string.IsNullOrWhiteSpace(parsed?.ProcessName))
+            {
+                result.Add(parsed.ProcessName!);
+            }
+        }
+
+        return result;
     }
 
     public static ParsedSettingsRule? ParseRule(string rawRule)
@@ -165,51 +182,72 @@ public static class SettingsGuardRules
         }
 
         var lower = trimmed.ToLowerInvariant();
-
-        if (lower.StartsWith("lock_on:", StringComparison.Ordinal))
+        var colon = lower.IndexOf(':');
+        if (colon > 0)
         {
-            var term = lower["lock_on:".Length..].Trim();
-            return string.IsNullOrEmpty(term) ? null : new ParsedSettingsRule(trimmed, SettingsControlLockMode.LockOn, term);
-        }
+            var prefix = lower[..colon].Trim();
+            var rest = lower[(colon + 1)..].Trim();
 
-        if (lower.StartsWith("lock_off:", StringComparison.Ordinal))
-        {
-            var term = lower["lock_off:".Length..].Trim();
-            return string.IsNullOrEmpty(term) ? null : new ParsedSettingsRule(trimmed, SettingsControlLockMode.LockOff, term);
-        }
-
-        if (lower.StartsWith("trap_close:", StringComparison.Ordinal))
-        {
-            var term = lower["trap_close:".Length..].Trim();
-            return string.IsNullOrEmpty(term) ? null : new ParsedSettingsRule(trimmed, SettingsControlLockMode.TrapClose, term);
-        }
-
-        if (lower.StartsWith("lock_value:", StringComparison.Ordinal))
-        {
-            var body = lower["lock_value:".Length..].Trim();
-            var eq = body.IndexOf('=');
-            if (eq <= 0)
+            string modeToken = prefix;
+            string? procName = null;
+            var at = prefix.IndexOf('@');
+            if (at > 0)
             {
-                return null;
+                modeToken = prefix[..at].Trim();
+                procName = NormalizeProcessToken(prefix[(at + 1)..]);
+                if (string.IsNullOrEmpty(procName))
+                {
+                    procName = null;
+                }
             }
 
-            var term = body[..eq].Trim();
-            var val = body[(eq + 1)..].Trim();
-            return string.IsNullOrEmpty(term) ? null : new ParsedSettingsRule(trimmed, SettingsControlLockMode.LockValue, term, val);
-        }
+            switch (modeToken)
+            {
+                case "lock_on":
+                    return string.IsNullOrEmpty(rest) ? null : new ParsedSettingsRule(trimmed, SettingsControlLockMode.LockOn, rest, null, procName);
+                case "lock_off":
+                    return string.IsNullOrEmpty(rest) ? null : new ParsedSettingsRule(trimmed, SettingsControlLockMode.LockOff, rest, null, procName);
+                case "trap_close":
+                    return string.IsNullOrEmpty(rest) ? null : new ParsedSettingsRule(trimmed, SettingsControlLockMode.TrapClose, rest, null, procName);
+                case "lock_value":
+                {
+                    var eq = rest.IndexOf('=');
+                    if (eq <= 0)
+                    {
+                        return null;
+                    }
 
-        if (lower.StartsWith("block:", StringComparison.Ordinal))
-        {
-            var term = lower["block:".Length..].Trim();
-            return string.IsNullOrEmpty(term) ? null : new ParsedSettingsRule(trimmed, SettingsControlLockMode.Block, term);
+                    var term = rest[..eq].Trim();
+                    var val = rest[(eq + 1)..].Trim();
+                    return string.IsNullOrEmpty(term) ? null : new ParsedSettingsRule(trimmed, SettingsControlLockMode.LockValue, term, val, procName);
+                }
+                case "block":
+                    return string.IsNullOrEmpty(rest) ? null : new ParsedSettingsRule(trimmed, SettingsControlLockMode.Block, rest, null, procName);
+            }
         }
 
         return new ParsedSettingsRule(trimmed, SettingsControlLockMode.Block, lower);
     }
 
+    private static string NormalizeProcessToken(string? processName)
+    {
+        if (string.IsNullOrWhiteSpace(processName))
+        {
+            return string.Empty;
+        }
+
+        var token = processName.Trim().ToLowerInvariant();
+        if (token.EndsWith(".exe", StringComparison.Ordinal))
+        {
+            token = token[..^4];
+        }
+
+        return token;
+    }
+
     /// <summary>
     /// Evaluates a mouse click or keyboard activation against a UI Automation element in Windows Settings
-    /// or a user-picked Element Picker target.
+    /// or any user-picked Element Picker target.
     /// </summary>
     public static SettingsGuardDecision EvaluateUiInteraction(
         SettingsUiElementInfo element,
@@ -245,10 +283,17 @@ public static class SettingsGuardRules
             return new SettingsGuardDecision(false, false, null, null);
         }
 
+        var elementProc = NormalizeProcessToken(element.ProcessName);
         foreach (var rawRule in shields.BlockedSettingsItems)
         {
             var rule = ParseRule(rawRule);
             if (rule is null)
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(rule.ProcessName) &&
+                !string.Equals(rule.ProcessName, elementProc, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }

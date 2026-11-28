@@ -44,6 +44,43 @@ public sealed class PolicyEngine
     public bool IsUninstallAuthorized => UninstallAuthorizedAt is not null;
 
     /// <summary>
+    /// Creates a baseline PolicyEngine for a brand-new installation with safe, non-intrusive
+    /// protections enabled (SafeSearch, hosts auto-heal, remote blocklists, Safe Mode survival,
+    /// clock-tamper defense, and immediate tightening) while keeping disruptive locks OFF.
+    /// </summary>
+    public static PolicyEngine CreateRecommendedInitialState()
+    {
+        var baseConfig = new PolicyConfiguration();
+        return new PolicyEngine
+        {
+            Cooldown = new CooldownSettings
+            {
+                PermitDirectTightening = true
+            },
+            Configuration = baseConfig with
+            {
+                WebFilter = baseConfig.WebFilter with
+                {
+                    SafeSearchEnforced = true,
+                    HostsProtectionEnabled = true,
+                    AutoTrustSafeWindowsApps = true
+                },
+                RemoteLists = baseConfig.RemoteLists with
+                {
+                    Enabled = true,
+                    AutoSyncEnabled = true
+                },
+                Shields = baseConfig.Shields with
+                {
+                    SafeModeRegistrationEnabled = true,
+                    SystemTimeAndAuthProtectionEnabled = true,
+                    LockEnforcementFilesImmutable = true
+                }
+            }
+        };
+    }
+
+    /// <summary>
     /// Low-level generic change evaluator for IPC mutations and custom rule changes.
     /// </summary>
     public ChangeSubmissionResult SubmitChange(
@@ -302,12 +339,14 @@ public sealed class PolicyEngine
         bool enforceSafeSearchAtDns,
         bool remoteListsEnabled,
         DateTimeOffset now,
-        bool? blockQuicAndDohBypassIps = null)
+        bool? blockQuicAndDohBypassIps = null,
+        bool? blockVpnTunnelPorts = null)
     {
         PruneExpiredPendingChanges(now);
         var currentDns = Configuration.Dns;
         var currentRemote = Configuration.RemoteLists;
         var nextBlockQuic = blockQuicAndDohBypassIps ?? currentDns.BlockQuicAndDohBypassIps;
+        var nextBlockVpnPorts = blockVpnTunnelPorts ?? currentDns.BlockVpnTunnelPorts;
 
         var isLoosening =
             (currentDns.DisableSmartMultiHomedNameResolution && !disableSmhnr) ||
@@ -315,6 +354,7 @@ public sealed class PolicyEngine
             (currentDns.AutoBindInterfaceDns && !autoBindInterfaceDns) ||
             (currentDns.EnforceSafeSearchAtDns && !enforceSafeSearchAtDns) ||
             (currentDns.BlockQuicAndDohBypassIps && !nextBlockQuic) ||
+            (currentDns.BlockVpnTunnelPorts && !nextBlockVpnPorts) ||
             (currentRemote.Enabled && !remoteListsEnabled);
 
         var nextDns = currentDns with
@@ -323,7 +363,8 @@ public sealed class PolicyEngine
             CaptivePortalBypassAllowed = captivePortalBypassAllowed,
             AutoBindInterfaceDns = autoBindInterfaceDns,
             EnforceSafeSearchAtDns = enforceSafeSearchAtDns,
-            BlockQuicAndDohBypassIps = nextBlockQuic
+            BlockQuicAndDohBypassIps = nextBlockQuic,
+            BlockVpnTunnelPorts = nextBlockVpnPorts
         };
         var nextRemote = currentRemote with { Enabled = remoteListsEnabled };
 
@@ -336,7 +377,7 @@ public sealed class PolicyEngine
         }
 
         var payload = JsonSerializer.Serialize(
-            new Ipc.DnsOptionsDto(disableSmhnr, captivePortalBypassAllowed, autoBindInterfaceDns, enforceSafeSearchAtDns, remoteListsEnabled, nextBlockQuic),
+            new Ipc.DnsOptionsDto(disableSmhnr, captivePortalBypassAllowed, autoBindInterfaceDns, enforceSafeSearchAtDns, remoteListsEnabled, nextBlockQuic, nextBlockVpnPorts),
             PolicyEngineJson.Options);
         return QueuePending(
             "dns.options",
@@ -1771,7 +1812,8 @@ public sealed class PolicyEngine
                             CaptivePortalBypassAllowed = dnsOpts.CaptivePortalBypassAllowed,
                             AutoBindInterfaceDns = dnsOpts.AutoBindInterfaceDns,
                             EnforceSafeSearchAtDns = dnsOpts.EnforceSafeSearchAtDns,
-                            BlockQuicAndDohBypassIps = dnsOpts.BlockQuicAndDohBypassIps
+                            BlockQuicAndDohBypassIps = dnsOpts.BlockQuicAndDohBypassIps,
+                            BlockVpnTunnelPorts = dnsOpts.BlockVpnTunnelPorts
                         },
                         RemoteLists = Configuration.RemoteLists with
                         {

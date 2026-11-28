@@ -15,7 +15,8 @@ public sealed record ProcessInspectionInfo(
     string? AuthenticodeThumbprint = null,
     string? PackageFamilyName = null,
     bool HasEmbeddedBrowserEngine = false,
-    bool HasWebView2Engine = false)
+    bool HasWebView2Engine = false,
+    string? Sha256Hash = null)
 {
     public IReadOnlyList<string> CandidateTokens()
     {
@@ -294,7 +295,7 @@ public static class ProcessPolicyEvaluator
             var isAllowedManaged = config.BrowserHardening.AllowedManagedBrowsers
                 .SelectMany(k => ManagedBrowserTokens.TryGetValue(k, out var t) ? t : [])
                 .Any(canonicalTokens.Contains);
-            var isApproved = MatchesConfiguredApps(rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers) is not null;
+            var isApproved = MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers) is not null;
 
             if (!isAllowedManaged && !isApproved)
             {
@@ -325,7 +326,7 @@ public static class ProcessPolicyEvaluator
         }
 
         // 5. App Blocker: 24/7 Always-Blocked executables.
-        if (MatchesConfiguredApps(rawCandidates, canonicalTokens, config.AppBlocker.AlwaysBlockedAppIdentifiers) is { } alwaysHit)
+        if (MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.AlwaysBlockedAppIdentifiers) is { } alwaysHit)
         {
             return new ProcessEnforcementDecision(true, $"Blocked by 24/7 App Blocker ({alwaysHit}).");
         }
@@ -339,7 +340,7 @@ public static class ProcessPolicyEvaluator
             }
 
             var serviceTokens = MixedServiceCatalog.GetAppTokens(mixed.Service);
-            if (MatchesConfiguredApps(rawCandidates, canonicalTokens, serviceTokens) is not null)
+            if (MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, serviceTokens) is not null)
             {
                 return new ProcessEnforcementDecision(true, $"Blocked Mixed Service app ({mixed.Service}).");
             }
@@ -353,7 +354,7 @@ public static class ProcessPolicyEvaluator
 
         if (focusActive)
         {
-            if (MatchesConfiguredApps(rawCandidates, canonicalTokens, config.AppBlocker.BlockedAppIdentifiers) is { } focusHit)
+            if (MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.BlockedAppIdentifiers) is { } focusHit)
             {
                 return new ProcessEnforcementDecision(true, $"Blocked by Focus/Scheduled App Blocker ({focusHit}).");
             }
@@ -361,7 +362,7 @@ public static class ProcessPolicyEvaluator
             foreach (var pack in config.WebFilter.EnabledCategoryPacks)
             {
                 var packApps = BlocklistCategoryPackCatalog.GetDefaultAppNames(pack);
-                if (packApps.Count > 0 && MatchesConfiguredApps(rawCandidates, canonicalTokens, packApps) is not null)
+                if (packApps.Count > 0 && MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, packApps) is not null)
                 {
                     return new ProcessEnforcementDecision(true, $"Blocked by Category Pack app rule ({pack}).");
                 }
@@ -372,7 +373,7 @@ public static class ProcessPolicyEvaluator
         if (config.AppBlocker.BlockUnsignedOrTamperedApps &&
             proc.AuthenticodeValid == false &&
             !IsWindowsSystemExecutablePath(proc.ExecutablePath) &&
-            MatchesConfiguredApps(rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers) is null)
+            MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers) is null)
         {
             return new ProcessEnforcementDecision(
                 true,
@@ -384,7 +385,7 @@ public static class ProcessPolicyEvaluator
         if (config.AppBlocker.NewAppGuard != NewAppGuardMode.Off &&
             !IsWindowsSystemExecutablePath(proc.ExecutablePath))
         {
-            var isApproved = MatchesConfiguredApps(rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers) is not null;
+            var isApproved = MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers) is not null;
             var isAllowedManagedBrowser = config.BrowserHardening.AllowedManagedBrowsers
                 .SelectMany(k => ManagedBrowserTokens.TryGetValue(k, out var t) ? t : [])
                 .Any(canonicalTokens.Contains);
@@ -427,7 +428,22 @@ public static class ProcessPolicyEvaluator
         return IsWindowsSystemExecutablePath(proc.ExecutablePath);
     }
 
+    public static bool NeedsSha256Hashing(PolicyConfiguration config) =>
+        config.AppBlocker.AlwaysBlockedAppIdentifiers.Any(IsSha256Rule) ||
+        config.AppBlocker.BlockedAppIdentifiers.Any(IsSha256Rule) ||
+        config.AppBlocker.ApprovedAppIdentifiers.Any(IsSha256Rule);
+
+    private static bool IsSha256Rule(string entry) =>
+        entry.Trim().StartsWith("sha256:", StringComparison.OrdinalIgnoreCase);
+
     private static string? MatchesConfiguredApps(
+        IReadOnlyList<string> rawCandidates,
+        HashSet<string> canonicalTokens,
+        IEnumerable<string> configured) =>
+        MatchesConfiguredApps(proc: null, rawCandidates, canonicalTokens, configured);
+
+    private static string? MatchesConfiguredApps(
+        ProcessInspectionInfo? proc,
         IReadOnlyList<string> rawCandidates,
         HashSet<string> canonicalTokens,
         IEnumerable<string> configured)
@@ -437,6 +453,60 @@ public static class ProcessPolicyEvaluator
             var trimmed = entry.Trim();
             if (string.IsNullOrEmpty(trimmed))
             {
+                continue;
+            }
+
+            if (trimmed.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+            {
+                var targetHash = trimmed["sha256:".Length..].Trim();
+                if (!string.IsNullOrEmpty(targetHash) &&
+                    !string.IsNullOrWhiteSpace(proc?.Sha256Hash) &&
+                    string.Equals(proc.Sha256Hash.Trim(), targetHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    return trimmed;
+                }
+
+                continue;
+            }
+
+            if (trimmed.StartsWith("thumbprint:", StringComparison.OrdinalIgnoreCase))
+            {
+                var targetThumb = trimmed["thumbprint:".Length..].Trim();
+                if (!string.IsNullOrEmpty(targetThumb) &&
+                    !string.IsNullOrWhiteSpace(proc?.AuthenticodeThumbprint) &&
+                    string.Equals(proc.AuthenticodeThumbprint.Trim(), targetThumb, StringComparison.OrdinalIgnoreCase))
+                {
+                    return trimmed;
+                }
+
+                continue;
+            }
+
+            if (trimmed.StartsWith("signer:", StringComparison.OrdinalIgnoreCase))
+            {
+                var targetSigner = trimmed["signer:".Length..].Trim();
+                if (!string.IsNullOrEmpty(targetSigner) &&
+                    proc?.AuthenticodeValid != false &&
+                    !string.IsNullOrWhiteSpace(proc?.AuthenticodeSigner) &&
+                    proc.AuthenticodeSigner.Contains(targetSigner, StringComparison.OrdinalIgnoreCase))
+                {
+                    return trimmed;
+                }
+
+                continue;
+            }
+
+            if (trimmed.StartsWith("path:", StringComparison.OrdinalIgnoreCase))
+            {
+                var pattern = trimmed["path:".Length..].Trim().Replace('/', '\\');
+                var exePath = proc?.ExecutablePath?.Trim().Replace('/', '\\');
+                if (!string.IsNullOrEmpty(pattern) &&
+                    !string.IsNullOrEmpty(exePath) &&
+                    MatchesWildcardPath(exePath, pattern))
+                {
+                    return trimmed;
+                }
+
                 continue;
             }
 
@@ -453,6 +523,22 @@ public static class ProcessPolicyEvaluator
         }
 
         return null;
+    }
+
+    private static bool MatchesWildcardPath(string value, string pattern)
+    {
+        if (!pattern.Contains('*') && !pattern.Contains('?'))
+        {
+            return value.Contains(pattern, StringComparison.OrdinalIgnoreCase);
+        }
+
+        var regexPattern = "^" + System.Text.RegularExpressions.Regex.Escape(pattern)
+            .Replace("\\*", ".*")
+            .Replace("\\?", ".") + "$";
+        return System.Text.RegularExpressions.Regex.IsMatch(
+            value,
+            regexPattern,
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
     }
 
     private static bool IsWindowsSystemExecutablePath(string? executablePath)

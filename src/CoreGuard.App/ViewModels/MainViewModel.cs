@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Globalization;
 using System.IO;
 using System.Text;
@@ -119,8 +120,30 @@ public sealed partial class MainViewModel : ObservableObject
 {
     private readonly NamedPipeIpcClient _ipcClient = new();
     private readonly SemaphoreSlim _ipcGate = new(1, 1);
+    private readonly HashSet<string> _dirtySections = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource? _feedbackCts;
     private PolicyEngine _localPolicy = new();
+    private bool _isHydratingSnapshot = true;
+    private bool _suppressRefreshOverwrite;
+    private bool _syncingSettingsCheckboxes;
+    private AppExecutableIdentity? _lastInspectedApp;
+
+    public MainViewModel()
+    {
+        foreach (var item in CategoryPackItems)
+        {
+            item.PropertyChanged += (_, _) => MarkDirtySection("WebFilter");
+        }
+
+        foreach (var item in MixedServiceItems)
+        {
+            item.PropertyChanged += (_, _) => MarkDirtySection("WebFilter");
+        }
+
+        SyncSettingsCheckboxesFromInput(_blockedSettingsItemsInput);
+        RefreshRunningApps();
+        _isHydratingSnapshot = false;
+    }
 
     public Func<string, string, bool>? ConfirmAction { get; set; }
 
@@ -160,6 +183,7 @@ public sealed partial class MainViewModel : ObservableObject
     public IReadOnlyList<SearchEngineEnforcementMode> SearchEngineModes { get; } = Enum.GetValues<SearchEngineEnforcementMode>();
     public IReadOnlyList<KeywordBlockingScope> KeywordScopes { get; } = Enum.GetValues<KeywordBlockingScope>();
     public IReadOnlyList<SettingsControlLockMode> ControlLockModes { get; } = Enum.GetValues<SettingsControlLockMode>();
+    public IReadOnlyList<AppIdentityRuleMode> AppIdentityModes { get; } = Enum.GetValues<AppIdentityRuleMode>();
     public IReadOnlyList<RemoteBlocklistFeed> RemoteFeeds => RemoteBlocklistCatalog.AllFeeds;
 
     public ObservableCollection<CategoryPackItem> CategoryPackItems { get; } =
@@ -179,9 +203,26 @@ public sealed partial class MainViewModel : ObservableObject
     public ObservableCollection<string> NetworkBlockedApps { get; } = [];
     public ObservableCollection<PendingAppApprovalDisplayItem> PendingNewAppApprovals { get; } = [];
     public ObservableCollection<string> ActiveSettingsGuardRules { get; } = [];
+    public ObservableCollection<RunningAppOption> RunningApps { get; } = [];
 
     [ObservableProperty]
     private int _selectedTabIndex;
+
+    partial void OnSelectedTabIndexChanged(int value)
+    {
+        if (!_isHydratingSnapshot && HasUnsavedChanges)
+        {
+            SetFeedback(
+                $"Reminder: {UnsavedChangesBannerText} Click 'Save & Apply Changes' in the bottom bar when ready.",
+                "Warning");
+        }
+    }
+
+    [ObservableProperty]
+    private bool _hasUnsavedChanges;
+
+    [ObservableProperty]
+    private string _unsavedChangesBannerText = string.Empty;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanSubmitActions))]
@@ -302,7 +343,10 @@ public sealed partial class MainViewModel : ObservableObject
     private string _customBlockedProcessTokensInput = string.Empty;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsAppLockerModeEnabled))]
     private AppLockerEnforcementMode _selectedAppLockerMode = AppLockerEnforcementMode.Off;
+
+    public bool IsAppLockerModeEnabled => SelectedAppLockerMode != AppLockerEnforcementMode.Off;
 
     [ObservableProperty]
     private bool _appLockerBlockUnmanagedBrowsers = true;
@@ -376,7 +420,19 @@ public sealed partial class MainViewModel : ObservableObject
     private string _hardwareAuditUsbLock = "Off";
 
     [ObservableProperty]
-    private string _hardwareAuditSummary = "Click 'Refresh Hardware Audit' to inspect UEFI Secure Boot, TPM, BitLocker, WinRE, and SafeBoot readiness.";
+    private string _hardwareAuditBootMode = "Checking...";
+
+    [ObservableProperty]
+    private string _hardwareAuditMemoryIntegrity = "Checking...";
+
+    [ObservableProperty]
+    private string _hardwareAuditSafeBootAcl = "Checking...";
+
+    [ObservableProperty]
+    private string _hardwareAuditRecommendations = "Click 'Refresh Hardware Audit' to inspect OS and firmware anti-bypass hardening.";
+
+    [ObservableProperty]
+    private string _hardwareAuditSummary = "Click 'Refresh Hardware Audit' to inspect UEFI Secure Boot, TPM, BitLocker, WinRE, Boot Mode, HVCI, and SafeBoot readiness.";
 
     [ObservableProperty]
     private string _activeDnsProviderStatusText = "Currently Active Upstream DNS: CleanBrowsing Family (185.228.168.168)";
@@ -387,13 +443,44 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty]
     private string _blockedSettingsItemsInput = string.Join(", ", ShieldProtectionPolicy.DefaultBlockedSettingsItems);
 
+    [ObservableProperty]
+    private bool _hideSettingsDateAndTime = true;
+
+    [ObservableProperty]
+    private bool _hideSettingsProxy = true;
+
+    [ObservableProperty]
+    private bool _hideSettingsVpn = true;
+
+    [ObservableProperty]
+    private bool _hideSettingsOtherUsers = true;
+
+    [ObservableProperty]
+    private bool _hideSettingsRecovery = true;
+
+    [ObservableProperty]
+    private bool _hideSettingsDefender;
+
+    partial void OnBlockedSettingsItemsInputChanged(string value)
+    {
+        if (_syncingSettingsCheckboxes) return;
+        SyncSettingsCheckboxesFromInput(value);
+    }
+
+    partial void OnHideSettingsDateAndTimeChanged(bool value) => ToggleBlockedSettingsToken("date & time", value);
+    partial void OnHideSettingsProxyChanged(bool value) => ToggleBlockedSettingsToken("proxy", value);
+    partial void OnHideSettingsVpnChanged(bool value) => ToggleBlockedSettingsToken("vpn", value);
+    partial void OnHideSettingsOtherUsersChanged(bool value) => ToggleBlockedSettingsToken("other users", value);
+    partial void OnHideSettingsRecoveryChanged(bool value) => ToggleBlockedSettingsToken("recovery", value);
+    partial void OnHideSettingsDefenderChanged(bool value) => ToggleBlockedSettingsToken("windows defender", value);
+
     // Element Picker / Settings Control Rule Builder (Tab 3)
     [ObservableProperty]
     private bool _isElementPickerActive;
 
     [ObservableProperty]
     private string _pickerLivePreviewText =
-        "Click 'Start Live Screen Picker', hover over any Windows Settings toggle or control, then press F8 to capture (Esc to cancel).";
+        "Click 'Start Live Screen Picker', hover over any Settings toggle or desktop app button, then press F8 or Ctrl+Shift+Click to capture (Esc to cancel).";
 
     [ObservableProperty]
     private string _pickerTargetNameInput = "Set time automatically";
@@ -403,6 +490,12 @@ public sealed partial class MainViewModel : ObservableObject
 
     [ObservableProperty]
     private bool _pickerUseAutomationId;
+
+    [ObservableProperty]
+    private string _pickerProcessNameInput = string.Empty;
+
+    [ObservableProperty]
+    private bool _pickerScopeToApp;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsPickerLockValueMode))]
@@ -470,6 +563,9 @@ public sealed partial class MainViewModel : ObservableObject
 
     [ObservableProperty]
     private bool _blockQuicAndDohBypassIps;
+
+    [ObservableProperty]
+    private bool _blockVpnTunnelPorts;
 
     [ObservableProperty]
     private bool _disableSmhnr = true;
@@ -601,10 +697,42 @@ public sealed partial class MainViewModel : ObservableObject
     public string NewAppGuardDescription => SelectedNewAppGuard switch
     {
         NewAppGuardMode.Off => "Recommended for beginners: Newly installed programs run normally unless explicitly blocked.",
-        NewAppGuardMode.DelayBeforeLaunch => "Strict: Holds new unknown apps for your cooldown period before you can approve them.",
-        NewAppGuardMode.LockCompletely => "Strictest: Automatically blocks any unknown newly installed app until your Approved list allows it.",
+        NewAppGuardMode.DelayBeforeLaunch => "Recommended strict guard (Quarantine & Approve): Blocks unknown new apps immediately and places them in the Quarantined queue below until you approve or cooldown expires.",
+        NewAppGuardMode.LockCompletely => "Strictest: Permanently blocks any unknown newly installed app until its signer, hash, or path is added to Approved Apps.",
         _ => string.Empty
     };
+
+    [ObservableProperty]
+    private RunningAppOption? _selectedRunningApp;
+
+    partial void OnSelectedRunningAppChanged(RunningAppOption? value)
+    {
+        if (value is not null)
+        {
+            InspectAppExecutable(value.ExecutablePath);
+        }
+    }
+
+    [ObservableProperty]
+    private AppIdentityRuleMode _selectedAppIdentityMode = AppIdentityRuleMode.PublisherSignature;
+
+    partial void OnSelectedAppIdentityModeChanged(AppIdentityRuleMode value)
+    {
+        if (_lastInspectedApp is not null)
+        {
+            PickedAppRuleToken = AppIdentityInspector.BuildRuleToken(_lastInspectedApp, value);
+        }
+    }
+
+    [ObservableProperty]
+    private string _pickedAppPathInput = string.Empty;
+
+    [ObservableProperty]
+    private string _pickedAppRuleToken = string.Empty;
+
+    [ObservableProperty]
+    private string _pickedAppIdentitySummary =
+        "Pick a running app or browse an .exe to generate a tamper-proof rule (Authenticode publisher, SHA-256 hash, or install folder) that cannot be bypassed by renaming the .exe.";
 
     [ObservableProperty]
     private bool _blockUnsignedOrTamperedApps;
@@ -714,8 +842,8 @@ public sealed partial class MainViewModel : ObservableObject
     {
         var parsed = BrowserExtensionParser.Parse(value);
         ExtensionParsePreview = parsed is null
-            ? "Paste a Chrome Web Store URL, Edge Add-ons URL, Firefox ID, or preset."
-            : $"Store: {parsed.Store} | Normalized: {parsed.NormalizedRule}";
+            ? "Paste a Chrome Web Store URL, Edge Add-ons URL, Firefox AMO URL, extension ID, or preset."
+            : $"{BrowserExtensionParser.DescribeTargetBrowsers(parsed)} | Normalized: {parsed.NormalizedRule}";
     }
 
     partial void OnFolderPathInputChanged(string value)
@@ -808,7 +936,7 @@ public sealed partial class MainViewModel : ObservableObject
             var snapshot = await _ipcClient.GetPolicySnapshotAsync(cancellationToken);
             if (snapshot is not null)
             {
-                ApplyPolicySnapshot(snapshot, overwriteUserEdits: !isAutoRefresh);
+                ApplyPolicySnapshot(snapshot, overwriteUserEdits: !isAutoRefresh && !_suppressRefreshOverwrite);
             }
 
             if (!isAutoRefresh)
@@ -896,6 +1024,12 @@ public sealed partial class MainViewModel : ObservableObject
         HardwareAuditSafeBoot = audit.SafeBootRegistered ? "Registered (Minimal + Network)" : "Not Registered";
         HardwareAuditWinRe = audit.WinReStatus;
         HardwareAuditUsbLock = audit.UsbStorageLockActive ? "Active (Deny Write + Execute)" : "Off";
+        HardwareAuditBootMode = audit.BootMode;
+        HardwareAuditMemoryIntegrity = audit.MemoryIntegrityStatus;
+        HardwareAuditSafeBootAcl = audit.SafeBootAclHardened ? "Locked (SYSTEM-only ACL)" : "Standard ACL";
+        HardwareAuditRecommendations = string.IsNullOrWhiteSpace(audit.ActionableRecommendations)
+            ? "All audited OS & firmware security checks look healthy."
+            : audit.ActionableRecommendations;
         HardwareAuditSummary = audit.Summary;
     }
 
@@ -1014,7 +1148,7 @@ public sealed partial class MainViewModel : ObservableObject
             ? $" | Toggle: {(on ? "ON" : "OFF")}"
             : (!string.IsNullOrWhiteSpace(picked.CurrentValue) ? $" | Value: {picked.CurrentValue}" : string.Empty);
         PickerLivePreviewText =
-            $"Hovering [{picked.ProcessName}] \"{label}\"{idSuffix} ({picked.ControlType}){stateSuffix} — Press F8 to capture or Esc to cancel.";
+            $"Hovering [{picked.ProcessName}] \"{label}\"{idSuffix} ({picked.ControlType}){stateSuffix} — Press F8 or Ctrl+Shift+Click to capture (Esc to cancel).";
     }
 
     public void ApplyPickedElement(PickedUiElement picked)
@@ -1025,6 +1159,8 @@ public sealed partial class MainViewModel : ObservableObject
             : (!string.IsNullOrWhiteSpace(picked.AutomationId) ? picked.AutomationId : picked.WindowTitle);
         PickerUseAutomationId = string.IsNullOrWhiteSpace(picked.ElementName) &&
                                 !string.IsNullOrWhiteSpace(picked.AutomationId);
+        PickerProcessNameInput = picked.ProcessName;
+        PickerScopeToApp = !IsWindowsSettingsHost(picked.ProcessName);
 
         if (picked.ToggleIsOn == true)
         {
@@ -1044,10 +1180,21 @@ public sealed partial class MainViewModel : ObservableObject
             SelectedControlLockMode = SettingsControlLockMode.Block;
         }
 
+        var scopeText = PickerScopeToApp && !string.IsNullOrWhiteSpace(PickerProcessNameInput)
+            ? $" | Scoped to: {PickerProcessNameInput}"
+            : string.Empty;
         PickerLivePreviewText =
-            $"Captured: Name=\"{picked.ElementName}\" | AutomationId=\"{picked.AutomationId}\" | Type={picked.ControlType} | App={picked.ProcessName}";
-        SetFeedback($"Captured control '{PickerTargetNameInput}'. Review the mode below and click 'Add Encoded Settings Guard Rule'.", "Success");
+            $"Captured: Name=\"{picked.ElementName}\" | AutomationId=\"{picked.AutomationId}\" | Type={picked.ControlType} | App={picked.ProcessName}{scopeText}";
+        SetFeedback($"Captured control '{PickerTargetNameInput}'. Review the mode below and click 'Add Control Lock Rule & Enable Settings Guard'.", "Success");
     }
+
+    private static bool IsWindowsSettingsHost(string? processName) =>
+        processName is not null &&
+        (processName.Equals("SystemSettings", StringComparison.OrdinalIgnoreCase) ||
+         processName.Equals("ApplicationFrameHost", StringComparison.OrdinalIgnoreCase) ||
+         processName.Equals("mmc", StringComparison.OrdinalIgnoreCase) ||
+         processName.Equals("control", StringComparison.OrdinalIgnoreCase) ||
+         processName.Equals("rundll32", StringComparison.OrdinalIgnoreCase));
 
     public void SetPickerStatusMessage(string message, string tone = "Info") =>
         SetFeedback(message, tone);
@@ -1061,7 +1208,7 @@ public sealed partial class MainViewModel : ObservableObject
 
         if (string.IsNullOrWhiteSpace(effectiveTerm))
         {
-            SetFeedback("Enter a Windows Settings page or control label first, or use the Live Screen Picker.", "Warning");
+            SetFeedback("Enter a Settings page or app control label first, or use the Live Screen Picker.", "Warning");
             return;
         }
 
@@ -1071,32 +1218,37 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
+        var processScope = PickerScopeToApp && !string.IsNullOrWhiteSpace(PickerProcessNameInput)
+            ? PickerProcessNameInput.Trim()
+            : null;
+
         await AddSettingsGuardRuleCoreAsync(
             SelectedControlLockMode,
             effectiveTerm,
             SelectedControlLockMode == SettingsControlLockMode.LockValue ? PickerLockValueInput.Trim() : null,
+            processScope,
             cancellationToken);
     }
 
     [RelayCommand]
     private Task AddPresetLockSetTimeAutoAsync(CancellationToken cancellationToken) =>
-        AddSettingsGuardRuleCoreAsync(SettingsControlLockMode.LockOn, "Set time automatically", null, cancellationToken);
+        AddSettingsGuardRuleCoreAsync(SettingsControlLockMode.LockOn, "Set time automatically", null, null, cancellationToken);
 
     [RelayCommand]
     private Task AddPresetBlockProxyPageAsync(CancellationToken cancellationToken) =>
-        AddSettingsGuardRuleCoreAsync(SettingsControlLockMode.Block, "network-proxy", null, cancellationToken);
+        AddSettingsGuardRuleCoreAsync(SettingsControlLockMode.Block, "network-proxy", null, null, cancellationToken);
 
     [RelayCommand]
     private Task AddPresetBlockVpnPageAsync(CancellationToken cancellationToken) =>
-        AddSettingsGuardRuleCoreAsync(SettingsControlLockMode.Block, "network-vpn", null, cancellationToken);
+        AddSettingsGuardRuleCoreAsync(SettingsControlLockMode.Block, "network-vpn", null, null, cancellationToken);
 
     [RelayCommand]
     private Task AddPresetBlockDateAndTimePageAsync(CancellationToken cancellationToken) =>
-        AddSettingsGuardRuleCoreAsync(SettingsControlLockMode.Block, "dateandtime", null, cancellationToken);
+        AddSettingsGuardRuleCoreAsync(SettingsControlLockMode.Block, "dateandtime", null, null, cancellationToken);
 
     [RelayCommand]
     private Task AddPresetLockSmartScreenAsync(CancellationToken cancellationToken) =>
-        AddSettingsGuardRuleCoreAsync(SettingsControlLockMode.LockOn, "Check apps and files", null, cancellationToken);
+        AddSettingsGuardRuleCoreAsync(SettingsControlLockMode.LockOn, "Check apps and files", null, null, cancellationToken);
 
     [RelayCommand]
     private Task RemoveSelectedSettingsGuardRuleAsync(CancellationToken cancellationToken)
@@ -1134,9 +1286,10 @@ public sealed partial class MainViewModel : ObservableObject
         SettingsControlLockMode mode,
         string targetTerm,
         string? lockedValue,
+        string? processName,
         CancellationToken cancellationToken)
     {
-        var encoded = SettingsGuardRules.EncodeRule(mode, targetTerm, lockedValue);
+        var encoded = SettingsGuardRules.EncodeRule(mode, targetTerm, lockedValue, processName);
         var currentShields = _localPolicy.Configuration.Shields;
         var nextItems = currentShields.BlockedSettingsItems
             .Append(encoded)
@@ -1201,7 +1354,8 @@ public sealed partial class MainViewModel : ObservableObject
                     AutoBindInterfaceDns: true,
                     EnforceSafeSearchAtDns: true,
                     RemoteListsEnabled: cur.RemoteLists.Enabled,
-                    BlockQuicAndDohBypassIps: cur.Dns.BlockQuicAndDohBypassIps)),
+                    BlockQuicAndDohBypassIps: cur.Dns.BlockQuicAndDohBypassIps,
+                    BlockVpnTunnelPorts: cur.Dns.BlockVpnTunnelPorts)),
                 (IpcCommandType.SetDnsEnabled, true),
                 (IpcCommandType.SetFirewallMode, cur.Dns.FirewallMode == FirewallMode.Standard ? FirewallMode.Standard : cur.Dns.FirewallMode),
                 (IpcCommandType.SetWebFilter, curWf with
@@ -1490,7 +1644,8 @@ public sealed partial class MainViewModel : ObservableObject
                 AutoBindInterfaceDns: AutoBindInterfaceDns,
                 EnforceSafeSearchAtDns: EnforceSafeSearchAtDns,
                 RemoteListsEnabled: RemoteListsEnabled,
-                BlockQuicAndDohBypassIps: BlockQuicAndDohBypassIps);
+                BlockQuicAndDohBypassIps: BlockQuicAndDohBypassIps,
+                BlockVpnTunnelPorts: BlockVpnTunnelPorts);
             var optResp = await SendSingleAsync(IpcCommandType.SetDnsOptions, optionsDto, cancellationToken);
             if (!optResp.Ok)
             {
@@ -1630,6 +1785,44 @@ public sealed partial class MainViewModel : ObservableObject
                 new CustomDnsOverrideRule { DomainPattern = "www.google.com", Kind = DnsOverrideKind.Cname, Target = SafeSearchDnsCatalog.GoogleSafeSearchTarget, MirrorToHosts = false }
             ],
             cancellationToken);
+
+    [RelayCommand]
+    private async Task AddYouTubeUnrestrictedOverrideAsync(CancellationToken cancellationToken)
+    {
+        var nextList = _localPolicy.Configuration.Dns.CustomOverrides
+            .Where(r => !string.Equals(r.DomainPattern, "youtube.com", StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(r.DomainPattern, "*.youtube.com", StringComparison.OrdinalIgnoreCase))
+            .OrderBy(r => r.DomainPattern, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        SelectedYouTubeMode = YouTubeRestrictionMode.Unrestricted;
+        var nextBh = _localPolicy.Configuration.BrowserHardening with { YouTubeMode = YouTubeRestrictionMode.Unrestricted };
+
+        await _ipcGate.WaitAsync(cancellationToken);
+        IsBusy = true;
+        try
+        {
+            var r1 = await SendSingleAsync(IpcCommandType.SetDnsCustomOverrides, nextList, cancellationToken);
+            var r2 = await SendSingleAsync(IpcCommandType.SetBrowserHardening, nextBh, cancellationToken);
+            var msg = string.Join(" | ", new[] { r1.Message, r2.Message }.Where(s => !string.IsNullOrWhiteSpace(s)).Distinct());
+            var queued = msg.Contains("queued", StringComparison.OrdinalIgnoreCase) || msg.Contains("cooldown", StringComparison.OrdinalIgnoreCase);
+            SetFeedback(string.IsNullOrWhiteSpace(msg) ? "YouTube switched to Unrestricted." : msg,
+                (!r1.Ok || !r2.Ok) ? "Error" : (queued ? "Warning" : "Success"));
+            if (r1.Ok || r2.Ok)
+            {
+                await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+            }
+        }
+        catch (Exception ex)
+        {
+            SetFeedback($"IPC error: {ex.Message}", "Error");
+        }
+        finally
+        {
+            IsBusy = false;
+            _ipcGate.Release();
+        }
+    }
 
     private Task AddPresetOverridesAsync(IReadOnlyList<CustomDnsOverrideRule> presets, CancellationToken cancellationToken)
     {
@@ -2292,6 +2485,19 @@ public sealed partial class MainViewModel : ObservableObject
 
     private void ApplyPolicySnapshot(PolicyEngine snapshot, bool overwriteUserEdits)
     {
+        _isHydratingSnapshot = true;
+        try
+        {
+            ApplyPolicySnapshotCore(snapshot, overwriteUserEdits);
+        }
+        finally
+        {
+            _isHydratingSnapshot = false;
+        }
+    }
+
+    private void ApplyPolicySnapshotCore(PolicyEngine snapshot, bool overwriteUserEdits)
+    {
         _localPolicy = snapshot;
 
         HasEmergencyPasscode = snapshot.PasscodeDigest is not null;
@@ -2441,6 +2647,7 @@ public sealed partial class MainViewModel : ObservableObject
         ProtectRecoveryAndBootEntryWhenLocked = shields.ProtectRecoveryAndBootEntryWhenLocked;
         SelectedCliSelfProtectionLevel = shields.CliSelfProtectionLevel;
         BlockedSettingsItemsInput = string.Join(", ", shields.BlockedSettingsItems.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        SyncSettingsCheckboxesFromInput(BlockedSettingsItemsInput);
 
         var osLocks = shields.OsTamperLocks;
         DisableTaskManager = osLocks.DisableTaskManager;
@@ -2477,6 +2684,7 @@ public sealed partial class MainViewModel : ObservableObject
         AutoBindInterfaceDns = dns.AutoBindInterfaceDns;
         EnforceSafeSearchAtDns = dns.EnforceSafeSearchAtDns;
         BlockQuicAndDohBypassIps = dns.BlockQuicAndDohBypassIps;
+        BlockVpnTunnelPorts = dns.BlockVpnTunnelPorts;
         DisableSmhnr = dns.DisableSmartMultiHomedNameResolution;
         CaptivePortalBypassAllowed = dns.CaptivePortalBypassAllowed;
         RemoteListsEnabled = snapshot.Configuration.RemoteLists.Enabled;
@@ -2540,6 +2748,266 @@ public sealed partial class MainViewModel : ObservableObject
         DailyAllowanceEnabled = ab.DailyAllowance.Enabled;
         DailyAllowanceBudgetMinutesText = ab.DailyAllowance.DailyBudgetMinutes.ToString(CultureInfo.InvariantCulture);
         DailyAllowanceEligibleAppsInput = string.Join(", ", ab.DailyAllowance.EligibleAppIdentifiers.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+
+        ClearDirtyState();
+    }
+
+    protected override void OnPropertyChanged(PropertyChangedEventArgs e)
+    {
+        base.OnPropertyChanged(e);
+        if (_isHydratingSnapshot || string.IsNullOrEmpty(e.PropertyName))
+        {
+            return;
+        }
+
+        var section = GetDirtySectionForProperty(e.PropertyName);
+        if (section is not null)
+        {
+            MarkDirtySection(section);
+        }
+    }
+
+    private static string? GetDirtySectionForProperty(string propertyName) => propertyName switch
+    {
+        nameof(StandardDelayMinutesText) or nameof(CriticalDelayHoursText) or nameof(PermitDirectTightening) => "Cooldown",
+        nameof(DemoteAdminWhileLocked) => "AdminDemotion",
+        nameof(DisableTaskManager) or nameof(DisableRegistryTools) or nameof(SelectedCommandPromptLock) or
+        nameof(HideRunDialog) or nameof(DisableControlPanelAndSettings) or nameof(ExemptShellTokensInput) => "OsLocks",
+        nameof(SelectedAppLockerMode) or nameof(AppLockerBlockUnmanagedBrowsers) or nameof(AppLockerBlockAlwaysBlockedApps) or
+        nameof(AppLockerBlockShells) or nameof(AppLockerCustomDenyPathsInput) or nameof(AppLockerCustomAllowPathsInput) => "AppLocker",
+        nameof(ServiceDaclHardeningEnabled) or nameof(SafeModeRegistrationEnabled) or nameof(SystemTimeAndAuthProtectionEnabled) or
+        nameof(BlockShellsAndAdminToolsWhenLocked) or nameof(LockEnforcementFilesImmutable) or nameof(BlockVpnAndProxyAppsWhenLocked) or
+        nameof(ProtectSensitiveSettingsPanesWhenLocked) or nameof(BlockVirtualizationAndWslWhenLocked) or
+        nameof(BlockUsbBootAndDiskToolsWhenLocked) or nameof(BlockRemovableUsbStorageWhenLocked) or
+        nameof(ProtectRecoveryAndBootEntryWhenLocked) or nameof(SelectedCliSelfProtectionLevel) or
+        nameof(BlockedSettingsItemsInput) or nameof(HideSettingsDateAndTime) or nameof(HideSettingsProxy) or
+        nameof(HideSettingsVpn) or nameof(HideSettingsOtherUsers) or nameof(HideSettingsRecovery) or
+        nameof(HideSettingsDefender) => "Shields",
+        nameof(DnsEnforcementEnabled) or nameof(SelectedDnsProvider) or nameof(UseCustomDohProvider) or
+        nameof(CustomDohNameInput) or nameof(CustomDohUrlInput) or nameof(CustomDohIpsInput) or
+        nameof(SelectedFirewallMode) or nameof(AutoBindInterfaceDns) or nameof(EnforceSafeSearchAtDns) or
+        nameof(BlockQuicAndDohBypassIps) or nameof(BlockVpnTunnelPorts) or nameof(DisableSmhnr) or
+        nameof(CaptivePortalBypassAllowed) or nameof(RemoteListsEnabled) or nameof(DnsAllowedDomainsInput) => "Dns",
+        nameof(SafeSearchEnforced) or nameof(HostsProtectionEnabled) or nameof(AutoTrustSafeWindowsApps) or
+        nameof(SelectedSearchEngineMode) or nameof(SelectedKeywordScope) or nameof(BlockedDomainsInput) or
+        nameof(AllowedWebPatternsInput) or nameof(BlockedKeywordsInput) or nameof(IgnoredKeywordsInput) or
+        nameof(TrustedScannerAppsInput) => "WebFilter",
+        nameof(ManagedBrowsersEnabled) or nameof(DisableIncognito) or nameof(DisableHistoryDeletion) or
+        nameof(DisableGuestAndProfileCreation) or nameof(DisableDeveloperTools) or nameof(BlockInternalEscapeRoutes) or
+        nameof(BlockUnmanagedBrowsers) or nameof(BlockEmbeddedWebViewApps) or nameof(ProtectForcedExtensionSettingsOnDisk) or
+        nameof(BlockInstallerDownloads) or nameof(LockSafeSearchUrlParameters) or nameof(ForceBrowserDoH) or
+        nameof(TextOnlyNoImagesMode) or nameof(SelectedYouTubeMode) or nameof(ForcedExtensionsInput) => "BrowserHardening",
+        nameof(FocusModeEnabled) or nameof(BlockUnsignedOrTamperedApps) or nameof(SelectedNewAppGuard) or
+        nameof(AlwaysBlockedAppsInput) or nameof(FocusBlockedAppsInput) or nameof(ApprovedAppsInput) => "AppBlocker",
+        nameof(ScheduleEnabled) or nameof(ScheduleStartHourText) or nameof(ScheduleStartMinuteText) or
+        nameof(ScheduleEndHourText) or nameof(ScheduleEndMinuteText) or nameof(ScheduleInternetBlackout) or
+        nameof(ScheduleFocusAppsAndWeb) => "DailySchedule",
+        nameof(DailyAllowanceEnabled) or nameof(DailyAllowanceBudgetMinutesText) or nameof(DailyAllowanceEligibleAppsInput) => "DailyAllowance",
+        _ => null
+    };
+
+    private void MarkDirtySection(string section)
+    {
+        if (_isHydratingSnapshot) return;
+        if (_dirtySections.Add(section))
+        {
+            UpdateDirtyBanner();
+        }
+    }
+
+    private void ClearDirtyState()
+    {
+        _dirtySections.Clear();
+        UpdateDirtyBanner();
+    }
+
+    private void UpdateDirtyBanner()
+    {
+        HasUnsavedChanges = _dirtySections.Count > 0;
+        UnsavedChangesBannerText = _dirtySections.Count == 0
+            ? string.Empty
+            : $"Unsaved changes in: {string.Join(", ", _dirtySections.OrderBy(s => s, StringComparer.OrdinalIgnoreCase))}";
+    }
+
+    [RelayCommand]
+    private async Task SaveUnsavedChangesAsync(CancellationToken cancellationToken)
+    {
+        var sections = _dirtySections.ToList();
+        if (sections.Count == 0)
+        {
+            return;
+        }
+
+        _suppressRefreshOverwrite = true;
+        try
+        {
+            foreach (var section in sections)
+            {
+                switch (section)
+                {
+                    case "Cooldown": await ApplyCooldownSettingsAsync(cancellationToken); break;
+                    case "AdminDemotion": await ApplyAdminDemotionAsync(cancellationToken); break;
+                    case "OsLocks": await ApplyOsTamperLocksAsync(cancellationToken); break;
+                    case "AppLocker": await ApplyAppLockerOptionsAsync(cancellationToken); break;
+                    case "Shields": await ApplyShieldsCoreAsync(cancellationToken); break;
+                    case "Dns": await ApplyDnsAndFirewallAsync(cancellationToken); break;
+                    case "WebFilter": await ApplyWebFilterAsync(cancellationToken); break;
+                    case "BrowserHardening": await ApplyBrowserHardeningAsync(cancellationToken); break;
+                    case "AppBlocker": await ApplyAppBlockerAsync(cancellationToken); break;
+                    case "DailySchedule": await ApplyDailyScheduleAsync(cancellationToken); break;
+                    case "DailyAllowance": await ApplyDailyAllowanceAsync(cancellationToken); break;
+                }
+            }
+        }
+        finally
+        {
+            _suppressRefreshOverwrite = false;
+        }
+
+        await RefreshStatusAsync(cancellationToken);
+    }
+
+    [RelayCommand]
+    private void DiscardUnsavedChanges()
+    {
+        ApplyPolicySnapshot(_localPolicy, overwriteUserEdits: true);
+        SetFeedback("Discarded unsaved edits and restored active policy values.", "Info");
+    }
+
+    private void ToggleBlockedSettingsToken(string token, bool enable)
+    {
+        if (_syncingSettingsCheckboxes) return;
+        _syncingSettingsCheckboxes = true;
+        try
+        {
+            var items = SplitTokens(BlockedSettingsItemsInput);
+            if (enable)
+            {
+                items.Add(token);
+            }
+            else
+            {
+                items.RemoveWhere(t => MatchesSettingsTokenOrUri(t, token));
+            }
+
+            BlockedSettingsItemsInput = string.Join(", ", items.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            _syncingSettingsCheckboxes = false;
+        }
+    }
+
+    private void SyncSettingsCheckboxesFromInput(string input)
+    {
+        _syncingSettingsCheckboxes = true;
+        try
+        {
+            var items = SplitTokens(input);
+            HideSettingsDateAndTime = items.Any(t => MatchesSettingsTokenOrUri(t, "date & time") || MatchesSettingsTokenOrUri(t, "dateandtime"));
+            HideSettingsProxy = items.Any(t => MatchesSettingsTokenOrUri(t, "proxy") || MatchesSettingsTokenOrUri(t, "network-proxy"));
+            HideSettingsVpn = items.Any(t => MatchesSettingsTokenOrUri(t, "vpn") || MatchesSettingsTokenOrUri(t, "network-vpn"));
+            HideSettingsOtherUsers = items.Any(t => MatchesSettingsTokenOrUri(t, "other users") || MatchesSettingsTokenOrUri(t, "accounts-otherusers"));
+            HideSettingsRecovery = items.Any(t => MatchesSettingsTokenOrUri(t, "recovery"));
+            HideSettingsDefender = items.Any(t => MatchesSettingsTokenOrUri(t, "windows defender") || MatchesSettingsTokenOrUri(t, "windowsdefender"));
+        }
+        finally
+        {
+            _syncingSettingsCheckboxes = false;
+        }
+    }
+
+    private static bool MatchesSettingsTokenOrUri(string rawToken, string target)
+    {
+        var parsed = SettingsGuardRules.ParseRule(rawToken);
+        return parsed is not null &&
+               string.IsNullOrWhiteSpace(parsed.ProcessName) &&
+               parsed.Mode is SettingsControlLockMode.Block or SettingsControlLockMode.TrapClose &&
+               string.Equals(parsed.TargetTerm, target, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [RelayCommand]
+    private void RefreshRunningApps()
+    {
+        var prevPath = SelectedRunningApp?.ExecutablePath;
+        var list = AppIdentityInspector.ListRunningUserApps();
+        SyncCollection(RunningApps, list, a => a.ExecutablePath, StringComparer.OrdinalIgnoreCase);
+        if (prevPath is not null)
+        {
+            SelectedRunningApp = RunningApps.FirstOrDefault(a =>
+                string.Equals(a.ExecutablePath, prevPath, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    public void InspectAppExecutable(string executablePath)
+    {
+        var info = AppIdentityInspector.InspectExecutable(executablePath);
+        _lastInspectedApp = info;
+        PickedAppPathInput = executablePath;
+        if (info is null)
+        {
+            PickedAppRuleToken = string.Empty;
+            PickedAppIdentitySummary = "Select or browse to an existing .exe file to inspect its publisher signature and SHA-256 hash.";
+            return;
+        }
+
+        PickedAppRuleToken = AppIdentityInspector.BuildRuleToken(info, SelectedAppIdentityMode);
+        var signerDesc = !string.IsNullOrWhiteSpace(info.SignerCommonName)
+            ? $"Signed by: {info.SignerCommonName} (Thumbprint: {info.ThumbprintSha1?[..Math.Min(12, info.ThumbprintSha1.Length)]}…)"
+            : "Unsigned executable (SHA-256 hash or folder path recommended)";
+        var hashDesc = !string.IsNullOrWhiteSpace(info.Sha256Hash)
+            ? $"SHA-256: {info.Sha256Hash[..Math.Min(16, info.Sha256Hash.Length)]}…"
+            : "SHA-256: unavailable";
+        PickedAppIdentitySummary = $"{info.ProcessName}.exe — {signerDesc} | {hashDesc}";
+    }
+
+    [RelayCommand]
+    private void AddPickedAppToAlwaysBlocked()
+    {
+        if (!TryResolvePickedAppToken(out var token)) return;
+        AlwaysBlockedAppsInput = AppendTokenToInput(AlwaysBlockedAppsInput, token);
+        SetFeedback($"Added '{token}' to Always-Blocked Apps. Click 'Apply App Blocker Settings' (or 'Save & Apply Changes') to enforce.", "Info");
+    }
+
+    [RelayCommand]
+    private void AddPickedAppToFocusBlocked()
+    {
+        if (!TryResolvePickedAppToken(out var token)) return;
+        FocusBlockedAppsInput = AppendTokenToInput(FocusBlockedAppsInput, token);
+        SetFeedback($"Added '{token}' to Focus-Session Blocked Apps. Click 'Apply App Blocker Settings' (or 'Save & Apply Changes') to enforce.", "Info");
+    }
+
+    [RelayCommand]
+    private void AddPickedAppToApproved()
+    {
+        if (!TryResolvePickedAppToken(out var token)) return;
+        ApprovedAppsInput = AppendTokenToInput(ApprovedAppsInput, token);
+        SetFeedback($"Added '{token}' to Approved Apps. Click 'Apply App Blocker Settings' (or 'Save & Apply Changes') to enforce.", "Info");
+    }
+
+    private bool TryResolvePickedAppToken(out string token)
+    {
+        token = PickedAppRuleToken.Trim();
+        if (string.IsNullOrWhiteSpace(token) && !string.IsNullOrWhiteSpace(PickedAppPathInput))
+        {
+            InspectAppExecutable(PickedAppPathInput);
+            token = PickedAppRuleToken.Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            SetFeedback("Select a running app or click Browse .exe first to generate a tamper-proof rule.", "Warning");
+            return false;
+        }
+
+        return true;
+    }
+
+    private static string AppendTokenToInput(string existing, string token)
+    {
+        var items = SplitTokens(existing);
+        items.Add(token);
+        return string.Join(", ", items.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
     }
 
     private static void SyncCollection<T, TKey>(

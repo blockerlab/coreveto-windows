@@ -210,9 +210,16 @@ public sealed class ComUiAutomationScanner
 
     /// <summary>
     /// Fast, zero-COM check of the window located at (x, y) (or foreground window when useForeground is true).
-    /// Returns false immediately for everyday non-Settings apps so WH_MOUSE_LL / WH_KEYBOARD_LL never risk hook timeout.
+    /// Returns false immediately for everyday unmonitored apps so WH_MOUSE_LL / WH_KEYBOARD_LL never risk hook timeout.
     /// </summary>
-    public unsafe bool TryResolveSettingsWindow(int x, int y, bool useForeground, out nint targetHwnd, out string processName, out string windowTitle)
+    public unsafe bool TryResolveSettingsWindow(
+        int x,
+        int y,
+        bool useForeground,
+        out nint targetHwnd,
+        out string processName,
+        out string windowTitle,
+        IReadOnlySet<string>? customMonitoredProcesses = null)
     {
         targetHwnd = 0;
         processName = string.Empty;
@@ -238,13 +245,17 @@ public sealed class ComUiAutomationScanner
         }
 
         processName = ResolveProcessName((int)pid);
-        if (!IsSettingsHostProcess(processName))
+        var isSettingsHost = IsSettingsHostProcess(processName);
+        var isCustomMonitored = customMonitoredProcesses is not null && customMonitoredProcesses.Contains(processName);
+        if (!isSettingsHost && !isCustomMonitored)
         {
             return false;
         }
 
         windowTitle = ReadWindowTitle(hwnd);
-        if (string.Equals(processName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase) &&
+        if (isSettingsHost &&
+            !isCustomMonitored &&
+            string.Equals(processName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase) &&
             !IsApplicationFrameSettingsWindow(hwnd, windowTitle))
         {
             return false;

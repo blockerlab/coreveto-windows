@@ -105,8 +105,17 @@ public sealed class SettingsInputHook : IDisposable
 
     private bool ShouldSwallowAtPoint(int x, int y, bool useForegroundWindow, PolicyConfiguration config)
     {
-        // Fast Win32 check first (~0.02ms, zero COM): skip all non-Settings/MMC/CPL apps immediately.
-        if (!_scanner.TryResolveSettingsWindow(x, y, useForegroundWindow, out var targetHwnd, out var processName, out var windowTitle))
+        var customMonitored = SettingsGuardRules.GetMonitoredCustomProcesses(config.Shields);
+
+        // Fast Win32 check first (~0.02ms, zero COM): skip all non-Settings / non-monitored apps immediately.
+        if (!_scanner.TryResolveSettingsWindow(
+            x,
+            y,
+            useForegroundWindow,
+            out var targetHwnd,
+            out var processName,
+            out var windowTitle,
+            customMonitored))
         {
             return false;
         }

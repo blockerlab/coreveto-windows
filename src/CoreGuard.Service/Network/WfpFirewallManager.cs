@@ -281,6 +281,26 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
                     }
                 }
 
+                // 4b. Optional VPN tunnel port blocks (OpenVPN 1194, WireGuard 51820, IKEv2/IPSec 500/4500, PPTP 1723).
+                if (plan.BlockVpnTunnelPorts)
+                {
+                    foreach (var bootTime in new[] { false, true })
+                    {
+                        var tag = bootTime ? "Boot" : "Runtime";
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block OpenVPN UDP 1194 V4 ({tag})", IpProtoUdp, 1194, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block WireGuard UDP 51820 V4 ({tag})", IpProtoUdp, 51820, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block IKEv2 UDP 500 V4 ({tag})", IpProtoUdp, 500, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block NAT-T UDP 4500 V4 ({tag})", IpProtoUdp, 4500, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block PPTP TCP 1723 V4 ({tag})", IpProtoTcp, 1723, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
+
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block OpenVPN UDP 1194 V6 ({tag})", IpProtoUdp, 1194, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block WireGuard UDP 51820 V6 ({tag})", IpProtoUdp, 51820, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block IKEv2 UDP 500 V6 ({tag})", IpProtoUdp, 500, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block NAT-T UDP 4500 V6 ({tag})", IpProtoUdp, 4500, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block PPTP TCP 1723 V6 ({tag})", IpProtoTcp, 1723, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
+                    }
+                }
+
                 // 5. Per-app WFP outbound blocks at WeightSpecificBlock (12).
                 if (plan.BlockedAppExecutablePaths is { Count: > 0 })
                 {
@@ -854,7 +874,7 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
     }
 
     private static string BuildFingerprint(WfpFilterPlan plan) =>
-        $"{plan.EnforcementActive}|{plan.BlockExternalDnsPorts}|{plan.BlockQuicUdp443}|" +
+        $"{plan.EnforcementActive}|{plan.BlockExternalDnsPorts}|{plan.BlockQuicUdp443}|{plan.BlockVpnTunnelPorts}|" +
         $"{plan.BlockAllOutboundWeb}|{plan.AllowlistOnlyWeb}|" +
         $"{string.Join(',', plan.BlockedDohIpv4.Select(i => i.ToString()).OrderBy(s => s, StringComparer.Ordinal))}|" +
         $"{string.Join(',', plan.BlockedDohIpv6.Select(i => i.ToString()).OrderBy(s => s, StringComparer.Ordinal))}|" +

@@ -12,22 +12,30 @@ public sealed record PickedUiElement(
     string AutomationId,
     string ControlType,
     bool? ToggleIsOn,
-    string? CurrentValue);
+    string? CurrentValue,
+    Rect BoundingRectangle = default);
 
 /// <summary>
 /// Live screen UI Automation element inspector for Tab 3 (Element Picker).
-/// Tracks the mouse cursor across Windows Settings / Control Panel / MMC and walks enclosing UIA ancestors
-/// so inner WinUI 3 labels and thumbs resolve to their parent ToggleSwitch, ComboBox, or Button.
+/// Tracks the mouse cursor across Windows Settings / Control Panel / MMC and any desktop app,
+/// walking enclosing UIA ancestors so inner WinUI 3 labels resolve to their interactive control.
 /// </summary>
 public sealed class ScreenElementPickerService
 {
     private const uint GaRoot = 2;
     private const int VkEscape = 0x1B;
     private const int VkF8 = 0x77;
+    private const int VkControl = 0x11;
+    private const int VkShift = 0x10;
+    private const int VkLButton = 0x01;
 
     private static readonly int SelfPid = Environment.ProcessId;
 
-    public bool IsCaptureHotkeyPressed() => (GetAsyncKeyState(VkF8) & 0x8000) != 0;
+    public bool IsCaptureHotkeyPressed() =>
+        (GetAsyncKeyState(VkF8) & 0x8000) != 0 ||
+        ((GetAsyncKeyState(VkControl) & 0x8000) != 0 &&
+         (GetAsyncKeyState(VkShift) & 0x8000) != 0 &&
+         (GetAsyncKeyState(VkLButton) & 0x8000) != 0);
 
     public bool IsCancelHotkeyPressed() => (GetAsyncKeyState(VkEscape) & 0x8000) != 0;
 
@@ -72,6 +80,7 @@ public sealed class ScreenElementPickerService
             string? bestControlType = null;
             bool? bestToggle = null;
             string? bestValue = null;
+            var bestRect = leaf.Current.BoundingRectangle;
 
             var walker = TreeWalker.ControlViewWalker;
             var current = leaf;
@@ -80,6 +89,7 @@ public sealed class ScreenElementPickerService
                 var cName = current.Current.Name;
                 var cAutoId = current.Current.AutomationId;
                 var cType = current.Current.ControlType?.ProgrammaticName?.Replace("ControlType.", string.Empty, StringComparison.Ordinal);
+                var cRect = current.Current.BoundingRectangle;
 
                 bool? cToggle = null;
                 if (current.TryGetCurrentPattern(TogglePattern.Pattern, out var tObj) && tObj is TogglePattern tp)
@@ -128,6 +138,7 @@ public sealed class ScreenElementPickerService
                     if (!string.IsNullOrWhiteSpace(cName)) bestName = cName.Trim();
                     if (!string.IsNullOrWhiteSpace(cAutoId)) bestAutoId = cAutoId.Trim();
                     if (!string.IsNullOrWhiteSpace(cType)) bestControlType = cType;
+                    if (!cRect.IsEmpty && cRect.Width > 1 && cRect.Height > 1) bestRect = cRect;
                     break;
                 }
 
@@ -146,7 +157,8 @@ public sealed class ScreenElementPickerService
                 AutomationId: bestAutoId ?? string.Empty,
                 ControlType: bestControlType ?? "Control",
                 ToggleIsOn: bestToggle,
-                CurrentValue: bestValue);
+                CurrentValue: bestValue,
+                BoundingRectangle: bestRect);
         }
         catch (Exception)
         {

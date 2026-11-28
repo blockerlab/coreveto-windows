@@ -191,6 +191,7 @@ public sealed record DnsPolicy
     public bool CaptivePortalBypassAllowed { get; init; } = true;
     public FirewallMode FirewallMode { get; init; } = FirewallMode.Standard;
     public bool BlockQuicAndDohBypassIps { get; init; }
+    public bool BlockVpnTunnelPorts { get; init; }
     public bool DisableSmartMultiHomedNameResolution { get; init; } = true;
     public bool EnforceSafeSearchAtDns { get; init; } = true;
     public HashSet<string> AllowedDomains { get; init; } = new(StringComparer.OrdinalIgnoreCase);
@@ -202,6 +203,7 @@ public sealed record DnsPolicy
         WfpPortBlockEnabled ||
         FirewallMode != FirewallMode.Standard ||
         BlockQuicAndDohBypassIps ||
+        BlockVpnTunnelPorts ||
         CustomOverrides.Count > 0 ||
         NetworkBlockedAppPaths.Count > 0;
 }

@@ -16,7 +16,8 @@ public sealed record WfpFilterPlan(
     IReadOnlyList<IPAddress> BlockedDohIpv6,
     IReadOnlyList<IPAddress>? AllowlistPermittedIpv4 = null,
     IReadOnlyList<IPAddress>? AllowlistPermittedIpv6 = null,
-    IReadOnlyList<string>? BlockedAppExecutablePaths = null);
+    IReadOnlyList<string>? BlockedAppExecutablePaths = null,
+    bool BlockVpnTunnelPorts = false);
 
 /// <summary>
 /// Pure deterministic planner that converts CoreGuard policy + HaGeZi DoH bypass IPs + Captive Portal state
@@ -67,7 +68,8 @@ public static class WfpFilterPlanBuilder
 
         var blackout = dnsPolicy.FirewallMode == FirewallMode.InternetBlackout || scheduleBlackoutActive;
         var allowlistOnly = !blackout && dnsPolicy.FirewallMode == FirewallMode.AllowlistOnly;
-        var enforcementActive = dnsPolicy.Enabled || dnsPolicy.WfpPortBlockEnabled || blackout || allowlistOnly || blockedAppPaths.Count > 0;
+        var blockVpnPorts = dnsPolicy.BlockVpnTunnelPorts || blackout;
+        var enforcementActive = dnsPolicy.Enabled || dnsPolicy.WfpPortBlockEnabled || dnsPolicy.BlockVpnTunnelPorts || blackout || allowlistOnly || blockedAppPaths.Count > 0;
 
         if (!enforcementActive)
         {
@@ -172,6 +174,7 @@ public static class WfpFilterPlanBuilder
             BlockedDohIpv6: blockedV6,
             AllowlistPermittedIpv4: allowV4,
             AllowlistPermittedIpv6: allowV6,
-            BlockedAppExecutablePaths: blockedAppPaths);
+            BlockedAppExecutablePaths: blockedAppPaths,
+            BlockVpnTunnelPorts: blockVpnPorts);
     }
 }
