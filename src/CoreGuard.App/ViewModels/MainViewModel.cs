@@ -602,6 +602,9 @@ public sealed partial class MainViewModel : ObservableObject
 
     // Web & Keyword Filter (Tab 5)
     [ObservableProperty]
+    private string _keywordFilterStatusText = "Checking active keyword feeds...";
+
+    [ObservableProperty]
     private string _urlTestInput = "https://www.google.com/search?q=test&safe=off";
 
     [ObservableProperty]
@@ -913,8 +916,10 @@ public sealed partial class MainViewModel : ObservableObject
             }
 
             RemoteListsStatusText = status.LastRemoteSyncUtc is { } synced
-                ? $"{status.RemoteDomainCount:N0} domains • Synced {synced.ToLocalTime():t}"
-                : (status.RemoteDomainCount > 0 ? $"{status.RemoteDomainCount:N0} cached domains" : "Not synced yet");
+                ? $"{status.RemoteDomainCount:N0} domains • {status.RemoteKeywordCount:N0} keywords • Synced {synced.ToLocalTime():t}"
+                : (status.RemoteDomainCount > 0 || status.RemoteKeywordCount > 0
+                    ? $"{status.RemoteDomainCount:N0} cached domains • {status.RemoteKeywordCount:N0} cached keywords"
+                    : "Not synced yet");
 
             CommitmentLockStatusText = status.LockedUntil is { } until && until > DateTimeOffset.UtcNow
                 ? $"Locked until {until.ToLocalTime():g} ({FormatRemaining(until - DateTimeOffset.UtcNow)})"
@@ -945,6 +950,14 @@ public sealed partial class MainViewModel : ObservableObject
             }
 
             var cfg = snapshot?.Configuration ?? _localPolicy.Configuration;
+            var customKwCount = cfg.WebFilter.BlockedKeywords.Count;
+            var remoteKwCount = cfg.RemoteLists.Enabled ? status.RemoteKeywordCount : 0;
+            KeywordFilterStatusText = customKwCount + remoteKwCount == 0
+                ? (cfg.RemoteLists.Enabled
+                    ? "Remote Keyword Feeds ON, 0 keywords cached yet — click 'Sync Blocklists Now' or check internet access."
+                    : "0 active keywords (0 custom, Remote Keyword Feeds OFF). Enable Remote Keyword & Domain Blocklists below or add custom keywords.")
+                : $"Active Keywords: {customKwCount:N0} custom + {remoteKwCount:N0} remote ({(cfg.RemoteLists.Enabled ? "Remote Feeds ON" : "Remote Feeds OFF")}).";
+
             var agentNeeded = cfg.Shields.ProtectSensitiveSettingsPanesWhenLocked ||
                               cfg.WebFilter.BlockedKeywords.Count > 0 ||
                               cfg.RemoteLists.Enabled;
@@ -1353,7 +1366,7 @@ public sealed partial class MainViewModel : ObservableObject
                     CaptivePortalBypassAllowed: true,
                     AutoBindInterfaceDns: true,
                     EnforceSafeSearchAtDns: true,
-                    RemoteListsEnabled: cur.RemoteLists.Enabled,
+                    RemoteListsEnabled: true,
                     BlockQuicAndDohBypassIps: cur.Dns.BlockQuicAndDohBypassIps,
                     BlockVpnTunnelPorts: cur.Dns.BlockVpnTunnelPorts)),
                 (IpcCommandType.SetDnsEnabled, true),
@@ -1697,8 +1710,28 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private Task ApplyWebFilterAsync(CancellationToken cancellationToken)
+    private async Task ApplyWebFilterAsync(CancellationToken cancellationToken)
     {
+        if (RemoteListsEnabled != _localPolicy.Configuration.RemoteLists.Enabled)
+        {
+            var curDns = _localPolicy.Configuration.Dns;
+            var ok = await SendMutationAsync(
+                IpcCommandType.SetDnsOptions,
+                new DnsOptionsDto(
+                    DisableSmartMultiHomedNameResolution: curDns.DisableSmartMultiHomedNameResolution,
+                    CaptivePortalBypassAllowed: curDns.CaptivePortalBypassAllowed,
+                    AutoBindInterfaceDns: curDns.AutoBindInterfaceDns,
+                    EnforceSafeSearchAtDns: curDns.EnforceSafeSearchAtDns,
+                    RemoteListsEnabled: RemoteListsEnabled,
+                    BlockQuicAndDohBypassIps: curDns.BlockQuicAndDohBypassIps,
+                    BlockVpnTunnelPorts: curDns.BlockVpnTunnelPorts),
+                cancellationToken);
+            if (!ok)
+            {
+                return;
+            }
+        }
+
         var enabledPacks = CategoryPackItems
             .Where(i => i.IsEnabled)
             .Select(i => i.Pack)
@@ -1724,7 +1757,7 @@ public sealed partial class MainViewModel : ObservableObject
             SearchEngineMode = SelectedSearchEngineMode,
             KeywordScope = SelectedKeywordScope
         };
-        return SendMutationAsync(IpcCommandType.SetWebFilter, next, cancellationToken);
+        await SendMutationAsync(IpcCommandType.SetWebFilter, next, cancellationToken);
     }
 
     [RelayCommand]

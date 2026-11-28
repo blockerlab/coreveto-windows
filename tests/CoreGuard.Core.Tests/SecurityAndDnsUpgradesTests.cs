@@ -618,4 +618,57 @@ public sealed class SecurityAndDnsUpgradesTests
         Assert.Contains("https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi", fxJson);
         Assert.Contains("Install", fxJson);
     }
+
+    [Fact]
+    public void SafeSearchDnsCatalog_RewritesAllYandexDomainsToFamilySearch_AndSearchEngineAllowlistBlocksRegionalYandexDomains()
+    {
+        foreach (var host in new[] { "yandex.com", "www.yandex.com", "yandex.eu", "yandex.ru", "www.yandex.ru", "yandex.com.tr", "ya.ru" })
+        {
+            Assert.True(SafeSearchDnsCatalog.IsYandexSearchHost(host));
+            Assert.Equal(
+                SafeSearchDnsCatalog.YandexSafeSearchTarget,
+                SafeSearchDnsCatalog.ResolveSafeSearchCnameTarget(host, enforceSafeSearch: true, YouTubeRestrictionMode.Unrestricted));
+        }
+
+        var blockedStrict = SearchEngineCatalog.BlockedSearchDomains(
+            SearchEngineEnforcementMode.StrictAllowlist,
+            SearchEngineCatalog.DefaultApprovedEngineIds);
+        foreach (var expectedBlocked in new[] { "yandex.com", "yandex.ru", "yandex.eu", "ya.ru", "yandex.com.tr", "dzen.ru" })
+        {
+            Assert.Contains(expectedBlocked, blockedStrict);
+        }
+
+        // StrictAllowlist blocks yandex.eu at DNS level before SafeSearch CNAME rewrite.
+        var dnsStrict = new DnsFilterEngine();
+        dnsStrict.UpdateSnapshot(new PolicyConfiguration
+        {
+            Dns = new DnsPolicy { Enabled = true, EnforceSafeSearchAtDns = true },
+            WebFilter = new WebFilterPolicy
+            {
+                SafeSearchEnforced = true,
+                SearchEngineMode = SearchEngineEnforcementMode.StrictAllowlist
+            }
+        });
+        Assert.Equal(DnsDecisionKind.BlockSinkhole, dnsStrict.Evaluate("yandex.eu", DnsRecordType.A).Kind);
+
+        // Unrestricted + SafeSearch rewrites yandex.eu to familysearch.yandex.com.
+        var dnsUnrestricted = new DnsFilterEngine();
+        dnsUnrestricted.UpdateSnapshot(new PolicyConfiguration
+        {
+            Dns = new DnsPolicy { Enabled = true, EnforceSafeSearchAtDns = true },
+            WebFilter = new WebFilterPolicy
+            {
+                SafeSearchEnforced = true,
+                SearchEngineMode = SearchEngineEnforcementMode.Unrestricted
+            }
+        });
+        var yandexDecision = dnsUnrestricted.Evaluate("yandex.eu", DnsRecordType.A);
+        Assert.Equal(DnsDecisionKind.RewriteSafeSearchCname, yandexDecision.Kind);
+        Assert.Equal("familysearch.yandex.com", yandexDecision.SafeSearchTarget);
+
+        // Keyword matcher catches multi-word remote keywords across URL query strings and browser titles.
+        var matcher = new CompiledKeywordMatcher(["lana rhoades"]);
+        Assert.Equal("lana rhoades", matcher.FindMatch(["https://www.google.com/search?q=lana+rhoades"]));
+        Assert.Equal("lana rhoades", matcher.FindMatch(["lana rhoades - Google Search"]));
+    }
 }

@@ -224,7 +224,7 @@ internal static class Program
                     textList.Add(fg.BrowserAddressBarUrl);
                 }
 
-                if (includeFocusedText && !string.IsNullOrWhiteSpace(fg.FocusedElementText))
+                if ((includeFocusedText || isBrowser) && !string.IsNullOrWhiteSpace(fg.FocusedElementText))
                 {
                     textList.Add(fg.FocusedElementText);
                 }

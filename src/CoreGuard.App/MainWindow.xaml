@@ -1112,7 +1112,7 @@
                                     <TextBlock Text="Persistent Web, Hosts &amp; Keyword Rules" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,10" />
 
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                        <CheckBox Content="Enforce SafeSearch (Google, Bing, DuckDuckGo, Brave, YouTube)" IsChecked="{Binding SafeSearchEnforced}" />
+                                        <CheckBox Content="Enforce SafeSearch (Google, Bing, DuckDuckGo, Brave, Yandex, YouTube)" IsChecked="{Binding SafeSearchEnforced}" />
                                         <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
                                     </StackPanel>
                                     <TextBlock Text="Forces safe results on major search engines across DNS, hosts, and browser rules." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
@@ -1149,6 +1149,19 @@
                                     <TextBlock Text="Website Allowlist Exceptions (comma-separated, e.g. reddit.com/r/dotnet)" FontWeight="SemiBold" Margin="0,0,0,4" />
                                     <ui:TextBox PlaceholderText="reddit.com/r/dotnet" Text="{Binding AllowedWebPatternsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,4" />
                                     <TextBlock Text="Permits specific domains or subpaths even if a category pack or mixed-service block covers the parent domain." Style="{StaticResource CoreGuardFieldHintStyle}" />
+
+                                    <Border Background="{StaticResource CoreGuardWindowBackground}" BorderBrush="{StaticResource CoreGuardBorderBrush}" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,4,0,10">
+                                        <StackPanel>
+                                            <DockPanel Margin="0,0,0,4">
+                                                <ui:Button DockPanel.Dock="Right" Content="Sync Blocklists Now" Appearance="Secondary" Command="{Binding ForceSyncRemoteListsCommand}" />
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <CheckBox Content="Enable Remote Keyword &amp; Domain Blocklists (6,000+ Adult, Proxy &amp; AI Keywords)" IsChecked="{Binding RemoteListsEnabled}" />
+                                                    <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                                </StackPanel>
+                                            </DockPanel>
+                                            <TextBlock Text="{Binding KeywordFilterStatusText}" FontSize="12" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                    </Border>
 
                                     <TextBlock Text="Blocked Keywords (comma-separated; scanned by Session 1+ Agent)" FontWeight="SemiBold" Margin="0,0,0,4" />
                                     <ui:TextBox PlaceholderText="keyword1, keyword2" Text="{Binding BlockedKeywordsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,4" />

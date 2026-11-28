@@ -28,7 +28,7 @@ public sealed class CatalogAndSecurityTests
     [Fact]
     public void SearchEngineCatalog_EnforcesAlternativeAndStrictAllowlistModes()
     {
-        Assert.Equal(33, SearchEngineCatalog.AlternativeSearchDomains.Count);
+        Assert.Equal(53, SearchEngineCatalog.AlternativeSearchDomains.Count);
         Assert.Empty(SearchEngineCatalog.BlockedSearchDomains(
             SearchEngineEnforcementMode.Unrestricted, SearchEngineCatalog.DefaultApprovedEngineIds));
 

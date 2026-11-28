@@ -61,7 +61,8 @@ public sealed class ComUiAutomationScanner
     public unsafe ForegroundWindowSnapshot? CaptureForegroundWindow(
         bool includeFocusedText = true,
         Func<string, string?, bool>? shouldSkipUia = null,
-        bool scanBrowserAddressBar = false)
+        bool scanBrowserAddressBar = false,
+        bool includeFocusedTextForBrowsers = true)
     {
         var hwnd = PInvoke.GetForegroundWindow();
         if (hwnd.IsNull)
@@ -80,14 +81,15 @@ public sealed class ComUiAutomationScanner
         var (processName, exePath) = ResolveProcessIdentity((int)pid);
         string? focusedText = null;
         string? addressBarUrl = null;
+        var shouldReadFocused = includeFocusedText || (includeFocusedTextForBrowsers && scanBrowserAddressBar);
 
-        if ((includeFocusedText || scanBrowserAddressBar) && shouldSkipUia?.Invoke(processName, exePath) != true)
+        if ((shouldReadFocused || scanBrowserAddressBar) && shouldSkipUia?.Invoke(processName, exePath) != true)
         {
             IUIAutomationElement? focused = null;
             try
             {
                 var uia = GetThreadAutomation();
-                if (includeFocusedText && uia is not null)
+                if (shouldReadFocused && uia is not null)
                 {
                     focused = uia.GetFocusedElement();
                     if (focused is not null)
@@ -134,7 +136,7 @@ public sealed class ComUiAutomationScanner
             root = null; // Ownership transferred to queue.
             var visited = 0;
 
-            while (queue.Count > 0 && visited < 96)
+            while (queue.Count > 0 && visited < 320)
             {
                 var current = queue.Dequeue();
                 visited++;
@@ -154,7 +156,9 @@ public sealed class ComUiAutomationScanner
                         var looksLikeAddressBar =
                             name.Contains("address", StringComparison.OrdinalIgnoreCase) ||
                             name.Contains("search with", StringComparison.OrdinalIgnoreCase) ||
+                            name.Contains("search or enter", StringComparison.OrdinalIgnoreCase) ||
                             autoId.Equals("urlbar-input", StringComparison.OrdinalIgnoreCase) ||
+                            autoId.Equals("addressEditBox", StringComparison.OrdinalIgnoreCase) ||
                             autoId.Equals("view_1022", StringComparison.OrdinalIgnoreCase) ||
                             autoId.Equals("OmniboxViewViews", StringComparison.OrdinalIgnoreCase);
 
@@ -172,7 +176,7 @@ public sealed class ComUiAutomationScanner
                     while (child is not null)
                     {
                         var next = walker.GetNextSiblingElement(child);
-                        if (queue.Count < 160)
+                        if (queue.Count < 512)
                         {
                             queue.Enqueue(child);
                         }

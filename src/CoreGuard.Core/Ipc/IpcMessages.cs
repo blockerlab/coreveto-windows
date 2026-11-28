@@ -152,4 +152,5 @@ public sealed record ServiceStatusSnapshot(
     bool HostsFileLockedImmutable = false,
     string WindowsEdition = "",
     int CustomDnsOverrideCount = 0,
-    int NetworkBlockedAppCount = 0);
+    int NetworkBlockedAppCount = 0,
+    int RemoteKeywordCount = 0);

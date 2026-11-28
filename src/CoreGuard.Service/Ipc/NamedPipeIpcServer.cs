@@ -301,7 +301,8 @@ public sealed class NamedPipeIpcServer(
                         HostsFileLockedImmutable: hostsFileManager.IsHostsLockedImmutable,
                         WindowsEdition: appLockerManager.EditionId,
                         CustomDnsOverrideCount: engine.Configuration.Dns.CustomOverrides.Count,
-                        NetworkBlockedAppCount: engine.Configuration.Dns.NetworkBlockedAppPaths.Count), cancellationToken);
+                        NetworkBlockedAppCount: engine.Configuration.Dns.NetworkBlockedAppPaths.Count,
+                        RemoteKeywordCount: engine.Configuration.RemoteLists.Enabled ? remoteSnap.RuleBundle.Keywords.Count : 0), cancellationToken);
 
                     return new IpcResponse(
                         request.RequestId,

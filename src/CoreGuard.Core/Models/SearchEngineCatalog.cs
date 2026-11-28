@@ -48,7 +48,11 @@ public static class SearchEngineCatalog
 
     public static IReadOnlyList<string> AlternativeSearchDomains { get; } =
     [
-        "yandex.com", "yandex.ru", "ya.ru",
+        "yandex.com", "yandex.ru", "yandex.eu", "ya.ru",
+        "yandex.com.tr", "yandex.kz", "yandex.by", "yandex.uz", "yandex.ua",
+        "yandex.az", "yandex.fr", "yandex.co.il", "yandex.org", "yandex.net",
+        "yandex.tj", "yandex.tm", "yandex.kg", "yandex.md", "yandex.ge",
+        "yandex.ee", "yandex.lt", "yandex.lv", "dzen.ru",
         "startpage.com", "eu.startpage.com", "us.startpage.com",
         "searx.org", "searx.be", "searx.space", "searxng.org",
         "metager.org", "mojeek.com", "swisscows.com", "gibiru.com",
@@ -96,7 +100,13 @@ public static class SearchEngineCatalog
             "safesearch", "0"),
         new("*://*.qwant.com/*s=0*",
             h => h == "qwant.com" || h.EndsWith(".qwant.com", StringComparison.Ordinal),
-            "s", "0")
+            "s", "0"),
+        new("*://*.yandex.*/*family=no*",
+            h => h == "ya.ru" || h.StartsWith("yandex.", StringComparison.Ordinal) || h.Contains(".yandex.", StringComparison.Ordinal),
+            "family", "no"),
+        new("*://*.yandex.*/*fyandex=0*",
+            h => h == "ya.ru" || h.StartsWith("yandex.", StringComparison.Ordinal) || h.Contains(".yandex.", StringComparison.Ordinal),
+            "fyandex", "0")
     ];
 
     public static IReadOnlyList<string> SafeSearchBypassUrlPatterns { get; } =

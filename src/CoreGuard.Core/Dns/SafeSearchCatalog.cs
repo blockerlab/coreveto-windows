@@ -13,6 +13,7 @@ public static partial class SafeSearchDnsCatalog
     public const string BingSafeSearchTarget = "strict.bing.com";
     public const string DuckDuckGoSafeSearchTarget = "safe.duckduckgo.com";
     public const string BraveSafeSearchTarget = "forcesafe.search.brave.com";
+    public const string YandexSafeSearchTarget = "familysearch.yandex.com";
     public const string PixabaySafeSearchTarget = "safesearch.pixabay.com";
     public const string YouTubeStrictTarget = "restrict.youtube.com";
     public const string YouTubeModerateTarget = "restrictmoderate.youtube.com";
@@ -20,10 +21,19 @@ public static partial class SafeSearchDnsCatalog
     [GeneratedRegex(@"^(www\.|images\.|encrypted\.)?google\.(com|[a-z]{2}|com?\.[a-z]{2})$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex GoogleSearchHostRegex();
 
+    [GeneratedRegex(@"^(www\.|m\.|images\.|video\.)?(yandex\.(com|ru|eu|kz|by|uz|ua|az|fr|org|net|tj|tm|kg|md|ge|ee|lt|lv|com\.tr|co\.il)|ya\.ru)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex YandexSearchHostRegex();
+
     public static bool IsGoogleSearchHost(string host)
     {
         var normalized = host.Trim().TrimEnd('.');
         return !string.IsNullOrEmpty(normalized) && GoogleSearchHostRegex().IsMatch(normalized);
+    }
+
+    public static bool IsYandexSearchHost(string host)
+    {
+        var normalized = host.Trim().TrimEnd('.');
+        return !string.IsNullOrEmpty(normalized) && YandexSearchHostRegex().IsMatch(normalized);
     }
 
     private static readonly HashSet<string> BingDomains = new(StringComparer.OrdinalIgnoreCase)
@@ -84,6 +94,11 @@ public static partial class SafeSearchDnsCatalog
         if (normalized == "search.brave.com")
         {
             return BraveSafeSearchTarget;
+        }
+
+        if (IsYandexSearchHost(normalized))
+        {
+            return YandexSafeSearchTarget;
         }
 
         if (normalized is "pixabay.com" or "www.pixabay.com")
