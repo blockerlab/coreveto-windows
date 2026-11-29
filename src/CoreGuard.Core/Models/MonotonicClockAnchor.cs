@@ -13,7 +13,9 @@ public sealed record MonotonicClockAnchor(
     string BootSessionId,
     long TickCount64Milliseconds,
     DateTimeOffset WallClockUtc,
-    DateTimeOffset HighestObservedUtc);
+    DateTimeOffset HighestObservedUtc,
+    TimeSpan TentativeLockedUntilShift = default,
+    TimeSpan TentativePasscodeLockoutShift = default);
 
 public sealed record ClockTamperEvaluation(
     bool TamperDetected,

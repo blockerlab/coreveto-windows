@@ -258,7 +258,12 @@ public sealed class NamedPipeIpcServer(
         try
         {
             var tick64 = checked((long)PInvoke.GetTickCount64());
-            engine.DefendClockTamper(new SystemBootClockReading(stateStore.BootSessionId, tick64, nowUtc));
+            var eval = engine.DefendClockTamper(new SystemBootClockReading(stateStore.BootSessionId, tick64, nowUtc));
+            if (eval.RequiresOnlineVerification)
+            {
+                stateStore.PendingOnlineClockVerification = true;
+                tamperWatcher.RequestImmediateReconcile("ClockVerificationNeeded");
+            }
         }
         catch
         {
@@ -621,13 +626,19 @@ public sealed class NamedPipeIpcServer(
 
                 case IpcCommandType.SyncSystemClock:
                 {
-                    var (ok, msg) = await timeSyncManager.SyncNowAsync(cancellationToken);
-                    if (ok)
+                    var outcome = await timeSyncManager.SyncNowAsync(cancellationToken);
+                    if (outcome.ClockAdjusted || outcome.Succeeded)
                     {
+                        var tickNow = checked((long)PInvoke.GetTickCount64());
+                        await stateStore.MutateAsync(e =>
+                        {
+                            e.ReconcileAuthorizedClockSync(outcome.BeforeUtc, outcome.AfterUtc, tickNow, stateStore.BootSessionId);
+                            return true;
+                        }, cancellationToken);
                         stateStore.PendingOnlineClockVerification = false;
                         tamperWatcher.RequestImmediateReconcile("IPC SyncSystemClock");
                     }
-                    return new IpcResponse(request.RequestId, Ok: ok, Message: msg);
+                    return new IpcResponse(request.RequestId, Ok: outcome.Succeeded, Message: outcome.Message);
                 }
 
                 case IpcCommandType.CancelPendingChange:

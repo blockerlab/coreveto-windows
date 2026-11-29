@@ -1612,7 +1612,9 @@ public sealed class PolicyEngine
                 reading.BootSessionId,
                 reading.TickCount64Milliseconds,
                 reading.WallClockUtc,
-                anchorHighWater);
+                anchorHighWater,
+                ClockAnchor.TentativeLockedUntilShift,
+                ClockAnchor.TentativePasscodeLockoutShift);
 
             if (suspiciousBackward)
             {
@@ -1640,7 +1642,9 @@ public sealed class PolicyEngine
                 reading.BootSessionId,
                 reading.TickCount64Milliseconds,
                 reading.WallClockUtc,
-                highestObserved);
+                highestObserved,
+                ClockAnchor.TentativeLockedUntilShift,
+                ClockAnchor.TentativePasscodeLockoutShift);
             return new ClockTamperEvaluation(false, TimeSpan.Zero, false);
         }
 
@@ -1652,23 +1656,30 @@ public sealed class PolicyEngine
                 reading.BootSessionId,
                 reading.TickCount64Milliseconds,
                 expectedWallUtc,
-                ClockAnchor.HighestObservedUtc);
+                ClockAnchor.HighestObservedUtc,
+                ClockAnchor.TentativeLockedUntilShift,
+                ClockAnchor.TentativePasscodeLockoutShift);
             return new ClockTamperEvaluation(false, TimeSpan.Zero, false);
         }
 
-        ClockAnchor = new MonotonicClockAnchor(
-            reading.BootSessionId,
-            reading.TickCount64Milliseconds,
-            reading.WallClockUtc,
-            highestObserved);
+        var isForwardSkew = skew > TimeSpan.Zero;
+        var tentativeLockedShift = ClockAnchor.TentativeLockedUntilShift;
+        var tentativePasscodeShift = ClockAnchor.TentativePasscodeLockoutShift;
 
         for (var i = 0; i < PendingChanges.Count; i++)
         {
-            PendingChanges[i] = PendingChanges[i].ShiftBy(skew);
+            PendingChanges[i] = isForwardSkew
+                ? PendingChanges[i].ShiftTentatively(skew)
+                : PendingChanges[i].ShiftBy(skew);
         }
 
         if (Configuration.AppBlocker.LockedUntil is { } lockedUntil)
         {
+            if (isForwardSkew)
+            {
+                tentativeLockedShift += skew;
+            }
+
             Configuration = Configuration with
             {
                 AppBlocker = Configuration.AppBlocker with { LockedUntil = SafeShiftDateTimeOffset(lockedUntil, skew) }
@@ -1697,10 +1708,19 @@ public sealed class PolicyEngine
             };
         }
 
-        if (skew > TimeSpan.Zero && PasscodeLockoutUntil is { } lockoutUntil)
+        if (isForwardSkew && PasscodeLockoutUntil is { } lockoutUntil)
         {
+            tentativePasscodeShift += skew;
             PasscodeLockoutUntil = SafeShiftDateTimeOffset(lockoutUntil, skew);
         }
+
+        ClockAnchor = new MonotonicClockAnchor(
+            reading.BootSessionId,
+            reading.TickCount64Milliseconds,
+            reading.WallClockUtc,
+            highestObserved,
+            tentativeLockedShift,
+            tentativePasscodeShift);
 
         AppendAudit(
             reading.WallClockUtc,
@@ -1716,7 +1736,176 @@ public sealed class PolicyEngine
             Guid.NewGuid(), reading.WallClockUtc, BlockedEventKind.TamperAttempt, "SystemClock",
             $"Defended clock skew of {skew.TotalSeconds:F0}s"));
 
-        return new ClockTamperEvaluation(true, skew, false);
+        // Same-boot forward jumps can come from VM suspend/resume or legitimate NTP syncs,
+        // so flag online consensus verification to confirm or roll back tentative shifts cleanly.
+        return new ClockTamperEvaluation(true, skew, RequiresOnlineVerification: isForwardSkew);
+    }
+
+    /// <summary>
+    /// Resolves tentative forward clock shifts and cross-reboot clock jumps once trusted internet UTC consensus arrives.
+    /// Returns true if confirmed wall-clock tampering ahead of real UTC was detected and neutralized.
+    /// </summary>
+    public bool ReconcileOnlineClockConsensus(
+        DateTimeOffset localWallUtc,
+        DateTimeOffset onlineUtc,
+        long tick64,
+        string bootSessionId)
+    {
+        var localAhead = localWallUtc - onlineUtc;
+        var previousAnchor = ClockAnchor;
+        var existingHighWater = previousAnchor?.HighestObservedUtc ?? onlineUtc;
+
+        if (localAhead <= ClockSkewThreshold)
+        {
+            // Local clock matches real internet time -> any same-boot forward jump was VM sleep/resume or NTP sync.
+            RollbackTentativeShifts();
+
+            // If local clock was set BEHIND real UTC, leave existing cooldowns untouched (never advance expirations prematurely)
+            // and only advance anchor high-water to verified onlineUtc.
+            var newHighWater = onlineUtc > existingHighWater ? onlineUtc : existingHighWater;
+            if (localWallUtc > newHighWater)
+            {
+                newHighWater = localWallUtc;
+            }
+
+            ClockAnchor = new MonotonicClockAnchor(bootSessionId, tick64, localWallUtc, newHighWater);
+            return false;
+        }
+
+        // Confirmed forward clock tamper: local clock is ahead of real UTC by `localAhead`.
+        for (var i = 0; i < PendingChanges.Count; i++)
+        {
+            var remaining = localAhead - PendingChanges[i].TentativeForwardShift;
+            PendingChanges[i] = remaining > TimeSpan.Zero
+                ? PendingChanges[i].ShiftBy(remaining) with { TentativeForwardShift = TimeSpan.Zero }
+                : PendingChanges[i] with { TentativeForwardShift = TimeSpan.Zero };
+        }
+
+        var nextAppBlocker = Configuration.AppBlocker;
+        if (nextAppBlocker.LockedUntil is { } lockedUntil)
+        {
+            var remLocked = localAhead - (previousAnchor?.TentativeLockedUntilShift ?? TimeSpan.Zero);
+            if (remLocked > TimeSpan.Zero)
+            {
+                nextAppBlocker = nextAppBlocker with { LockedUntil = SafeShiftDateTimeOffset(lockedUntil, remLocked) };
+            }
+        }
+
+        if (nextAppBlocker.ActiveAllowanceLease.ActiveUntil is { } leaseUntil)
+        {
+            nextAppBlocker = nextAppBlocker with
+            {
+                ActiveAllowanceLease = nextAppBlocker.ActiveAllowanceLease with
+                {
+                    ActiveUntil = SafeShiftDateTimeOffset(leaseUntil, localAhead)
+                }
+            };
+        }
+
+        var nextShields = Configuration.Shields;
+        if (nextShields.TemporaryAdminWindowUntil is { } adminUntil)
+        {
+            nextShields = nextShields with { TemporaryAdminWindowUntil = SafeShiftDateTimeOffset(adminUntil, localAhead) };
+        }
+
+        if (PasscodeLockoutUntil is { } lockoutUntil)
+        {
+            var remPasscode = localAhead - (previousAnchor?.TentativePasscodeLockoutShift ?? TimeSpan.Zero);
+            if (remPasscode > TimeSpan.Zero)
+            {
+                PasscodeLockoutUntil = SafeShiftDateTimeOffset(lockoutUntil, remPasscode);
+            }
+        }
+
+        Configuration = Configuration with
+        {
+            AppBlocker = nextAppBlocker,
+            Shields = nextShields
+        };
+
+        var cappedHighWater = onlineUtc > existingHighWater ? onlineUtc : existingHighWater;
+        ClockAnchor = new MonotonicClockAnchor(bootSessionId, tick64, localWallUtc, cappedHighWater);
+        Stats.Record(new BlockedEventRecord(
+            Guid.NewGuid(),
+            onlineUtc,
+            BlockedEventKind.TamperAttempt,
+            "SystemClock",
+            $"Neutralized offline clock jump of {localAhead.TotalSeconds:F0}s via online consensus."));
+        return true;
+    }
+
+    /// <summary>
+    /// Updates clock anchor cleanly after CoreGuard itself synchronizes the Windows clock
+    /// so the authorized adjustment is never misclassified as tampering.
+    /// </summary>
+    public void ReconcileAuthorizedClockSync(
+        DateTimeOffset beforeUtc,
+        DateTimeOffset afterUtc,
+        long tick64,
+        string bootSessionId)
+    {
+        var delta = afterUtc - beforeUtc;
+        if (delta < -ClockSkewThreshold)
+        {
+            // Pulling a fast clock back down to real UTC: translate defended deadlines into real UTC frame
+            // and clear tentative forward shift flags so there is no double-shift.
+            for (var i = 0; i < PendingChanges.Count; i++)
+            {
+                PendingChanges[i] = PendingChanges[i].ShiftBy(delta) with { TentativeForwardShift = TimeSpan.Zero };
+            }
+
+            if (Configuration.AppBlocker.LockedUntil is { } lockedUntil)
+            {
+                Configuration = Configuration with
+                {
+                    AppBlocker = Configuration.AppBlocker with { LockedUntil = SafeShiftDateTimeOffset(lockedUntil, delta) }
+                };
+            }
+
+            if (PasscodeLockoutUntil is { } lockoutUntil)
+            {
+                PasscodeLockoutUntil = SafeShiftDateTimeOffset(lockoutUntil, delta);
+            }
+        }
+        else
+        {
+            RollbackTentativeShifts();
+        }
+
+        var existingHighWater = ClockAnchor?.HighestObservedUtc ?? afterUtc;
+        var nextHighWater = afterUtc > existingHighWater ? afterUtc : existingHighWater;
+        ClockAnchor = new MonotonicClockAnchor(bootSessionId, tick64, afterUtc, nextHighWater);
+    }
+
+    private void RollbackTentativeShifts()
+    {
+        for (var i = 0; i < PendingChanges.Count; i++)
+        {
+            PendingChanges[i] = PendingChanges[i].RollbackTentativeShift();
+        }
+
+        if (ClockAnchor is null)
+        {
+            return;
+        }
+
+        if (ClockAnchor.TentativeLockedUntilShift > TimeSpan.Zero &&
+            Configuration.AppBlocker.LockedUntil is { } lockedUntil)
+        {
+            Configuration = Configuration with
+            {
+                AppBlocker = Configuration.AppBlocker with
+                {
+                    LockedUntil = SafeShiftDateTimeOffset(lockedUntil, -ClockAnchor.TentativeLockedUntilShift)
+                }
+            };
+        }
+
+        if (ClockAnchor.TentativePasscodeLockoutShift > TimeSpan.Zero &&
+            PasscodeLockoutUntil is { } lockoutUntil)
+        {
+            PasscodeLockoutUntil = SafeShiftDateTimeOffset(lockoutUntil, -ClockAnchor.TentativePasscodeLockoutShift);
+        }
     }
 
     private static DateTimeOffset SafeShiftDateTimeOffset(DateTimeOffset dt, TimeSpan skew) =>
@@ -2257,11 +2446,18 @@ public sealed class PolicyEngine
             ProtectedFolders = rp.ProtectedFolders ?? []
         };
 
+        var rl = cfg.RemoteLists ?? new RemoteBlocklistsPolicy();
+        if (string.IsNullOrWhiteSpace(rl.BaseUrl) ||
+            rl.BaseUrl.Contains("gitlab.com/blockerguy/coredpc", StringComparison.OrdinalIgnoreCase))
+        {
+            rl = rl with { BaseUrl = CoreGuardConstants.DefaultRemoteListsBaseUrl };
+        }
+
         Configuration = cfg with
         {
             Dns = dns,
             WebFilter = wf,
-            RemoteLists = cfg.RemoteLists ?? new RemoteBlocklistsPolicy(),
+            RemoteLists = rl,
             BrowserHardening = bh,
             AppBlocker = ab,
             Shields = sh,

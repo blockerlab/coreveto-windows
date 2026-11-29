@@ -23,7 +23,9 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
         @"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
         @"SOFTWARE\Policies\Microsoft\Windows\System",
         @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer",
-        @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
+        @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+        @"SYSTEM\CurrentControlSet\Services\W32Time\Parameters",
+        @"SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders\NtpClient"
     ];
 
     private readonly List<FileSystemWatcher> _fileWatchers = [];

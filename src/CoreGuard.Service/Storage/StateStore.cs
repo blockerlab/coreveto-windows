@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
@@ -5,6 +6,8 @@ using CoreGuard.Core;
 using CoreGuard.Core.Engine;
 using CoreGuard.Core.Models;
 using Microsoft.Extensions.Logging;
+using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 namespace CoreGuard.Service.Storage;
 
@@ -14,6 +17,22 @@ namespace CoreGuard.Service.Storage;
 /// </summary>
 public sealed class StateStore(ILogger<StateStore> logger)
 {
+    private const uint RegOptionVolatile = 0x00000001;
+    private const uint KeyAllAccess = 0x000F003F;
+    private static readonly nint HkeyLocalMachine = new(unchecked((int)0x80000002));
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegCreateKeyExW(
+        nint hKey,
+        string lpSubKey,
+        uint reserved,
+        string? lpClass,
+        uint dwOptions,
+        uint samDesired,
+        nint lpSecurityAttributes,
+        out SafeRegistryHandle phkResult,
+        out uint lpdwDisposition);
+
     private readonly SemaphoreSlim _gate = new(1, 1);
     private PolicyEngine _engine = new();
     private long _lastAgentHeartbeatTicks = -1;
@@ -27,12 +46,46 @@ public sealed class StateStore(ILogger<StateStore> logger)
         set => _pendingOnlineClockVerification = value;
     }
 
-    // Derive BootSessionId from OS boot timestamp (rounded to 30s) so service restarts
-    // within the same OS boot do not falsely trigger cross-reboot online verification.
-    public string BootSessionId { get; } = ComputeOsBootSessionId();
+    // Kernel-volatile Registry boot session ID (survives clock syncs, VM suspend/resume,
+    // and service restarts within the same OS boot, then resets automatically on true OS reboot).
+    public string BootSessionId { get; } = GetOrCreateVolatileBootSessionId();
 
-    private static string ComputeOsBootSessionId()
+    private static string GetOrCreateVolatileBootSessionId()
     {
+        try
+        {
+            var status = RegCreateKeyExW(
+                HkeyLocalMachine,
+                @"SOFTWARE\CoreGuard\RuntimeBoot",
+                0,
+                null,
+                RegOptionVolatile,
+                KeyAllAccess,
+                nint.Zero,
+                out var handle,
+                out _);
+
+            if (status == 0 && !handle.IsInvalid)
+            {
+                using (handle)
+                using (var key = RegistryKey.FromHandle(handle))
+                {
+                    if (key.GetValue("BootSessionId") is string existing && !string.IsNullOrWhiteSpace(existing))
+                    {
+                        return existing;
+                    }
+
+                    var generated = $"kboot-{Guid.NewGuid():N}";
+                    key.SetValue("BootSessionId", generated, RegistryValueKind.String);
+                    return generated;
+                }
+            }
+        }
+        catch
+        {
+            // Fall back to coarse timestamp if volatile HKLM key cannot be created (non-admin test host).
+        }
+
         var bootUtc = DateTimeOffset.UtcNow - TimeSpan.FromMilliseconds(Environment.TickCount64);
         var roundedSeconds = bootUtc.ToUnixTimeSeconds() / 30 * 30;
         return $"boot-{roundedSeconds}";

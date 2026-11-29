@@ -10,6 +10,7 @@ public sealed record PendingChange
     public required DateTimeOffset ReadyAt { get; init; }
     public required DateTimeOffset ExpiresAt { get; init; }
     public required string PayloadJson { get; init; }
+    public TimeSpan TentativeForwardShift { get; init; } = TimeSpan.Zero;
 
     public bool IsReady(DateTimeOffset now) => now >= ReadyAt && now <= ExpiresAt;
     public bool IsExpired(DateTimeOffset now) => now > ExpiresAt;
@@ -20,6 +21,39 @@ public sealed record PendingChange
         ReadyAt = SafeShift(ReadyAt, skew),
         ExpiresAt = SafeShift(ExpiresAt, skew)
     };
+
+    public PendingChange ShiftTentatively(TimeSpan forwardSkew)
+    {
+        if (forwardSkew <= TimeSpan.Zero)
+        {
+            return this;
+        }
+
+        return this with
+        {
+            RequestedAt = SafeShift(RequestedAt, forwardSkew),
+            ReadyAt = SafeShift(ReadyAt, forwardSkew),
+            ExpiresAt = SafeShift(ExpiresAt, forwardSkew),
+            TentativeForwardShift = TentativeForwardShift + forwardSkew
+        };
+    }
+
+    public PendingChange RollbackTentativeShift()
+    {
+        if (TentativeForwardShift <= TimeSpan.Zero)
+        {
+            return TentativeForwardShift == TimeSpan.Zero ? this : this with { TentativeForwardShift = TimeSpan.Zero };
+        }
+
+        var back = -TentativeForwardShift;
+        return this with
+        {
+            RequestedAt = SafeShift(RequestedAt, back),
+            ReadyAt = SafeShift(ReadyAt, back),
+            ExpiresAt = SafeShift(ExpiresAt, back),
+            TentativeForwardShift = TimeSpan.Zero
+        };
+    }
 
     public static DateTimeOffset SafeShift(DateTimeOffset dt, TimeSpan skew)
     {

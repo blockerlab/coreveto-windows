@@ -229,6 +229,42 @@ public static class SettingsGuardRules
         return new ParsedSettingsRule(trimmed, SettingsControlLockMode.Block, lower);
     }
 
+    public static bool HasLockOnTimeRule(ShieldProtectionPolicy shields)
+    {
+        foreach (var rawRule in shields.BlockedSettingsItems)
+        {
+            var parsed = ParseRule(rawRule);
+            if (parsed is not null &&
+                parsed.Mode == SettingsControlLockMode.LockOn &&
+                parsed.TargetTerm.Contains("time", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static string NormalizeCompact(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return string.Empty;
+        }
+
+        Span<char> buf = stackalloc char[value.Length];
+        var len = 0;
+        foreach (var ch in value)
+        {
+            if (char.IsLetterOrDigit(ch))
+            {
+                buf[len++] = char.ToLowerInvariant(ch);
+            }
+        }
+
+        return new string(buf[..len]);
+    }
+
     public static string NormalizeProcessToken(string? processName)
     {
         if (string.IsNullOrWhiteSpace(processName))
@@ -304,7 +340,14 @@ public static class SettingsGuardRules
                 ? pageHaystacks
                 : controlHaystacks;
 
-            if (haystacks.Length == 0 || !haystacks.Any(h => h.Contains(rule.TargetTerm, StringComparison.Ordinal)))
+            var compactTarget = NormalizeCompact(rule.TargetTerm);
+            var matched = haystacks.Any(h => h.Contains(rule.TargetTerm, StringComparison.Ordinal));
+            if (!matched && !string.IsNullOrEmpty(compactTarget) && !string.IsNullOrWhiteSpace(element.AutomationId))
+            {
+                matched = NormalizeCompact(element.AutomationId).Contains(compactTarget, StringComparison.Ordinal);
+            }
+
+            if (haystacks.Length == 0 || !matched)
             {
                 continue;
             }

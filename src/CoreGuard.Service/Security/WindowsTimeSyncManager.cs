@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.ServiceProcess;
 using CoreGuard.Core.Security;
 using CoreGuard.Service.Platform;
 using Microsoft.Extensions.Logging;
@@ -7,16 +8,25 @@ using Microsoft.Win32;
 
 namespace CoreGuard.Service.Security;
 
+public readonly record struct TimeSyncOutcome(
+    bool Succeeded,
+    bool ClockAdjusted,
+    DateTimeOffset BeforeUtc,
+    DateTimeOffset AfterUtc,
+    string Message);
+
 /// <summary>
-/// Keeps Windows automatic NTP time synchronization healthy when System Time protection hides
-/// the Windows Date &amp; Time Settings page, and exposes on-demand internet clock synchronization.
+/// Keeps Windows automatic NTP time synchronization healthy (Settings -> "Set time automatically")
+/// even when the Date &amp; Time Settings page is hidden or toggled off, and exposes on-demand internet clock synchronization.
 /// </summary>
 public sealed class WindowsTimeSyncManager(
     HttpClient httpClient,
     ILogger<WindowsTimeSyncManager> logger)
 {
     private const string W32TimeRootKey = @"SYSTEM\CurrentControlSet\Services\W32Time";
-    private static readonly TimeSpan AutoReconcileInterval = TimeSpan.FromMinutes(15);
+    private const string NtpClientKeyPath = @"SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders\NtpClient";
+    private const string NtpServers = "time.windows.com,0x9 time.cloudflare.com,0x9";
+    private static readonly TimeSpan AutoReconcileInterval = TimeSpan.FromMinutes(5);
     private DateTimeOffset _lastAutoSyncAttemptUtc = DateTimeOffset.MinValue;
     private bool _hasBootSynced;
 
@@ -36,63 +46,146 @@ public sealed class WindowsTimeSyncManager(
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool SetSystemTime(in SystemTime systemTime);
 
-    public async Task ReconcileIfDueAsync(bool protectionEnabled, bool isUninstallAuthorized, CancellationToken cancellationToken)
+    public async Task<TimeSyncOutcome?> ReconcileIfDueAsync(
+        bool protectionEnabled,
+        bool isUninstallAuthorized,
+        CancellationToken cancellationToken)
     {
         if (!protectionEnabled || isUninstallAuthorized)
         {
-            return;
+            return null;
         }
 
+        var drifted = HasW32TimeDrift();
         var now = DateTimeOffset.UtcNow;
-        if (_hasBootSynced && now - _lastAutoSyncAttemptUtc < AutoReconcileInterval)
+        var periodicDue = !_hasBootSynced || now - _lastAutoSyncAttemptUtc >= AutoReconcileInterval;
+        if (!drifted && !periodicDue)
         {
-            return;
+            return null;
         }
 
         _hasBootSynced = true;
         _lastAutoSyncAttemptUtc = now;
 
+        var sw = Stopwatch.StartNew();
+        var beforeUtc = DateTimeOffset.UtcNow;
         try
         {
-            EnsureW32TimeConfiguredAndRunning();
-            if (!TryW32TmResync())
+            if (drifted)
             {
-                await TrySyncClockFromHttpConsensusAsync(cancellationToken);
+                EnsureW32TimeConfiguredAndRunning();
             }
+
+            var synced = TryW32TmResync();
+            if (!synced)
+            {
+                var http = await TrySyncClockFromHttpConsensusAsync(cancellationToken);
+                synced = http.Synced || http.InTolerance;
+            }
+
+            var afterUtc = DateTimeOffset.UtcNow;
+            var clockAdjusted = ((afterUtc - beforeUtc) - sw.Elapsed).Duration() > TimeSpan.FromSeconds(15);
+            return new TimeSyncOutcome(
+                synced,
+                clockAdjusted,
+                beforeUtc,
+                afterUtc,
+                synced ? "Automatic Windows time sync verified." : "Background time resync skipped.");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             logger.LogDebug(ex, "Background Windows time sync check skipped.");
+            return null;
         }
     }
 
-    public async Task<(bool Succeeded, string Message)> SyncNowAsync(CancellationToken cancellationToken)
+    public async Task<TimeSyncOutcome> SyncNowAsync(CancellationToken cancellationToken)
     {
+        var sw = Stopwatch.StartNew();
+        var beforeUtc = DateTimeOffset.UtcNow;
         try
         {
             EnsureW32TimeConfiguredAndRunning();
             if (TryW32TmResync())
             {
-                return (true, $"System clock synchronized via Windows Time NTP ({DateTimeOffset.Now:g}).");
+                var afterUtc = DateTimeOffset.UtcNow;
+                var adjusted = ((afterUtc - beforeUtc) - sw.Elapsed).Duration() > TimeSpan.FromSeconds(15);
+                return new TimeSyncOutcome(
+                    true,
+                    adjusted,
+                    beforeUtc,
+                    afterUtc,
+                    $"System clock synchronized via Windows Time NTP ({DateTimeOffset.Now:g}).");
             }
 
             var httpResult = await TrySyncClockFromHttpConsensusAsync(cancellationToken);
             if (httpResult.Synced)
             {
-                return (true, $"System clock synchronized via online consensus ({DateTimeOffset.Now:g}).");
+                var afterUtc = DateTimeOffset.UtcNow;
+                var adjusted = ((afterUtc - beforeUtc) - sw.Elapsed).Duration() > TimeSpan.FromSeconds(15);
+                return new TimeSyncOutcome(
+                    true,
+                    adjusted,
+                    beforeUtc,
+                    afterUtc,
+                    $"System clock synchronized via online consensus ({DateTimeOffset.Now:g}).");
             }
 
             if (httpResult.InTolerance)
             {
-                return (true, $"System clock is already accurate within tolerance ({DateTimeOffset.Now:g}).");
+                var afterUtc = DateTimeOffset.UtcNow;
+                return new TimeSyncOutcome(
+                    true,
+                    false,
+                    beforeUtc,
+                    afterUtc,
+                    $"System clock is already accurate within tolerance ({DateTimeOffset.Now:g}).");
             }
 
-            return (false, "Could not reach NTP or HTTPS time servers. Check internet connectivity and try again.");
+            return new TimeSyncOutcome(
+                false,
+                false,
+                beforeUtc,
+                DateTimeOffset.UtcNow,
+                "Could not reach NTP or HTTPS time servers. Check internet connectivity and try again.");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             logger.LogWarning(ex, "Manual system clock synchronization failed.");
-            return (false, $"System clock sync failed: {ex.Message}");
+            return new TimeSyncOutcome(false, false, beforeUtc, DateTimeOffset.UtcNow, $"System clock sync failed: {ex.Message}");
+        }
+    }
+
+    private static bool HasW32TimeDrift()
+    {
+        try
+        {
+            var hklm = NativeRegistry.LocalMachine();
+            using var w32Key = hklm.OpenSubKey(W32TimeRootKey, writable: false);
+            if (w32Key?.GetValue("Start") is not int startVal || startVal != 2)
+            {
+                return true;
+            }
+
+            using var paramsKey = w32Key.OpenSubKey("Parameters", writable: false);
+            var typeVal = paramsKey?.GetValue("Type") as string;
+            if (!string.Equals(typeVal, "NTP", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            using var ntpClientKey = hklm.OpenSubKey(NtpClientKeyPath, writable: false);
+            if (ntpClientKey?.GetValue("Enabled") is not int enabledVal || enabledVal != 1)
+            {
+                return true;
+            }
+
+            using var sc = new ServiceController("w32time");
+            return sc.Status != ServiceControllerStatus.Running;
+        }
+        catch
+        {
+            return true;
         }
     }
 
@@ -100,7 +193,8 @@ public sealed class WindowsTimeSyncManager(
     {
         try
         {
-            using var w32Key = NativeRegistry.LocalMachine().OpenSubKey(W32TimeRootKey, writable: true);
+            var hklm = NativeRegistry.LocalMachine();
+            using var w32Key = hklm.OpenSubKey(W32TimeRootKey, writable: true);
             if (w32Key is not null)
             {
                 if (w32Key.GetValue("Start") is not int startVal || startVal != 2)
@@ -109,8 +203,24 @@ public sealed class WindowsTimeSyncManager(
                 }
 
                 using var paramsKey = w32Key.CreateSubKey("Parameters", writable: true);
-                paramsKey?.SetValue("Type", "NTP", RegistryValueKind.String);
-                paramsKey?.SetValue("NtpServer", "time.windows.com,0x9 time.cloudflare.com,0x9", RegistryValueKind.String);
+                if (paramsKey is not null)
+                {
+                    if (!string.Equals(paramsKey.GetValue("Type") as string, "NTP", StringComparison.OrdinalIgnoreCase))
+                    {
+                        paramsKey.SetValue("Type", "NTP", RegistryValueKind.String);
+                    }
+
+                    if (string.IsNullOrWhiteSpace(paramsKey.GetValue("NtpServer") as string))
+                    {
+                        paramsKey.SetValue("NtpServer", NtpServers, RegistryValueKind.String);
+                    }
+                }
+            }
+
+            using var ntpClientKey = hklm.CreateSubKey(NtpClientKeyPath, writable: true);
+            if (ntpClientKey is not null && (ntpClientKey.GetValue("Enabled") is not int enabledVal || enabledVal != 1))
+            {
+                ntpClientKey.SetValue("Enabled", 1, RegistryValueKind.DWord);
             }
         }
         catch (Exception ex)
@@ -126,7 +236,7 @@ public sealed class WindowsTimeSyncManager(
     private bool TryW32TmResync()
     {
         var w32tm = Path.Combine(Environment.SystemDirectory, "w32tm.exe");
-        RunTool(w32tm, "/config /manualpeerlist:\"time.windows.com,0x9 time.cloudflare.com,0x9\" /syncfromflags:manual /reliable:yes /update");
+        RunTool(w32tm, $"/config /manualpeerlist:\"{NtpServers}\" /syncfromflags:manual /reliable:yes /update");
         var (ok, _, _) = RunTool(w32tm, "/resync /force");
         return ok;
     }

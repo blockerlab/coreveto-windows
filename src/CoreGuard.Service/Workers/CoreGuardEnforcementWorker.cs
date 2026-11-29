@@ -294,78 +294,66 @@ public sealed class CoreGuardEnforcementWorker(
 
         if (clockEval.RequiresOnlineVerification)
         {
+            if (!_pendingOnlineClockVerification || clockEval.TamperDetected)
+            {
+                // Run online verification immediately on newly detected forward skew / boot anomaly.
+                _lastOnlineClockCheckUtc = DateTimeOffset.MinValue;
+            }
+
             _pendingOnlineClockVerification = true;
             stateStore.PendingOnlineClockVerification = true;
         }
 
-        // Hybrid cross-reboot clock-tamper verification via multi-source HTTPS/HTTP Date headers.
-        // Retries every 2m if offline on boot tick #1 until consensus succeeds, BEFORE pruning pending changes.
-        if (_pendingOnlineClockVerification && now - _lastOnlineClockCheckUtc > TimeSpan.FromMinutes(2))
+        // Hybrid cross-reboot & VM-sleep clock-tamper verification via multi-source HTTPS/HTTP Date headers.
+        // Runs immediately on anomaly and retries every 20s if offline until consensus confirms or rolls back tentative shifts.
+        if (_pendingOnlineClockVerification && now - _lastOnlineClockCheckUtc > TimeSpan.FromSeconds(20))
         {
             _lastOnlineClockCheckUtc = now;
             await RunIsolatedAsync("OnlineClockVerifier", async () =>
             {
-                var onlineResult = await OnlineClockVerifier.ProbeAsync(httpClient, now, cancellationToken);
+                var onlineResult = await OnlineClockVerifier.ProbeAsync(httpClient, DateTimeOffset.UtcNow, cancellationToken);
                 if (onlineResult.ConsensusUtc is { } realUtc)
                 {
                     _pendingOnlineClockVerification = false;
                     stateStore.PendingOnlineClockVerification = false;
-                    if (onlineResult.ClockTamperConfirmed)
+                    var tickNow = checked((long)PInvoke.GetTickCount64());
+                    var tamperConfirmed = await stateStore.MutateAsync(engine =>
                     {
-                        logger.LogWarning("Confirmed cross-reboot clock tamper via online consensus (skew={Skew:F0}s).",
-                            onlineResult.SkewFromLocalWall.TotalSeconds);
-                        await stateStore.MutateAsync(engine =>
+                        engine.ReconcileOnlineClockConsensus(
+                            DateTimeOffset.UtcNow,
+                            realUtc,
+                            tickNow,
+                            stateStore.BootSessionId);
+                        config = engine.Configuration;
+                        return true;
+                    }, cancellationToken);
+
+                    if (tamperConfirmed &&
+                        config.Shields.SystemTimeAndAuthProtectionEnabled &&
+                        (DateTimeOffset.UtcNow - realUtc).Duration() > TimeSpan.FromSeconds(120))
+                    {
+                        var syncOutcome = await timeSyncManager.SyncNowAsync(cancellationToken);
+                        if (syncOutcome.ClockAdjusted || syncOutcome.Succeeded)
                         {
-                            for (var i = 0; i < engine.PendingChanges.Count; i++)
+                            var postSyncTick = checked((long)PInvoke.GetTickCount64());
+                            await stateStore.MutateAsync(engine =>
                             {
-                                engine.PendingChanges[i] = engine.PendingChanges[i].ShiftBy(onlineResult.SkewFromLocalWall);
-                            }
-
-                            var nextAppBlocker = engine.Configuration.AppBlocker;
-                            if (nextAppBlocker.LockedUntil is { } lockedUntil)
-                            {
-                                nextAppBlocker = nextAppBlocker with { LockedUntil = PendingChange.SafeShift(lockedUntil, onlineResult.SkewFromLocalWall) };
-                            }
-
-                            if (nextAppBlocker.ActiveAllowanceLease.ActiveUntil is { } leaseUntil)
-                            {
-                                nextAppBlocker = nextAppBlocker with
-                                {
-                                    ActiveAllowanceLease = nextAppBlocker.ActiveAllowanceLease with
-                                    {
-                                        ActiveUntil = PendingChange.SafeShift(leaseUntil, onlineResult.SkewFromLocalWall)
-                                    }
-                                };
-                            }
-
-                            var nextShields = engine.Configuration.Shields;
-                            if (nextShields.TemporaryAdminWindowUntil is { } tempAdminUntil)
-                            {
-                                nextShields = nextShields with { TemporaryAdminWindowUntil = PendingChange.SafeShift(tempAdminUntil, onlineResult.SkewFromLocalWall) };
-                            }
-
-                            if (onlineResult.SkewFromLocalWall > TimeSpan.Zero && engine.PasscodeLockoutUntil is { } lockoutUntil)
-                            {
-                                engine.PasscodeLockoutUntil = PendingChange.SafeShift(lockoutUntil, onlineResult.SkewFromLocalWall);
-                            }
-
-                            engine.Configuration = engine.Configuration with
-                            {
-                                AppBlocker = nextAppBlocker,
-                                Shields = nextShields
-                            };
-
-                            engine.Stats.Record(new BlockedEventRecord(
-                                Guid.NewGuid(), realUtc, BlockedEventKind.TamperAttempt, "SystemClock",
-                                $"Neutralized cross-reboot clock jump of {onlineResult.SkewFromLocalWall.TotalSeconds:F0}s via online consensus."));
-                            return true;
-                        }, cancellationToken);
+                                engine.ReconcileAuthorizedClockSync(
+                                    syncOutcome.BeforeUtc,
+                                    syncOutcome.AfterUtc,
+                                    postSyncTick,
+                                    stateStore.BootSessionId);
+                                return true;
+                            }, cancellationToken);
+                        }
                     }
+
+                    now = DateTimeOffset.UtcNow;
                 }
             }, cancellationToken);
         }
 
-        // Hold pending cooldown pruning while cross-reboot online clock verification is still unconfirmed.
+        // Hold pending cooldown pruning only while online clock consensus has NOT yet resolved.
         if (!_pendingOnlineClockVerification)
         {
             await RunIsolatedAsync("PrunePendingChanges", async () =>
@@ -374,7 +362,7 @@ public sealed class CoreGuardEnforcementWorker(
                 (config, isUninstallAuthorized) = await stateStore.MutateAsync(
                     engine =>
                     {
-                        prunedCount = engine.PruneExpiredPendingChanges(now);
+                        prunedCount = engine.PruneExpiredPendingChanges(DateTimeOffset.UtcNow);
                         return (engine.Configuration, engine.IsUninstallAuthorized);
                     },
                     _ => prunedCount > 0,
@@ -382,8 +370,23 @@ public sealed class CoreGuardEnforcementWorker(
             }, cancellationToken);
         }
 
-        await RunIsolatedAsync("WindowsTimeSyncManager", () =>
-            timeSyncManager.ReconcileIfDueAsync(config.Shields.SystemTimeAndAuthProtectionEnabled, isUninstallAuthorized, cancellationToken), cancellationToken);
+        var autoTimeEnforced = config.Shields.SystemTimeAndAuthProtectionEnabled ||
+                               (config.Shields.ProtectSensitiveSettingsPanesWhenLocked &&
+                                SettingsGuardRules.HasLockOnTimeRule(config.Shields));
+
+        await RunIsolatedAsync("WindowsTimeSyncManager", async () =>
+        {
+            var outcome = await timeSyncManager.ReconcileIfDueAsync(autoTimeEnforced, isUninstallAuthorized, cancellationToken);
+            if (outcome is { } res && (res.ClockAdjusted || res.Succeeded))
+            {
+                var postSyncTick = checked((long)PInvoke.GetTickCount64());
+                await stateStore.MutateAsync(engine =>
+                {
+                    engine.ReconcileAuthorizedClockSync(res.BeforeUtc, res.AfterUtc, postSyncTick, stateStore.BootSessionId);
+                    return true;
+                }, cancellationToken);
+            }
+        }, cancellationToken);
 
         // Milestone 5 anti-tamper & safety reconciliation (each isolated so one failure never skips another).
         var shieldsLocked = config.AppBlocker.IsLocked(localNow) || config.Shields.ServiceDaclHardeningEnabled;

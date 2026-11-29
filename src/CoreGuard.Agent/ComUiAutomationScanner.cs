@@ -412,7 +412,19 @@ public sealed class ComUiAutomationScanner
                 {
                     // Prefer the interactive parent control (ToggleSwitch/ComboBox/Slider) over generic
                     // child leaf labels like "On"/"Off" text blocks in WinUI 3 Settings.
-                    if (!string.IsNullOrWhiteSpace(name)) bestName = name.Trim();
+                    if (!string.IsNullOrWhiteSpace(name) && !IsGenericToggleText(name))
+                    {
+                        bestName = name.Trim();
+                    }
+                    else if (walker is not null)
+                    {
+                        var siblingLabel = FindSiblingDescriptiveLabel(walker, current);
+                        if (!string.IsNullOrWhiteSpace(siblingLabel))
+                        {
+                            bestName = siblingLabel;
+                        }
+                    }
+
                     if (!string.IsNullOrWhiteSpace(autoId)) bestAutoId = autoId.Trim();
                     break;
                 }
@@ -631,7 +643,7 @@ public sealed class ComUiAutomationScanner
             root = null;
             var visited = 0;
 
-            while (queue.Count > 0 && visited < 180)
+            while (queue.Count > 0 && visited < 800)
             {
                 var current = queue.Dequeue();
                 visited++;
@@ -647,10 +659,15 @@ public sealed class ComUiAutomationScanner
 
                     foreach (var rule in activeControlRules)
                     {
+                        var compactTarget = SettingsGuardRules.NormalizeCompact(rule.TargetTerm);
                         var matchesName = !string.IsNullOrWhiteSpace(elName) &&
-                                          elName.Contains(rule.TargetTerm, StringComparison.OrdinalIgnoreCase);
+                                          (elName.Contains(rule.TargetTerm, StringComparison.OrdinalIgnoreCase) ||
+                                           (!string.IsNullOrEmpty(compactTarget) &&
+                                            SettingsGuardRules.NormalizeCompact(elName).Contains(compactTarget, StringComparison.Ordinal)));
                         var matchesAutoId = !string.IsNullOrWhiteSpace(elAutoId) &&
-                                            elAutoId.Contains(rule.TargetTerm, StringComparison.OrdinalIgnoreCase);
+                                            (elAutoId.Contains(rule.TargetTerm, StringComparison.OrdinalIgnoreCase) ||
+                                             (!string.IsNullOrEmpty(compactTarget) &&
+                                              SettingsGuardRules.NormalizeCompact(elAutoId).Contains(compactTarget, StringComparison.Ordinal)));
                         if (!matchesName && !matchesAutoId)
                         {
                             continue;
@@ -663,18 +680,28 @@ public sealed class ComUiAutomationScanner
                             return (label, $"Auto-closed restricted view '{label}'.");
                         }
 
-                        if (rule.Mode == SettingsControlLockMode.LockOn && TryReadTogglePattern(current) == false)
+                        if (rule.Mode is SettingsControlLockMode.LockOn or SettingsControlLockMode.LockOff)
                         {
-                            if (TryInvokeToggle(current))
+                            var desiredOn = rule.Mode == SettingsControlLockMode.LockOn;
+                            var (toggleTarget, ownsTarget) = FindToggleElement(walker, current);
+                            if (toggleTarget is not null)
                             {
-                                return (label, $"Reverted '{label}' back ON ({rule.RawRule}).");
-                            }
-                        }
-                        else if (rule.Mode == SettingsControlLockMode.LockOff && TryReadTogglePattern(current) == true)
-                        {
-                            if (TryInvokeToggle(current))
-                            {
-                                return (label, $"Reverted '{label}' back OFF ({rule.RawRule}).");
+                                try
+                                {
+                                    var state = TryReadTogglePattern(toggleTarget);
+                                    if (state is { } isOn && isOn != desiredOn && TryInvokeToggle(toggleTarget))
+                                    {
+                                        var stateLabel = desiredOn ? "ON" : "OFF";
+                                        return (label, $"Reverted '{label}' back {stateLabel} ({rule.RawRule}).");
+                                    }
+                                }
+                                finally
+                                {
+                                    if (ownsTarget)
+                                    {
+                                        ReleaseCom(toggleTarget);
+                                    }
+                                }
                             }
                         }
                         else if (rule.Mode == SettingsControlLockMode.LockValue && !string.IsNullOrEmpty(rule.LockedValue))
@@ -693,7 +720,7 @@ public sealed class ComUiAutomationScanner
                     while (child is not null)
                     {
                         var next = walker.GetNextSiblingElement(child);
-                        if (queue.Count < 320)
+                        if (queue.Count < 1200)
                         {
                             queue.Enqueue(child);
                         }
@@ -864,6 +891,131 @@ public sealed class ComUiAutomationScanner
         }
 
         return null;
+    }
+
+    private static bool IsGenericToggleText(string value)
+    {
+        var t = value.Trim();
+        return t.Equals("On", StringComparison.OrdinalIgnoreCase) ||
+               t.Equals("Off", StringComparison.OrdinalIgnoreCase) ||
+               t.Equals("ToggleSwitch", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? FindSiblingDescriptiveLabel(IUIAutomationTreeWalker walker, IUIAutomationElement element)
+    {
+        IUIAutomationElement? parent = null;
+        IUIAutomationElement? child = null;
+        try
+        {
+            parent = walker.GetParentElement(element);
+            if (parent is null)
+            {
+                return null;
+            }
+
+            child = walker.GetFirstChildElement(parent);
+            var visited = 0;
+            while (child is not null && visited < 12)
+            {
+                visited++;
+                var name = SafeBstr(child.CurrentName);
+                var next = walker.GetNextSiblingElement(child);
+                ReleaseCom(child);
+                child = next;
+
+                if (!string.IsNullOrWhiteSpace(name) && !IsGenericToggleText(name))
+                {
+                    return name.Trim();
+                }
+            }
+        }
+        catch
+        {
+            // Ignore transient COM errors.
+        }
+        finally
+        {
+            ReleaseCom(child);
+            ReleaseCom(parent);
+        }
+
+        return null;
+    }
+
+    private static (IUIAutomationElement? Element, bool OwnsElement) FindToggleElement(
+        IUIAutomationTreeWalker walker,
+        IUIAutomationElement matched)
+    {
+        if (TryReadTogglePattern(matched) is not null)
+        {
+            return (matched, false);
+        }
+
+        IUIAutomationElement? child = null;
+        try
+        {
+            child = walker.GetFirstChildElement(matched);
+            var depth = 0;
+            while (child is not null && depth < 8)
+            {
+                depth++;
+                if (TryReadTogglePattern(child) is not null)
+                {
+                    var found = child;
+                    child = null;
+                    return (found, true);
+                }
+
+                var next = walker.GetNextSiblingElement(child);
+                ReleaseCom(child);
+                child = next;
+            }
+        }
+        catch
+        {
+            // Ignore transient UIA failures.
+        }
+        finally
+        {
+            ReleaseCom(child);
+        }
+
+        IUIAutomationElement? parent = null;
+        IUIAutomationElement? sibling = null;
+        try
+        {
+            parent = walker.GetParentElement(matched);
+            if (parent is not null)
+            {
+                sibling = walker.GetFirstChildElement(parent);
+                var depth = 0;
+                while (sibling is not null && depth < 12)
+                {
+                    depth++;
+                    if (TryReadTogglePattern(sibling) is not null)
+                    {
+                        var found = sibling;
+                        sibling = null;
+                        return (found, true);
+                    }
+
+                    var next = walker.GetNextSiblingElement(sibling);
+                    ReleaseCom(sibling);
+                    sibling = next;
+                }
+            }
+        }
+        catch
+        {
+            // Ignore transient UIA failures.
+        }
+        finally
+        {
+            ReleaseCom(sibling);
+            ReleaseCom(parent);
+        }
+
+        return (null, false);
     }
 
     private static void ReleaseCom(object? obj)

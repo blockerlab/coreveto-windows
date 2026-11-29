@@ -820,4 +820,82 @@ public sealed class SecurityAndDnsUpgradesTests
         Assert.Contains("network-vpn", vis);
         Assert.Contains("dateandtime", vis);
     }
+
+    [Fact]
+    public void ClockTamperReconciliation_RollsBackVmSleepResume_ConfirmsFakeForwardJump_AndMigratesLegacyRemoteUrl()
+    {
+        var t0 = new DateTimeOffset(2026, 11, 28, 12, 0, 0, TimeSpan.Zero);
+
+        // 1. VM Suspend/Resume (+8h same-boot jump while GetTickCount64 paused) -> rolled back when online consensus matches wall clock.
+        var vmEngine = new PolicyEngine();
+        vmEngine.DefendClockTamper(new SystemBootClockReading("kboot-1", 10_000, t0));
+        var sub = vmEngine.SubmitChange("web:domains", "Allow domain", ChangeDirection.Loosening, PolicyChangeSeverity.Standard, "{}", t0);
+        var originalReady = sub.QueuedChange!.ReadyAt;
+        var originalExpires = sub.QueuedChange!.ExpiresAt;
+
+        var resumedAt = t0.AddHours(8);
+        var vmJump = vmEngine.DefendClockTamper(new SystemBootClockReading("kboot-1", 15_000, resumedAt));
+        Assert.True(vmJump.TamperDetected);
+        Assert.True(vmJump.RequiresOnlineVerification);
+        Assert.True(vmEngine.PendingChanges[0].TentativeForwardShift > TimeSpan.FromHours(7.9));
+        Assert.True(vmEngine.PendingChanges[0].ReadyAt > originalReady.AddHours(7.9));
+
+        var tamperConfirmed = vmEngine.ReconcileOnlineClockConsensus(resumedAt, resumedAt.AddSeconds(-2), 16_000, "kboot-1");
+        Assert.False(tamperConfirmed);
+        Assert.Equal(originalReady, vmEngine.PendingChanges[0].ReadyAt);
+        Assert.Equal(originalExpires, vmEngine.PendingChanges[0].ExpiresAt);
+        Assert.Equal(TimeSpan.Zero, vmEngine.PendingChanges[0].TentativeForwardShift);
+        Assert.Equal(1, vmEngine.PruneExpiredPendingChanges(resumedAt));
+        Assert.Empty(vmEngine.PendingChanges);
+
+        // 2. Real offline forward tamper (+2h ahead of real UTC) -> confirmed & retained until ReconcileAuthorizedClockSync fixes OS clock.
+        var cheatEngine = new PolicyEngine();
+        cheatEngine.DefendClockTamper(new SystemBootClockReading("kboot-2", 10_000, t0));
+        cheatEngine.SubmitChange("dns:disable", "Disable DNS", ChangeDirection.Loosening, PolicyChangeSeverity.Standard, "{}", t0);
+        var forgedWall = t0.AddHours(2);
+        Assert.True(cheatEngine.DefendClockTamper(new SystemBootClockReading("kboot-2", 15_000, forgedWall)).RequiresOnlineVerification);
+        Assert.True(cheatEngine.ReconcileOnlineClockConsensus(forgedWall, t0.AddSeconds(5), 16_000, "kboot-2"));
+        Assert.False(cheatEngine.PendingChanges[0].IsReady(forgedWall));
+
+        // Synchronizing OS clock back down from forgedWall -> real t0.AddSeconds(5) translates ReadyAt to real UTC frame cleanly.
+        cheatEngine.ReconcileAuthorizedClockSync(forgedWall, t0.AddSeconds(5), 17_000, "kboot-2");
+        var postSyncEval = cheatEngine.DefendClockTamper(new SystemBootClockReading("kboot-2", 18_000, t0.AddSeconds(6)));
+        Assert.False(postSyncEval.TamperDetected);
+        Assert.Equal(t0.AddMinutes(15), cheatEngine.PendingChanges[0].ReadyAt, TimeSpan.FromSeconds(10));
+
+        // 3. SettingsGuardRules matches Win11 AutomationId without spaces & detects LockOn time rule.
+        var shields = new ShieldProtectionPolicy
+        {
+            ProtectSensitiveSettingsPanesWhenLocked = true,
+            BlockedSettingsItems = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "lock_on:set time automatically"
+            }
+        };
+        Assert.True(SettingsGuardRules.HasLockOnTimeRule(shields));
+        var toggleDecision = SettingsGuardRules.EvaluateUiInteraction(
+            new SettingsUiElementInfo(
+                "SystemSettings",
+                "Settings",
+                "On",
+                "SystemSettings_DateAndTime_SetTimeAutomatically_ToggleSwitch",
+                null,
+                ToggleIsOn: true),
+            shields,
+            isEnforcementActive: true);
+        Assert.True(toggleDecision.BlockInput);
+
+        // 4. PolicyEngineJson migrates legacy gitlab.com/blockerguy/coredpc remote lists BaseUrl -> blockerlab/coredpc.
+        var legacyEngine = new PolicyEngine();
+        legacyEngine.Configuration = legacyEngine.Configuration with
+        {
+            RemoteLists = legacyEngine.Configuration.RemoteLists with
+            {
+                BaseUrl = "https://gitlab.com/blockerguy/coredpc/-/raw/main/lists"
+            }
+        };
+        var legacyJson = PolicyEngineJson.SerializeState(legacyEngine);
+        var migrated = PolicyEngineJson.DeserializeState(legacyJson);
+        Assert.Equal(CoreGuardConstants.DefaultRemoteListsBaseUrl, migrated.Configuration.RemoteLists.BaseUrl);
+    }
 }
