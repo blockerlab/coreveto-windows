@@ -320,9 +320,9 @@ public sealed class LocalDnsServer : ILocalDnsServer
                     }
                     finally
                     {
-                        _udpConcurrency.Release();
+                        try { _udpConcurrency.Release(); } catch (ObjectDisposedException) { }
                     }
-                }, ct);
+                }, CancellationToken.None);
             }
             catch (OperationCanceledException)
             {
@@ -352,7 +352,17 @@ public sealed class LocalDnsServer : ILocalDnsServer
                     continue;
                 }
 
-                _ = Task.Run(() => HandleTcpClientAsync(client, ct), ct);
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await HandleTcpClientAsync(client, ct);
+                    }
+                    finally
+                    {
+                        try { _tcpConcurrency.Release(); } catch (ObjectDisposedException) { }
+                    }
+                }, CancellationToken.None);
             }
             catch (OperationCanceledException)
             {

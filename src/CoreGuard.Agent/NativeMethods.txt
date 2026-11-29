@@ -22,6 +22,7 @@ Windows.Win32.UI.Accessibility.IUIAutomation
 Windows.Win32.UI.Accessibility.CUIAutomation
 Windows.Win32.UI.Accessibility.IUIAutomationTogglePattern
 Windows.Win32.UI.Accessibility.IUIAutomationValuePattern
+Windows.Win32.UI.Accessibility.IUIAutomationSelectionPattern
 Windows.Win32.UI.Accessibility.UIA_PATTERN_ID
 Windows.Win32.UI.Accessibility.IUIAutomationTreeWalker
 Windows.Win32.UI.Accessibility.UIA_CONTROLTYPE_ID

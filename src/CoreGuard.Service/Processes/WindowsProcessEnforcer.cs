@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using CoreGuard.Core.Models;
 using CoreGuard.Core.Processes;
@@ -193,11 +194,17 @@ public sealed class WindowsProcessEnforcer(
         var hasBrowserEngine = false;
         var hasWebView2 = false;
         string? sha256Hash = null;
+        string? commandLine = null;
 
         try
         {
             var isWow64 = Environment.Is64BitOperatingSystem && !Environment.Is64BitProcess;
             exePath = TryQueryProcessImagePath(proc.Id) ?? (isWow64 ? null : proc.MainModule?.FileName);
+
+            if (ShouldInspectCommandLine(name, config))
+            {
+                commandLine = TryReadProcessCommandLine(proc.Id);
+            }
             if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
             {
                 var lastWrite = File.GetLastWriteTimeUtc(exePath);
@@ -268,7 +275,8 @@ public sealed class WindowsProcessEnforcer(
             packageFamilyName,
             hasBrowserEngine,
             hasWebView2,
-            sha256Hash);
+            sha256Hash,
+            commandLine);
     }
 
     private static bool NeedsSignatureRule(PolicyConfiguration config)
@@ -326,7 +334,127 @@ public sealed class WindowsProcessEnforcer(
 
         return !norm.StartsWith(@"C:\Windows\Temp\", StringComparison.OrdinalIgnoreCase) &&
                !norm.StartsWith(@"C:\Windows\Tasks\", StringComparison.OrdinalIgnoreCase) &&
-               !norm.StartsWith(@"C:\Windows\Tracing\", StringComparison.OrdinalIgnoreCase);
+               !norm.StartsWith(@"C:\Windows\Tracing\", StringComparison.OrdinalIgnoreCase) &&
+               !norm.StartsWith(@"C:\Windows\Debug\", StringComparison.OrdinalIgnoreCase) &&
+               !norm.StartsWith(@"C:\Windows\System32\Tasks\", StringComparison.OrdinalIgnoreCase) &&
+               !norm.StartsWith(@"C:\Windows\System32\spool\drivers\color\", StringComparison.OrdinalIgnoreCase) &&
+               !norm.StartsWith(@"C:\Windows\Registration\CRMLog\", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static readonly HashSet<string> CommandLineInspectTargets = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "cmd", "powershell", "pwsh", "wt", "windowsterminal", "shutdown",
+        "bcdedit", "reagentc", "w32tm", "tzutil", "reg", "sc", "net", "net1",
+        "takeown", "icacls", "netsh", "control", "rundll32", "powershell_ise",
+        "wmic", "fltmc", "pnputil"
+    };
+
+    private static bool ShouldInspectCommandLine(string processName, PolicyConfiguration config) =>
+        config.HasActiveRestrictions &&
+        (config.Shields.CliSelfProtectionLevel == CliSelfProtectionLevel.Strict ||
+         CommandLineInspectTargets.Contains(processName));
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessBasicInfo
+    {
+        public nint ExitStatus;
+        public nint PebBaseAddress;
+        public nuint AffinityMask;
+        public int BasePriority;
+        public nuint UniqueProcessId;
+        public nuint InheritedFromUniqueProcessId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct UnicodeString
+    {
+        public ushort Length;
+        public ushort MaximumLength;
+        public nint Buffer;
+    }
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryInformationProcess(
+        nint processHandle,
+        int processInformationClass,
+        out ProcessBasicInfo processInformation,
+        int processInformationLength,
+        out int returnLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool ReadProcessMemory(
+        nint hProcess,
+        nint lpBaseAddress,
+        [Out] byte[] lpBuffer,
+        nint nSize,
+        out nint lpNumberOfBytesRead);
+
+    private static string? TryReadProcessCommandLine(int pid)
+    {
+        try
+        {
+            using var handle = PInvoke.OpenProcess_SafeHandle(
+                PROCESS_ACCESS_RIGHTS.PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_ACCESS_RIGHTS.PROCESS_VM_READ,
+                false,
+                (uint)pid);
+            if (handle is null || handle.IsInvalid)
+            {
+                return null;
+            }
+
+            if (NtQueryInformationProcess(handle.DangerousGetHandle(), 0, out var pbi, Marshal.SizeOf<ProcessBasicInfo>(), out _) != 0 ||
+                pbi.PebBaseAddress == 0)
+            {
+                return null;
+            }
+
+            var ptrSize = nint.Size;
+            var procParamsOffset = ptrSize == 8 ? 0x20 : 0x10;
+            var ptrBuf = new byte[ptrSize];
+            if (!ReadProcessMemory(handle.DangerousGetHandle(), pbi.PebBaseAddress + procParamsOffset, ptrBuf, ptrSize, out _))
+            {
+                return null;
+            }
+
+            var procParamsAddr = ptrSize == 8 ? (nint)BitConverter.ToInt64(ptrBuf, 0) : (nint)BitConverter.ToInt32(ptrBuf, 0);
+            if (procParamsAddr == 0)
+            {
+                return null;
+            }
+
+            var cmdLineOffset = ptrSize == 8 ? 0x70 : 0x40;
+            var usSize = Marshal.SizeOf<UnicodeString>();
+            var usBuf = new byte[usSize];
+            if (!ReadProcessMemory(handle.DangerousGetHandle(), procParamsAddr + cmdLineOffset, usBuf, usSize, out _))
+            {
+                return null;
+            }
+
+            var length = BitConverter.ToUInt16(usBuf, 0);
+            if (length == 0)
+            {
+                return null;
+            }
+
+            var bufferPtr = ptrSize == 8 ? (nint)BitConverter.ToInt64(usBuf, 8) : (nint)BitConverter.ToInt32(usBuf, 4);
+            if (bufferPtr == 0)
+            {
+                return null;
+            }
+
+            var readBytes = Math.Min((int)length, 2048);
+            var cmdBytes = new byte[readBytes];
+            if (!ReadProcessMemory(handle.DangerousGetHandle(), bufferPtr, cmdBytes, readBytes, out _))
+            {
+                return null;
+            }
+
+            return System.Text.Encoding.Unicode.GetString(cmdBytes).TrimEnd('\0');
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static string? TryQueryProcessImagePath(int pid)

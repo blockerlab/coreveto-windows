@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Drawing;
 using System.Runtime.InteropServices;
+using CoreGuard.Core.Models;
 using CoreGuard.Core.Security;
 using Windows.Win32;
 using Windows.Win32.Foundation;
@@ -388,7 +389,7 @@ public sealed class ComUiAutomationScanner
                 var name = SafeBstr(current.CurrentName);
                 var autoId = SafeBstr(current.CurrentAutomationId);
                 var toggle = TryReadTogglePattern(current);
-                var val = TryReadValuePattern(current);
+                var val = TryReadValuePattern(current) ?? TryReadSelectionPattern(current);
 
                 if (string.IsNullOrWhiteSpace(bestName) && !string.IsNullOrWhiteSpace(name))
                 {
@@ -407,9 +408,12 @@ public sealed class ComUiAutomationScanner
                     bestValue = val;
                 }
 
-                if ((!string.IsNullOrWhiteSpace(bestName) || !string.IsNullOrWhiteSpace(bestAutoId)) &&
-                    (bestToggle is not null || !string.IsNullOrWhiteSpace(bestValue)))
+                if (toggle is not null || !string.IsNullOrWhiteSpace(val))
                 {
+                    // Prefer the interactive parent control (ToggleSwitch/ComboBox/Slider) over generic
+                    // child leaf labels like "On"/"Off" text blocks in WinUI 3 Settings.
+                    if (!string.IsNullOrWhiteSpace(name)) bestName = name.Trim();
+                    if (!string.IsNullOrWhiteSpace(autoId)) bestAutoId = autoId.Trim();
                     break;
                 }
 
@@ -545,6 +549,275 @@ public sealed class ComUiAutomationScanner
         {
             return (string.Empty, null);
         }
+    }
+
+    private long _lastActiveEnforceTickMs;
+    private nint _lastActiveEnforceHwnd;
+    private string _lastActiveEnforceTitle = string.Empty;
+
+    /// <summary>
+    /// Actively closes opened TrapClose windows and restores drifted LockOn/LockOff/LockValue controls
+    /// whenever a guarded Settings page or desktop app window is active.
+    /// </summary>
+    public (string Target, string Reason)? TryEnforceActiveWindowRules(PolicyConfiguration config)
+    {
+        if (!config.HasActiveRestrictions || !config.Shields.ProtectSensitiveSettingsPanesWhenLocked)
+        {
+            return null;
+        }
+
+        var customMonitored = SettingsGuardRules.GetMonitoredCustomProcesses(config.Shields);
+        if (!TryResolveSettingsWindow(0, 0, useForeground: true, out var targetHwnd, out var procName, out var winTitle, customMonitored))
+        {
+            return null;
+        }
+
+        // Immediate window-level TrapClose check (closes on open/focus, no click needed).
+        var pageDecision = SettingsGuardRules.EvaluateUiInteraction(
+            new SettingsUiElementInfo(procName, winTitle, null, null, null),
+            config.Shields,
+            isEnforcementActive: true);
+        if (pageDecision.CloseWindow)
+        {
+            CloseWindow(targetHwnd);
+            return (winTitle, pageDecision.Reason ?? $"Closed restricted window '{winTitle}'.");
+        }
+
+        // Parse active LockOn/LockOff/LockValue/TrapClose rules targeting this process (or Windows Settings).
+        var procToken = SettingsGuardRules.NormalizeProcessToken(procName);
+        var activeControlRules = config.Shields.BlockedSettingsItems
+            .Select(SettingsGuardRules.ParseRule)
+            .Where(r => r is not null &&
+                        (string.IsNullOrWhiteSpace(r.ProcessName) || string.Equals(r.ProcessName, procToken, StringComparison.OrdinalIgnoreCase)) &&
+                        r.Mode is SettingsControlLockMode.LockOn or SettingsControlLockMode.LockOff or SettingsControlLockMode.LockValue or SettingsControlLockMode.TrapClose)
+            .Cast<ParsedSettingsRule>()
+            .ToList();
+
+        if (activeControlRules.Count == 0)
+        {
+            return null;
+        }
+
+        var nowMs = Environment.TickCount64;
+        var windowChanged = targetHwnd != _lastActiveEnforceHwnd || !string.Equals(winTitle, _lastActiveEnforceTitle, StringComparison.Ordinal);
+        if (!windowChanged && nowMs - _lastActiveEnforceTickMs < 1500)
+        {
+            return null;
+        }
+
+        _lastActiveEnforceHwnd = targetHwnd;
+        _lastActiveEnforceTitle = winTitle;
+        _lastActiveEnforceTickMs = nowMs;
+
+        var uia = GetThreadAutomation();
+        if (uia is null)
+        {
+            return null;
+        }
+
+        IUIAutomationElement? root = null;
+        IUIAutomationTreeWalker? walker = null;
+        var queue = new Queue<IUIAutomationElement>();
+        try
+        {
+            root = uia.ElementFromHandle(new HWND(targetHwnd));
+            walker = uia.ControlViewWalker;
+            if (root is null || walker is null)
+            {
+                return null;
+            }
+
+            queue.Enqueue(root);
+            root = null;
+            var visited = 0;
+
+            while (queue.Count > 0 && visited < 180)
+            {
+                var current = queue.Dequeue();
+                visited++;
+                try
+                {
+                    if (current.CurrentControlType == UIA_CONTROLTYPE_ID.UIA_DocumentControlTypeId)
+                    {
+                        continue;
+                    }
+
+                    var elName = SafeBstr(current.CurrentName);
+                    var elAutoId = SafeBstr(current.CurrentAutomationId);
+
+                    foreach (var rule in activeControlRules)
+                    {
+                        var matchesName = !string.IsNullOrWhiteSpace(elName) &&
+                                          elName.Contains(rule.TargetTerm, StringComparison.OrdinalIgnoreCase);
+                        var matchesAutoId = !string.IsNullOrWhiteSpace(elAutoId) &&
+                                            elAutoId.Contains(rule.TargetTerm, StringComparison.OrdinalIgnoreCase);
+                        if (!matchesName && !matchesAutoId)
+                        {
+                            continue;
+                        }
+
+                        var label = !string.IsNullOrWhiteSpace(elName) ? elName : rule.TargetTerm;
+                        if (rule.Mode == SettingsControlLockMode.TrapClose)
+                        {
+                            CloseWindow(targetHwnd);
+                            return (label, $"Auto-closed restricted view '{label}'.");
+                        }
+
+                        if (rule.Mode == SettingsControlLockMode.LockOn && TryReadTogglePattern(current) == false)
+                        {
+                            if (TryInvokeToggle(current))
+                            {
+                                return (label, $"Reverted '{label}' back ON ({rule.RawRule}).");
+                            }
+                        }
+                        else if (rule.Mode == SettingsControlLockMode.LockOff && TryReadTogglePattern(current) == true)
+                        {
+                            if (TryInvokeToggle(current))
+                            {
+                                return (label, $"Reverted '{label}' back OFF ({rule.RawRule}).");
+                            }
+                        }
+                        else if (rule.Mode == SettingsControlLockMode.LockValue && !string.IsNullOrEmpty(rule.LockedValue))
+                        {
+                            var currentVal = TryReadValuePattern(current);
+                            if (currentVal is not null &&
+                                !string.Equals(currentVal.Trim(), rule.LockedValue, StringComparison.OrdinalIgnoreCase) &&
+                                TrySetValue(current, rule.LockedValue))
+                            {
+                                return (label, $"Restored '{label}' to locked value '{rule.LockedValue}'.");
+                            }
+                        }
+                    }
+
+                    var child = walker.GetFirstChildElement(current);
+                    while (child is not null)
+                    {
+                        var next = walker.GetNextSiblingElement(child);
+                        if (queue.Count < 320)
+                        {
+                            queue.Enqueue(child);
+                        }
+                        else
+                        {
+                            ReleaseCom(child);
+                        }
+
+                        child = next;
+                    }
+                }
+                catch
+                {
+                    // Element disappeared while scanning.
+                }
+                finally
+                {
+                    ReleaseCom(current);
+                }
+            }
+        }
+        catch
+        {
+            // Transient COM error.
+        }
+        finally
+        {
+            while (queue.Count > 0)
+            {
+                ReleaseCom(queue.Dequeue());
+            }
+
+            ReleaseCom(root);
+            ReleaseCom(walker);
+        }
+
+        return null;
+    }
+
+    private static bool TryInvokeToggle(IUIAutomationElement element)
+    {
+        object? obj = null;
+        try
+        {
+            obj = element.GetCurrentPattern(UIA_PATTERN_ID.UIA_TogglePatternId);
+            if (obj is IUIAutomationTogglePattern toggle)
+            {
+                toggle.Toggle();
+                return true;
+            }
+        }
+        catch
+        {
+            // Ignore non-interactive toggle error.
+        }
+        finally
+        {
+            ReleaseCom(obj);
+        }
+
+        return false;
+    }
+
+    private static unsafe bool TrySetValue(IUIAutomationElement element, string value)
+    {
+        object? obj = null;
+        var bstr = nint.Zero;
+        try
+        {
+            obj = element.GetCurrentPattern(UIA_PATTERN_ID.UIA_ValuePatternId);
+            if (obj is IUIAutomationValuePattern valPattern)
+            {
+                bstr = Marshal.StringToBSTR(value);
+                valPattern.SetValue(new BSTR((char*)bstr));
+                return true;
+            }
+        }
+        catch
+        {
+            // ValuePattern read-only or unsupported.
+        }
+        finally
+        {
+            if (bstr != nint.Zero)
+            {
+                Marshal.FreeBSTR(bstr);
+            }
+
+            ReleaseCom(obj);
+        }
+
+        return false;
+    }
+
+    private static string? TryReadSelectionPattern(IUIAutomationElement element)
+    {
+        object? obj = null;
+        IUIAutomationElementArray? sel = null;
+        IUIAutomationElement? first = null;
+        try
+        {
+            obj = element.GetCurrentPattern(UIA_PATTERN_ID.UIA_SelectionPatternId);
+            if (obj is IUIAutomationSelectionPattern selPattern)
+            {
+                sel = selPattern.GetCurrentSelection();
+                if (sel is not null && sel.Length > 0)
+                {
+                    first = sel.GetElement(0);
+                    return first is not null ? SafeBstr(first.CurrentName) : null;
+                }
+            }
+        }
+        catch
+        {
+            // Element does not support SelectionPattern.
+        }
+        finally
+        {
+            ReleaseCom(first);
+            ReleaseCom(sel);
+            ReleaseCom(obj);
+        }
+
+        return null;
     }
 
     private static bool? TryReadTogglePattern(IUIAutomationElement element)

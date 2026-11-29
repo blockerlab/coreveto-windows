@@ -22,6 +22,17 @@ public static class OnlineClockVerifier
         "https://www.microsoft.com"
     ];
 
+    /// <summary>
+    /// Plain HTTP fallback endpoints used when a large BIOS/system clock jump causes TLS certificate
+    /// NotBefore/NotAfter validation errors on HTTPS probes before NTP/HTTP time sync runs.
+    /// </summary>
+    public static IReadOnlyList<string> HttpFallbackProbeUrls { get; } =
+    [
+        "http://www.msftconnecttest.com/connecttest.txt",
+        "http://detectportal.firefox.com/success.txt",
+        "http://captive.apple.com/hotspot-detect.html"
+    ];
+
     public static OnlineClockVerificationResult EvaluateSamples(
         IReadOnlyList<DateTimeOffset> serverDatesUtc,
         DateTimeOffset localWallUtc,
@@ -61,24 +72,48 @@ public static class OnlineClockVerifier
 
         foreach (var url in DefaultTimeProbeUrls)
         {
-            try
+            if (await TryProbeUrlAsync(httpClient, url, cancellationToken) is { } dt)
             {
-                using var req = new HttpRequestMessage(HttpMethod.Head, url);
-                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                timeoutCts.CancelAfter(TimeSpan.FromSeconds(4));
-
-                using var resp = await httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token);
-                if (resp.Headers.Date is { } serverDate)
-                {
-                    samples.Add(serverDate.ToUniversalTime());
-                }
+                samples.Add(dt);
             }
-            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        }
+
+        if (samples.Count == 0)
+        {
+            foreach (var url in HttpFallbackProbeUrls)
             {
-                // Ignore individual probe failure; try remaining sources.
+                if (await TryProbeUrlAsync(httpClient, url, cancellationToken) is { } dt)
+                {
+                    samples.Add(dt);
+                }
             }
         }
 
         return EvaluateSamples(samples, localWallUtc);
+    }
+
+    private static async Task<DateTimeOffset?> TryProbeUrlAsync(
+        HttpClient httpClient,
+        string url,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Head, url);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(4));
+
+            using var resp = await httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token);
+            if (resp.Headers.Date is { } serverDate)
+            {
+                return serverDate.ToUniversalTime();
+            }
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Ignore individual probe failure; try remaining sources.
+        }
+
+        return null;
     }
 }

@@ -671,4 +671,153 @@ public sealed class SecurityAndDnsUpgradesTests
         Assert.Equal("lana rhoades", matcher.FindMatch(["https://www.google.com/search?q=lana+rhoades"]));
         Assert.Equal("lana rhoades", matcher.FindMatch(["lana rhoades - Google Search"]));
     }
+
+    [Fact]
+    public void Phase1Security_SpoofRejection_YogaDns_CommandLineTamper_And_SafeShift()
+    {
+        var t0 = new DateTimeOffset(2026, 11, 29, 12, 0, 0, TimeSpan.Zero);
+
+        // 1. \CoreGuard\ folder spoofing must NOT protect fake/unsigned binaries when strict unsigned check is active.
+        var strictUnsignedConfig = new PolicyConfiguration
+        {
+            AppBlocker = new AppBlockerPolicy { BlockUnsignedOrTamperedApps = true }
+        };
+        Assert.True(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(10, "CoreGuard.Service", @"C:\Users\you\CoreGuard\CoreGuard.Service.exe", AuthenticodeValid: false),
+            strictUnsignedConfig, t0).ShouldTerminate);
+        Assert.False(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(11, "CoreGuard.Service", @"C:\Program Files\CoreGuard\Service\CoreGuard.Service.exe", AuthenticodeValid: true),
+            strictUnsignedConfig, t0).ShouldTerminate);
+
+        // 2. YogaDNS is blocked when BlockVpnAndProxyAppsWhenLocked is enabled.
+        var cfg = new PolicyConfiguration
+        {
+            Dns = new DnsPolicy { Enabled = true },
+            Shields = new ShieldProtectionPolicy
+            {
+                BlockVpnAndProxyAppsWhenLocked = true,
+                ProtectRecoveryAndBootEntryWhenLocked = true,
+                CliSelfProtectionLevel = CliSelfProtectionLevel.Balanced
+            }
+        };
+        Assert.True(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(12, "YogaDNS", @"C:\Program Files\YogaDNS\YogaDNS.exe", AuthenticodeValid: true),
+            cfg, t0).ShouldTerminate);
+
+        // 3. Command-line tamper checks catch shutdown /o, sc stop CoreGuardService, bcdedit, and w32tm.
+        var lockedConfig = cfg with
+        {
+            Shields = cfg.Shields with
+            {
+                ServiceDaclHardeningEnabled = true,
+                SystemTimeAndAuthProtectionEnabled = true
+            }
+        };
+        Assert.True(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(13, "shutdown", @"C:\Windows\System32\shutdown.exe", AuthenticodeValid: true, CommandLine: "shutdown /r /o /f /t 0"),
+            lockedConfig, t0).ShouldTerminate);
+        Assert.True(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(14, "sc", @"C:\Windows\System32\sc.exe", AuthenticodeValid: true, CommandLine: "sc stop CoreGuardService"),
+            lockedConfig, t0).ShouldTerminate);
+        Assert.True(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(15, "bcdedit", @"C:\Windows\System32\bcdedit.exe", AuthenticodeValid: true, CommandLine: "bcdedit /set {default} safeboot minimal"),
+            lockedConfig, t0).ShouldTerminate);
+        Assert.True(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(16, "w32tm", @"C:\Windows\System32\w32tm.exe", AuthenticodeValid: true, CommandLine: "w32tm /unregister"),
+            lockedConfig, t0).ShouldTerminate);
+
+        // 4. DateTimeOffset.MaxValue pending change SafeShift clamps without overflowing.
+        var change = new PendingChange
+        {
+            Id = Guid.NewGuid(),
+            DeduplicationKey = "dns.enabled",
+            Summary = "Disable DNS",
+            Severity = PolicyChangeSeverity.Critical,
+            RequestedAt = t0,
+            ReadyAt = DateTimeOffset.MaxValue.AddMinutes(-5),
+            ExpiresAt = DateTimeOffset.MaxValue,
+            PayloadJson = "false"
+        };
+        var shifted = change.ShiftBy(TimeSpan.FromDays(10));
+        Assert.Equal(DateTimeOffset.MaxValue, shifted.ReadyAt);
+    }
+
+    [Fact]
+    public void Phase1Security_PasscodeLockout_ClockFallbackUrls_AppLocker_And_GitlabPresets()
+    {
+        var t0 = new DateTimeOffset(2026, 11, 29, 12, 0, 0, TimeSpan.Zero);
+        var engine = new PolicyEngine();
+        Assert.True(engine.SetPasscode("secret123", null, t0).AppliedImmediately);
+
+        for (var i = 0; i < 5; i++)
+        {
+            Assert.False(engine.ClearPasscode("wrong", t0.AddSeconds(i)).AppliedImmediately);
+        }
+
+        // 6th attempt even with correct passcode is locked out for 15m.
+        var lockedRes = engine.SetPasscode("newpass456", "secret123", t0.AddMinutes(2));
+        Assert.False(lockedRes.AppliedImmediately);
+        Assert.Contains("Too many failed passcode attempts", lockedRes.Message, StringComparison.OrdinalIgnoreCase);
+
+        // Online clock fallback probes include HTTP endpoints when TLS breaks under jumped clock.
+        Assert.NotEmpty(OnlineClockVerifier.HttpFallbackProbeUrls);
+        Assert.Contains(OnlineClockVerifier.HttpFallbackProbeUrls, u => u.StartsWith("http://", StringComparison.OrdinalIgnoreCase));
+
+        // Enterprise AppLocker includes Exe + Script + Msi and skips invalid deny hashes.
+        var xml = AppLockerPolicyBuilder.BuildXml(
+            new PolicyConfiguration
+            {
+                Shields = new ShieldProtectionPolicy
+                {
+                    AppLocker = new AppLockerOptions
+                    {
+                        Mode = AppLockerEnforcementMode.Enforce,
+                        BlockUnmanagedBrowsers = true,
+                        BlockShellsAndAdminTools = true,
+                        CustomDenyPaths = [@"C:\Games\*"],
+                        CustomAllowPaths = [@"C:\Tools\Allowed\*"],
+                        CustomDenyHashes = [new AppLockerHashRule("not-a-valid-hash", "bad-hash.exe", 4096)]
+                    }
+                },
+                AppBlocker = new AppBlockerPolicy
+                {
+                    AlwaysBlockedAppIdentifiers = [@"path:C:\Blocked\app.exe", "sha256:short"]
+                }
+            });
+        Assert.Contains("<RuleCollection Type=\"Exe\"", xml);
+        Assert.Contains("<RuleCollection Type=\"Script\"", xml);
+        Assert.Contains("<RuleCollection Type=\"Msi\"", xml);
+        Assert.Contains(@"%WINDIR%\Temp\*", xml);
+        Assert.Contains(@"C:\Blocked\app.exe", xml);
+        Assert.DoesNotContain("bad-hash.exe", xml);
+
+        // BlockerLab migration & InstallerSha256 + Element Picker preset keys.
+        Assert.Equal("blockerlab/coreguard-windows", ReleaseSignatureVerifier.OfficialGitlabProject);
+        var manifest = new ReleaseManifest(
+            "1.2.3",
+            1,
+            "abc",
+            "def",
+            "ghi",
+            t0.ToString("O"),
+            ReleaseSignatureVerifier.OfficialGitlabProject,
+            "inst");
+        Assert.Equal("inst", manifest.InstallerSha256);
+
+        var vis = SettingsGuardRules.BuildSettingsPageVisibilityValue(new PolicyConfiguration
+        {
+            Dns = new DnsPolicy { Enabled = true },
+            Shields = new ShieldProtectionPolicy
+            {
+                ProtectSensitiveSettingsPanesWhenLocked = true,
+                BlockedSettingsItems = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    "proxy", "vpn", "date & time"
+                }
+            }
+        });
+        Assert.Contains("network-proxy", vis);
+        Assert.Contains("network-vpn", vis);
+        Assert.Contains("dateandtime", vis);
+    }
 }

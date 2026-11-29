@@ -17,11 +17,17 @@ public sealed class SettingsInputHook : IDisposable
 {
     private const uint WmLButtonDown = 0x0201;
     private const uint WmLButtonDblClk = 0x0203;
+    private const uint WmRButtonDown = 0x0204;
+    private const uint WmMouseWheel = 0x020A;
     private const uint WmKeyDown = 0x0100;
+    private const uint VkBack = 0x08;
     private const uint VkReturn = 0x0D;
     private const uint VkSpace = 0x20;
     private const uint VkLeft = 0x25;
+    private const uint VkUp = 0x26;
     private const uint VkRight = 0x27;
+    private const uint VkDown = 0x28;
+    private const uint VkDelete = 0x2E;
 
     private readonly ComUiAutomationScanner _scanner;
     private readonly Func<PolicyConfiguration?> _policyProvider;
@@ -67,7 +73,7 @@ public sealed class SettingsInputHook : IDisposable
 
     private unsafe LRESULT OnMouseEvent(int code, WPARAM wParam, LPARAM lParam)
     {
-        if (code >= 0 && (wParam.Value == WmLButtonDown || wParam.Value == WmLButtonDblClk))
+        if (code >= 0 && (wParam.Value == WmLButtonDown || wParam.Value == WmLButtonDblClk || wParam.Value == WmRButtonDown || wParam.Value == WmMouseWheel))
         {
             var config = _policyProvider();
             if (config is not null && config.Shields.ProtectSensitiveSettingsPanesWhenLocked)
@@ -88,7 +94,11 @@ public sealed class SettingsInputHook : IDisposable
         if (code >= 0 && wParam.Value == WmKeyDown)
         {
             var kbStruct = *(KBDLLHOOKSTRUCT*)lParam.Value;
-            if (kbStruct.vkCode is VkSpace or VkReturn or VkLeft or VkRight)
+            var isProtectedKey = kbStruct.vkCode is VkSpace or VkReturn or VkLeft or VkRight or VkUp or VkDown or VkBack or VkDelete ||
+                                 (kbStruct.vkCode is >= 0x30 and <= 0x5A) ||
+                                 (kbStruct.vkCode is >= 0x60 and <= 0x6F) ||
+                                 (kbStruct.vkCode is >= 0xBA and <= 0xDF);
+            if (isProtectedKey)
             {
                 var config = _policyProvider();
                 if (config is not null &&

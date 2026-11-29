@@ -216,14 +216,16 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
                     contentMatches = string.Equals(existing, json, StringComparison.Ordinal);
                 }
 
+                var wroteFile = false;
                 if (!contentMatches)
                 {
                     var tmp = policiesPath + ".tmp";
                     await File.WriteAllTextAsync(tmp, json, cancellationToken);
                     File.Move(tmp, policiesPath, overwrite: true);
+                    wroteFile = true;
                 }
 
-                if (lockOnDisk)
+                if (lockOnDisk && (wroteFile || !IsLockedReadOnlyForNonSystem(policiesPath)))
                 {
                     TryLockReadOnlyForNonSystem(policiesPath);
                 }
@@ -235,6 +237,40 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
         }
     }
 
+    private static bool IsLockedReadOnlyForNonSystem(string filePath)
+    {
+        try
+        {
+            var info = new FileInfo(filePath);
+            if (!info.Exists) return false;
+            var acl = info.GetAccessControl();
+            if (!acl.AreAccessRulesProtected) return false;
+
+            var hasSystemFull = false;
+            foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+            {
+                if (rule.IdentityReference is not SecurityIdentifier sid) continue;
+                if (sid.IsWellKnown(WellKnownSidType.LocalSystemSid) &&
+                    rule.AccessControlType == AccessControlType.Allow &&
+                    rule.FileSystemRights.HasFlag(FileSystemRights.FullControl))
+                {
+                    hasSystemFull = true;
+                }
+                else if (rule.AccessControlType == AccessControlType.Allow &&
+                         (rule.FileSystemRights & (FileSystemRights.Write | FileSystemRights.Delete | FileSystemRights.Modify)) != 0)
+                {
+                    return false;
+                }
+            }
+
+            return hasSystemFull;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private void TryLockReadOnlyForNonSystem(string filePath)
     {
         try
@@ -242,6 +278,10 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
             var info = new FileInfo(filePath);
             var acl = info.GetAccessControl();
             acl.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            foreach (FileSystemAccessRule existing in acl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+            {
+                acl.RemoveAccessRule(existing);
+            }
             acl.SetAccessRule(new FileSystemAccessRule(
                 new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
                 FileSystemRights.FullControl,

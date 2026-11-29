@@ -17,9 +17,9 @@ if "${GREP_SRC[@]}" -E "GNU General Public License|GPLv3|AGPL" src/ >/dev/null 2
 fi
 
 # 2. Session 0 isolation: CoreGuard.Service must never reference UI Automation
-if "${GREP_SRC[@]}" -E "System\.Windows\.Automation|UIAutomationClient" src/CoreGuard.Service/ >/dev/null 2>&1; then
+if "${GREP_SRC[@]}" -E "System\.Windows\.Automation|UIAutomationClient|IUIAutomation|Windows\.Win32\.UI\.Accessibility" src/CoreGuard.Service/ >/dev/null 2>&1; then
   echo "ERROR: Session 0 violation — UI Automation referenced in src/CoreGuard.Service/." >&2
-  "${GREP_SRC[@]}" -E "System\.Windows\.Automation|UIAutomationClient" src/CoreGuard.Service/ >&2 || true
+  "${GREP_SRC[@]}" -E "System\.Windows\.Automation|UIAutomationClient|IUIAutomation|Windows\.Win32\.UI\.Accessibility" src/CoreGuard.Service/ >&2 || true
   fail=1
 fi
 
@@ -47,7 +47,7 @@ if "${GREP_SRC[@]}" -E "using (Microsoft\.Win32|System\.Windows|Windows\.Win32)"
 fi
 
 # 6. Check for accidental private keys
-if find . -maxdepth 4 \( -name "*.pfx" -o -name "*.key" -o -name "*.snk" \) -not -path "./.git/*" -not -path "*/bin/*" -not -path "*/obj/*" | grep -q .; then
+if find . -maxdepth 4 \( -name "*.pfx" -o -name "*.key" -o -name "*.snk" -o -name "*.pem" \) -not -path "./.git/*" -not -path "*/bin/*" -not -path "*/obj/*" | grep -q .; then
   echo "ERROR: Private key / signing material found in repository tree." >&2
   fail=1
 fi

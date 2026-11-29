@@ -226,8 +226,8 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
                 AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, "CoreGuard Permit DHCPv6 547",
                     IpProtoUdp, 547, FWP_ACTION_TYPE.FWP_ACTION_PERMIT, WeightLoopbackAndDhcp, bootTime: false);
 
-                // 2. Permit CoreGuard.Service.exe itself (ALE_APP_ID) AND explicit active upstream DoH IPs (TCP 443)
-                // as defense-in-depth so CoreGuard never self-blocks its own upstream resolver.
+                // 2. Permit CoreGuard.Service.exe itself (ALE_APP_ID) AND explicit active upstream DoH IPs (TCP 443,
+                // scoped to CoreGuard.Service.exe when AppId is resolved) so DNS-proxy drivers like YogaDNS cannot ride our upstream permit.
                 if (selfAppIdBlob is not null)
                 {
                     AddAppIdPermit(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, "CoreGuard Service Permit V4", selfAppIdBlob);
@@ -238,11 +238,11 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
                 {
                     if (upIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
                     {
-                        AddRemoteIpv4PortRule(engine, upIp, 443, FWP_ACTION_TYPE.FWP_ACTION_PERMIT, WeightSelfAppPermit, $"CoreGuard Permit Upstream DoH V4 {upIp}");
+                        AddRemoteIpv4PortRule(engine, upIp, 443, FWP_ACTION_TYPE.FWP_ACTION_PERMIT, WeightSelfAppPermit, $"CoreGuard Permit Upstream DoH V4 {upIp}", IpProtoTcp, selfAppIdBlob);
                     }
                     else if (upIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
                     {
-                        AddRemoteIpv6PortRule(engine, upIp, 443, FWP_ACTION_TYPE.FWP_ACTION_PERMIT, WeightSelfAppPermit, $"CoreGuard Permit Upstream DoH V6 {upIp}");
+                        AddRemoteIpv6PortRule(engine, upIp, 443, FWP_ACTION_TYPE.FWP_ACTION_PERMIT, WeightSelfAppPermit, $"CoreGuard Permit Upstream DoH V6 {upIp}", IpProtoTcp, selfAppIdBlob);
                     }
                 }
 
@@ -702,13 +702,16 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
         ushort remotePort,
         FWP_ACTION_TYPE action,
         byte weight,
-        string name)
+        string name,
+        byte? ipProtocol = null,
+        FWP_BYTE_BLOB* appIdBlob = null)
     {
         var bytes = ip.GetAddressBytes();
         var hostOrderAddr = BinaryPrimitives.ReadUInt32BigEndian(bytes);
         var addrAndMask = new FWP_V4_ADDR_AND_MASK { addr = hostOrderAddr, mask = 0xFFFFFFFF };
 
-        var conds = stackalloc FWPM_FILTER_CONDITION0[2];
+        var conds = stackalloc FWPM_FILTER_CONDITION0[4];
+        uint count = 2;
         conds[0] = new FWPM_FILTER_CONDITION0
         {
             fieldKey = PInvoke.FWPM_CONDITION_IP_REMOTE_ADDRESS,
@@ -729,9 +732,35 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
                 Anonymous = new FWP_CONDITION_VALUE0._Anonymous_e__Union { uint16 = remotePort }
             }
         };
+        if (ipProtocol is { } proto)
+        {
+            conds[count++] = new FWPM_FILTER_CONDITION0
+            {
+                fieldKey = PInvoke.FWPM_CONDITION_IP_PROTOCOL,
+                matchType = FWP_MATCH_TYPE.FWP_MATCH_EQUAL,
+                conditionValue = new FWP_CONDITION_VALUE0
+                {
+                    type = FWP_DATA_TYPE.FWP_UINT8,
+                    Anonymous = new FWP_CONDITION_VALUE0._Anonymous_e__Union { uint8 = proto }
+                }
+            };
+        }
+        if (appIdBlob is not null)
+        {
+            conds[count++] = new FWPM_FILTER_CONDITION0
+            {
+                fieldKey = PInvoke.FWPM_CONDITION_ALE_APP_ID,
+                matchType = FWP_MATCH_TYPE.FWP_MATCH_EQUAL,
+                conditionValue = new FWP_CONDITION_VALUE0
+                {
+                    type = FWP_DATA_TYPE.FWP_BYTE_BLOB_TYPE,
+                    Anonymous = new FWP_CONDITION_VALUE0._Anonymous_e__Union { byteBlob = appIdBlob }
+                }
+            };
+        }
 
         AddFilterWithConditions(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-            name, conds, 2, action, weight, bootTime: false);
+            name, conds, count, action, weight, bootTime: false);
     }
 
     private static unsafe void AddRemoteIpv6Block(FWPM_ENGINE_HANDLE engine, IPAddress ip, ushort remotePort) =>
@@ -743,7 +772,9 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
         ushort remotePort,
         FWP_ACTION_TYPE action,
         byte weight,
-        string name)
+        string name,
+        byte? ipProtocol = null,
+        FWP_BYTE_BLOB* appIdBlob = null)
     {
         var bytes = ip.GetAddressBytes();
         var addrAndMask = new FWP_V6_ADDR_AND_MASK { prefixLength = 128 };
@@ -752,7 +783,8 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
             addrAndMask.addr[i] = bytes[i];
         }
 
-        var conds = stackalloc FWPM_FILTER_CONDITION0[2];
+        var conds = stackalloc FWPM_FILTER_CONDITION0[4];
+        uint count = 2;
         conds[0] = new FWPM_FILTER_CONDITION0
         {
             fieldKey = PInvoke.FWPM_CONDITION_IP_REMOTE_ADDRESS,
@@ -773,9 +805,35 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
                 Anonymous = new FWP_CONDITION_VALUE0._Anonymous_e__Union { uint16 = remotePort }
             }
         };
+        if (ipProtocol is { } proto)
+        {
+            conds[count++] = new FWPM_FILTER_CONDITION0
+            {
+                fieldKey = PInvoke.FWPM_CONDITION_IP_PROTOCOL,
+                matchType = FWP_MATCH_TYPE.FWP_MATCH_EQUAL,
+                conditionValue = new FWP_CONDITION_VALUE0
+                {
+                    type = FWP_DATA_TYPE.FWP_UINT8,
+                    Anonymous = new FWP_CONDITION_VALUE0._Anonymous_e__Union { uint8 = proto }
+                }
+            };
+        }
+        if (appIdBlob is not null)
+        {
+            conds[count++] = new FWPM_FILTER_CONDITION0
+            {
+                fieldKey = PInvoke.FWPM_CONDITION_ALE_APP_ID,
+                matchType = FWP_MATCH_TYPE.FWP_MATCH_EQUAL,
+                conditionValue = new FWP_CONDITION_VALUE0
+                {
+                    type = FWP_DATA_TYPE.FWP_BYTE_BLOB_TYPE,
+                    Anonymous = new FWP_CONDITION_VALUE0._Anonymous_e__Union { byteBlob = appIdBlob }
+                }
+            };
+        }
 
         AddFilterWithConditions(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-            name, conds, 2, action, weight, bootTime: false);
+            name, conds, count, action, weight, bootTime: false);
     }
 
     private static unsafe void AddFilterWithConditions(

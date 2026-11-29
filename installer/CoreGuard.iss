@@ -24,7 +24,7 @@
 
 #define MyAppName "CoreGuard"
 #define MyAppPublisher "BlockerLab"
-#define MyAppURL "https://gitlab.com/blockerguy/coreguard-windows"
+#define MyAppURL "https://gitlab.com/blockerlab/coreguard-windows"
 #define MyAppExeName "CoreGuard.App.exe"
 #define MyServiceName "CoreGuardService"
 #define MyWatchdogTaskName "CoreGuardServiceWatchdog"
@@ -72,7 +72,7 @@ Filename: "{sys}\sc.exe"; Parameters: "failure {#MyServiceName} reset= 86400 act
 Filename: "{sys}\sc.exe"; Parameters: "start {#MyServiceName}"; Flags: runhidden waituntilterminated
 
 ; Register SYSTEM recovery watchdog Scheduled Task ensuring CoreGuardService stays running every 5 minutes
-Filename: "{sys}\schtasks.exe"; Parameters: "/Create /F /RU SYSTEM /SC MINUTE /MO 5 /TN ""{#MyWatchdogTaskName}"" /TR ""sc start {#MyServiceName}"""; Flags: runhidden waituntilterminated
+Filename: "{sys}\schtasks.exe"; Parameters: "/Create /F /RU SYSTEM /SC MINUTE /MO 5 /TN ""{#MyWatchdogTaskName}"" /TR ""{sys}\sc.exe start {#MyServiceName}"""; Flags: runhidden waituntilterminated
 
 Filename: "{app}\App\{#MyAppExeName}"; Description: "Launch CoreGuard"; Flags: nowait postinstall skipifsilent
 
@@ -101,7 +101,7 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  ResultCode: Integer;
+  ResultCode, WaitMs: Integer;
 begin
   Result := '';
   // Cleanly stop watchdog, UI, Agent, and Service prior to overwriting DLLs on upgrade.
@@ -110,5 +110,25 @@ begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM CoreGuard.Agent.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\sc.exe'), 'failure {#MyServiceName} reset= 0 actions= ""', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\sc.exe'), 'stop {#MyServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(2500);
+
+  WaitMs := 0;
+  while WaitMs < 10000 do
+  begin
+    if not Exec(ExpandConstant('{sys}\cmd.exe'), '/C tasklist /FI "IMAGENAME eq CoreGuard.Service.exe" | find /I "CoreGuard.Service.exe" >NUL', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+      break;
+    Sleep(400);
+    WaitMs := WaitMs + 400;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ResultCode: Integer;
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    // Remove ProgramData state only if CoreGuardService was cleanly deleted (i.e. not locked by anti-tamper).
+    if not Exec(ExpandConstant('{sys}\sc.exe'), 'query {#MyServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+      DelTree(ExpandConstant('{commonappdata}\CoreGuard'), True, True, True);
+  end;
 end;

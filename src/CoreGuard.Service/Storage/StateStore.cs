@@ -19,8 +19,24 @@ public sealed class StateStore(ILogger<StateStore> logger)
     private long _lastAgentHeartbeatTicks = -1;
     private volatile bool _wfpActive;
     private volatile bool _localDnsActive;
+    private volatile bool _pendingOnlineClockVerification;
 
-    public string BootSessionId { get; } = Guid.NewGuid().ToString("N");
+    public bool PendingOnlineClockVerification
+    {
+        get => _pendingOnlineClockVerification;
+        set => _pendingOnlineClockVerification = value;
+    }
+
+    // Derive BootSessionId from OS boot timestamp (rounded to 30s) so service restarts
+    // within the same OS boot do not falsely trigger cross-reboot online verification.
+    public string BootSessionId { get; } = ComputeOsBootSessionId();
+
+    private static string ComputeOsBootSessionId()
+    {
+        var bootUtc = DateTimeOffset.UtcNow - TimeSpan.FromMilliseconds(Environment.TickCount64);
+        var roundedSeconds = bootUtc.ToUnixTimeSeconds() / 30 * 30;
+        return $"boot-{roundedSeconds}";
+    }
     public DateTimeOffset? LastAgentHeartbeatUtc
     {
         get
@@ -146,10 +162,21 @@ public sealed class StateStore(ILogger<StateStore> logger)
         await _gate.WaitAsync(cancellationToken);
         try
         {
-            var result = mutator(_engine);
-            if (shouldPersist(result))
+            var preMutationSnapshot = PolicyEngineJson.SerializeState(_engine);
+            T result;
+            try
             {
-                await PersistLockedAsync(cancellationToken);
+                result = mutator(_engine);
+                if (shouldPersist(result))
+                {
+                    await PersistLockedAsync(cancellationToken);
+                }
+            }
+            catch
+            {
+                // Roll back in-memory state if mutator or disk persistence failed so RAM and disk never diverge.
+                _engine = PolicyEngineJson.DeserializeState(preMutationSnapshot);
+                throw;
             }
 
             return result;
@@ -207,6 +234,10 @@ public sealed class StateStore(ILogger<StateStore> logger)
             var dirInfo = new DirectoryInfo(path);
             var security = dirInfo.GetAccessControl();
             security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            foreach (FileSystemAccessRule rule in security.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+            {
+                security.RemoveAccessRule(rule);
+            }
 
             var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
             var adminSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
@@ -240,6 +271,10 @@ public sealed class StateStore(ILogger<StateStore> logger)
             var fileInfo = new FileInfo(path);
             var security = fileInfo.GetAccessControl();
             security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            foreach (FileSystemAccessRule rule in security.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+            {
+                security.RemoveAccessRule(rule);
+            }
 
             var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
             security.SetAccessRule(new FileSystemAccessRule(

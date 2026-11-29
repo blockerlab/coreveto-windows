@@ -27,9 +27,18 @@ public partial class PickerHighlightWindow : Window
             return;
         }
 
-        var exStyle = GetWindowLongPtr(hwnd, GwlExStyle).ToInt64();
+        var exStyle = nint.Size == 4
+            ? GetWindowLong32(hwnd, GwlExStyle)
+            : GetWindowLongPtr64(hwnd, GwlExStyle).ToInt64();
         exStyle |= WsExTransparent | WsExToolWindow | WsExNoActivate;
-        SetWindowLongPtr(hwnd, GwlExStyle, new nint(exStyle));
+        if (nint.Size == 4)
+        {
+            SetWindowLong32(hwnd, GwlExStyle, (int)exStyle);
+        }
+        else
+        {
+            SetWindowLongPtr64(hwnd, GwlExStyle, new nint(exStyle));
+        }
     }
 
     public void UpdateTarget(Rect screenPixelsRect, string caption, Visual dpiReference)
@@ -65,9 +74,15 @@ public partial class PickerHighlightWindow : Window
         }
     }
 
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW", SetLastError = true)]
+    private static extern int GetWindowLong32(nint hWnd, int nIndex);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongW", SetLastError = true)]
+    private static extern int SetWindowLong32(nint hWnd, int nIndex, int dwNewLong);
+
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
-    private static extern nint GetWindowLongPtr(nint hWnd, int nIndex);
+    private static extern nint GetWindowLongPtr64(nint hWnd, int nIndex);
 
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
-    private static extern nint SetWindowLongPtr(nint hWnd, int nIndex, nint dwNewLong);
+    private static extern nint SetWindowLongPtr64(nint hWnd, int nIndex, nint dwNewLong);
 }

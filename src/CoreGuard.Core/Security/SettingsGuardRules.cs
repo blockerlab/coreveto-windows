@@ -229,7 +229,7 @@ public static class SettingsGuardRules
         return new ParsedSettingsRule(trimmed, SettingsControlLockMode.Block, lower);
     }
 
-    private static string NormalizeProcessToken(string? processName)
+    public static string NormalizeProcessToken(string? processName)
     {
         if (string.IsNullOrWhiteSpace(processName))
         {

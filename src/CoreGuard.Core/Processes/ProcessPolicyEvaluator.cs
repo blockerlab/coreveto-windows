@@ -16,7 +16,8 @@ public sealed record ProcessInspectionInfo(
     string? PackageFamilyName = null,
     bool HasEmbeddedBrowserEngine = false,
     bool HasWebView2Engine = false,
-    string? Sha256Hash = null)
+    string? Sha256Hash = null,
+    string? CommandLine = null)
 {
     public IReadOnlyList<string> CandidateTokens()
     {
@@ -77,7 +78,9 @@ public static class ProcessPolicyEvaluator
         "piaclient", "privateinternetaccess", "cyberghost", "windscribe", "openvpn",
         "openconnect", "wireguard", "tailscale", "tailscaled", "cloudflarewarp", "warpcli",
         "psiphon", "psiphon3", "orbot", "tor", "lantern", "clash", "v2ray", "xray",
-        "shadowsocks", "singbox", "hiddify", "nekoray", "ultrasurf", "hotspotshield"
+        "shadowsocks", "singbox", "hiddify", "nekoray", "ultrasurf", "hotspotshield",
+        "yogadns", "yogadnsservice", "yogadnsconsole", "dnscryptproxy", "stubby",
+        "unbound", "adguardhome", "nextdns", "simplednscrypt", "controld"
     };
 
     private static readonly HashSet<string> VirtualizationAndWslTokens = new(StringComparer.OrdinalIgnoreCase)
@@ -150,15 +153,13 @@ public static class ProcessPolicyEvaluator
             .Where(t => !string.IsNullOrEmpty(t))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        // 1. Shields: Admin tools / Shells when locked or hardened (respecting user-configured exemptions & additions).
+        // 1. Shields: Admin tools / Shells when locked or hardened (respecting user-configured allowed developer tools & additions).
         var shieldsLocked = config.AppBlocker.IsLocked(localNow) || config.Shields.ServiceDaclHardeningEnabled;
-        if (config.Shields.BlockShellsAndAdminToolsWhenLocked && shieldsLocked)
-        {
-            var exempt = config.Shields.OsTamperLocks.ExemptShellAndAdminTokens
-                .Select(PolicyConfiguration.CanonicalAppToken)
-                .Where(t => !string.IsNullOrEmpty(t))
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var isAllowedDevTool = config.Shields.OsTamperLocks.ExemptShellAndAdminTokens.Count > 0 &&
+            MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.Shields.OsTamperLocks.ExemptShellAndAdminTokens) is not null;
 
+        if (config.Shields.BlockShellsAndAdminToolsWhenLocked && shieldsLocked && !isAllowedDevTool)
+        {
             var customShells = config.Shields.OsTamperLocks.CustomBlockedProcessTokens
                 .Select(PolicyConfiguration.CanonicalAppToken)
                 .Where(t => !string.IsNullOrEmpty(t));
@@ -169,7 +170,6 @@ public static class ProcessPolicyEvaluator
                 effectiveShellTokens.UnionWith(StrictCliInterpreterTokens);
             }
             effectiveShellTokens.UnionWith(customShells);
-            effectiveShellTokens.ExceptWith(exempt);
 
             var shellHit = canonicalTokens.FirstOrDefault(effectiveShellTokens.Contains);
             if (shellHit is not null)
@@ -179,6 +179,12 @@ public static class ProcessPolicyEvaluator
                     $"Blocked admin/shell tool while locked ({shellHit}).",
                     BlockedEventKind.TamperAttempt);
             }
+        }
+
+        // 1a. Command-line CLI self-protection & recovery escape prevention (works even when everyday terminals are allowed).
+        if (EvaluateCommandLineTamper(proc, canonicalTokens, config, shieldsLocked, isAllowedDevTool) is { } cliDecision)
+        {
+            return cliDecision;
         }
 
         // 1b. Shields: Virtualization, Windows Sandbox, WSL & emulators when locked.
@@ -417,11 +423,15 @@ public static class ProcessPolicyEvaluator
             return true;
         }
 
-        // CoreGuard's own binaries are protected inside Program Files\CoreGuard or CoreGuard build dirs.
+        // CoreGuard's own binaries are ONLY protected inside Program Files\CoreGuard or the running application's install folder.
+        // Never match arbitrary user directories containing "\CoreGuard\" (prevents trivial folder-name spoofing).
         if (procToken.StartsWith("coreguard", StringComparison.OrdinalIgnoreCase))
         {
             var norm = proc.ExecutablePath.Trim().Replace('/', '\\');
-            return norm.Contains(@"\CoreGuard\", StringComparison.OrdinalIgnoreCase);
+            var appDir = AppContext.BaseDirectory?.Trim().Replace('/', '\\').TrimEnd('\\');
+            return norm.StartsWith(@"C:\Program Files\CoreGuard\", StringComparison.OrdinalIgnoreCase) ||
+                   norm.StartsWith(@"C:\Program Files (x86)\CoreGuard\", StringComparison.OrdinalIgnoreCase) ||
+                   (!string.IsNullOrEmpty(appDir) && norm.StartsWith(appDir + @"\", StringComparison.OrdinalIgnoreCase));
         }
 
         // Windows OS critical binaries (explorer, svchost, lsass, etc.) are ONLY protected inside C:\Windows\ (excluding Temp/Tasks).
@@ -541,6 +551,117 @@ public static class ProcessPolicyEvaluator
             System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
     }
 
+    private static ProcessEnforcementDecision? EvaluateCommandLineTamper(
+        ProcessInspectionInfo proc,
+        HashSet<string> canonicalTokens,
+        PolicyConfiguration config,
+        bool shieldsLocked,
+        bool isAllowedDevTool)
+    {
+        var cmd = proc.CommandLine?.Trim() ?? string.Empty;
+
+        // Protect Windows Recovery / WinRE advanced boot menu (shutdown /r /o) when Safe Recovery is active.
+        if (config.Shields.ProtectRecoveryAndBootEntryWhenLocked &&
+            shieldsLocked &&
+            canonicalTokens.Contains("shutdown") &&
+            (System.Text.RegularExpressions.Regex.IsMatch(cmd, @"(?:^|\s)[/-]o(?:\s|$)", System.Text.RegularExpressions.RegexOptions.IgnoreCase)))
+        {
+            return new ProcessEnforcementDecision(
+                true,
+                "Blocked WinRE Advanced Startup reboot (shutdown /o) while Safe Recovery is locked.",
+                BlockedEventKind.TamperAttempt);
+        }
+
+        var cliLevel = config.Shields.CliSelfProtectionLevel;
+        if (!config.HasActiveRestrictions)
+        {
+            return null;
+        }
+
+        var isStrictLolBin = canonicalTokens.Any(t => t is "powershellise" or "wmic" or "fltmc" or "pnputil");
+        if (cliLevel == CliSelfProtectionLevel.Strict && shieldsLocked && isStrictLolBin && !isAllowedDevTool)
+        {
+            return new ProcessEnforcementDecision(
+                true,
+                $"Blocked strict administrative tool ({proc.ProcessName}).",
+                BlockedEventKind.TamperAttempt);
+        }
+
+        if (string.IsNullOrEmpty(cmd))
+        {
+            return null;
+        }
+
+        var lowerCmd = cmd.ToLowerInvariant();
+        if (lowerCmd.Contains("coreguard", StringComparison.Ordinal) &&
+            (lowerCmd.Contains("stop", StringComparison.Ordinal) ||
+             lowerCmd.Contains("delete", StringComparison.Ordinal) ||
+             lowerCmd.Contains("config", StringComparison.Ordinal) ||
+             lowerCmd.Contains("sdset", StringComparison.Ordinal) ||
+             lowerCmd.Contains("disable", StringComparison.Ordinal) ||
+             lowerCmd.Contains("failure", StringComparison.Ordinal) ||
+             lowerCmd.Contains("remove-service", StringComparison.Ordinal) ||
+             lowerCmd.Contains("set-service", StringComparison.Ordinal) ||
+             lowerCmd.Contains("takeown", StringComparison.Ordinal) ||
+             lowerCmd.Contains("icacls", StringComparison.Ordinal)))
+        {
+            return new ProcessEnforcementDecision(
+                true,
+                $"Blocked CLI tamper attempt targeting CoreGuard ({proc.ProcessName}).",
+                BlockedEventKind.TamperAttempt);
+        }
+
+        if (config.Shields.SystemTimeAndAuthProtectionEnabled &&
+            (lowerCmd.Contains("w32tm", StringComparison.Ordinal) ||
+             lowerCmd.Contains("tzutil", StringComparison.Ordinal) ||
+             lowerCmd.Contains("timedate.cpl", StringComparison.Ordinal) ||
+             lowerCmd.Contains("set-date", StringComparison.Ordinal)))
+        {
+            return new ProcessEnforcementDecision(
+                true,
+                $"Blocked CLI system clock change ({proc.ProcessName}).",
+                BlockedEventKind.TamperAttempt);
+        }
+
+        if (config.Shields.ProtectRecoveryAndBootEntryWhenLocked &&
+            (lowerCmd.Contains("bcdedit", StringComparison.Ordinal) ||
+             lowerCmd.Contains("reagentc", StringComparison.Ordinal)))
+        {
+            return new ProcessEnforcementDecision(
+                true,
+                $"Blocked CLI boot/recovery modification ({proc.ProcessName}).",
+                BlockedEventKind.TamperAttempt);
+        }
+
+        if (lowerCmd.Contains("settingspagevisibility", StringComparison.Ordinal) ||
+            lowerCmd.Contains(@"drivers\etc\hosts", StringComparison.Ordinal) ||
+            lowerCmd.Contains(@"policies\google\chrome", StringComparison.Ordinal) ||
+            lowerCmd.Contains(@"policies\microsoft\edge", StringComparison.Ordinal) ||
+            lowerCmd.Contains(@"policies\bravesoftware", StringComparison.Ordinal) ||
+            lowerCmd.Contains("set-dnsclientserveraddress", StringComparison.Ordinal) ||
+            (lowerCmd.Contains("netsh", StringComparison.Ordinal) && lowerCmd.Contains("set dns", StringComparison.Ordinal)))
+        {
+            return new ProcessEnforcementDecision(
+                true,
+                $"Blocked CLI tamper attempt against protected DNS/browser/hosts settings ({proc.ProcessName}).",
+                BlockedEventKind.TamperAttempt);
+        }
+
+        if (cliLevel == CliSelfProtectionLevel.Strict &&
+            shieldsLocked &&
+            !isAllowedDevTool &&
+            (canonicalTokens.Contains("powershell") || canonicalTokens.Contains("pwsh")) &&
+            System.Text.RegularExpressions.Regex.IsMatch(lowerCmd, @"(?:^|\s)-(?:e|en|enc|encodedcommand)\b"))
+        {
+            return new ProcessEnforcementDecision(
+                true,
+                "Blocked obfuscated encoded PowerShell command in Strict CLI protection.",
+                BlockedEventKind.TamperAttempt);
+        }
+
+        return null;
+    }
+
     private static bool IsWindowsSystemExecutablePath(string? executablePath)
     {
         if (string.IsNullOrWhiteSpace(executablePath))
@@ -554,10 +675,14 @@ public static class ProcessPolicyEvaluator
             return false;
         }
 
-        // World-writable folders inside C:\Windows\ must NEVER be trusted as OS system paths.
+        // World-writable / user-writable folders inside C:\Windows\ must NEVER be trusted as OS system paths.
         if (normalized.StartsWith(@"C:\Windows\Temp\", StringComparison.OrdinalIgnoreCase) ||
             normalized.StartsWith(@"C:\Windows\Tasks\", StringComparison.OrdinalIgnoreCase) ||
-            normalized.StartsWith(@"C:\Windows\Tracing\", StringComparison.OrdinalIgnoreCase))
+            normalized.StartsWith(@"C:\Windows\Tracing\", StringComparison.OrdinalIgnoreCase) ||
+            normalized.StartsWith(@"C:\Windows\Debug\", StringComparison.OrdinalIgnoreCase) ||
+            normalized.StartsWith(@"C:\Windows\System32\Tasks\", StringComparison.OrdinalIgnoreCase) ||
+            normalized.StartsWith(@"C:\Windows\System32\spool\drivers\color\", StringComparison.OrdinalIgnoreCase) ||
+            normalized.StartsWith(@"C:\Windows\Registration\CRMLog\", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }

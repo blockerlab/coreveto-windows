@@ -35,6 +35,7 @@ public sealed class NamedPipeIpcServer(
     WindowsAppLockerManager appLockerManager,
     WindowsHostsFileManager hostsFileManager,
     HardwareSecurityAuditor hardwareSecurityAuditor,
+    WindowsTimeSyncManager timeSyncManager,
     ILogger<NamedPipeIpcServer> logger)
 {
     private enum ClientRole { App, Agent }
@@ -596,6 +597,14 @@ public sealed class NamedPipeIpcServer(
 
                 case IpcCommandType.ConfirmPendingChange:
                 {
+                    if (stateStore.PendingOnlineClockVerification)
+                    {
+                        return new IpcResponse(
+                            request.RequestId,
+                            Ok: false,
+                            Message: "System clock changed while offline; briefly connect to internet time (or use Emergency Passcode) before confirming.");
+                    }
+
                     var changeId = DeserializePayload<Guid>(request.PayloadJson);
                     var res = await stateStore.MutateAsync(e =>
                     {
@@ -608,6 +617,17 @@ public sealed class NamedPipeIpcServer(
                         Ok: res.Succeeded,
                         Message: res.Message,
                         PayloadJson: JsonSerializer.Serialize(res, PolicyEngineJson.Options));
+                }
+
+                case IpcCommandType.SyncSystemClock:
+                {
+                    var (ok, msg) = await timeSyncManager.SyncNowAsync(cancellationToken);
+                    if (ok)
+                    {
+                        stateStore.PendingOnlineClockVerification = false;
+                        tamperWatcher.RequestImmediateReconcile("IPC SyncSystemClock");
+                    }
+                    return new IpcResponse(request.RequestId, Ok: ok, Message: msg);
                 }
 
                 case IpcCommandType.CancelPendingChange:
@@ -743,7 +763,7 @@ public sealed class NamedPipeIpcServer(
     private static IpcResponse BuildChangeResponse(Guid requestId, ChangeSubmissionResult res) =>
         new(
             requestId,
-            Ok: true,
+            Ok: res.AppliedImmediately || res.QueuedChange is not null,
             Message: res.Message,
             PayloadJson: JsonSerializer.Serialize(res, PolicyEngineJson.Options));
 

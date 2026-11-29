@@ -76,7 +76,8 @@ public sealed record ReleaseManifest(
     string ServiceBinarySha256,
     string AgentBinarySha256,
     string PublishedAtIso8601,
-    string GitlabProject);
+    string GitlabProject,
+    string? InstallerSha256 = null);
 
 public sealed record SignedReleaseEnvelope(
     string KeyId,
@@ -104,7 +105,7 @@ public sealed class ReleaseVerificationException(ReleaseVerificationErrorKind ki
 /// </summary>
 public static class ReleaseSignatureVerifier
 {
-    public const string OfficialGitlabProject = "blockerguy/coreguard-windows";
+    public const string OfficialGitlabProject = "blockerlab/coreguard-windows";
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {

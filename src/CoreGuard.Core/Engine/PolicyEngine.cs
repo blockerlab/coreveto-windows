@@ -155,10 +155,39 @@ public sealed class PolicyEngine
             throw new ArgumentException("Passcode cannot be empty.", nameof(newPasscode));
         }
 
-        var canApplyImmediately =
-            (PasscodeDigest is null && !Configuration.HasActiveRestrictions) ||
-            (PasscodeDigest is not null && !string.IsNullOrEmpty(currentPasscode) && PasscodeDigest.Verify(currentPasscode));
+        if (PasscodeDigest is not null && !string.IsNullOrEmpty(currentPasscode))
+        {
+            if (PasscodeLockoutUntil is { } lockUntil && now < lockUntil)
+            {
+                var remainingMins = Math.Max(1, (int)Math.Ceiling((lockUntil - now).TotalMinutes));
+                return new ChangeSubmissionResult(false, null, $"Too many failed passcode attempts. Try again in {remainingMins} min.");
+            }
 
+            if (PasscodeDigest.Verify(currentPasscode))
+            {
+                FailedPasscodeAttempts = 0;
+                PasscodeLockoutUntil = null;
+                PasscodeDigest = PasscodeDigest.Create(newPasscode);
+                CancelPendingByKey("passcode.set", now);
+                CancelPendingByKey("passcode.clear", now);
+                AppendAudit(now, AuditActionKind.AppliedImmediately, "Configured emergency override passcode");
+                return new ChangeSubmissionResult(true, null, "Emergency passcode updated immediately.");
+            }
+
+            FailedPasscodeAttempts++;
+            if (FailedPasscodeAttempts >= 5)
+            {
+                PasscodeLockoutUntil = now.AddMinutes(15);
+                FailedPasscodeAttempts = 0;
+                AppendAudit(now, AuditActionKind.OverrideFailedInvalidPasscode, "Locked emergency passcode attempts for 15 minutes after 5 failed attempts");
+                return new ChangeSubmissionResult(false, null, "Current emergency passcode is invalid. Verification locked for 15 minutes.");
+            }
+
+            AppendAudit(now, AuditActionKind.OverrideFailedInvalidPasscode, "Failed current emergency passcode check while rotating passcode");
+            return new ChangeSubmissionResult(false, null, "Current emergency passcode is invalid.");
+        }
+
+        var canApplyImmediately = PasscodeDigest is null && !Configuration.HasActiveRestrictions;
         var nextDigest = PasscodeDigest.Create(newPasscode);
         if (canApplyImmediately)
         {
@@ -186,12 +215,35 @@ public sealed class PolicyEngine
             return new ChangeSubmissionResult(true, null, "No emergency passcode is configured.");
         }
 
-        if (!string.IsNullOrEmpty(currentPasscode) && PasscodeDigest.Verify(currentPasscode))
+        if (!string.IsNullOrEmpty(currentPasscode))
         {
-            PasscodeDigest = null;
-            CancelPendingByKey("passcode.clear", now);
-            AppendAudit(now, AuditActionKind.AppliedImmediately, "Cleared emergency override passcode");
-            return new ChangeSubmissionResult(true, null, "Emergency passcode cleared.");
+            if (PasscodeLockoutUntil is { } lockUntil && now < lockUntil)
+            {
+                var remainingMins = Math.Max(1, (int)Math.Ceiling((lockUntil - now).TotalMinutes));
+                return new ChangeSubmissionResult(false, null, $"Too many failed passcode attempts. Try again in {remainingMins} min.");
+            }
+
+            if (PasscodeDigest.Verify(currentPasscode))
+            {
+                FailedPasscodeAttempts = 0;
+                PasscodeLockoutUntil = null;
+                PasscodeDigest = null;
+                CancelPendingByKey("passcode.clear", now);
+                AppendAudit(now, AuditActionKind.AppliedImmediately, "Cleared emergency override passcode");
+                return new ChangeSubmissionResult(true, null, "Emergency passcode cleared.");
+            }
+
+            FailedPasscodeAttempts++;
+            if (FailedPasscodeAttempts >= 5)
+            {
+                PasscodeLockoutUntil = now.AddMinutes(15);
+                FailedPasscodeAttempts = 0;
+                AppendAudit(now, AuditActionKind.OverrideFailedInvalidPasscode, "Locked emergency passcode attempts for 15 minutes after 5 failed attempts");
+                return new ChangeSubmissionResult(false, null, "Current emergency passcode is invalid. Verification locked for 15 minutes.");
+            }
+
+            AppendAudit(now, AuditActionKind.OverrideFailedInvalidPasscode, "Failed current emergency passcode check while clearing passcode");
+            return new ChangeSubmissionResult(false, null, "Current emergency passcode is invalid.");
         }
 
         return QueuePending(
@@ -1582,7 +1634,7 @@ public sealed class PolicyEngine
         var expectedWallUtc = ClockAnchor.WallClockUtc + elapsedMonotonic;
         var skew = reading.WallClockUtc - expectedWallUtc;
 
-        if (skew.Duration() <= TimeSpan.FromSeconds(5))
+        if (skew.Duration() <= TimeSpan.FromSeconds(1))
         {
             ClockAnchor = new MonotonicClockAnchor(
                 reading.BootSessionId,
@@ -1619,7 +1671,7 @@ public sealed class PolicyEngine
         {
             Configuration = Configuration with
             {
-                AppBlocker = Configuration.AppBlocker with { LockedUntil = lockedUntil + skew }
+                AppBlocker = Configuration.AppBlocker with { LockedUntil = SafeShiftDateTimeOffset(lockedUntil, skew) }
             };
         }
 
@@ -1631,7 +1683,7 @@ public sealed class PolicyEngine
                 {
                     ActiveAllowanceLease = Configuration.AppBlocker.ActiveAllowanceLease with
                     {
-                        ActiveUntil = leaseUntil + skew
+                        ActiveUntil = SafeShiftDateTimeOffset(leaseUntil, skew)
                     }
                 }
             };
@@ -1641,8 +1693,13 @@ public sealed class PolicyEngine
         {
             Configuration = Configuration with
             {
-                Shields = Configuration.Shields with { TemporaryAdminWindowUntil = adminUntil + skew }
+                Shields = Configuration.Shields with { TemporaryAdminWindowUntil = SafeShiftDateTimeOffset(adminUntil, skew) }
             };
+        }
+
+        if (skew > TimeSpan.Zero && PasscodeLockoutUntil is { } lockoutUntil)
+        {
+            PasscodeLockoutUntil = SafeShiftDateTimeOffset(lockoutUntil, skew);
         }
 
         AppendAudit(
@@ -1661,6 +1718,9 @@ public sealed class PolicyEngine
 
         return new ClockTamperEvaluation(true, skew, false);
     }
+
+    private static DateTimeOffset SafeShiftDateTimeOffset(DateTimeOffset dt, TimeSpan skew) =>
+        PendingChange.SafeShift(dt, skew);
 
     public int PruneExpiredPendingChanges(DateTimeOffset now)
     {

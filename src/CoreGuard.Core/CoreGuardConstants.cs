@@ -24,7 +24,7 @@ public static class CoreGuardConstants
     /// <summary>
     /// Default base URL for the shared CoreGuard community remote blocklist catalog.
     /// </summary>
-    public const string DefaultRemoteListsBaseUrl = "https://gitlab.com/blockerguy/coredpc/-/raw/main/lists";
+    public const string DefaultRemoteListsBaseUrl = "https://gitlab.com/blockerlab/coredpc/-/raw/main/lists";
 
     /// <summary>
     /// HaGeZi DoH bypass IP feed used in strict anti-bypass WFP mode.

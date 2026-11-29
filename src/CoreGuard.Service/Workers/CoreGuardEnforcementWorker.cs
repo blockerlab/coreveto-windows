@@ -36,6 +36,7 @@ public sealed class CoreGuardEnforcementWorker(
     ServiceDaclHardener serviceDaclHardener,
     WindowsAdminDemotionManager adminDemotionManager,
     NtfsResourceProtector ntfsResourceProtector,
+    WindowsTimeSyncManager timeSyncManager,
     TamperWatcherService tamperWatcher,
     EtwProcessStartMonitor etwProcessMonitor,
     HttpClient httpClient,
@@ -294,10 +295,11 @@ public sealed class CoreGuardEnforcementWorker(
         if (clockEval.RequiresOnlineVerification)
         {
             _pendingOnlineClockVerification = true;
+            stateStore.PendingOnlineClockVerification = true;
         }
 
-        // Hybrid cross-reboot clock-tamper verification via multi-source HTTPS Date headers.
-        // Retries every 2m if offline on boot tick #1 until HTTPS consensus succeeds, BEFORE pruning pending changes.
+        // Hybrid cross-reboot clock-tamper verification via multi-source HTTPS/HTTP Date headers.
+        // Retries every 2m if offline on boot tick #1 until consensus succeeds, BEFORE pruning pending changes.
         if (_pendingOnlineClockVerification && now - _lastOnlineClockCheckUtc > TimeSpan.FromMinutes(2))
         {
             _lastOnlineClockCheckUtc = now;
@@ -307,9 +309,10 @@ public sealed class CoreGuardEnforcementWorker(
                 if (onlineResult.ConsensusUtc is { } realUtc)
                 {
                     _pendingOnlineClockVerification = false;
+                    stateStore.PendingOnlineClockVerification = false;
                     if (onlineResult.ClockTamperConfirmed)
                     {
-                        logger.LogWarning("Confirmed cross-reboot clock tamper via HTTPS consensus (skew={Skew:F0}s).",
+                        logger.LogWarning("Confirmed cross-reboot clock tamper via online consensus (skew={Skew:F0}s).",
                             onlineResult.SkewFromLocalWall.TotalSeconds);
                         await stateStore.MutateAsync(engine =>
                         {
@@ -321,7 +324,7 @@ public sealed class CoreGuardEnforcementWorker(
                             var nextAppBlocker = engine.Configuration.AppBlocker;
                             if (nextAppBlocker.LockedUntil is { } lockedUntil)
                             {
-                                nextAppBlocker = nextAppBlocker with { LockedUntil = lockedUntil + onlineResult.SkewFromLocalWall };
+                                nextAppBlocker = nextAppBlocker with { LockedUntil = PendingChange.SafeShift(lockedUntil, onlineResult.SkewFromLocalWall) };
                             }
 
                             if (nextAppBlocker.ActiveAllowanceLease.ActiveUntil is { } leaseUntil)
@@ -330,7 +333,7 @@ public sealed class CoreGuardEnforcementWorker(
                                 {
                                     ActiveAllowanceLease = nextAppBlocker.ActiveAllowanceLease with
                                     {
-                                        ActiveUntil = leaseUntil + onlineResult.SkewFromLocalWall
+                                        ActiveUntil = PendingChange.SafeShift(leaseUntil, onlineResult.SkewFromLocalWall)
                                     }
                                 };
                             }
@@ -338,7 +341,12 @@ public sealed class CoreGuardEnforcementWorker(
                             var nextShields = engine.Configuration.Shields;
                             if (nextShields.TemporaryAdminWindowUntil is { } tempAdminUntil)
                             {
-                                nextShields = nextShields with { TemporaryAdminWindowUntil = tempAdminUntil + onlineResult.SkewFromLocalWall };
+                                nextShields = nextShields with { TemporaryAdminWindowUntil = PendingChange.SafeShift(tempAdminUntil, onlineResult.SkewFromLocalWall) };
+                            }
+
+                            if (onlineResult.SkewFromLocalWall > TimeSpan.Zero && engine.PasscodeLockoutUntil is { } lockoutUntil)
+                            {
+                                engine.PasscodeLockoutUntil = PendingChange.SafeShift(lockoutUntil, onlineResult.SkewFromLocalWall);
                             }
 
                             engine.Configuration = engine.Configuration with
@@ -357,19 +365,25 @@ public sealed class CoreGuardEnforcementWorker(
             }, cancellationToken);
         }
 
-        // Prune expired pending changes AFTER clock-tamper defense & online verification (persists only if any expired).
-        await RunIsolatedAsync("PrunePendingChanges", async () =>
+        // Hold pending cooldown pruning while cross-reboot online clock verification is still unconfirmed.
+        if (!_pendingOnlineClockVerification)
         {
-            var prunedCount = 0;
-            (config, isUninstallAuthorized) = await stateStore.MutateAsync(
-                engine =>
-                {
-                    prunedCount = engine.PruneExpiredPendingChanges(now);
-                    return (engine.Configuration, engine.IsUninstallAuthorized);
-                },
-                _ => prunedCount > 0,
-                cancellationToken);
-        }, cancellationToken);
+            await RunIsolatedAsync("PrunePendingChanges", async () =>
+            {
+                var prunedCount = 0;
+                (config, isUninstallAuthorized) = await stateStore.MutateAsync(
+                    engine =>
+                    {
+                        prunedCount = engine.PruneExpiredPendingChanges(now);
+                        return (engine.Configuration, engine.IsUninstallAuthorized);
+                    },
+                    _ => prunedCount > 0,
+                    cancellationToken);
+            }, cancellationToken);
+        }
+
+        await RunIsolatedAsync("WindowsTimeSyncManager", () =>
+            timeSyncManager.ReconcileIfDueAsync(config.Shields.SystemTimeAndAuthProtectionEnabled, isUninstallAuthorized, cancellationToken), cancellationToken);
 
         // Milestone 5 anti-tamper & safety reconciliation (each isolated so one failure never skips another).
         var shieldsLocked = config.AppBlocker.IsLocked(localNow) || config.Shields.ServiceDaclHardeningEnabled;
@@ -421,6 +435,11 @@ public sealed class CoreGuardEnforcementWorker(
 
         if (isUninstallAuthorized)
         {
+            var emptyConfig = new PolicyConfiguration();
+            RunIsolated("WindowsSettingsVisibilityWriter(Uninstall)", () =>
+                settingsVisibilityWriter.Reconcile(emptyConfig));
+            await RunIsolatedAsync("WindowsBrowserPolicyWriter(Uninstall)", () =>
+                browserPolicyWriter.ApplyAsync(emptyConfig, cancellationToken), cancellationToken);
             await RunIsolatedAsync("WindowsHostsFileManager(Uninstall)", () =>
                 hostsFileManager.ReconcileAsync(
                     config.WebFilter,

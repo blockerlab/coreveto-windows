@@ -116,8 +116,58 @@ public sealed partial class MixedServiceItem : ObservableObject
     }
 }
 
+public sealed record SettingsSearchResult(string Title, int TabIndex, string TabName, string Keywords);
+
+public sealed record StarterSetupSelection(
+    bool EnableDns = true,
+    bool EnableRemoteLists = true,
+    bool EnableBrowserHardening = true,
+    bool EnableHostsAndImmutability = true,
+    bool EnableSafeModeAndTimeSync = true,
+    bool EnableServicePermissionsLock = true);
+
 public sealed partial class MainViewModel : ObservableObject
 {
+    private static readonly IReadOnlyList<SettingsSearchResult> SearchCatalog =
+    [
+        new("Quick-Start Wizard & Status", 0, "Dashboard", "wizard setup guide starter recommended status health"),
+        new("Pending Cooldown Changes", 0, "Dashboard", "cooldown queue pending override passcode confirm cancel"),
+        new("Standard & Critical Cooldown Delays", 1, "Cooldown & Anti-Tampering", "cooldown delay timer minutes hours tightening"),
+        new("Smart Admin Privilege Guard (Standard-User Demotion)", 1, "Cooldown & Anti-Tampering", "admin demotion uac temporary admin window elevate"),
+        new("Emergency Override Passcode", 1, "Cooldown & Anti-Tampering", "passcode password override recovery"),
+        new("Optional OS Locks (Task Manager, Regedit, Win+R, CMD)", 1, "Cooldown & Anti-Tampering", "task manager regedit registry run dialog control panel settings cmd command prompt disablecmd"),
+        new("Enterprise Pre-Launch AppLocker", 1, "Cooldown & Anti-Tampering", "applocker kernel pre-launch pro enterprise education paths"),
+        new("Protect CoreGuard Service Permissions", 2, "Settings & System Locks", "service permissions lock tamper protect coreguardservice"),
+        new("Safe Mode Protection", 2, "Settings & System Locks", "safeboot safe mode restart reboot"),
+        new("System Clock & Defender Tamper Protection / Internet Time Sync", 2, "Settings & System Locks", "clock time sync w32tm ntp defender tamper"),
+        new("Block Shells & Admin Tools + Allowed Developer Tools", 2, "Settings & System Locks", "powershell cmd terminal wt shells admin tools developer tools allowed exe signer"),
+        new("Block VPN & Proxy Apps", 2, "Settings & System Locks", "vpn proxy yogadns wireguard nordvpn protonvpn"),
+        new("Block Virtualization, WSL & Emulators", 2, "Settings & System Locks", "vm wsl hyper-v virtualbox vmware docker qemu emulator"),
+        new("Block USB Boot Creators & Removable Storage", 2, "Settings & System Locks", "usb rufus ventoy etcher diskpart flash drive partition"),
+        new("Safe Recovery & Boot-Entry Protection", 2, "Settings & System Locks", "recovery winre bcdedit reagentc boot"),
+        new("Lock Hosts & Browser Policy Files", 2, "Settings & System Locks", "hosts file immutable policies.json"),
+        new("Command-Line Self-Protection Strictness", 2, "Settings & System Locks", "cli powershell strict balanced"),
+        new("Hide Windows Settings Pages", 2, "Settings & System Locks", "hide settings date time proxy vpn other users recovery defender"),
+        new("Hardware & Firmware Security Audit", 2, "Settings & System Locks", "uefi bios secure boot tpm bitlocker hvci"),
+        new("Live Screen Picker (F8 / Capture Popup)", 3, "Element Picker", "element picker screen f8 hotkey lockon lockoff block trapclose toggle"),
+        new("Loopback Encrypted Filtering DNS", 4, "DNS & Firewall", "dns doh cleanbrowsing nextdns cloudflare loopback 127.0.0.1"),
+        new("Network Firewall Mode & Leak Protection", 4, "DNS & Firewall", "firewall mode standard strict allowlist blackout quic smhnr vpn ports captive portal"),
+        new("YouTube Restricted Mode & Custom DNS/Hosts Overrides", 4, "DNS & Firewall", "youtube strict moderate unrestricted override cname hosts"),
+        new("Block Internet for Specific Apps", 4, "DNS & Firewall", "network blocker offline app firewall"),
+        new("Remote Blocklist Feeds (14 Live Lists)", 4, "DNS & Firewall", "remote lists feeds sync blocklists"),
+        new("Web Domains, Category Packs & Mixed Services", 5, "Web & Keyword Filter", "domains url category packs adult social ai mixed services"),
+        new("Keyword Filtering & Trusted Scanner Apps", 5, "Web & Keyword Filter", "keyword words scanning scope ignored trusted apps"),
+        new("SafeSearch & Search Engine Lock (Google/Bing/DDG/Yandex)", 5, "Web & Keyword Filter", "safesearch search engine yandex google bing duckduckgo"),
+        new("Browser Hardening (Chrome, Edge, Brave, Firefox)", 6, "Browser Hardening", "incognito inprivate history devtools guest profile escape about:config"),
+        new("Block Unmanaged Browsers & Embedded WebViews", 6, "Browser Hardening", "unmanaged browser opera vivaldi tor webview2 electron"),
+        new("Forced Store Extensions", 6, "Browser Hardening", "extension chrome web store edge firefox ublock"),
+        new("Tamper-Proof App Blocker & Smart Quarantine", 7, "App Blocker", "app blocker quarantine signer sha256 always blocked focus approved unsigned"),
+        new("Commitment Lock & Daily Work Schedule", 8, "Focus & Schedules", "focus session commitment lock daily schedule bedtime allowance break"),
+        new("App & Folder Protector", 9, "App & Folder Protector", "folder vault protect app immutable signature"),
+        new("Backup, Recovery Card & Release Verification", 10, "Recovery & Backups", "backup json import export recovery card verify signature ed25519"),
+        new("Audit Log & Blocked Events", 11, "Audit Log", "audit log events csv json export search")
+    ];
+
     private readonly NamedPipeIpcClient _ipcClient = new();
     private readonly SemaphoreSlim _ipcGate = new(1, 1);
     private readonly HashSet<string> _dirtySections = new(StringComparer.OrdinalIgnoreCase);
@@ -177,6 +227,7 @@ public sealed partial class MainViewModel : ObservableObject
     ];
     public IReadOnlyList<YouTubeRestrictionMode> YouTubeModes { get; } = Enum.GetValues<YouTubeRestrictionMode>();
     public IReadOnlyList<NewAppGuardMode> NewAppGuardModes { get; } = Enum.GetValues<NewAppGuardMode>();
+    public IReadOnlyList<int> AdminWindowDurationOptions { get; } = [5, 15, 30, 60];
     public IReadOnlyList<CommandPromptLockMode> CommandPromptLockModes { get; } = Enum.GetValues<CommandPromptLockMode>();
     public IReadOnlyList<AppLockerEnforcementMode> AppLockerModes { get; } = Enum.GetValues<AppLockerEnforcementMode>();
     public IReadOnlyList<FolderProtectionMode> FolderProtectionModes { get; } = Enum.GetValues<FolderProtectionMode>();
@@ -192,7 +243,9 @@ public sealed partial class MainViewModel : ObservableObject
     public ObservableCollection<MixedServiceItem> MixedServiceItems { get; } =
         new(Enum.GetValues<MixedService>().Select(s => new MixedServiceItem(s)));
 
+    public ObservableCollection<SettingsSearchResult> SettingsSearchResults { get; } = [];
     public ObservableCollection<PendingChangeDisplayItem> PendingChanges { get; } = [];
+    public List<PendingChangeDisplayItem> SelectedPendingChangesList { get; } = [];
     public ObservableCollection<AuditEntry> AuditEntries { get; } = [];
     public ObservableCollection<BlockedEventRecord> RecentBlockedEvents { get; } = [];
     public ObservableCollection<AuditEntry> FilteredAuditEntries { get; } = [];
@@ -204,6 +257,57 @@ public sealed partial class MainViewModel : ObservableObject
     public ObservableCollection<PendingAppApprovalDisplayItem> PendingNewAppApprovals { get; } = [];
     public ObservableCollection<string> ActiveSettingsGuardRules { get; } = [];
     public ObservableCollection<RunningAppOption> RunningApps { get; } = [];
+
+    [ObservableProperty]
+    private string _settingsSearchQuery = string.Empty;
+
+    partial void OnSettingsSearchQueryChanged(string value)
+    {
+        var q = value.Trim();
+        SettingsSearchResults.Clear();
+        if (string.IsNullOrWhiteSpace(q))
+        {
+            HasSettingsSearchResults = false;
+            return;
+        }
+
+        var tokens = q.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        foreach (var entry in SearchCatalog)
+        {
+            var searchable = $"{entry.Title} {entry.TabName} {entry.Keywords}";
+            if (tokens.All(t => searchable.Contains(t, StringComparison.OrdinalIgnoreCase)))
+            {
+                SettingsSearchResults.Add(entry);
+            }
+        }
+
+        HasSettingsSearchResults = SettingsSearchResults.Count > 0;
+    }
+
+    [ObservableProperty]
+    private bool _hasSettingsSearchResults;
+
+    [ObservableProperty]
+    private SettingsSearchResult? _selectedSearchResult;
+
+    partial void OnSelectedSearchResultChanged(SettingsSearchResult? value)
+    {
+        if (value is null)
+        {
+            return;
+        }
+
+        SelectedTabIndex = value.TabIndex;
+        SetFeedback($"Jumped to '{value.Title}' under {value.TabName}.", "Info");
+        SettingsSearchQuery = string.Empty;
+        SelectedSearchResult = null;
+    }
+
+    [ObservableProperty]
+    private bool _hasPendingChanges;
+
+    [ObservableProperty]
+    private int _selectedAdminWindowMinutes = 15;
 
     [ObservableProperty]
     private int _selectedTabIndex;
@@ -545,10 +649,10 @@ public sealed partial class MainViewModel : ObservableObject
 
     public string FirewallModeDescription => SelectedFirewallMode switch
     {
-        FirewallMode.Standard => "Recommended: Filters DNS queries through CoreGuard while allowing normal internet traffic.",
-        FirewallMode.StrictAntiBypass => "Strict: Blocks third-party DNS/DoT/QUIC bypass paths and untrusted tunnel traffic.",
-        FirewallMode.AllowlistOnly => "Advanced: Blocks ALL internet traffic except domains in your Allowed Domains list and LAN.",
-        FirewallMode.InternetBlackout => "Caution: Cuts all non-LAN outbound internet immediately at Windows Firewall level.",
+        FirewallMode.Standard => "Recommended: Filters all website & app DNS lookups through CoreGuard while allowing normal internet access.",
+        FirewallMode.StrictAntiBypass => "Strict: Blocks third-party DNS, encrypted DoT, QUIC/HTTP3, and bypass tunnels so apps cannot sneak around DNS filtering.",
+        FirewallMode.AllowlistOnly => "Advanced: Blocks ALL internet traffic except domains in your Allowed Domains list and your local network.",
+        FirewallMode.InternetBlackout => "Caution: Immediately cuts all non-LAN internet access at the Windows system firewall.",
         _ => string.Empty
     };
 
@@ -926,10 +1030,10 @@ public sealed partial class MainViewModel : ObservableObject
                 : "Unlocked";
 
             EtwStatusText = status.EtwProcessMonitorActive
-                ? "Active (<5 ms Kernel ETW)"
+                ? "Active (<5 ms Kernel Monitor)"
                 : "1s Polling Fallback";
             AppLockerHealthText = !status.AppLockerSupported
-                ? "Home Edition (Authenticode + ETW)"
+                ? "Enterprise/Ed. Only (Real-Time Monitor Active)"
                 : (status.AppLockerActive ? "Active (Enforced)" : "Supported (Disabled)");
             HostsLockStatusText = status.HostsFileLockedImmutable
                 ? "Immutable (SYSTEM-only ACL)"
@@ -1249,15 +1353,15 @@ public sealed partial class MainViewModel : ObservableObject
 
     [RelayCommand]
     private Task AddPresetBlockProxyPageAsync(CancellationToken cancellationToken) =>
-        AddSettingsGuardRuleCoreAsync(SettingsControlLockMode.Block, "network-proxy", null, null, cancellationToken);
+        AddSettingsGuardRuleCoreAsync(SettingsControlLockMode.Block, "proxy", null, null, cancellationToken);
 
     [RelayCommand]
     private Task AddPresetBlockVpnPageAsync(CancellationToken cancellationToken) =>
-        AddSettingsGuardRuleCoreAsync(SettingsControlLockMode.Block, "network-vpn", null, null, cancellationToken);
+        AddSettingsGuardRuleCoreAsync(SettingsControlLockMode.Block, "vpn", null, null, cancellationToken);
 
     [RelayCommand]
     private Task AddPresetBlockDateAndTimePageAsync(CancellationToken cancellationToken) =>
-        AddSettingsGuardRuleCoreAsync(SettingsControlLockMode.Block, "dateandtime", null, null, cancellationToken);
+        AddSettingsGuardRuleCoreAsync(SettingsControlLockMode.Block, "date & time", null, null, cancellationToken);
 
     [RelayCommand]
     private Task AddPresetLockSmartScreenAsync(CancellationToken cancellationToken) =>
@@ -1330,20 +1434,37 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task ApplyRecommendedStarterSetupAsync(CancellationToken cancellationToken)
     {
-        if (IsBusy) return;
         const string summary =
             "This applies CoreGuard's safe Recommended Starter Setup:\n\n" +
             "WILL ENABLE:\n" +
             "• Family-safe encrypted DNS (CleanBrowsing Family + SafeSearch + Auto-Bind DNS)\n" +
+            "• Community blocklists & keyword filter feeds\n" +
             "• Browser Hardening (Block Incognito/InPrivate, disable DevTools & internal browser pages, lock SafeSearch URLs, force uBlock Origin Lite)\n" +
-            "• Hosts File Protection & Balanced CLI Self-Protection\n" +
-            "• Safe Mode survival & enforcement file immutability\n\n" +
+            "• Hosts file & browser policy file locking\n" +
+            "• Safe Mode survival, online clock tamper sync & CoreGuard service protection\n\n" +
             "KEPT OFF FOR SAFETY:\n" +
             "• Internet Blackout & Allowlist-Only Firewall\n" +
             "• Block Unsigned/Tampered Apps & OS Lockouts (Task Manager, Regedit, CMD)\n\n" +
             "Apply Recommended Starter Setup now?";
         if (!Confirm("Apply Recommended Starter Setup", summary))
         {
+            return;
+        }
+
+        await ApplyStarterSetupSelectionAsync(new StarterSetupSelection(), cancellationToken);
+    }
+
+    public async Task ApplyStarterSetupSelectionAsync(StarterSetupSelection selection, CancellationToken cancellationToken)
+    {
+        if (IsBusy) return;
+        if (!selection.EnableDns &&
+            !selection.EnableRemoteLists &&
+            !selection.EnableBrowserHardening &&
+            !selection.EnableHostsAndImmutability &&
+            !selection.EnableSafeModeAndTimeSync &&
+            !selection.EnableServicePermissionsLock)
+        {
+            SetFeedback("Select at least one protection layer in the Setup Wizard to apply.", "Warning");
             return;
         }
 
@@ -1358,26 +1479,43 @@ public sealed partial class MainViewModel : ObservableObject
             var curBh = cur.BrowserHardening;
             var curShields = cur.Shields;
 
-            var commands = new List<(IpcCommandType Command, object Payload)>
+            var commands = new List<(IpcCommandType Command, object Payload)>();
+            if (selection.EnableDns || selection.EnableRemoteLists)
             {
-                (IpcCommandType.SetDnsProvider, DnsProvider.CleanBrowsingFamily),
-                (IpcCommandType.SetDnsOptions, new DnsOptionsDto(
-                    DisableSmartMultiHomedNameResolution: true,
-                    CaptivePortalBypassAllowed: true,
-                    AutoBindInterfaceDns: true,
-                    EnforceSafeSearchAtDns: true,
-                    RemoteListsEnabled: true,
-                    BlockQuicAndDohBypassIps: cur.Dns.BlockQuicAndDohBypassIps,
-                    BlockVpnTunnelPorts: cur.Dns.BlockVpnTunnelPorts)),
-                (IpcCommandType.SetDnsEnabled, true),
-                (IpcCommandType.SetFirewallMode, cur.Dns.FirewallMode == FirewallMode.Standard ? FirewallMode.Standard : cur.Dns.FirewallMode),
-                (IpcCommandType.SetWebFilter, curWf with
+                if (selection.EnableDns)
                 {
-                    SafeSearchEnforced = true,
-                    HostsProtectionEnabled = true,
+                    commands.Add((IpcCommandType.SetDnsProvider, DnsProvider.CleanBrowsingFamily));
+                }
+
+                commands.Add((IpcCommandType.SetDnsOptions, new DnsOptionsDto(
+                    DisableSmartMultiHomedNameResolution: selection.EnableDns || cur.Dns.DisableSmartMultiHomedNameResolution,
+                    CaptivePortalBypassAllowed: selection.EnableDns || cur.Dns.CaptivePortalBypassAllowed,
+                    AutoBindInterfaceDns: selection.EnableDns || cur.Dns.AutoBindInterfaceDns,
+                    EnforceSafeSearchAtDns: selection.EnableDns || cur.Dns.EnforceSafeSearchAtDns,
+                    RemoteListsEnabled: selection.EnableRemoteLists || cur.RemoteLists.Enabled,
+                    BlockQuicAndDohBypassIps: cur.Dns.BlockQuicAndDohBypassIps,
+                    BlockVpnTunnelPorts: cur.Dns.BlockVpnTunnelPorts)));
+
+                if (selection.EnableDns)
+                {
+                    commands.Add((IpcCommandType.SetDnsEnabled, true));
+                    commands.Add((IpcCommandType.SetFirewallMode, cur.Dns.FirewallMode == FirewallMode.Standard ? FirewallMode.Standard : cur.Dns.FirewallMode));
+                }
+            }
+
+            if (selection.EnableDns || selection.EnableHostsAndImmutability)
+            {
+                commands.Add((IpcCommandType.SetWebFilter, curWf with
+                {
+                    SafeSearchEnforced = selection.EnableDns || curWf.SafeSearchEnforced,
+                    HostsProtectionEnabled = selection.EnableHostsAndImmutability || curWf.HostsProtectionEnabled,
                     AutoTrustSafeWindowsApps = true
-                }),
-                (IpcCommandType.SetBrowserHardening, curBh with
+                }));
+            }
+
+            if (selection.EnableBrowserHardening)
+            {
+                commands.Add((IpcCommandType.SetBrowserHardening, curBh with
                 {
                     ManagedBrowsersEnabled = true,
                     DisableIncognito = true,
@@ -1386,16 +1524,21 @@ public sealed partial class MainViewModel : ObservableObject
                     BlockInternalBrowserEscapeRoutes = true,
                     ForceBrowserDoH = true,
                     LockSafeSearchUrlParameters = true,
+                    ProtectForcedExtensionSettingsOnDisk = selection.EnableHostsAndImmutability || curBh.ProtectForcedExtensionSettingsOnDisk,
                     ForcedExtensions = curBh.ForcedExtensions
                         .Append("uBlock Origin Lite")
                         .ToHashSet(StringComparer.OrdinalIgnoreCase)
-                }),
-                (IpcCommandType.SetShieldsCore, new ShieldsCoreUpdateDto(
-                    ServiceDaclHardeningEnabled: curShields.ServiceDaclHardeningEnabled,
-                    SafeModeRegistrationEnabled: true,
-                    SystemTimeAndAuthProtectionEnabled: curShields.SystemTimeAndAuthProtectionEnabled,
+                }));
+            }
+
+            if (selection.EnableHostsAndImmutability || selection.EnableSafeModeAndTimeSync || selection.EnableServicePermissionsLock)
+            {
+                commands.Add((IpcCommandType.SetShieldsCore, new ShieldsCoreUpdateDto(
+                    ServiceDaclHardeningEnabled: selection.EnableServicePermissionsLock || curShields.ServiceDaclHardeningEnabled,
+                    SafeModeRegistrationEnabled: selection.EnableSafeModeAndTimeSync || curShields.SafeModeRegistrationEnabled,
+                    SystemTimeAndAuthProtectionEnabled: selection.EnableSafeModeAndTimeSync || curShields.SystemTimeAndAuthProtectionEnabled,
                     BlockShellsAndAdminToolsWhenLocked: curShields.BlockShellsAndAdminToolsWhenLocked,
-                    LockEnforcementFilesImmutable: true,
+                    LockEnforcementFilesImmutable: selection.EnableHostsAndImmutability || curShields.LockEnforcementFilesImmutable,
                     BlockVpnAndProxyAppsWhenLocked: curShields.BlockVpnAndProxyAppsWhenLocked,
                     ProtectSensitiveSettingsPanesWhenLocked: curShields.ProtectSensitiveSettingsPanesWhenLocked,
                     BlockedSettingsItems: curShields.BlockedSettingsItems.ToList(),
@@ -1405,8 +1548,8 @@ public sealed partial class MainViewModel : ObservableObject
                         : CliSelfProtectionLevel.Balanced,
                     BlockUsbBootAndDiskToolsWhenLocked: curShields.BlockUsbBootAndDiskToolsWhenLocked,
                     BlockRemovableUsbStorageWhenLocked: curShields.BlockRemovableUsbStorageWhenLocked,
-                    ProtectRecoveryAndBootEntryWhenLocked: curShields.ProtectRecoveryAndBootEntryWhenLocked))
-            };
+                    ProtectRecoveryAndBootEntryWhenLocked: selection.EnableSafeModeAndTimeSync || curShields.ProtectRecoveryAndBootEntryWhenLocked)));
+            }
 
             foreach (var (cmd, payload) in commands)
             {
@@ -1414,6 +1557,7 @@ public sealed partial class MainViewModel : ObservableObject
                 if (!resp.Ok)
                 {
                     SetFeedback(resp.Message ?? $"Failed applying {cmd}.", "Error");
+                    await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
                     return;
                 }
 
@@ -1523,7 +1667,10 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private async Task ApplyCooldownSettingsAsync(CancellationToken cancellationToken)
+    private Task ApplyCooldownSettingsAsync(CancellationToken cancellationToken) =>
+        ApplyCooldownSettingsCoreAsync(cancellationToken);
+
+    private async Task<bool> ApplyCooldownSettingsCoreAsync(CancellationToken cancellationToken)
     {
         if (!double.TryParse(StandardDelayMinutesText, NumberStyles.Float, CultureInfo.InvariantCulture, out var stdMins) ||
             stdMins is < 1 or > 2880 ||
@@ -1531,7 +1678,7 @@ public sealed partial class MainViewModel : ObservableObject
             critHours is < 1 or > 48)
         {
             SetFeedback("Enter Standard Delay between 1 and 2880 minutes and Critical Floor between 1 and 48 hours.", "Warning");
-            return;
+            return false;
         }
 
         var settings = new CooldownSettings
@@ -1540,11 +1687,27 @@ public sealed partial class MainViewModel : ObservableObject
             CriticalMinimumDelay = TimeSpan.FromHours(critHours),
             PermitDirectTightening = PermitDirectTightening
         };
-        await SendMutationAsync(IpcCommandType.SetCooldownSettings, settings, cancellationToken);
+        return await SendMutationAsync(IpcCommandType.SetCooldownSettings, settings, cancellationToken);
     }
 
-    private bool CanConfirmSelectedPending() =>
-        SelectedPendingChange is { } pending && pending.ReadyAt <= DateTimeOffset.UtcNow;
+    public void UpdateSelectedPendingChanges(IEnumerable<PendingChangeDisplayItem> items)
+    {
+        SelectedPendingChangesList.Clear();
+        SelectedPendingChangesList.AddRange(items);
+        SelectedPendingChange = SelectedPendingChangesList.FirstOrDefault();
+        ConfirmSelectedPendingCommand.NotifyCanExecuteChanged();
+    }
+
+    private List<PendingChangeDisplayItem> GetEffectiveSelectedPendingItems() =>
+        SelectedPendingChangesList.Count > 0
+            ? [.. SelectedPendingChangesList]
+            : (SelectedPendingChange is not null ? [SelectedPendingChange] : []);
+
+    private bool CanConfirmSelectedPending()
+    {
+        var items = GetEffectiveSelectedPendingItems();
+        return items.Any(p => p.ReadyAt <= DateTimeOffset.UtcNow);
+    }
 
     private bool CanApproveSelectedPendingNewApp() =>
         SelectedPendingNewApp is { } pending && pending.ReadyAtUtc <= DateTimeOffset.UtcNow;
@@ -1569,36 +1732,114 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand(CanExecute = nameof(CanConfirmSelectedPending))]
     private async Task ConfirmSelectedPendingAsync(CancellationToken cancellationToken)
     {
-        if (SelectedPendingChange is null)
+        var readyItems = GetEffectiveSelectedPendingItems()
+            .Where(p => p.ReadyAt <= DateTimeOffset.UtcNow)
+            .ToList();
+        if (readyItems.Count == 0)
         {
-            SetFeedback("Select a pending change to confirm.", "Warning");
+            SetFeedback("Select at least one ready pending change to confirm.", "Warning");
             return;
         }
 
-        await SendMutationAsync(IpcCommandType.ConfirmPendingChange, SelectedPendingChange.Id, cancellationToken);
+        await ExecuteBatchPendingCommandAsync(
+            readyItems,
+            (item, ct) => SendSingleAsync(IpcCommandType.ConfirmPendingChange, item.Id, ct),
+            $"Confirmed {readyItems.Count} pending change(s).",
+            stopOnFailure: false,
+            cancellationToken);
     }
 
     [RelayCommand]
     private async Task CancelSelectedPendingAsync(CancellationToken cancellationToken)
     {
-        if (SelectedPendingChange is null)
+        var selected = GetEffectiveSelectedPendingItems();
+        if (selected.Count == 0)
         {
-            SetFeedback("Select a pending change to cancel.", "Warning");
+            SetFeedback("Select one or more pending changes to cancel (use Shift+Click or Ctrl+Click).", "Warning");
             return;
         }
 
-        await SendMutationAsync(IpcCommandType.CancelPendingChange, SelectedPendingChange.Id, cancellationToken);
+        await ExecuteBatchPendingCommandAsync(
+            selected,
+            (item, ct) => SendSingleAsync(IpcCommandType.CancelPendingChange, item.Id, ct),
+            $"Cancelled {selected.Count} pending change(s).",
+            stopOnFailure: false,
+            cancellationToken);
+    }
+
+    private async Task<bool> ExecuteBatchPendingCommandAsync(
+        IReadOnlyList<PendingChangeDisplayItem> items,
+        Func<PendingChangeDisplayItem, CancellationToken, Task<IpcResponse>> sendItem,
+        string fallbackSuccessMessage,
+        bool stopOnFailure,
+        CancellationToken cancellationToken)
+    {
+        if (IsBusy) return false;
+        await _ipcGate.WaitAsync(cancellationToken);
+        IsBusy = true;
+        var messages = new List<string>();
+        var anyFailed = false;
+        var anySucceeded = false;
+        try
+        {
+            foreach (var item in items)
+            {
+                var resp = await sendItem(item, cancellationToken);
+                if (!resp.Ok)
+                {
+                    anyFailed = true;
+                    SetFeedback(resp.Message ?? "Failed processing selected pending change.", "Error");
+                    if (stopOnFailure)
+                    {
+                        break;
+                    }
+                }
+                else
+                {
+                    anySucceeded = true;
+                    if (!string.IsNullOrWhiteSpace(resp.Message))
+                    {
+                        messages.Add(resp.Message);
+                    }
+                }
+            }
+
+            if (!anyFailed)
+            {
+                SetFeedback(messages.Count == 1 ? messages[0] : fallbackSuccessMessage, "Success");
+            }
+
+            if (anySucceeded)
+            {
+                await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+            }
+
+            return !anyFailed && anySucceeded;
+        }
+        catch (Exception ex)
+        {
+            SetFeedback($"IPC error: {ex.Message}", "Error");
+            return false;
+        }
+        finally
+        {
+            IsBusy = false;
+            _ipcGate.Release();
+        }
     }
 
     [RelayCommand]
-    private async Task ApplyDnsAndFirewallAsync(CancellationToken cancellationToken)
+    private Task ApplyDnsAndFirewallAsync(CancellationToken cancellationToken) =>
+        ApplyDnsAndFirewallCoreAsync(cancellationToken);
+
+    private async Task<bool> ApplyDnsAndFirewallCoreAsync(CancellationToken cancellationToken)
     {
-        if (IsBusy) return;
+        if (IsBusy) return false;
         if (SelectedFirewallMode == FirewallMode.InternetBlackout &&
             _localPolicy.Configuration.Dns.FirewallMode != FirewallMode.InternetBlackout &&
-            !Confirm("Confirm Internet Blackout", "Internet Blackout blocks ALL outbound non-LAN internet traffic at kernel WFP level (preserving LAN/SSH only). Reverting requires Critical cooldown. Continue?"))
+            !Confirm("Confirm Internet Blackout", "Internet Blackout blocks ALL outbound non-LAN internet traffic at the Windows system firewall (preserving LAN/SSH only). Reverting requires Critical cooldown. Continue?"))
         {
-            return;
+            return false;
         }
 
         var nextAllowedDomains = SplitTokens(DnsAllowedDomainsInput).OrderBy(s => s, StringComparer.OrdinalIgnoreCase).ToList();
@@ -1607,7 +1848,7 @@ public sealed partial class MainViewModel : ObservableObject
             nextAllowedDomains.Count == 0 &&
             !Confirm("Confirm Empty Allowlist-Only Mode", "Your Allowed Domains list is empty. Enabling AllowlistOnly will block all non-LAN outbound web traffic until allowed domains are approved. Continue?"))
         {
-            return;
+            return false;
         }
 
         await _ipcGate.WaitAsync(cancellationToken);
@@ -1620,7 +1861,7 @@ public sealed partial class MainViewModel : ObservableObject
             if (!provider.TryValidate(out var err))
             {
                 SetFeedback(err ?? "Invalid DNS provider.", "Error");
-                return;
+                return false;
             }
 
             if (!nextAllowedDomains.ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals(_localPolicy.Configuration.Dns.AllowedDomains))
@@ -1629,7 +1870,7 @@ public sealed partial class MainViewModel : ObservableObject
                 if (!allowResp.Ok)
                 {
                     SetFeedback(allowResp.Message ?? "Failed to update DNS allowed domains.", "Error");
-                    return;
+                    return false;
                 }
                 if (!string.IsNullOrWhiteSpace(allowResp.Message))
                 {
@@ -1643,7 +1884,7 @@ public sealed partial class MainViewModel : ObservableObject
             if (!providerResp.Ok)
             {
                 SetFeedback(providerResp.Message ?? "Failed to update DNS provider.", "Error");
-                return;
+                return false;
             }
             if (!string.IsNullOrWhiteSpace(providerResp.Message))
             {
@@ -1663,7 +1904,7 @@ public sealed partial class MainViewModel : ObservableObject
             if (!optResp.Ok)
             {
                 SetFeedback(optResp.Message ?? "Failed to update DNS options.", "Error");
-                return;
+                return false;
             }
             if (!string.IsNullOrWhiteSpace(optResp.Message))
             {
@@ -1675,7 +1916,7 @@ public sealed partial class MainViewModel : ObservableObject
             if (!enableResp.Ok)
             {
                 SetFeedback(enableResp.Message ?? "Failed to toggle DNS enforcement.", "Error");
-                return;
+                return false;
             }
             if (!string.IsNullOrWhiteSpace(enableResp.Message))
             {
@@ -1686,8 +1927,8 @@ public sealed partial class MainViewModel : ObservableObject
             var fwResp = await SendSingleAsync(IpcCommandType.SetFirewallMode, SelectedFirewallMode, cancellationToken);
             if (!fwResp.Ok)
             {
-                SetFeedback(fwResp.Message ?? "Failed to update WFP firewall mode.", "Error");
-                return;
+                SetFeedback(fwResp.Message ?? "Failed to update network firewall mode.", "Error");
+                return false;
             }
             if (!string.IsNullOrWhiteSpace(fwResp.Message))
             {
@@ -1697,10 +1938,12 @@ public sealed partial class MainViewModel : ObservableObject
 
             SetFeedback(string.Join(" | ", messages.Distinct()), anyQueued ? "Warning" : "Success");
             await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+            return true;
         }
         catch (Exception ex)
         {
             SetFeedback($"IPC error: {ex.Message}", "Error");
+            return false;
         }
         finally
         {
@@ -1710,7 +1953,10 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private async Task ApplyWebFilterAsync(CancellationToken cancellationToken)
+    private Task ApplyWebFilterAsync(CancellationToken cancellationToken) =>
+        ApplyWebFilterCoreAsync(cancellationToken);
+
+    private async Task<bool> ApplyWebFilterCoreAsync(CancellationToken cancellationToken)
     {
         if (RemoteListsEnabled != _localPolicy.Configuration.RemoteLists.Enabled)
         {
@@ -1728,7 +1974,7 @@ public sealed partial class MainViewModel : ObservableObject
                 cancellationToken);
             if (!ok)
             {
-                return;
+                return false;
             }
         }
 
@@ -1757,7 +2003,7 @@ public sealed partial class MainViewModel : ObservableObject
             SearchEngineMode = SelectedSearchEngineMode,
             KeywordScope = SelectedKeywordScope
         };
-        await SendMutationAsync(IpcCommandType.SetWebFilter, next, cancellationToken);
+        return await SendMutationAsync(IpcCommandType.SetWebFilter, next, cancellationToken);
     }
 
     [RelayCommand]
@@ -1921,7 +2167,10 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private Task ApplyBrowserHardeningAsync(CancellationToken cancellationToken)
+    private Task ApplyBrowserHardeningAsync(CancellationToken cancellationToken) =>
+        ApplyBrowserHardeningCoreAsync(cancellationToken);
+
+    private Task<bool> ApplyBrowserHardeningCoreAsync(CancellationToken cancellationToken)
     {
         var forced = SplitTokens(ForcedExtensionsInput);
         var next = _localPolicy.Configuration.BrowserHardening with
@@ -1946,13 +2195,16 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private async Task ApplyAppBlockerAsync(CancellationToken cancellationToken)
+    private Task ApplyAppBlockerAsync(CancellationToken cancellationToken) =>
+        ApplyAppBlockerCoreAsync(cancellationToken);
+
+    private Task<bool> ApplyAppBlockerCoreAsync(CancellationToken cancellationToken)
     {
         if (BlockUnsignedOrTamperedApps &&
             !_localPolicy.Configuration.AppBlocker.BlockUnsignedOrTamperedApps &&
             !Confirm("Confirm Block Unsigned Executables", "Enabling this terminates any unsigned or binary-edited executable running outside C:\\Windows\\. Continue?"))
         {
-            return;
+            return Task.FromResult(false);
         }
 
         var dto = new AppBlockerUpdateDto(
@@ -1962,7 +2214,7 @@ public sealed partial class MainViewModel : ObservableObject
             ApprovedAppIdentifiers: [.. SplitTokens(ApprovedAppsInput)],
             FocusModeEnabled: FocusModeEnabled,
             BlockUnsignedOrTamperedApps: BlockUnsignedOrTamperedApps);
-        await SendMutationAsync(IpcCommandType.SetAppBlocker, dto, cancellationToken);
+        return SendMutationAsync(IpcCommandType.SetAppBlocker, dto, cancellationToken);
     }
 
     [RelayCommand(CanExecute = nameof(CanApproveSelectedPendingNewApp))]
@@ -1990,13 +2242,20 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private async Task ApplyShieldsCoreAsync(CancellationToken cancellationToken)
+    private Task SyncSystemClockAsync(CancellationToken cancellationToken) =>
+        SendMutationAsync(IpcCommandType.SyncSystemClock, true, cancellationToken);
+
+    [RelayCommand]
+    private Task ApplyShieldsCoreAsync(CancellationToken cancellationToken) =>
+        ApplyShieldsCoreCoreAsync(cancellationToken);
+
+    private async Task<bool> ApplyShieldsCoreCoreAsync(CancellationToken cancellationToken)
     {
         if (ServiceDaclHardeningEnabled &&
             !_localPolicy.Configuration.Shields.ServiceDaclHardeningEnabled &&
-            !Confirm("Confirm Service DACL Hardening", "Enabling Service DACL Hardening prevents administrators from stopping CoreGuardService or altering its Services/SafeBoot registry keys until disabled via cooldown. Continue?"))
+            !Confirm("Confirm CoreGuard Service Protection", "Locking CoreGuardService permissions stops even administrators from stopping CoreGuardService or altering its Windows service registry keys until unlocked after cooldown. Continue?"))
         {
-            return;
+            return false;
         }
 
         var dto = new ShieldsCoreUpdateDto(
@@ -2013,11 +2272,30 @@ public sealed partial class MainViewModel : ObservableObject
             BlockUsbBootAndDiskToolsWhenLocked: BlockUsbBootAndDiskToolsWhenLocked,
             BlockRemovableUsbStorageWhenLocked: BlockRemovableUsbStorageWhenLocked,
             ProtectRecoveryAndBootEntryWhenLocked: ProtectRecoveryAndBootEntryWhenLocked);
-        await SendMutationAsync(IpcCommandType.SetShieldsCore, dto, cancellationToken);
+        var ok = await SendMutationAsync(IpcCommandType.SetShieldsCore, dto, cancellationToken);
+        if (!ok)
+        {
+            return false;
+        }
+
+        var desiredAllowedTools = SplitTokens(ExemptShellTokensInput);
+        var curOsLocks = _localPolicy.Configuration.Shields.OsTamperLocks;
+        if (!desiredAllowedTools.SetEquals(curOsLocks.ExemptShellAndAdminTokens))
+        {
+            return await SendMutationAsync(
+                IpcCommandType.SetOsTamperLocks,
+                curOsLocks with { ExemptShellAndAdminTokens = desiredAllowedTools },
+                cancellationToken);
+        }
+
+        return true;
     }
 
     [RelayCommand]
-    private async Task ApplyDailyScheduleAsync(CancellationToken cancellationToken)
+    private Task ApplyDailyScheduleAsync(CancellationToken cancellationToken) =>
+        ApplyDailyScheduleCoreAsync(cancellationToken);
+
+    private Task<bool> ApplyDailyScheduleCoreAsync(CancellationToken cancellationToken)
     {
         if (!int.TryParse(ScheduleStartHourText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var sh) || sh is < 0 or > 23 ||
             !int.TryParse(ScheduleStartMinuteText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var sm) || sm is < 0 or > 59 ||
@@ -2025,16 +2303,16 @@ public sealed partial class MainViewModel : ObservableObject
             !int.TryParse(ScheduleEndMinuteText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var em) || em is < 0 or > 59)
         {
             SetFeedback("Enter valid schedule hours (0-23) and minutes (0-59).", "Warning");
-            return;
+            return Task.FromResult(false);
         }
 
         var currentSched = _localPolicy.Configuration.AppBlocker.DailySchedule;
         if (ScheduleEnabled &&
             ScheduleInternetBlackout &&
             !(currentSched.Enabled && currentSched.EnforcesInternetBlackout) &&
-            !Confirm("Confirm Scheduled Internet Blackout", "During the configured Daily Schedule window, ALL outbound non-LAN internet traffic will be blocked at WFP level (preserving LAN/SSH only). Continue?"))
+            !Confirm("Confirm Scheduled Internet Blackout", "During the configured Daily Schedule window, ALL outbound non-LAN internet traffic will be blocked at the Windows system firewall (preserving LAN/SSH only). Continue?"))
         {
-            return;
+            return Task.FromResult(false);
         }
 
         var next = _localPolicy.Configuration.AppBlocker.DailySchedule with
@@ -2047,17 +2325,20 @@ public sealed partial class MainViewModel : ObservableObject
             EnforcesInternetBlackout = ScheduleInternetBlackout,
             EnforcesFocusAppsAndWeb = ScheduleFocusAppsAndWeb
         };
-        await SendMutationAsync(IpcCommandType.SetDailySchedule, next, cancellationToken);
+        return SendMutationAsync(IpcCommandType.SetDailySchedule, next, cancellationToken);
     }
 
     [RelayCommand]
-    private async Task ApplyDailyAllowanceAsync(CancellationToken cancellationToken)
+    private Task ApplyDailyAllowanceAsync(CancellationToken cancellationToken) =>
+        ApplyDailyAllowanceCoreAsync(cancellationToken);
+
+    private Task<bool> ApplyDailyAllowanceCoreAsync(CancellationToken cancellationToken)
     {
         if (!int.TryParse(DailyAllowanceBudgetMinutesText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var budget) ||
             budget is < 1 or > 240)
         {
             SetFeedback("Enter a valid Daily Allowance budget (1-240 minutes).", "Warning");
-            return;
+            return Task.FromResult(false);
         }
 
         var cfg = _localPolicy.Configuration.AppBlocker.DailyAllowance with
@@ -2066,7 +2347,7 @@ public sealed partial class MainViewModel : ObservableObject
             DailyBudgetMinutes = budget,
             EligibleAppIdentifiers = SplitTokens(DailyAllowanceEligibleAppsInput)
         };
-        await SendMutationAsync(IpcCommandType.SetDailyAllowance, cfg, cancellationToken);
+        return SendMutationAsync(IpcCommandType.SetDailyAllowance, cfg, cancellationToken);
     }
 
     [RelayCommand]
@@ -2118,20 +2399,32 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private async Task ApplyAdminDemotionAsync(CancellationToken cancellationToken)
+    private Task ApplyAdminDemotionAsync(CancellationToken cancellationToken) =>
+        ApplyAdminDemotionCoreAsync(cancellationToken);
+
+    private Task<bool> ApplyAdminDemotionCoreAsync(CancellationToken cancellationToken)
     {
-        if (DemoteAdminWhileLocked &&
-            !_localPolicy.Configuration.Shields.DemoteAdminWhileLocked &&
-            !Confirm("Confirm Admin Demotion", "Enabling Standard-User Demotion removes your user account from BUILTIN\\Administrators while locked. Restoring admin requires a cooldown or emergency passcode. Continue?"))
+        if (DemoteAdminWhileLocked && !_localPolicy.Configuration.Shields.DemoteAdminWhileLocked)
         {
-            return;
+            var passcodeWarning = HasEmergencyPasscode
+                ? string.Empty
+                : "\n\nRecommendation: Set an Emergency Override Passcode first if you ever need instant admin restoration.";
+            if (!Confirm(
+                    "Confirm Standard-User Mode",
+                    "Enabling Standard-User Mode removes your account from Windows Administrators while locked so UAC stops admin bypasses. You can still use 'Request Admin Window' anytime for temporary elevation, or turn this off after cooldown." + passcodeWarning + "\n\nContinue?"))
+            {
+                return Task.FromResult(false);
+            }
         }
 
-        await SendMutationAsync(IpcCommandType.SetDemoteAdminWhileLocked, DemoteAdminWhileLocked, cancellationToken);
+        return SendMutationAsync(IpcCommandType.SetDemoteAdminWhileLocked, DemoteAdminWhileLocked, cancellationToken);
     }
 
     [RelayCommand]
-    private async Task ApplyOsTamperLocksAsync(CancellationToken cancellationToken)
+    private Task ApplyOsTamperLocksAsync(CancellationToken cancellationToken) =>
+        ApplyOsTamperLocksCoreAsync(cancellationToken);
+
+    private Task<bool> ApplyOsTamperLocksCoreAsync(CancellationToken cancellationToken)
     {
         var cur = _localPolicy.Configuration.Shields.OsTamperLocks;
         var enablingLock =
@@ -2144,7 +2437,7 @@ public sealed partial class MainViewModel : ObservableObject
         if (enablingLock &&
             !Confirm("Confirm OS Tamper Locks", "Enabling Windows OS Tamper Locks disables Task Manager, Registry Editor, Win+R, Control Panel/Settings, or CMD across HKLM and all user hives. Reverting requires Critical cooldown. Continue?"))
         {
-            return;
+            return Task.FromResult(false);
         }
 
         var opts = new OsTamperLockOptions
@@ -2157,17 +2450,20 @@ public sealed partial class MainViewModel : ObservableObject
             ExemptShellAndAdminTokens = SplitTokens(ExemptShellTokensInput),
             CustomBlockedProcessTokens = SplitTokens(CustomBlockedProcessTokensInput)
         };
-        await SendMutationAsync(IpcCommandType.SetOsTamperLocks, opts, cancellationToken);
+        return SendMutationAsync(IpcCommandType.SetOsTamperLocks, opts, cancellationToken);
     }
 
     [RelayCommand]
-    private async Task ApplyAppLockerOptionsAsync(CancellationToken cancellationToken)
+    private Task ApplyAppLockerOptionsAsync(CancellationToken cancellationToken) =>
+        ApplyAppLockerOptionsCoreAsync(cancellationToken);
+
+    private Task<bool> ApplyAppLockerOptionsCoreAsync(CancellationToken cancellationToken)
     {
         if (SelectedAppLockerMode == AppLockerEnforcementMode.Enforce &&
             _localPolicy.Configuration.Shields.AppLocker.Mode != AppLockerEnforcementMode.Enforce &&
-            !Confirm("Confirm AppLocker Enforce Mode", "Switching AppLocker to Enforce mode blocks non-exempt executables at kernel launch (Pro/Enterprise/Education). Reverting requires cooldown. Continue?"))
+            !Confirm("Confirm AppLocker Enforce Mode", "Switching AppLocker to Enforce mode blocks non-permitted executables before launch (Windows Enterprise / Education only). Reverting requires cooldown. Continue?"))
         {
-            return;
+            return Task.FromResult(false);
         }
 
         var opts = new AppLockerOptions
@@ -2179,12 +2475,15 @@ public sealed partial class MainViewModel : ObservableObject
             CustomDenyPaths = SplitTokens(AppLockerCustomDenyPathsInput),
             CustomAllowPaths = SplitTokens(AppLockerCustomAllowPathsInput)
         };
-        await SendMutationAsync(IpcCommandType.SetAppLockerOptions, opts, cancellationToken);
+        return SendMutationAsync(IpcCommandType.SetAppLockerOptions, opts, cancellationToken);
     }
 
     [RelayCommand]
-    private Task RequestTemporaryAdminWindowAsync(CancellationToken cancellationToken) =>
-        SendMutationAsync(IpcCommandType.RequestTemporaryAdminWindow, 15, cancellationToken);
+    private Task RequestTemporaryAdminWindowAsync(CancellationToken cancellationToken)
+    {
+        var mins = Math.Clamp(SelectedAdminWindowMinutes, 5, 60);
+        return SendMutationAsync(IpcCommandType.RequestTemporaryAdminWindow, mins, cancellationToken);
+    }
 
     [RelayCommand]
     private async Task RequestUninstallAsync(CancellationToken cancellationToken)
@@ -2303,6 +2602,8 @@ public sealed partial class MainViewModel : ObservableObject
                     string.Equals(actualHex, manifest.AppBinarySha256, StringComparison.OrdinalIgnoreCase) ? "CoreGuard.App" :
                     string.Equals(actualHex, manifest.ServiceBinarySha256, StringComparison.OrdinalIgnoreCase) ? "CoreGuard.Service" :
                     string.Equals(actualHex, manifest.AgentBinarySha256, StringComparison.OrdinalIgnoreCase) ? "CoreGuard.Agent" :
+                    !string.IsNullOrWhiteSpace(manifest.InstallerSha256) &&
+                    string.Equals(actualHex, manifest.InstallerSha256, StringComparison.OrdinalIgnoreCase) ? "CoreGuard Setup Installer" :
                     null;
 
                 if (matchedRole is not null)
@@ -2311,7 +2612,7 @@ public sealed partial class MainViewModel : ObservableObject
                 }
                 else
                 {
-                    ReleaseVerificationResultText = $"Envelope OK (v{manifest.Version} #{manifest.BuildNumber}); '{pkgName}' SHA-256 ({actualHex[..16]}...) is not listed in App/Service/Agent hashes.";
+                    ReleaseVerificationResultText = $"Envelope OK (v{manifest.Version} #{manifest.BuildNumber}); '{pkgName}' SHA-256 ({actualHex[..16]}...) is not listed in App/Service/Agent/Installer hashes.";
                 }
             }
             else
@@ -2409,9 +2710,10 @@ public sealed partial class MainViewModel : ObservableObject
 
     public async Task<bool> OverrideSelectedPendingAsync(string passcode, CancellationToken cancellationToken)
     {
-        if (SelectedPendingChange is null)
+        var items = GetEffectiveSelectedPendingItems();
+        if (items.Count == 0)
         {
-            SetFeedback("Select a pending change to override.", "Warning");
+            SetFeedback("Select one or more pending changes to override (use Shift+Click or Ctrl+Click).", "Warning");
             return false;
         }
 
@@ -2421,9 +2723,15 @@ public sealed partial class MainViewModel : ObservableObject
             return false;
         }
 
-        return await SendMutationAsync(
-            IpcCommandType.OverridePendingChange,
-            new OverridePendingChangeDto(SelectedPendingChange.Id, passcode.Trim()),
+        var trimmedPasscode = passcode.Trim();
+        return await ExecuteBatchPendingCommandAsync(
+            items,
+            (item, ct) => SendSingleAsync(
+                IpcCommandType.OverridePendingChange,
+                new OverridePendingChangeDto(item.Id, trimmedPasscode),
+                ct),
+            $"Overrode {items.Count} pending change(s).",
+            stopOnFailure: true,
             cancellationToken);
     }
 
@@ -2602,12 +2910,17 @@ public sealed partial class MainViewModel : ObservableObject
         // Always update live read-only collections without UI flicker (preserving selection by Id/Path when possible).
         var nowUtc = DateTimeOffset.UtcNow;
         var selectedPendingId = SelectedPendingChange?.Id;
+        var selectedPendingIds = SelectedPendingChangesList.Select(p => p.Id).ToHashSet();
         var pendingDisplay = snapshot.PendingChanges.Select(p => new PendingChangeDisplayItem(p, nowUtc)).ToList();
         SyncCollection(PendingChanges, pendingDisplay, p => p.Id);
+        HasPendingChanges = PendingChanges.Count > 0;
+        SelectedPendingChangesList.Clear();
+        SelectedPendingChangesList.AddRange(PendingChanges.Where(p => selectedPendingIds.Contains(p.Id)));
         if (selectedPendingId is { } pid)
         {
             SelectedPendingChange = PendingChanges.FirstOrDefault(p => p.Id == pid);
         }
+        ConfirmSelectedPendingCommand.NotifyCanExecuteChanged();
 
         var selectedPendingAppToken = SelectedPendingNewApp?.Token;
         var pendingAppsDisplay = ab.PendingNewAppApprovals.Select(p => new PendingAppApprovalDisplayItem(p, nowUtc)).ToList();
@@ -2876,28 +3189,37 @@ public sealed partial class MainViewModel : ObservableObject
         {
             foreach (var section in sections)
             {
-                switch (section)
+                var ok = section switch
                 {
-                    case "Cooldown": await ApplyCooldownSettingsAsync(cancellationToken); break;
-                    case "AdminDemotion": await ApplyAdminDemotionAsync(cancellationToken); break;
-                    case "OsLocks": await ApplyOsTamperLocksAsync(cancellationToken); break;
-                    case "AppLocker": await ApplyAppLockerOptionsAsync(cancellationToken); break;
-                    case "Shields": await ApplyShieldsCoreAsync(cancellationToken); break;
-                    case "Dns": await ApplyDnsAndFirewallAsync(cancellationToken); break;
-                    case "WebFilter": await ApplyWebFilterAsync(cancellationToken); break;
-                    case "BrowserHardening": await ApplyBrowserHardeningAsync(cancellationToken); break;
-                    case "AppBlocker": await ApplyAppBlockerAsync(cancellationToken); break;
-                    case "DailySchedule": await ApplyDailyScheduleAsync(cancellationToken); break;
-                    case "DailyAllowance": await ApplyDailyAllowanceAsync(cancellationToken); break;
+                    "Cooldown" => await ApplyCooldownSettingsCoreAsync(cancellationToken),
+                    "AdminDemotion" => await ApplyAdminDemotionCoreAsync(cancellationToken),
+                    "OsLocks" => await ApplyOsTamperLocksCoreAsync(cancellationToken),
+                    "AppLocker" => await ApplyAppLockerOptionsCoreAsync(cancellationToken),
+                    "Shields" => await ApplyShieldsCoreCoreAsync(cancellationToken),
+                    "Dns" => await ApplyDnsAndFirewallCoreAsync(cancellationToken),
+                    "WebFilter" => await ApplyWebFilterCoreAsync(cancellationToken),
+                    "BrowserHardening" => await ApplyBrowserHardeningCoreAsync(cancellationToken),
+                    "AppBlocker" => await ApplyAppBlockerCoreAsync(cancellationToken),
+                    "DailySchedule" => await ApplyDailyScheduleCoreAsync(cancellationToken),
+                    "DailyAllowance" => await ApplyDailyAllowanceCoreAsync(cancellationToken),
+                    _ => true
+                };
+                if (ok)
+                {
+                    _dirtySections.Remove(section);
                 }
             }
         }
         finally
         {
             _suppressRefreshOverwrite = false;
+            UpdateDirtyBanner();
         }
 
-        await RefreshStatusAsync(cancellationToken);
+        if (_dirtySections.Count == 0)
+        {
+            await RefreshStatusAsync(cancellationToken);
+        }
     }
 
     [RelayCommand]
@@ -3034,6 +3356,25 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         return true;
+    }
+
+    public void AddAllowedDevToolFromExe(string executablePath, AppIdentityRuleMode mode = AppIdentityRuleMode.PublisherSignature)
+    {
+        var info = AppIdentityInspector.InspectExecutable(executablePath);
+        if (info is null)
+        {
+            SetFeedback("Could not read that executable. Make sure the .exe file exists.", "Warning");
+            return;
+        }
+
+        var token = AppIdentityInspector.BuildRuleToken(info, mode);
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            token = info.ProcessName;
+        }
+
+        ExemptShellTokensInput = AppendTokenToInput(ExemptShellTokensInput, token);
+        SetFeedback($"Added '{token}' to Allowed Developer Tools. Click 'Apply System Shields & Settings Locks' to save.", "Info");
     }
 
     private static string AppendTokenToInput(string existing, string token)

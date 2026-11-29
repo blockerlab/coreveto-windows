@@ -100,7 +100,7 @@ public sealed class Milestone5Tests
                     BlockShellsAndAdminTools = true,
                     CustomAllowPaths = new HashSet<string>([@"%LOCALAPPDATA%\Programs\Microsoft VS Code\*"], StringComparer.OrdinalIgnoreCase),
                     CustomDenyPaths = new HashSet<string>([@"%USERPROFILE%\Downloads\*.exe"], StringComparer.OrdinalIgnoreCase),
-                    CustomDenyHashes = [new AppLockerHashRule("abcd1234", "bad.exe", 4096)]
+                    CustomDenyHashes = [new AppLockerHashRule("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "bad.exe", 4096)]
                 }
             }
         };
@@ -112,8 +112,8 @@ public sealed class Milestone5Tests
         Assert.Equal("EnforceRules", (string?)exeColl!.Attribute("EnforcementMode"));
 
         var rules = exeColl.Elements().ToList();
-        // Safety rules always present
-        Assert.Contains(rules, r => (string?)r.Attribute("Name") == "CoreGuard: Allow Windows OS");
+        // Safety rules always present (Windows rule excludes user-writable subdirs)
+        Assert.Contains(rules, r => ((string?)r.Attribute("Name"))?.StartsWith("CoreGuard: Allow Windows OS", StringComparison.Ordinal) == true);
         Assert.Contains(rules, r => (string?)r.Attribute("Name") == "CoreGuard: Allow Program Files");
 
         // Custom allow & deny rules included

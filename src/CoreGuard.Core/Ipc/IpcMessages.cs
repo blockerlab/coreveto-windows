@@ -47,7 +47,8 @@ public enum IpcCommandType
     ApprovePendingNewApp,
     DismissPendingNewApp,
     GetRemoteKeywords,
-    GetHardwareSecurityAudit
+    GetHardwareSecurityAudit,
+    SyncSystemClock
 }
 
 public sealed record SubmitGenericChangeDto(

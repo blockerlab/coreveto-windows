@@ -30,6 +30,7 @@ public partial class MainWindow : Window
     private Forms.NotifyIcon? _trayIcon;
     private Drawing.Icon? _trayCustomIcon;
     private Forms.ContextMenuStrip? _trayMenu;
+    private System.Windows.Controls.Primitives.Popup? _infoPopup;
     private bool _allowExit;
     private bool _isAutoRefreshing;
 
@@ -365,6 +366,138 @@ public partial class MainWindow : Window
         }
     }
 
+    private async void OnOverrideDashboardPendingClick(object sender, RoutedEventArgs e)
+    {
+        if (!_viewModel.CanSubmitActions)
+        {
+            return;
+        }
+
+        try
+        {
+            var pass = DashboardOverridePasscodeBox.Password;
+            if (await _viewModel.OverrideSelectedPendingAsync(pass, CancellationToken.None))
+            {
+                DashboardOverridePasscodeBox.Password = string.Empty;
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
+    }
+
+    private void OnPendingChangesSelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (sender is System.Windows.Controls.ListBox listBox)
+        {
+            _viewModel.UpdateSelectedPendingChanges(listBox.SelectedItems.OfType<PendingChangeDisplayItem>());
+        }
+    }
+
+    private void OnSelectAllDashboardPendingClick(object sender, RoutedEventArgs e)
+    {
+        DashboardPendingListBox.SelectAll();
+        _viewModel.UpdateSelectedPendingChanges(DashboardPendingListBox.SelectedItems.OfType<PendingChangeDisplayItem>());
+    }
+
+    private void OnSelectAllCooldownPendingClick(object sender, RoutedEventArgs e)
+    {
+        CooldownPendingListBox.SelectAll();
+        _viewModel.UpdateSelectedPendingChanges(CooldownPendingListBox.SelectedItems.OfType<PendingChangeDisplayItem>());
+    }
+
+    private async void OnOpenStarterSetupWizardClick(object sender, RoutedEventArgs e)
+    {
+        if (!_viewModel.CanSubmitActions)
+        {
+            return;
+        }
+
+        try
+        {
+            var dlg = new StarterSetupDialog { Owner = this };
+            if (dlg.ShowDialog() == true)
+            {
+                await _viewModel.ApplyStarterSetupSelectionAsync(dlg.Selection, CancellationToken.None);
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
+    }
+
+    private void OnBrowseAllowedDevToolExeClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            using var dlg = new Forms.OpenFileDialog
+            {
+                Title = "Select Developer Terminal or Tool Executable (.exe)",
+                Filter = "Executables (*.exe)|*.exe|All Files (*.*)|*.*"
+            };
+            if (dlg.ShowDialog() == Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.FileName))
+            {
+                _viewModel.AddAllowedDevToolFromExe(dlg.FileName);
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
+    }
+
+    private void OnInfoButtonClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement anchor)
+        {
+            return;
+        }
+
+        var message = anchor.Tag?.ToString();
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return;
+        }
+
+        if (_infoPopup is not null)
+        {
+            _infoPopup.IsOpen = false;
+        }
+
+        var textBlock = new System.Windows.Controls.TextBlock
+        {
+            Text = message,
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0xF3, 0xF5, 0xF9)),
+            FontSize = 12.5,
+            LineHeight = 18
+        };
+
+        var border = new System.Windows.Controls.Border
+        {
+            Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x16, 0x1A, 0x23)),
+            BorderBrush = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x4F, 0x8F, 0xF7)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(12, 10, 12, 10),
+            MaxWidth = 360,
+            Child = textBlock
+        };
+
+        _infoPopup = new System.Windows.Controls.Primitives.Popup
+        {
+            Child = border,
+            PlacementTarget = anchor,
+            Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom,
+            StaysOpen = false,
+            AllowsTransparency = true,
+            PopupAnimation = System.Windows.Controls.Primitives.PopupAnimation.Fade,
+            IsOpen = true
+        };
+    }
+
     private void OnBrowseFolderClick(object sender, RoutedEventArgs e)
     {
         using var dlg = new Forms.FolderBrowserDialog
@@ -628,6 +761,14 @@ public partial class MainWindow : Window
                 }
 
                 RestoreFromTray();
+                if (hovered is not null)
+                {
+                    var dlg = new ElementPickerRuleDialog(_viewModel) { Owner = this };
+                    if (dlg.ShowDialog() == true && _viewModel.CanSubmitActions)
+                    {
+                        _ = _viewModel.AddEncodedSettingsRuleCommand.ExecuteAsync(null);
+                    }
+                }
             }
         }
         catch (Exception ex)

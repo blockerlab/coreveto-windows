@@ -6,14 +6,25 @@ using CoreGuard.Core.Models;
 namespace CoreGuard.Core.Security;
 
 /// <summary>
-/// Builds customizable Microsoft AppLocker XML policies (Exe + Script collections) for Windows 11/10 Pro,
-/// Enterprise, and Education (auto-skipped gracefully on Windows Home).
-/// Always permits C:\Windows\*, C:\Program Files\*, C:\Program Files (x86)\*, and CoreGuard binaries
-/// so OS stability and CoreGuard self-healing can never be blocked.
+/// Builds enterprise Microsoft AppLocker XML policies (Exe + Script + Msi collections) for Windows 10/11
+/// Enterprise, Education, and IoT Enterprise (skipped gracefully on Home/Pro where local GPO AppLocker
+/// is unsupported by AppIDSvc, while ETW/PE enforcement covers all editions).
+/// Includes explicit Exceptions blocking execution from user-writable C:\Windows\ subdirectories.
 /// </summary>
 public static class AppLockerPolicyBuilder
 {
     public const string RuleNamePrefix = "CoreGuard: ";
+
+    private static readonly string[] WindowsWritableExceptionSubdirs =
+    [
+        @"%WINDIR%\Temp\*",
+        @"%WINDIR%\Tasks\*",
+        @"%WINDIR%\Tracing\*",
+        @"%WINDIR%\Debug\*",
+        @"%WINDIR%\System32\Tasks\*",
+        @"%WINDIR%\System32\spool\drivers\color\*",
+        @"%WINDIR%\Registration\CRMLog\*"
+    ];
 
     private static readonly string[] BuiltInUnmanagedBrowserExeNames =
     [
@@ -48,14 +59,15 @@ public static class AppLockerPolicyBuilder
             new XAttribute("Type", "Exe"),
             new XAttribute("EnforcementMode", enforcementMode));
 
-        // 1. Baseline safety ALLOW rules (Windows OS + Program Files + CoreGuard).
+        // 1. Baseline safety ALLOW rules (with Exceptions blocking execution from writable C:\Windows\ folders).
         exeCollection.Add(CreatePathRule(
             "coreguard-allow-windows",
-            $"{RuleNamePrefix}Allow Windows OS",
+            $"{RuleNamePrefix}Allow Windows OS (Excluding Writable Subdirs)",
             "Everyone (All Users)",
             "S-1-1-0",
             "Allow",
-            @"%WINDIR%\*"));
+            @"%WINDIR%\*",
+            WindowsWritableExceptionSubdirs));
 
         exeCollection.Add(CreatePathRule(
             "coreguard-allow-pf64",
@@ -108,7 +120,9 @@ public static class AppLockerPolicyBuilder
                 allowPath.Trim()));
         }
 
-        foreach (var publisher in opts.CustomAllowPublisherNames.Where(p => !string.IsNullOrWhiteSpace(p)).OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+        foreach (var publisher in opts.CustomAllowPublisherNames
+                     .Where(IsValidX500PublisherDn)
+                     .OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
         {
             exeCollection.Add(CreatePublisherRule(
                 $"allow-pub:{publisher.Trim()}",
@@ -145,6 +159,45 @@ public static class AppLockerPolicyBuilder
                     continue;
                 }
 
+                if (trimmed.StartsWith("path:", StringComparison.OrdinalIgnoreCase))
+                {
+                    var p = trimmed["path:".Length..].Trim();
+                    if (!string.IsNullOrEmpty(p))
+                    {
+                        exeCollection.Add(CreatePathRule(
+                            $"deny-app-path:{p}",
+                            $"{RuleNamePrefix}Deny Blocked Path {p}",
+                            "Everyone",
+                            "S-1-1-0",
+                            "Deny",
+                            p));
+                    }
+                    continue;
+                }
+
+                if (trimmed.StartsWith("signer:", StringComparison.OrdinalIgnoreCase))
+                {
+                    var pub = trimmed["signer:".Length..].Trim();
+                    if (IsValidX500PublisherDn(pub))
+                    {
+                        exeCollection.Add(CreatePublisherRule(
+                            $"deny-app-pub:{pub}",
+                            $"{RuleNamePrefix}Deny Blocked Publisher {pub}",
+                            "S-1-1-0",
+                            "Deny",
+                            pub));
+                    }
+                    continue;
+                }
+
+                if (trimmed.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) ||
+                    trimmed.StartsWith("thumbprint:", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Plain sha256:/thumbprint: without file length are enforced directly by ETW/ProcessEnforcer;
+                    // FileHashRule with known length uses CustomDenyHashes below.
+                    continue;
+                }
+
                 var pattern = trimmed.Contains('\\') || trimmed.Contains('%')
                     ? trimmed
                     : trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
@@ -163,13 +216,14 @@ public static class AppLockerPolicyBuilder
 
         if (opts.BlockShellsAndAdminTools)
         {
-            var exempt = config.Shields.OsTamperLocks.ExemptShellAndAdminTokens
+            var allowedTokens = config.Shields.OsTamperLocks.ExemptShellAndAdminTokens
                 .Select(PolicyConfiguration.CanonicalAppToken)
+                .Where(t => !string.IsNullOrEmpty(t))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
             foreach (var shellExe in BuiltInShellExeNames)
             {
-                if (exempt.Contains(PolicyConfiguration.CanonicalAppToken(shellExe)))
+                if (allowedTokens.Contains(PolicyConfiguration.CanonicalAppToken(shellExe)))
                 {
                     continue;
                 }
@@ -195,7 +249,12 @@ public static class AppLockerPolicyBuilder
                 denyPath.Trim()));
         }
 
-        if (opts.CustomDenyHashes.Count > 0)
+        var validHashes = opts.CustomDenyHashes
+            .Where(h => !string.IsNullOrWhiteSpace(h.SourceFileName) &&
+                        h.SourceFileLength > 0 &&
+                        IsValidSha256Hex(h.Sha256Hex))
+            .ToList();
+        if (validHashes.Count > 0)
         {
             var hashRule = new XElement("FileHashRule",
                 new XAttribute("Id", DeterministicGuid("deny-hashes").ToString("D")),
@@ -205,7 +264,7 @@ public static class AppLockerPolicyBuilder
                 new XAttribute("Action", "Deny"),
                 new XElement("Conditions",
                     new XElement("FileHashCondition",
-                        opts.CustomDenyHashes.Select(h =>
+                        validHashes.Select(h =>
                             new XElement("FileHash",
                                 new XAttribute("Type", "SHA256"),
                                 new XAttribute("Data", NormalizeSha256Hex(h.Sha256Hex)),
@@ -215,7 +274,118 @@ public static class AppLockerPolicyBuilder
         }
 
         root.Add(exeCollection);
+
+        // 4. Script collection (.ps1, .bat, .cmd, .vbs, .js) — stops untrusted scripts in user temp/downloads.
+        var scriptCollection = new XElement("RuleCollection",
+            new XAttribute("Type", "Script"),
+            new XAttribute("EnforcementMode", enforcementMode));
+        scriptCollection.Add(CreatePathRule(
+            "coreguard-script-allow-windows",
+            $"{RuleNamePrefix}Allow Windows Scripts",
+            "Everyone (All Users)",
+            "S-1-1-0",
+            "Allow",
+            @"%WINDIR%\*",
+            WindowsWritableExceptionSubdirs));
+        scriptCollection.Add(CreatePathRule(
+            "coreguard-script-allow-pf64",
+            $"{RuleNamePrefix}Allow Program Files Scripts",
+            "Everyone (All Users)",
+            "S-1-1-0",
+            "Allow",
+            @"%PROGRAMFILES%\*"));
+        if (includeProgramFilesX86)
+        {
+            scriptCollection.Add(CreatePathRule(
+                "coreguard-script-allow-pf32",
+                $"{RuleNamePrefix}Allow Program Files (x86) Scripts",
+                "Everyone (All Users)",
+                "S-1-1-0",
+                "Allow",
+                @"%PROGRAMFILES(X86)%\*"));
+        }
+        scriptCollection.Add(CreatePathRule(
+            "coreguard-script-allow-admins",
+            $"{RuleNamePrefix}Allow Administrators Scripts",
+            "BUILTIN\\Administrators",
+            CoreGuardConstants.BuiltinAdministratorsSid,
+            "Allow",
+            "*"));
+        if (!opts.QuarantineUserDirectories)
+        {
+            scriptCollection.Add(CreatePathRule(
+                "coreguard-script-allow-all",
+                $"{RuleNamePrefix}Allow Scripts (Blocklist Mode)",
+                "Everyone (All Users)",
+                "S-1-1-0",
+                "Allow",
+                "*"));
+        }
+        if (opts.BlockShellsAndAdminTools)
+        {
+            scriptCollection.Add(CreatePathRule(
+                "coreguard-script-deny-downloads",
+                $"{RuleNamePrefix}Deny Scripts in Downloads",
+                "Everyone",
+                "S-1-1-0",
+                "Deny",
+                @"%USERPROFILE%\Downloads\*"));
+            scriptCollection.Add(CreatePathRule(
+                "coreguard-script-deny-temp",
+                $"{RuleNamePrefix}Deny Scripts in User Temp",
+                "Everyone",
+                "S-1-1-0",
+                "Deny",
+                @"%USERPROFILE%\AppData\Local\Temp\*"));
+        }
+        root.Add(scriptCollection);
+
+        // 5. Windows Installer (MSI) collection.
+        var msiCollection = new XElement("RuleCollection",
+            new XAttribute("Type", "Msi"),
+            new XAttribute("EnforcementMode", enforcementMode));
+        msiCollection.Add(CreatePathRule(
+            "coreguard-msi-allow-windows-installer",
+            $"{RuleNamePrefix}Allow System Windows Installers",
+            "Everyone (All Users)",
+            "S-1-1-0",
+            "Allow",
+            @"%WINDIR%\Installer\*"));
+        msiCollection.Add(CreatePathRule(
+            "coreguard-msi-allow-admins",
+            $"{RuleNamePrefix}Allow Administrators Installers",
+            "BUILTIN\\Administrators",
+            CoreGuardConstants.BuiltinAdministratorsSid,
+            "Allow",
+            "*"));
+        if (!opts.QuarantineUserDirectories)
+        {
+            msiCollection.Add(CreatePathRule(
+                "coreguard-msi-allow-all",
+                $"{RuleNamePrefix}Allow Installers (Blocklist Mode)",
+                "Everyone (All Users)",
+                "S-1-1-0",
+                "Allow",
+                "*"));
+        }
+        root.Add(msiCollection);
+
         return doc.ToString();
+    }
+
+    private static bool IsValidX500PublisherDn(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        var trimmed = value.Trim();
+        return trimmed == "*" || (trimmed.Contains("O=", StringComparison.OrdinalIgnoreCase) && trimmed.Contains(','));
+    }
+
+    private static bool IsValidSha256Hex(string? hex)
+    {
+        if (string.IsNullOrWhiteSpace(hex)) return false;
+        var trimmed = hex.Trim();
+        if (trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) trimmed = trimmed[2..];
+        return trimmed.Length == 64 && trimmed.All(Uri.IsHexDigit);
     }
 
     private static XElement CreatePathRule(
@@ -224,8 +394,10 @@ public static class AppLockerPolicyBuilder
         string description,
         string sid,
         string action,
-        string path) =>
-        new("FilePathRule",
+        string path,
+        IEnumerable<string>? exceptions = null)
+    {
+        var rule = new XElement("FilePathRule",
             new XAttribute("Id", DeterministicGuid(stableKey).ToString("D")),
             new XAttribute("Name", name),
             new XAttribute("Description", description),
@@ -233,6 +405,16 @@ public static class AppLockerPolicyBuilder
             new XAttribute("Action", action),
             new XElement("Conditions",
                 new XElement("FilePathCondition", new XAttribute("Path", path))));
+
+        var exList = exceptions?.Where(e => !string.IsNullOrWhiteSpace(e)).ToList();
+        if (exList is { Count: > 0 })
+        {
+            rule.Add(new XElement("Exceptions",
+                exList.Select(e => new XElement("FilePathCondition", new XAttribute("Path", e)))));
+        }
+
+        return rule;
+    }
 
     private static XElement CreatePublisherRule(
         string stableKey,

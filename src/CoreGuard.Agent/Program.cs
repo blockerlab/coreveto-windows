@@ -189,8 +189,19 @@ internal static class Program
                     }
                 }
 
-                var matcher = _keywordMatcher;
                 var policy = _activePolicy;
+                if (policy is not null &&
+                    scanner.TryEnforceActiveWindowRules(policy) is { } activeEnforce)
+                {
+                    await ipc.ReportBlockedEventAsync(new BlockedEventRecord(
+                        Guid.NewGuid(),
+                        DateTimeOffset.Now,
+                        BlockedEventKind.TamperAttempt,
+                        activeEnforce.Target,
+                        activeEnforce.Reason), ct);
+                }
+
+                var matcher = _keywordMatcher;
                 if (matcher is null || matcher.IsEmpty || policy is null)
                 {
                     continue;

@@ -10,7 +10,7 @@ param(
     [string]$Runtime = "win-x64",
     [string]$SigningPrivateKeyBase64 = $env:COREGUARD_RELEASE_ED25519_KEY,
     [string]$KeyFile = "",
-    [string]$SigningKeyId = "coreguard-win-2026-main",
+    [string]$SigningKeyId = "blockerguy-release-2026-v1",
     [switch]$RequireInstaller
 )
 
@@ -59,25 +59,6 @@ foreach ($proj in @(
     }
 }
 
-$ManifestPath = Join-Path $DistRoot "ReleaseManifest.json"
-$Manifest = @{
-    version = $Version
-    buildNumber = $BuildNumber
-    minimumWindowsBuild = 14393
-    runtime = $Runtime
-    publishedAtUtc = (Get-Date).ToUniversalTime().ToString("o")
-} | ConvertTo-Json -Depth 4
-Set-Content -Path $ManifestPath -Value $Manifest -Encoding UTF8
-
-if (-not [string]::IsNullOrWhiteSpace($SigningPrivateKeyBase64)) {
-    Write-Host "==> Signing ReleaseManifest.json with Ed25519 key ($SigningKeyId)..." -ForegroundColor Cyan
-    $SigOutPath = Join-Path $DistRoot "ReleaseSignature.json"
-    Invoke-Checked "CoreGuard.ReleaseSigner" {
-        dotnet run --project (Join-Path $RepoRoot "tools\CoreGuard.ReleaseSigner\CoreGuard.ReleaseSigner.csproj") -c Release -- `
-            sign $ManifestPath $SigningKeyId $SigningPrivateKeyBase64 $SigOutPath
-    }
-}
-
 $Iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
 if (-not $Iscc) {
     foreach ($candidate in @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe")) {
@@ -88,16 +69,61 @@ if (-not $Iscc) {
     }
 }
 
+$InstallerPath = $null
 if ($Iscc) {
     Write-Host "==> Building Inno Setup 6 GUI installer ($Runtime)..." -ForegroundColor Cyan
     $IssPath = Join-Path $RepoRoot "installer\CoreGuard.iss"
     Invoke-Checked "ISCC.exe" {
         & $Iscc.FullName "/DMyAppVersion=$Version" "/DMyAppRid=$Runtime" "/O$DistRoot" $IssPath
     }
+    $InstallerPath = Join-Path $DistRoot "CoreGuard-Windows-$Runtime-Setup-$Version.exe"
 } elseif ($RequireInstaller) {
     throw "ISCC.exe (Inno Setup 6) not found on this machine and -RequireInstaller was specified."
 } else {
     Write-Warning "ISCC.exe (Inno Setup 6) not found; skipping .exe installer build. Published binaries are in $PublishRoot."
+}
+
+$AppExe = Join-Path $PublishRoot "App\CoreGuard.App.exe"
+$SvcExe = Join-Path $PublishRoot "Service\CoreGuard.Service.exe"
+$AgentExe = Join-Path $PublishRoot "Agent\CoreGuard.Agent.exe"
+
+$ManifestPath = Join-Path $DistRoot "ReleaseManifest.json"
+$ManifestObj = [ordered]@{
+    version             = $Version
+    buildNumber         = $BuildNumber
+    appBinarySha256     = (Get-FileHash -Path $AppExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    serviceBinarySha256 = (Get-FileHash -Path $SvcExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    agentBinarySha256   = (Get-FileHash -Path $AgentExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    publishedAtIso8601  = (Get-Date).ToUniversalTime().ToString("o")
+    gitlabProject       = "blockerlab/coreguard-windows"
+}
+if ($InstallerPath -and (Test-Path $InstallerPath)) {
+    $ManifestObj["installerSha256"] = (Get-FileHash -Path $InstallerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+$ManifestJson = $ManifestObj | ConvertTo-Json -Depth 4
+[System.IO.File]::WriteAllText($ManifestPath, $ManifestJson, [System.Text.UTF8Encoding]::new($false))
+
+if (-not [string]::IsNullOrWhiteSpace($SigningPrivateKeyBase64) -or (-not [string]::IsNullOrWhiteSpace($KeyFile) -and (Test-Path $KeyFile))) {
+    Write-Host "==> Signing ReleaseManifest.json with Ed25519 key ($SigningKeyId)..." -ForegroundColor Cyan
+    $SigOutPath = Join-Path $DistRoot "ReleaseSignature.json"
+    $TempKeyCreated = $false
+    $EffectiveKeyFile = $KeyFile
+    try {
+        if ([string]::IsNullOrWhiteSpace($EffectiveKeyFile) -or -not (Test-Path $EffectiveKeyFile)) {
+            $EffectiveKeyFile = Join-Path ([System.IO.Path]::GetTempPath()) ("cg-release-key-" + [Guid]::NewGuid().ToString("N") + ".txt")
+            [System.IO.File]::WriteAllText($EffectiveKeyFile, $SigningPrivateKeyBase64.Trim(), [System.Text.UTF8Encoding]::new($false))
+            $TempKeyCreated = $true
+        }
+
+        Invoke-Checked "CoreGuard.ReleaseSigner" {
+            dotnet run --project (Join-Path $RepoRoot "tools\CoreGuard.ReleaseSigner\CoreGuard.ReleaseSigner.csproj") -c Release -- `
+                --sign-manifest $ManifestPath --key-file $EffectiveKeyFile --out $SigOutPath --key-id $SigningKeyId
+        }
+    } finally {
+        if ($TempKeyCreated -and (Test-Path $EffectiveKeyFile)) {
+            Remove-Item -Force -ErrorAction SilentlyContinue $EffectiveKeyFile
+        }
+    }
 }
 
 $Artifacts = Get-ChildItem -Path $DistRoot -File | Where-Object { $_.Extension -in ".exe", ".json" }

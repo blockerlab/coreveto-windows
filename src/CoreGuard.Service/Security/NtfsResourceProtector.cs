@@ -17,7 +17,9 @@ public sealed class NtfsResourceProtector(
     AuthenticodeVerifier authenticodeVerifier)
 {
     private readonly HashSet<string> _trackedProtectedFolders = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, FolderProtectionMode> _appliedFolderModes = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _trackedProtectedApps = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _appliedExecutableLocks = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _lastTamperEventUtc = new(StringComparer.OrdinalIgnoreCase);
 
     public void Reconcile(
@@ -40,6 +42,7 @@ public sealed class NtfsResourceProtector(
             }
 
             _trackedProtectedFolders.Remove(removed);
+            _appliedFolderModes.Remove(removed);
         }
 
         foreach (var folder in policy.ProtectedFolders)
@@ -53,10 +56,15 @@ public sealed class NtfsResourceProtector(
             {
                 TryClearFolderDenyRules(folder.Path);
                 _trackedProtectedFolders.Remove(folder.Path);
+                _appliedFolderModes.Remove(folder.Path);
             }
             else
             {
-                TryApplyFolderProtection(folder.Path, folder.Mode);
+                if (!_appliedFolderModes.TryGetValue(folder.Path, out var prevMode) || prevMode != folder.Mode)
+                {
+                    TryApplyFolderProtection(folder.Path, folder.Mode);
+                    _appliedFolderModes[folder.Path] = folder.Mode;
+                }
                 _trackedProtectedFolders.Add(folder.Path);
             }
         }
@@ -73,6 +81,7 @@ public sealed class NtfsResourceProtector(
             }
 
             _trackedProtectedApps.Remove(removedApp);
+            _appliedExecutableLocks.Remove(removedApp);
         }
 
         foreach (var app in policy.ProtectedApps)
@@ -117,11 +126,17 @@ public sealed class NtfsResourceProtector(
 
             if (isUninstallAuthorized || !app.ProtectExecutableImmutable || inUpdateWindow)
             {
-                TryClearFileDenyRules(app.ExecutablePath);
+                if (_appliedExecutableLocks.Remove(app.ExecutablePath) || isUninstallAuthorized)
+                {
+                    TryClearFileDenyRules(app.ExecutablePath);
+                }
             }
             else
             {
-                TryApplyExecutableProtection(app.ExecutablePath);
+                if (_appliedExecutableLocks.Add(app.ExecutablePath))
+                {
+                    TryApplyExecutableProtection(app.ExecutablePath);
+                }
                 _trackedProtectedApps.Add(app.ExecutablePath);
             }
         }
@@ -143,7 +158,7 @@ public sealed class NtfsResourceProtector(
             {
                 case FolderProtectionMode.StrictImmutableVault:
                 {
-                    const FileSystemRights denyAll = FileSystemRights.Write | FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles;
+                    const FileSystemRights denyAll = FileSystemRights.Write | FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
                     const InheritanceFlags inheritAll = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
                     acl.AddAccessRule(new FileSystemAccessRule(usersSid, denyAll, inheritAll, PropagationFlags.None, AccessControlType.Deny));
                     acl.AddAccessRule(new FileSystemAccessRule(adminsSid, denyAll, inheritAll, PropagationFlags.None, AccessControlType.Deny));
@@ -153,8 +168,8 @@ public sealed class NtfsResourceProtector(
                 case FolderProtectionMode.PreserveContentsAppendFriendly:
                 {
                     // Allow creating new files in the directory (do NOT deny WriteData/CreateFiles on folders),
-                    // while denying deletion everywhere AND denying overwriting existing child files.
-                    const FileSystemRights denyDelete = FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles;
+                    // while denying deletion/ACL-tampering everywhere AND denying overwriting existing child files.
+                    const FileSystemRights denyDelete = FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
                     const InheritanceFlags inheritAll = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
                     acl.AddAccessRule(new FileSystemAccessRule(usersSid, denyDelete, inheritAll, PropagationFlags.None, AccessControlType.Deny));
                     acl.AddAccessRule(new FileSystemAccessRule(adminsSid, denyDelete, inheritAll, PropagationFlags.None, AccessControlType.Deny));
@@ -167,7 +182,7 @@ public sealed class NtfsResourceProtector(
                 default: // PreventFolderDeleteAllowAppWrites
                 {
                     // Apps can create and edit files, while deleting the folder or its files/subfolders is denied.
-                    const FileSystemRights denyDelete = FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles;
+                    const FileSystemRights denyDelete = FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
                     const InheritanceFlags inheritAll = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
                     acl.AddAccessRule(new FileSystemAccessRule(usersSid, denyDelete, inheritAll, PropagationFlags.None, AccessControlType.Deny));
                     acl.AddAccessRule(new FileSystemAccessRule(adminsSid, denyDelete, inheritAll, PropagationFlags.None, AccessControlType.Deny));
@@ -215,7 +230,7 @@ public sealed class NtfsResourceProtector(
             RemoveExistingDenyRules(acl, usersSid);
             RemoveExistingDenyRules(acl, adminsSid);
 
-            const FileSystemRights denyRights = FileSystemRights.Write | FileSystemRights.Delete;
+            const FileSystemRights denyRights = FileSystemRights.Write | FileSystemRights.Delete | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
             acl.AddAccessRule(new FileSystemAccessRule(usersSid, denyRights, AccessControlType.Deny));
             acl.AddAccessRule(new FileSystemAccessRule(adminsSid, denyRights, AccessControlType.Deny));
             fileInfo.SetAccessControl(acl);

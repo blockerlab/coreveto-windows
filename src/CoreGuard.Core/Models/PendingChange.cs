@@ -16,10 +16,22 @@ public sealed record PendingChange
 
     public PendingChange ShiftBy(TimeSpan skew) => this with
     {
-        RequestedAt = RequestedAt + skew,
-        ReadyAt = ReadyAt + skew,
-        ExpiresAt = ExpiresAt + skew
+        RequestedAt = SafeShift(RequestedAt, skew),
+        ReadyAt = SafeShift(ReadyAt, skew),
+        ExpiresAt = SafeShift(ExpiresAt, skew)
     };
+
+    public static DateTimeOffset SafeShift(DateTimeOffset dt, TimeSpan skew)
+    {
+        if (skew >= TimeSpan.Zero)
+        {
+            var maxRemaining = DateTimeOffset.MaxValue - dt;
+            return skew >= maxRemaining ? DateTimeOffset.MaxValue : dt + skew;
+        }
+
+        var minRemaining = dt - DateTimeOffset.MinValue;
+        return (-skew) >= minRemaining ? DateTimeOffset.MinValue : dt + skew;
+    }
 }
 
 public enum AuditActionKind

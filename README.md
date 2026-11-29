@@ -1,6 +1,6 @@
 # CoreGuard for Windows
 
-Open-source native Windows self-control, DNS/WFP firewall enforcement, browser hardening, and asymmetric cooldown locker—part of the **CoreDPC / CoreGuard** ecosystem alongside [CoreDPC (Android)](https://gitlab.com/blockerguy/coredpc) and [CoreGuard for macOS](https://gitlab.com/blockerguy/coreguard-mac).
+Open-source native Windows self-control, DNS/WFP firewall enforcement, browser hardening, and asymmetric cooldown locker—part of the **CoreDPC / CoreGuard** ecosystem alongside [CoreDPC (Android)](https://gitlab.com/blockerlab/coredpc) and [CoreGuard for macOS](https://gitlab.com/blockerlab/coreguard-mac).
 
 Licensed under the **Apache License 2.0**.
 
@@ -23,8 +23,8 @@ CoreGuard for Windows uses a strict **3-process + shared core** architecture on 
 | :--- | :--- | :--- |
 | `src/CoreGuard.Core` | `net10.0` | Cross-platform policy engine, asymmetric two-tier cooldowns, salted SHA-256 passcode verifier, clock-tamper defense, shared `coredpc` 14-feed catalog, and Named Pipe IPC DTOs. |
 | `src/CoreGuard.Service` | `net10.0-windows` (`10.0.14393+`) | Privileged `LocalSystem` Windows Service (Session 0): WFP boot-time & persistent filters (`CsWin32`), built-in loopback DoH/SafeSearch DNS server (`127.0.0.1:53` & `[::1]:53`), HKLM browser policies + Firefox `policies.json`, `hosts`, Process Enforcer, Admin Demotion (`S-1-5-32-544`), NTFS App/Folder protection, and Named Pipe IPC server. |
-| `src/CoreGuard.Agent` | `net10.0-windows` (`10.0.14393+`) | Interactive user-session background agent (Session 1+): COM UI Automation (`Interop.UIAutomationClient`) window/keyword scanner, Element Picker, `WH_MOUSE_LL`/`WH_KEYBOARD_LL` Settings input guard, and system tray/toasts. Monitored by `CoreGuard.Service`. |
-| `src/CoreGuard.App` | `net10.0-windows` (`10.0.14393+`) | WPF + WPF-UI Fluent Design dashboard talking to `CoreGuard.Service` over a hardened Named Pipe. |
+| `src/CoreGuard.Agent` | `net10.0-windows` (`10.0.14393+`) | Interactive user-session background agent (Session 1+): COM UI Automation (`CsWin32` `IUIAutomation`) window/keyword scanner, active Settings control re-enforcement, and `WH_MOUSE_LL`/`WH_KEYBOARD_LL` Settings input guard. Monitored by `CoreGuard.Service`. |
+| `src/CoreGuard.App` | `net10.0-windows` (`10.0.14393+`) | WPF + WPF-UI Fluent Design dashboard hosting the Live Screen Element Picker, interactive setup wizard, system tray icon, and status notifications talking to `CoreGuard.Service` over a hardened Named Pipe. |
 | `tests/CoreGuard.Core.Tests` | `net10.0` | xUnit test suite covering `CoreGuard.Core`—runs natively on macOS, Linux, and Windows. |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/MILESTONES.md](docs/MILESTONES.md) for the full design and implementation roadmap.
@@ -48,7 +48,7 @@ dotnet build CoreGuard.sln -c Release
 ## Shared Blocklist Ecosystem
 
 CoreGuard for Windows shares the live plain-text feeds maintained in:
-`https://gitlab.com/blockerguy/coredpc/-/raw/main/lists`
+`https://gitlab.com/blockerlab/coredpc/-/raw/main/lists`
 
 Plus HaGeZi's DoH bypass IP feed (`https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/ips/doh.txt`) for strict WFP anti-bypass mode.
 

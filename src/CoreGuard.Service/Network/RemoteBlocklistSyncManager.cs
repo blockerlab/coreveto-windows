@@ -25,6 +25,7 @@ public sealed class RemoteBlocklistSyncManager(
     private const int MaxFeedBytes = 15 * 1024 * 1024;
     private static readonly TimeSpan FailedRetryBackoff = TimeSpan.FromMinutes(2);
 
+    private readonly SemaphoreSlim _syncGate = new(1, 1);
     private DateTimeOffset _lastAttemptUtc = DateTimeOffset.MinValue;
     private string? _lastCompiledPolicyJson;
     private bool _hasSeededManifest;
@@ -39,6 +40,22 @@ public sealed class RemoteBlocklistSyncManager(
         LastSyncedUtc: null);
 
     public async Task<RemoteSyncSnapshot> SyncIfDueAsync(
+        RemoteBlocklistsPolicy policy,
+        bool forceRefresh,
+        CancellationToken cancellationToken)
+    {
+        await _syncGate.WaitAsync(cancellationToken);
+        try
+        {
+            return await SyncIfDueCoreAsync(policy, forceRefresh, cancellationToken);
+        }
+        finally
+        {
+            _syncGate.Release();
+        }
+    }
+
+    private async Task<RemoteSyncSnapshot> SyncIfDueCoreAsync(
         RemoteBlocklistsPolicy policy,
         bool forceRefresh,
         CancellationToken cancellationToken)
