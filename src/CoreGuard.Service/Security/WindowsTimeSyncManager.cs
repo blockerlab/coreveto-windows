@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.ServiceProcess;
+using System.Text.Json;
 using CoreGuard.Core.Security;
 using CoreGuard.Service.Platform;
 using Microsoft.Extensions.Logging;
@@ -154,6 +155,118 @@ public sealed class WindowsTimeSyncManager(
             logger.LogWarning(ex, "Manual system clock synchronization failed.");
             return new TimeSyncOutcome(false, false, beforeUtc, DateTimeOffset.UtcNow, $"System clock sync failed: {ex.Message}");
         }
+    }
+
+    public async Task<TimeSyncOutcome> SyncTimeZoneNowAsync(CancellationToken cancellationToken)
+    {
+        var beforeUtc = DateTimeOffset.UtcNow;
+        try
+        {
+            // Enable Windows Auto Time Zone Updater service (Manual trigger start + running).
+            try
+            {
+                var hklm = NativeRegistry.LocalMachine();
+                using var tzAuto = hklm.CreateSubKey(@"SYSTEM\CurrentControlSet\Services\tzautoupdate", writable: true);
+                if (tzAuto is not null && (tzAuto.GetValue("Start") is not int s || (s != 2 && s != 3)))
+                {
+                    tzAuto.SetValue("Start", 3, RegistryValueKind.DWord);
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(ex, "Could not update tzautoupdate registry key.");
+            }
+
+            var sysDir = Environment.SystemDirectory;
+            RunTool(Path.Combine(sysDir, "sc.exe"), "config tzautoupdate start= demand");
+            RunTool(Path.Combine(sysDir, "sc.exe"), "start tzautoupdate");
+
+            var iana = await ProbeOnlineTimeZoneIanaAsync(cancellationToken);
+            if (!string.IsNullOrWhiteSpace(iana) &&
+                TimeZoneInfo.TryConvertIanaIdToWindowsId(iana, out var winTzId) &&
+                !string.IsNullOrWhiteSpace(winTzId))
+            {
+                var (ok, _, err) = RunTool(Path.Combine(sysDir, "tzutil.exe"), $"/s \"{winTzId}\"");
+                TimeZoneInfo.ClearCachedData();
+                if (ok)
+                {
+                    return new TimeSyncOutcome(
+                        true,
+                        false,
+                        beforeUtc,
+                        DateTimeOffset.UtcNow,
+                        $"Time zone updated to {winTzId} ({iana}) and Windows Automatic Time Zone enabled.");
+                }
+
+                return new TimeSyncOutcome(
+                    false,
+                    false,
+                    beforeUtc,
+                    DateTimeOffset.UtcNow,
+                    $"Resolved timezone {winTzId} ({iana}), but tzutil failed: {err}".Trim());
+            }
+
+            TimeZoneInfo.ClearCachedData();
+            return new TimeSyncOutcome(
+                false,
+                false,
+                beforeUtc,
+                DateTimeOffset.UtcNow,
+                "Enabled Windows Automatic Time Zone service, but could not resolve online geolocation timezone.");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "Automatic time zone sync failed.");
+            return new TimeSyncOutcome(false, false, beforeUtc, DateTimeOffset.UtcNow, $"Time zone sync failed: {ex.Message}");
+        }
+    }
+
+    private async Task<string?> ProbeOnlineTimeZoneIanaAsync(CancellationToken cancellationToken)
+    {
+        var endpoints = new (string Url, string Property)[]
+        {
+            ("https://ipwho.is/", "timezone"),
+            ("https://worldtimeapi.org/api/ip", "timezone"),
+            ("http://ip-api.com/json/?fields=status,timezone", "timezone")
+        };
+
+        foreach (var (url, prop) in endpoints)
+        {
+            try
+            {
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                cts.CancelAfter(TimeSpan.FromSeconds(5));
+                using var resp = await httpClient.GetAsync(url, cts.Token);
+                if (!resp.IsSuccessStatusCode)
+                {
+                    continue;
+                }
+
+                var json = await resp.Content.ReadAsStringAsync(cts.Token);
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.TryGetProperty(prop, out var tzEl))
+                {
+                    if (tzEl.ValueKind == JsonValueKind.String)
+                    {
+                        var val = tzEl.GetString()?.Trim();
+                        if (!string.IsNullOrWhiteSpace(val)) return val;
+                    }
+                    else if (tzEl.ValueKind == JsonValueKind.Object &&
+                             tzEl.TryGetProperty("id", out var nestedId) &&
+                             nestedId.ValueKind == JsonValueKind.String)
+                    {
+                        var val = nestedId.GetString()?.Trim();
+                        if (!string.IsNullOrWhiteSpace(val)) return val;
+                    }
+                }
+            }
+            catch
+            {
+                // Try next timezone provider.
+            }
+        }
+
+        return null;
     }
 
     private static bool HasW32TimeDrift()

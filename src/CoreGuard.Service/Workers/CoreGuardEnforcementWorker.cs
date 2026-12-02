@@ -353,19 +353,22 @@ public sealed class CoreGuardEnforcementWorker(
             }, cancellationToken);
         }
 
-        // Hold pending cooldown pruning only while online clock consensus has NOT yet resolved.
+        // Apply ready auto-apply changes (e.g. temporary admin/update windows) & prune expired cooldowns
+        // only once online clock consensus is verified.
         if (!_pendingOnlineClockVerification)
         {
             await RunIsolatedAsync("PrunePendingChanges", async () =>
             {
-                var prunedCount = 0;
+                var changedCount = 0;
                 (config, isUninstallAuthorized) = await stateStore.MutateAsync(
                     engine =>
                     {
-                        prunedCount = engine.PruneExpiredPendingChanges(DateTimeOffset.UtcNow);
+                        var utcNow = DateTimeOffset.UtcNow;
+                        changedCount = engine.ApplyReadyAutoPendingChanges(utcNow);
+                        changedCount += engine.PruneExpiredPendingChanges(utcNow);
                         return (engine.Configuration, engine.IsUninstallAuthorized);
                     },
-                    _ => prunedCount > 0,
+                    _ => changedCount > 0,
                     cancellationToken);
             }, cancellationToken);
         }
@@ -398,13 +401,13 @@ public sealed class CoreGuardEnforcementWorker(
         });
         RunIsolated("WindowsAppLockerManager", () => appLockerManager.Reconcile(config, isUninstallAuthorized));
         await RunIsolatedAsync("WindowsAdminDemotionManager", () => adminDemotionManager.ReconcileAsync(now, cancellationToken), cancellationToken);
-        var appVerifications = new List<(string AppId, string? PinnedThumb, string? Warning)>();
+        var appVerifications = new List<(string AppId, string? PinnedThumb, string? Warning, string? PublisherCn)>();
         var resourceTamperEvents = new List<BlockedEventRecord>();
         RunIsolated("NtfsResourceProtector", () => ntfsResourceProtector.Reconcile(
             config.ResourceProtection,
             now,
             isUninstallAuthorized,
-            (appId, thumb, warn) => appVerifications.Add((appId, thumb, warn)),
+            (appId, thumb, warn, pubCn) => appVerifications.Add((appId, thumb, warn, pubCn)),
             evt => resourceTamperEvents.Add(evt)));
 
         if (appVerifications.Count > 0 || resourceTamperEvents.Count > 0)
@@ -415,9 +418,9 @@ public sealed class CoreGuardEnforcementWorker(
                 await stateStore.MutateAsync(
                     engine =>
                     {
-                        foreach (var (appId, thumb, warn) in appVerifications)
+                        foreach (var (appId, thumb, warn, pubCn) in appVerifications)
                         {
-                            if (engine.UpdateProtectedAppVerification(appId, thumb, warn))
+                            if (engine.UpdateProtectedAppVerification(appId, thumb, warn, pubCn))
                             {
                                 updated = true;
                             }

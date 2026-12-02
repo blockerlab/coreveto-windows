@@ -5,6 +5,7 @@ using System.Windows.Interop;
 using System.Windows.Threading;
 using CoreGuard.App.Services;
 using CoreGuard.App.ViewModels;
+using CoreGuard.Core.Models;
 using Drawing = System.Drawing;
 using Forms = System.Windows.Forms;
 
@@ -27,6 +28,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _pickerTimer;
     private readonly ScreenElementPickerService _screenPicker = new();
     private PickerHighlightWindow? _highlightOverlay;
+    private BlockToastWindow? _blockToast;
     private Forms.NotifyIcon? _trayIcon;
     private Drawing.Icon? _trayCustomIcon;
     private Forms.ContextMenuStrip? _trayMenu;
@@ -45,6 +47,7 @@ public partial class MainWindow : Window
                 System.Windows.MessageBox.Show(this, message, title, MessageBoxButton.YesNo, MessageBoxImage.Warning) == MessageBoxResult.Yes
         };
         DataContext = _viewModel;
+        _viewModel.NewBlockedEventToast += OnNewBlockedEventToast;
 
         _autoRefreshTimer = new DispatcherTimer
         {
@@ -216,6 +219,7 @@ public partial class MainWindow : Window
             NewPasscodeBox.Password = string.Empty;
             OverridePasscodeBox.Password = string.Empty;
             RecoveryPassphraseBox.Password = string.Empty;
+            CloudBackupPassphraseBox.Password = string.Empty;
             _viewModel.RecoveryCardPayloadText = string.Empty;
             e.Cancel = true;
             Hide();
@@ -224,6 +228,9 @@ public partial class MainWindow : Window
 
     private void OnWindowClosed(object? sender, EventArgs e)
     {
+        _viewModel.NewBlockedEventToast -= OnNewBlockedEventToast;
+        _blockToast?.Close();
+        _blockToast = null;
         _highlightOverlay?.Close();
         _highlightOverlay = null;
         _autoRefreshTimer.Stop();
@@ -253,6 +260,11 @@ public partial class MainWindow : Window
         try
         {
             await _viewModel.RefreshStatusCommand.ExecuteAsync(null);
+            if (_viewModel.RunningApps.Count == 0)
+            {
+                _ = _viewModel.RefreshRunningAppsCommand.ExecuteAsync(null);
+            }
+
             _autoRefreshTimer.Start();
             _countdownTimer.Start();
         }
@@ -681,6 +693,63 @@ public partial class MainWindow : Window
         {
             _viewModel.ReportUiError(ex);
         }
+    }
+
+    private void OnSaveCloudBackupClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var pass = CloudBackupPassphraseBox.Password;
+            _viewModel.SaveCloudBackup(pass);
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
+        finally
+        {
+            CloudBackupPassphraseBox.Password = string.Empty;
+        }
+    }
+
+    private async void OnRestoreCloudBackupClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var pass = CloudBackupPassphraseBox.Password;
+            await _viewModel.RestoreCloudBackupAsync(pass, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
+        finally
+        {
+            CloudBackupPassphraseBox.Password = string.Empty;
+        }
+    }
+
+    private void OnNewBlockedEventToast(BlockedEventRecord ev, BlockNotificationMode mode)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            _blockToast ??= new BlockToastWindow
+            {
+                OpenAuditLogRequested = () =>
+                {
+                    Show();
+                    if (WindowState == WindowState.Minimized)
+                    {
+                        WindowState = WindowState.Normal;
+                    }
+
+                    Activate();
+                    _viewModel.SelectedTabIndex = 11;
+                }
+            };
+
+            _blockToast.ShowToast(ev, mode);
+        });
     }
 
     private void OnToggleElementPickerClick(object sender, RoutedEventArgs e)

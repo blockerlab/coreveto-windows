@@ -156,7 +156,7 @@ public static class ProcessPolicyEvaluator
         // 1. Shields: Admin tools / Shells when locked or hardened (respecting user-configured allowed developer tools & additions).
         var shieldsLocked = config.AppBlocker.IsLocked(localNow) || config.Shields.ServiceDaclHardeningEnabled;
         var isAllowedDevTool = config.Shields.OsTamperLocks.ExemptShellAndAdminTokens.Count > 0 &&
-            MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.Shields.OsTamperLocks.ExemptShellAndAdminTokens) is not null;
+            MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.Shields.OsTamperLocks.ExemptShellAndAdminTokens, isAllowlist: true) is not null;
 
         if (config.Shields.BlockShellsAndAdminToolsWhenLocked && shieldsLocked && !isAllowedDevTool)
         {
@@ -286,7 +286,7 @@ public static class ProcessPolicyEvaluator
             if (config.BrowserHardening.AutoDetectHeuristicBrowsers &&
                 proc.HasEmbeddedBrowserEngine &&
                 !isAllowedManaged &&
-                MatchesConfiguredApps(rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers) is null)
+                MatchesConfiguredApps(null, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers, isAllowlist: true) is null)
             {
                 return new ProcessEnforcementDecision(
                     true,
@@ -301,7 +301,7 @@ public static class ProcessPolicyEvaluator
             var isAllowedManaged = config.BrowserHardening.AllowedManagedBrowsers
                 .SelectMany(k => ManagedBrowserTokens.TryGetValue(k, out var t) ? t : [])
                 .Any(canonicalTokens.Contains);
-            var isApproved = MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers) is not null;
+            var isApproved = MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers, isAllowlist: true) is not null;
 
             if (!isAllowedManaged && !isApproved)
             {
@@ -379,7 +379,7 @@ public static class ProcessPolicyEvaluator
         if (config.AppBlocker.BlockUnsignedOrTamperedApps &&
             proc.AuthenticodeValid == false &&
             !IsWindowsSystemExecutablePath(proc.ExecutablePath) &&
-            MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers) is null)
+            MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers, isAllowlist: true) is null)
         {
             return new ProcessEnforcementDecision(
                 true,
@@ -391,7 +391,7 @@ public static class ProcessPolicyEvaluator
         if (config.AppBlocker.NewAppGuard != NewAppGuardMode.Off &&
             !IsWindowsSystemExecutablePath(proc.ExecutablePath))
         {
-            var isApproved = MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers) is not null;
+            var isApproved = MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers, isAllowlist: true) is not null;
             var isAllowedManagedBrowser = config.BrowserHardening.AllowedManagedBrowsers
                 .SelectMany(k => ManagedBrowserTokens.TryGetValue(k, out var t) ? t : [])
                 .Any(canonicalTokens.Contains);
@@ -456,13 +456,24 @@ public static class ProcessPolicyEvaluator
         ProcessInspectionInfo? proc,
         IReadOnlyList<string> rawCandidates,
         HashSet<string> canonicalTokens,
-        IEnumerable<string> configured)
+        IEnumerable<string> configured,
+        bool isAllowlist = false)
     {
         foreach (var entry in configured)
         {
             var trimmed = entry.Trim();
             if (string.IsNullOrEmpty(trimmed))
             {
+                continue;
+            }
+
+            if (trimmed.StartsWith("auto:", StringComparison.OrdinalIgnoreCase))
+            {
+                if (MatchesAutoIdentityToken(proc, rawCandidates, canonicalTokens, trimmed["auto:".Length..], isAllowlist))
+                {
+                    return trimmed;
+                }
+
                 continue;
             }
 
@@ -533,6 +544,87 @@ public static class ProcessPolicyEvaluator
         }
 
         return null;
+    }
+
+    private static bool MatchesAutoIdentityToken(
+        ProcessInspectionInfo? proc,
+        IReadOnlyList<string> rawCandidates,
+        HashSet<string> canonicalTokens,
+        string autoBody,
+        bool isAllowlist)
+    {
+        string? signer = null;
+        string? sha256 = null;
+        string? pathPattern = null;
+        string? nameToken = null;
+
+        foreach (var part in autoBody.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var eq = part.IndexOf('=');
+            if (eq <= 0 || eq >= part.Length - 1)
+            {
+                continue;
+            }
+
+            var key = part[..eq].Trim().ToLowerInvariant();
+            var val = part[(eq + 1)..].Trim();
+            if (string.IsNullOrEmpty(val))
+            {
+                continue;
+            }
+
+            switch (key)
+            {
+                case "signer": signer = val; break;
+                case "sha256": sha256 = val; break;
+                case "path": pathPattern = val.Replace('/', '\\'); break;
+                case "name": nameToken = val; break;
+            }
+        }
+
+        var hashMatch = !string.IsNullOrEmpty(sha256) &&
+                        !string.IsNullOrWhiteSpace(proc?.Sha256Hash) &&
+                        string.Equals(proc.Sha256Hash.Trim(), sha256, StringComparison.OrdinalIgnoreCase);
+        var signerMatch = !string.IsNullOrEmpty(signer) &&
+                          proc?.AuthenticodeValid != false &&
+                          !string.IsNullOrWhiteSpace(proc?.AuthenticodeSigner) &&
+                          proc.AuthenticodeSigner.Contains(signer, StringComparison.OrdinalIgnoreCase);
+
+        if (isAllowlist)
+        {
+            if (!string.IsNullOrEmpty(signer) || !string.IsNullOrEmpty(sha256))
+            {
+                return hashMatch || signerMatch;
+            }
+        }
+        else if (hashMatch || signerMatch)
+        {
+            return true;
+        }
+
+        var exePath = proc?.ExecutablePath?.Trim().Replace('/', '\\');
+        if (!string.IsNullOrEmpty(pathPattern) &&
+            !string.IsNullOrEmpty(exePath) &&
+            MatchesWildcardPath(exePath, pathPattern))
+        {
+            return true;
+        }
+
+        if (!isAllowlist && !string.IsNullOrEmpty(nameToken))
+        {
+            if (rawCandidates.Any(c => string.Equals(c, nameToken, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+
+            var canonical = PolicyConfiguration.CanonicalAppToken(nameToken);
+            if (!string.IsNullOrEmpty(canonical) && canonicalTokens.Contains(canonical))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool MatchesWildcardPath(string value, string pattern)
@@ -614,6 +706,7 @@ public static class ProcessPolicyEvaluator
         if (config.Shields.SystemTimeAndAuthProtectionEnabled &&
             (lowerCmd.Contains("w32tm", StringComparison.Ordinal) ||
              lowerCmd.Contains("tzutil", StringComparison.Ordinal) ||
+             lowerCmd.Contains("set-timezone", StringComparison.Ordinal) ||
              lowerCmd.Contains("timedate.cpl", StringComparison.Ordinal) ||
              lowerCmd.Contains("set-date", StringComparison.Ordinal)))
         {

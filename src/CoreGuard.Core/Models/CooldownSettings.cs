@@ -3,13 +3,13 @@ namespace CoreGuard.Core.Models;
 /// <summary>
 /// Asymmetric two-tier cooldown settings matching CoreGuard for macOS.
 /// Tightening applies immediately when <see cref="PermitDirectTightening"/> is enabled;
-/// loosening, disabling, or uninstalling queues a delayed pending change with a 30-minute confirmation window.
+/// loosening, disabling, or uninstalling queues a delayed pending change with a 24-hour confirmation window.
 /// </summary>
 public sealed record CooldownSettings
 {
     public static readonly TimeSpan MinimumDelay = TimeSpan.Zero;
     public static readonly TimeSpan MaximumDelay = TimeSpan.FromHours(48);
-    public static readonly TimeSpan ConfirmationWindow = TimeSpan.FromMinutes(30);
+    public static readonly TimeSpan ConfirmationWindow = TimeSpan.FromHours(24);
 
     public TimeSpan StandardDelay { get; init; } = TimeSpan.FromMinutes(15);
     public TimeSpan CriticalMinimumDelay { get; init; } = TimeSpan.FromHours(4);

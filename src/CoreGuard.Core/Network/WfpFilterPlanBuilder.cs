@@ -17,7 +17,8 @@ public sealed record WfpFilterPlan(
     IReadOnlyList<IPAddress>? AllowlistPermittedIpv4 = null,
     IReadOnlyList<IPAddress>? AllowlistPermittedIpv6 = null,
     IReadOnlyList<string>? BlockedAppExecutablePaths = null,
-    bool BlockVpnTunnelPorts = false);
+    bool BlockVpnTunnelPorts = false,
+    bool ScopeUpstreamDohToServiceOnly = false);
 
 /// <summary>
 /// Pure deterministic planner that converts CoreGuard policy + HaGeZi DoH bypass IPs + Captive Portal state
@@ -25,7 +26,7 @@ public sealed record WfpFilterPlan(
 /// </summary>
 public static class WfpFilterPlanBuilder
 {
-    // Well-known unfiltered public DoH/DNS resolver endpoints blocked in StrictAntiBypass mode
+    // Well-known unfiltered or sibling-tier public DoH/DNS resolver endpoints blocked in StrictAntiBypass mode
     // (automatically exempted if chosen as the active CoreGuard DNS provider).
     private static readonly string[] DefaultUnfilteredDohIps =
     [
@@ -34,7 +35,14 @@ public static class WfpFilterPlanBuilder
         "9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9",
         "94.140.14.14", "94.140.15.15", "2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff",
         "208.67.222.222", "208.67.220.220",
-        "45.90.28.0", "45.90.30.0"
+        "45.90.28.0", "45.90.30.0", "2a07:a8c0::", "2a07:a8c1::",
+        "185.228.168.9", "185.228.169.9", "185.228.168.10", "185.228.169.10",
+        "185.228.168.168", "185.228.169.168",
+        "2a0d:2a00:1::", "2a0d:2a00:2::",
+        "2a0d:2a00:1::1", "2a0d:2a00:2::1",
+        "2a0d:2a00:1::2", "2a0d:2a00:2::2",
+        "76.76.2.0", "76.76.10.0", "76.76.2.1", "76.76.10.1",
+        "76.76.2.2", "76.76.10.2", "76.76.2.3", "76.76.10.3"
     ];
 
     public static WfpFilterPlan Build(
@@ -175,6 +183,7 @@ public static class WfpFilterPlanBuilder
             AllowlistPermittedIpv4: allowV4,
             AllowlistPermittedIpv6: allowV6,
             BlockedAppExecutablePaths: blockedAppPaths,
-            BlockVpnTunnelPorts: blockVpnPorts);
+            BlockVpnTunnelPorts: blockVpnPorts,
+            ScopeUpstreamDohToServiceOnly: dnsPolicy.Enabled);
     }
 }

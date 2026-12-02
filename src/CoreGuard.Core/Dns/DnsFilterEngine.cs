@@ -26,6 +26,18 @@ public sealed record DnsFilterDecision(
 /// </summary>
 public sealed class DnsFilterEngine
 {
+    private static readonly string[] SharedHostDohDomains =
+    [
+        "doh.cleanbrowsing.org",
+        "dns.nextdns.io",
+        "freedns.controld.com",
+        "dns.adguard-dns.com",
+        "dns-unfiltered.adguard-dns.com",
+        "cloudflare-dns.com",
+        "dns.google",
+        "dns.quad9.net"
+    ];
+
     private sealed record CompiledCustomOverride(
         string BareDomain,
         bool IsWildcard,
@@ -83,6 +95,27 @@ public sealed class DnsFilterEngine
             .Select(d => d.Trim().TrimEnd('.').ToLowerInvariant())
             .Where(d => !string.IsNullOrEmpty(d))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        if (config.Dns.Enabled)
+        {
+            foreach (var dohHost in SharedHostDohDomains)
+            {
+                if (!allowed.Contains(dohHost) && !WebFilterPolicy.IsHostSparedByExceptions(dohHost, exceptionHosts))
+                {
+                    blocked.Add(dohHost);
+                }
+            }
+
+            if (Uri.TryCreate(config.Dns.Provider.ServerUrl, UriKind.Absolute, out var providerUri) &&
+                !string.IsNullOrWhiteSpace(providerUri.Host))
+            {
+                var providerHost = providerUri.Host.Trim().TrimEnd('.').ToLowerInvariant();
+                if (!allowed.Contains(providerHost) && !WebFilterPolicy.IsHostSparedByExceptions(providerHost, exceptionHosts))
+                {
+                    blocked.Add(providerHost);
+                }
+            }
+        }
 
         var exactOverrides = new Dictionary<string, CompiledCustomOverride>(StringComparer.OrdinalIgnoreCase);
         var wildcardOverrides = new List<CompiledCustomOverride>();

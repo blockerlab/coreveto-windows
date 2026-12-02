@@ -26,7 +26,7 @@ public sealed class PolicyEngineTests
     }
 
     [Fact]
-    public void CriticalLoosening_EnforcesFourHourFloor_And30MinuteConfirmWindow()
+    public void CriticalLoosening_EnforcesFourHourFloor_And24HourConfirmWindow()
     {
         var engine = new PolicyEngine
         {
@@ -43,10 +43,10 @@ public sealed class PolicyEngineTests
         Assert.False(result.AppliedImmediately);
         Assert.NotNull(result.QueuedChange);
         Assert.Equal(BaseTime.AddHours(4), result.QueuedChange!.ReadyAt);
-        Assert.Equal(BaseTime.AddHours(4).AddMinutes(30), result.QueuedChange.ExpiresAt);
+        Assert.Equal(BaseTime.AddHours(4).AddHours(24), result.QueuedChange.ExpiresAt);
 
-        // Confirming after the 30-minute confirmation window expires fails and prunes.
-        var late = engine.ConfirmPendingChange(result.QueuedChange.Id, BaseTime.AddHours(4).AddMinutes(31));
+        // Confirming after the 24-hour confirmation window expires fails and prunes.
+        var late = engine.ConfirmPendingChange(result.QueuedChange.Id, BaseTime.AddHours(4).AddHours(24).AddMinutes(1));
         Assert.False(late.Succeeded);
         Assert.Empty(engine.PendingChanges);
         Assert.Contains(engine.AuditLog, e => e.Kind == AuditActionKind.ExpiredPending);
@@ -76,7 +76,7 @@ public sealed class PolicyEngineTests
 
         Assert.True(engine.Configuration.AppBlocker.FocusModeEnabled);
         Assert.Equal(lockUntil, engine.PendingChanges[0].ReadyAt);
-        Assert.Equal(lockUntil.AddMinutes(30), engine.PendingChanges[0].ExpiresAt);
+        Assert.Equal(lockUntil.AddHours(24), engine.PendingChanges[0].ExpiresAt);
 
         var premature = engine.ConfirmPendingChange(queued.QueuedChange.Id, BaseTime.AddHours(2));
         Assert.False(premature.Succeeded);

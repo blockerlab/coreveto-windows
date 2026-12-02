@@ -1,0 +1,84 @@
+using System.Windows;
+using System.Windows.Threading;
+using CoreGuard.Core.Models;
+
+namespace CoreGuard.App;
+
+public partial class BlockToastWindow : Window
+{
+    private readonly DispatcherTimer _dismissTimer;
+
+    public BlockToastWindow()
+    {
+        InitializeComponent();
+        _dismissTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(3.8)
+        };
+        _dismissTimer.Tick += (_, _) =>
+        {
+            _dismissTimer.Stop();
+            Hide();
+        };
+    }
+
+    public Action? OpenAuditLogRequested { get; set; }
+
+    public void ShowToast(BlockedEventRecord ev, BlockNotificationMode mode)
+    {
+        if (mode == BlockNotificationMode.Off)
+        {
+            Hide();
+            return;
+        }
+
+        var kindLabel = ev.Kind switch
+        {
+            BlockedEventKind.ProcessTerminated => "App blocked",
+            BlockedEventKind.KeywordMatch => "Content blocked",
+            BlockedEventKind.TamperAttempt => "Tamper blocked",
+            _ => "Blocked"
+        };
+
+        var target = string.IsNullOrWhiteSpace(ev.Target) ? kindLabel : ev.Target.Trim();
+        PrimaryText.Text = $"{kindLabel}: {target}";
+
+        if (mode == BlockNotificationMode.Detailed)
+        {
+            var reason = string.IsNullOrWhiteSpace(ev.Reason) ? "Matched active CoreGuard policy." : ev.Reason.Trim();
+            SecondaryText.Text = $"{reason} ({ev.Timestamp.ToLocalTime():HH:mm:ss})";
+            SecondaryText.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            SecondaryText.Text = string.Empty;
+            SecondaryText.Visibility = Visibility.Collapsed;
+        }
+
+        if (!IsVisible)
+        {
+            Show();
+        }
+
+        UpdateLayout();
+        var workArea = SystemParameters.WorkArea;
+        Left = workArea.Right - ActualWidth - 16;
+        Top = workArea.Bottom - ActualHeight - 16;
+
+        _dismissTimer.Stop();
+        _dismissTimer.Start();
+    }
+
+    private void OnOpenAuditLogClick(object sender, RoutedEventArgs e)
+    {
+        _dismissTimer.Stop();
+        Hide();
+        OpenAuditLogRequested?.Invoke();
+    }
+
+    private void OnCloseClick(object sender, RoutedEventArgs e)
+    {
+        _dismissTimer.Stop();
+        Hide();
+    }
+}

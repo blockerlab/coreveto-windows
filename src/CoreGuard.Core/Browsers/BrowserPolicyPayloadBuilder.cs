@@ -381,13 +381,23 @@ public static class BrowserPolicyPayloadBuilder
                 }
                 else if (parsed.Store == ExtensionStoreKind.FirefoxAddons)
                 {
-                    if (!string.IsNullOrWhiteSpace(parsed.UpdateUrl))
+                    var hasGeckoId = parsed.ExtensionId is { } geckoId &&
+                                     (geckoId.Contains('@') || (geckoId.StartsWith('{') && geckoId.EndsWith('}')));
+                    if (hasGeckoId && !string.IsNullOrWhiteSpace(parsed.UpdateUrl))
+                    {
+                        extSettings[parsed.ExtensionId!] = new
+                        {
+                            installation_mode = "force_installed",
+                            install_url = parsed.UpdateUrl
+                        };
+                    }
+                    else if (!string.IsNullOrWhiteSpace(parsed.UpdateUrl))
                     {
                         firefoxInstallUrls.Add(parsed.UpdateUrl);
                     }
-                    else if (parsed.ExtensionId is { } geckoId)
+                    else if (parsed.ExtensionId is { } fallbackId)
                     {
-                        extSettings[geckoId] = new
+                        extSettings[fallbackId] = new
                         {
                             installation_mode = "force_installed"
                         };

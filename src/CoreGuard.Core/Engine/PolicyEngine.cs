@@ -944,10 +944,36 @@ public sealed class PolicyEngine
             $"Grant {clamped}m update window for {existing.DisplayName}",
             PolicyChangeSeverity.Critical,
             JsonSerializer.Serialize(new Ipc.GrantAppUpdateWindowDto(existing.Id, clamped), PolicyEngineJson.Options),
-            now);
+            now,
+            autoApplyWhenReady: true);
     }
 
-    public bool UpdateProtectedAppVerification(string appId, string? pinnedThumbprint, string? warning)
+    public ChangeSubmissionResult GrantFolderUpdateWindow(string folderPath, int durationMinutes, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var normalized = folderPath.Trim().Replace('/', '\\').TrimEnd('\\');
+        var existing = Configuration.ResourceProtection.ProtectedFolders.FirstOrDefault(
+            f => string.Equals(f.Path, normalized, StringComparison.OrdinalIgnoreCase));
+        if (existing is null)
+        {
+            return new ChangeSubmissionResult(true, null, "Folder is not in protected folders list.");
+        }
+
+        var clamped = Math.Clamp(durationMinutes, 5, 60);
+        return QueuePending(
+            $"resource.folder.update.{existing.Path.ToLowerInvariant()}",
+            $"Grant {clamped}m update window for folder {existing.DisplayName}",
+            PolicyChangeSeverity.Critical,
+            JsonSerializer.Serialize(new Ipc.GrantFolderUpdateWindowDto(existing.Path, clamped), PolicyEngineJson.Options),
+            now,
+            autoApplyWhenReady: true);
+    }
+
+    public bool UpdateProtectedAppVerification(
+        string appId,
+        string? pinnedThumbprint,
+        string? warning,
+        string? pinnedPublisherCn = null)
     {
         var idx = Configuration.ResourceProtection.ProtectedApps.FindIndex(
             a => string.Equals(a.Id, appId, StringComparison.OrdinalIgnoreCase));
@@ -957,11 +983,15 @@ public sealed class PolicyEngine
         }
 
         var existing = Configuration.ResourceProtection.ProtectedApps[idx];
-        var nextThumb = string.IsNullOrWhiteSpace(existing.PinnedAuthenticodeThumbprint) && !string.IsNullOrWhiteSpace(pinnedThumbprint)
+        var nextThumb = !string.IsNullOrWhiteSpace(pinnedThumbprint)
             ? pinnedThumbprint
             : existing.PinnedAuthenticodeThumbprint;
+        var nextPublisher = !string.IsNullOrWhiteSpace(pinnedPublisherCn)
+            ? pinnedPublisherCn
+            : existing.PinnedPublisherCn;
 
         if (string.Equals(existing.PinnedAuthenticodeThumbprint, nextThumb, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(existing.PinnedPublisherCn, nextPublisher, StringComparison.OrdinalIgnoreCase) &&
             string.Equals(existing.LastUpdateVerificationWarning, warning, StringComparison.Ordinal))
         {
             return false;
@@ -971,6 +1001,7 @@ public sealed class PolicyEngine
         updated[idx] = existing with
         {
             PinnedAuthenticodeThumbprint = nextThumb,
+            PinnedPublisherCn = nextPublisher,
             LastUpdateVerificationWarning = warning
         };
         Configuration = Configuration with
@@ -1219,7 +1250,8 @@ public sealed class PolicyEngine
             PolicyChangeSeverity.Critical,
             JsonSerializer.Serialize(clamped, PolicyEngineJson.Options),
             now,
-            Configuration.Shields.AdminPrivilegeCustomDelay);
+            Configuration.Shields.AdminPrivilegeCustomDelay,
+            autoApplyWhenReady: true);
     }
 
     public ChangeSubmissionResult ProtectFolder(string folderPath, string displayName, FolderProtectionMode mode, DateTimeOffset now)
@@ -1493,6 +1525,41 @@ public sealed class PolicyEngine
     };
 
     /// <summary>
+    /// Automatically applies any ready PendingChanges flagged with AutoApplyWhenReady
+    /// (temporary admin windows, app/folder update windows) unless Commitment Lock is active.
+    /// </summary>
+    public int ApplyReadyAutoPendingChanges(DateTimeOffset now)
+    {
+        if (Configuration.AppBlocker.IsLocked(now))
+        {
+            return 0;
+        }
+
+        var readyAuto = PendingChanges
+            .Where(c => c.AutoApplyWhenReady && c.IsReady(now))
+            .ToList();
+        if (readyAuto.Count == 0)
+        {
+            return 0;
+        }
+
+        foreach (var item in readyAuto)
+        {
+            PendingChanges.Remove(item);
+            ApplyPendingPayload(item, now);
+            AppendAudit(now, AuditActionKind.ConfirmedPending, $"{item.Summary} (auto-applied)");
+        }
+
+        return readyAuto.Count;
+    }
+
+    public ChangeSubmissionResult SetBlockNotificationMode(BlockNotificationMode mode, DateTimeOffset now)
+    {
+        Configuration = Configuration with { BlockNotificationMode = Enum.IsDefined(mode) ? mode : BlockNotificationMode.Compact };
+        return new ChangeSubmissionResult(true, null, $"Block notifications set to {Configuration.BlockNotificationMode}.");
+    }
+
+    /// <summary>
     /// Imports a secret-free backup with strict cooldown asymmetry:
     /// tightening diffs apply immediately; loosening diffs queue into PendingChanges.
     /// </summary>
@@ -1538,12 +1605,49 @@ public sealed class PolicyEngine
             Track(SetDnsProvider(backup.Configuration.Dns.Provider, now));
         }
 
+        var incomingDns = backup.Configuration.Dns;
+        var currentDns = Configuration.Dns;
+        if (incomingDns.DisableSmartMultiHomedNameResolution != currentDns.DisableSmartMultiHomedNameResolution ||
+            incomingDns.CaptivePortalBypassAllowed != currentDns.CaptivePortalBypassAllowed ||
+            incomingDns.AutoBindInterfaceDns != currentDns.AutoBindInterfaceDns ||
+            incomingDns.EnforceSafeSearchAtDns != currentDns.EnforceSafeSearchAtDns ||
+            backup.Configuration.RemoteLists.Enabled != Configuration.RemoteLists.Enabled ||
+            incomingDns.BlockQuicAndDohBypassIps != currentDns.BlockQuicAndDohBypassIps ||
+            incomingDns.BlockVpnTunnelPorts != currentDns.BlockVpnTunnelPorts)
+        {
+            Track(SetDnsOptions(
+                incomingDns.DisableSmartMultiHomedNameResolution,
+                incomingDns.CaptivePortalBypassAllowed,
+                incomingDns.AutoBindInterfaceDns,
+                incomingDns.EnforceSafeSearchAtDns,
+                backup.Configuration.RemoteLists.Enabled,
+                now,
+                incomingDns.BlockQuicAndDohBypassIps,
+                incomingDns.BlockVpnTunnelPorts));
+        }
+
+        if (!incomingDns.AllowedDomains.SetEquals(currentDns.AllowedDomains))
+        {
+            Track(SetDnsAllowedDomains([.. incomingDns.AllowedDomains], now));
+        }
+
+        if (!incomingDns.CustomOverrides.SequenceEqual(currentDns.CustomOverrides))
+        {
+            Track(SetDnsCustomOverrides(incomingDns.CustomOverrides, now));
+        }
+
+        if (!incomingDns.NetworkBlockedAppPaths.SetEquals(currentDns.NetworkBlockedAppPaths))
+        {
+            Track(SetNetworkBlockedApps([.. incomingDns.NetworkBlockedAppPaths], now));
+        }
+
         if (backup.Configuration.Shields.DemoteAdminWhileLocked != Configuration.Shields.DemoteAdminWhileLocked)
         {
             Track(SetDemoteAdminWhileLocked(backup.Configuration.Shields.DemoteAdminWhileLocked, now));
         }
 
-        // Additive tightening on blocked domains / keywords / category packs applies immediately.
+        // Preserve existing per-domain import behavior for WebFilter.BlockedDomains while also
+        // importing remaining WebFilter settings when changed.
         var addedDomains = backup.Configuration.WebFilter.BlockedDomains
             .Where(d => !Configuration.WebFilter.BlockedDomains.Contains(d))
             .ToList();
@@ -1571,9 +1675,121 @@ public sealed class PolicyEngine
                 now));
         }
 
-        if (backup.Configuration.AppBlocker.DailyAllowance != Configuration.AppBlocker.DailyAllowance)
+        var incomingWfNoDomains = backup.Configuration.WebFilter with
         {
-            Track(SetDailyAllowance(backup.Configuration.AppBlocker.DailyAllowance, now));
+            BlockedDomains = Configuration.WebFilter.BlockedDomains
+        };
+        if (incomingWfNoDomains != Configuration.WebFilter)
+        {
+            Track(SetWebFilter(incomingWfNoDomains, now));
+        }
+
+        if (backup.Configuration.BrowserHardening != Configuration.BrowserHardening)
+        {
+            Track(SetBrowserHardening(backup.Configuration.BrowserHardening, now));
+        }
+
+        var incomingAb = backup.Configuration.AppBlocker;
+        var curAb = Configuration.AppBlocker;
+        if (incomingAb.NewAppGuard != curAb.NewAppGuard ||
+            incomingAb.FocusModeEnabled != curAb.FocusModeEnabled ||
+            incomingAb.BlockUnsignedOrTamperedApps != curAb.BlockUnsignedOrTamperedApps ||
+            !incomingAb.AlwaysBlockedAppIdentifiers.SetEquals(curAb.AlwaysBlockedAppIdentifiers) ||
+            !incomingAb.BlockedAppIdentifiers.SetEquals(curAb.BlockedAppIdentifiers) ||
+            !incomingAb.ApprovedAppIdentifiers.SetEquals(curAb.ApprovedAppIdentifiers))
+        {
+            Track(SetAppBlocker(
+                new Ipc.AppBlockerUpdateDto(
+                    incomingAb.NewAppGuard,
+                    [.. incomingAb.AlwaysBlockedAppIdentifiers],
+                    [.. incomingAb.BlockedAppIdentifiers],
+                    [.. incomingAb.ApprovedAppIdentifiers],
+                    incomingAb.FocusModeEnabled,
+                    incomingAb.BlockUnsignedOrTamperedApps),
+                now));
+        }
+
+        if (incomingAb.DailySchedule != curAb.DailySchedule)
+        {
+            Track(SetDailySchedule(incomingAb.DailySchedule, now));
+        }
+
+        if (incomingAb.DailyAllowance != curAb.DailyAllowance)
+        {
+            Track(SetDailyAllowance(incomingAb.DailyAllowance, now));
+        }
+
+        var inSh = backup.Configuration.Shields;
+        var curSh = Configuration.Shields;
+        if (inSh.ServiceDaclHardeningEnabled != curSh.ServiceDaclHardeningEnabled ||
+            inSh.SafeModeRegistrationEnabled != curSh.SafeModeRegistrationEnabled ||
+            inSh.SystemTimeAndAuthProtectionEnabled != curSh.SystemTimeAndAuthProtectionEnabled ||
+            inSh.BlockShellsAndAdminToolsWhenLocked != curSh.BlockShellsAndAdminToolsWhenLocked ||
+            inSh.LockEnforcementFilesImmutable != curSh.LockEnforcementFilesImmutable ||
+            inSh.BlockVpnAndProxyAppsWhenLocked != curSh.BlockVpnAndProxyAppsWhenLocked ||
+            inSh.ProtectSensitiveSettingsPanesWhenLocked != curSh.ProtectSensitiveSettingsPanesWhenLocked ||
+            !inSh.BlockedSettingsItems.SetEquals(curSh.BlockedSettingsItems) ||
+            inSh.BlockVirtualizationAndWslWhenLocked != curSh.BlockVirtualizationAndWslWhenLocked ||
+            inSh.CliSelfProtectionLevel != curSh.CliSelfProtectionLevel ||
+            inSh.BlockUsbBootAndDiskToolsWhenLocked != curSh.BlockUsbBootAndDiskToolsWhenLocked ||
+            inSh.BlockRemovableUsbStorageWhenLocked != curSh.BlockRemovableUsbStorageWhenLocked ||
+            inSh.ProtectRecoveryAndBootEntryWhenLocked != curSh.ProtectRecoveryAndBootEntryWhenLocked)
+        {
+            Track(SetShieldsCore(
+                new Ipc.ShieldsCoreUpdateDto(
+                    inSh.ServiceDaclHardeningEnabled,
+                    inSh.SafeModeRegistrationEnabled,
+                    inSh.SystemTimeAndAuthProtectionEnabled,
+                    inSh.BlockShellsAndAdminToolsWhenLocked,
+                    inSh.LockEnforcementFilesImmutable,
+                    inSh.BlockVpnAndProxyAppsWhenLocked,
+                    inSh.ProtectSensitiveSettingsPanesWhenLocked,
+                    [.. inSh.BlockedSettingsItems],
+                    inSh.BlockVirtualizationAndWslWhenLocked,
+                    inSh.CliSelfProtectionLevel,
+                    inSh.BlockUsbBootAndDiskToolsWhenLocked,
+                    inSh.BlockRemovableUsbStorageWhenLocked,
+                    inSh.ProtectRecoveryAndBootEntryWhenLocked),
+                now));
+        }
+
+        if (inSh.OsTamperLocks != curSh.OsTamperLocks)
+        {
+            Track(SetOsTamperLocks(inSh.OsTamperLocks, now));
+        }
+
+        if (inSh.AppLocker != curSh.AppLocker)
+        {
+            Track(SetAppLockerOptions(inSh.AppLocker, now));
+        }
+
+        foreach (var folder in backup.Configuration.ResourceProtection.ProtectedFolders)
+        {
+            if (ResourceProtectionPolicy.IsSafeProtectableFolderPath(folder.Path))
+            {
+                var curFolder = Configuration.ResourceProtection.ProtectedFolders
+                    .FirstOrDefault(f => string.Equals(f.Path, folder.Path, StringComparison.OrdinalIgnoreCase));
+                if (curFolder is null || curFolder.Mode != folder.Mode)
+                {
+                    Track(ProtectFolder(folder.Path, folder.DisplayName, folder.Mode, now));
+                }
+            }
+        }
+
+        foreach (var app in backup.Configuration.ResourceProtection.ProtectedApps)
+        {
+            var curApp = Configuration.ResourceProtection.ProtectedApps
+                .FirstOrDefault(a => string.Equals(a.ExecutablePath, app.ExecutablePath, StringComparison.OrdinalIgnoreCase));
+            if (curApp is null || curApp.ProtectExecutableImmutable != app.ProtectExecutableImmutable)
+            {
+                Track(ProtectApp(app.ExecutablePath, app.DisplayName, app.ProtectExecutableImmutable, app.PinnedAuthenticodeThumbprint, now));
+            }
+        }
+
+        if (backup.Configuration.BlockNotificationMode != Configuration.BlockNotificationMode)
+        {
+            SetBlockNotificationMode(backup.Configuration.BlockNotificationMode, now);
+            applied++;
         }
 
         return new BackupImportResult(applied, queued);
@@ -1934,7 +2150,8 @@ public sealed class PolicyEngine
         PolicyChangeSeverity severity,
         string payloadJson,
         DateTimeOffset now,
-        TimeSpan? minimumDelay = null)
+        TimeSpan? minimumDelay = null,
+        bool autoApplyWhenReady = false)
     {
         var baseDelay = Cooldown.EffectiveDelay(severity);
         if (minimumDelay is { } floor && floor > baseDelay)
@@ -1970,7 +2187,8 @@ public sealed class PolicyEngine
                 RequestedAt = now,
                 ReadyAt = nextReadyAt,
                 ExpiresAt = nextReadyAt + CooldownSettings.ConfirmationWindow,
-                PayloadJson = payloadJson
+                PayloadJson = payloadJson,
+                AutoApplyWhenReady = existing.AutoApplyWhenReady || autoApplyWhenReady
             };
             PendingChanges[existingIdx] = updated;
             AppendAudit(now, AuditActionKind.QueuedPending, summary, $"Updated pending payload; ready at {nextReadyAt:O}");
@@ -1987,7 +2205,8 @@ public sealed class PolicyEngine
                 RequestedAt = now,
                 ReadyAt = now,
                 ExpiresAt = now + CooldownSettings.ConfirmationWindow,
-                PayloadJson = payloadJson
+                PayloadJson = payloadJson,
+                AutoApplyWhenReady = autoApplyWhenReady
             };
             ApplyPendingPayload(immediate, now);
             AppendAudit(now, AuditActionKind.AppliedImmediately, summary);
@@ -2003,7 +2222,8 @@ public sealed class PolicyEngine
             RequestedAt = now,
             ReadyAt = readyAt,
             ExpiresAt = readyAt + CooldownSettings.ConfirmationWindow,
-            PayloadJson = payloadJson
+            PayloadJson = payloadJson,
+            AutoApplyWhenReady = autoApplyWhenReady
         };
 
         PendingChanges.Add(pending);
@@ -2257,6 +2477,20 @@ public sealed class PolicyEngine
                     Configuration = Configuration with
                     {
                         ResourceProtection = Configuration.ResourceProtection with { ProtectedFolders = remaining }
+                    };
+                }
+                else if (pending.DeduplicationKey.StartsWith("resource.folder.update.", StringComparison.Ordinal) &&
+                    JsonSerializer.Deserialize<Ipc.GrantFolderUpdateWindowDto>(pending.PayloadJson, PolicyEngineJson.Options) is { } folderWin)
+                {
+                    var windowEnd = now.AddMinutes(Math.Clamp(folderWin.DurationMinutes, 5, 60));
+                    var updatedFolders = Configuration.ResourceProtection.ProtectedFolders
+                        .Select(f => string.Equals(f.Path, folderWin.Path, StringComparison.OrdinalIgnoreCase)
+                            ? f with { UpdateWindowUntil = windowEnd }
+                            : f)
+                        .ToList();
+                    Configuration = Configuration with
+                    {
+                        ResourceProtection = Configuration.ResourceProtection with { ProtectedFolders = updatedFolders }
                     };
                 }
                 else if (pending.DeduplicationKey.StartsWith("resource.folder.", StringComparison.Ordinal) &&

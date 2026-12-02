@@ -11,6 +11,7 @@ public sealed record PendingChange
     public required DateTimeOffset ExpiresAt { get; init; }
     public required string PayloadJson { get; init; }
     public TimeSpan TentativeForwardShift { get; init; } = TimeSpan.Zero;
+    public bool AutoApplyWhenReady { get; init; }
 
     public bool IsReady(DateTimeOffset now) => now >= ReadyAt && now <= ExpiresAt;
     public bool IsExpired(DateTimeOffset now) => now > ExpiresAt;

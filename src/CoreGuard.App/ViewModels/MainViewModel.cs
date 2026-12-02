@@ -35,9 +35,18 @@ public sealed partial class PendingChangeDisplayItem : ObservableObject
     public void UpdateCountdown(DateTimeOffset nowUtc)
     {
         var rem = Change.ReadyAt - nowUtc;
-        CountdownText = rem <= TimeSpan.Zero
-            ? "Ready to confirm"
-            : FormatDuration(rem);
+        if (rem <= TimeSpan.Zero)
+        {
+            CountdownText = Change.AutoApplyWhenReady
+                ? "Auto-applying shortly..."
+                : "Ready to confirm";
+            return;
+        }
+
+        var formatted = FormatDuration(rem);
+        CountdownText = Change.AutoApplyWhenReady
+            ? $"{formatted} • Auto-applies when ready"
+            : formatted;
     }
 
     private static string FormatDuration(TimeSpan ts)
@@ -51,6 +60,11 @@ public sealed partial class PendingChangeDisplayItem : ObservableObject
             : $"Ready in {mins}m {secs:D2}s";
     }
 }
+
+public sealed record ForcedExtensionDisplayItem(
+    string NormalizedRule,
+    string DisplayLabel,
+    string TargetBrowsers);
 
 public sealed partial class PendingAppApprovalDisplayItem : ObservableObject
 {
@@ -131,7 +145,8 @@ public sealed partial class MainViewModel : ObservableObject
     private static readonly IReadOnlyList<SettingsSearchResult> SearchCatalog =
     [
         new("Quick-Start Wizard & Status", 0, "Dashboard", "wizard setup guide starter recommended status health"),
-        new("Pending Cooldown Changes", 0, "Dashboard", "cooldown queue pending override passcode confirm cancel"),
+        new("Block Notification Toasts", 0, "Dashboard", "toast popup notification alert compact detailed off audit"),
+        new("Pending Cooldown Changes", 0, "Dashboard", "cooldown queue pending override passcode confirm cancel auto apply"),
         new("Standard & Critical Cooldown Delays", 1, "Cooldown & Anti-Tampering", "cooldown delay timer minutes hours tightening"),
         new("Smart Admin Privilege Guard (Standard-User Demotion)", 1, "Cooldown & Anti-Tampering", "admin demotion uac temporary admin window elevate"),
         new("Emergency Override Passcode", 1, "Cooldown & Anti-Tampering", "passcode password override recovery"),
@@ -139,7 +154,7 @@ public sealed partial class MainViewModel : ObservableObject
         new("Enterprise Pre-Launch AppLocker", 1, "Cooldown & Anti-Tampering", "applocker kernel pre-launch pro enterprise education paths"),
         new("Protect CoreGuard Service Permissions", 2, "Settings & System Locks", "service permissions lock tamper protect coreguardservice"),
         new("Safe Mode Protection", 2, "Settings & System Locks", "safeboot safe mode restart reboot"),
-        new("System Clock & Defender Tamper Protection / Internet Time Sync", 2, "Settings & System Locks", "clock time sync w32tm ntp defender tamper"),
+        new("System Clock, Auto Time Zone & Defender Tamper Protection", 2, "Settings & System Locks", "clock time zone timezone auto tz tzutil sync w32tm ntp defender tamper"),
         new("Block Shells & Admin Tools + Allowed Developer Tools", 2, "Settings & System Locks", "powershell cmd terminal wt shells admin tools developer tools allowed exe signer"),
         new("Block VPN & Proxy Apps", 2, "Settings & System Locks", "vpn proxy yogadns wireguard nordvpn protonvpn"),
         new("Block Virtualization, WSL & Emulators", 2, "Settings & System Locks", "vm wsl hyper-v virtualbox vmware docker qemu emulator"),
@@ -158,19 +173,24 @@ public sealed partial class MainViewModel : ObservableObject
         new("Web Domains, Category Packs & Mixed Services", 5, "Web & Keyword Filter", "domains url category packs adult social ai mixed services"),
         new("Keyword Filtering & Trusted Scanner Apps", 5, "Web & Keyword Filter", "keyword words scanning scope ignored trusted apps"),
         new("SafeSearch & Search Engine Lock (Google/Bing/DDG/Yandex)", 5, "Web & Keyword Filter", "safesearch search engine yandex google bing duckduckgo"),
-        new("Browser Hardening (Chrome, Edge, Brave, Firefox)", 6, "Browser Hardening", "incognito inprivate history devtools guest profile escape about:config"),
+        new("Browser Hardening & Allowed Browsers (Chrome, Edge, Brave, Firefox)", 6, "Browser Hardening", "incognito inprivate history devtools guest profile escape about:config allowed browsers allowlist"),
         new("Block Unmanaged Browsers & Embedded WebViews", 6, "Browser Hardening", "unmanaged browser opera vivaldi tor webview2 electron"),
-        new("Forced Store Extensions", 6, "Browser Hardening", "extension chrome web store edge firefox ublock"),
-        new("Tamper-Proof App Blocker & Smart Quarantine", 7, "App Blocker", "app blocker quarantine signer sha256 always blocked focus approved unsigned"),
-        new("Commitment Lock & Daily Work Schedule", 8, "Focus & Schedules", "focus session commitment lock daily schedule bedtime allowance break"),
-        new("App & Folder Protector", 9, "App & Folder Protector", "folder vault protect app immutable signature"),
-        new("Backup, Recovery Card & Release Verification", 10, "Recovery & Backups", "backup json import export recovery card verify signature ed25519"),
+        new("Forced Store Extensions (Name & Gecko Lookup)", 6, "Browser Hardening", "extension chrome web store edge firefox gecko ublock lookup list"),
+        new("Tamper-Proof App Blocker & Installed App Search", 7, "App Blocker", "app blocker quarantine auto identity signer sha256 always blocked approved unsigned search installed"),
+        new("Focus Mode, Focus-Session Blocked Apps, Commitment Lock & Schedules", 8, "Focus & Schedules", "focus mode focus session blocked apps commitment lock daily schedule bedtime allowance break"),
+        new("App & Folder Protector & 15m Update Window", 9, "App & Folder Protector", "folder vault protect app file lock signature update window auto apply"),
+        new("Cloud-Synced & Offline Backups, Recovery Card & Release Verification", 10, "Recovery & Backups", "cloud backup onedrive google drive dropbox icloud json import export recovery card verify signature ed25519"),
         new("Audit Log & Blocked Events", 11, "Audit Log", "audit log events csv json export search")
     ];
 
     private readonly NamedPipeIpcClient _ipcClient = new();
     private readonly SemaphoreSlim _ipcGate = new(1, 1);
     private readonly HashSet<string> _dirtySections = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<Guid> _seenBlockedEventIds = [];
+    private readonly Dictionary<string, string> _extensionNameCache = new(StringComparer.OrdinalIgnoreCase);
+    private List<RunningAppOption> _allDiscoveredApps = [];
+    private bool _hasInitialBlockedSnapshot;
+    private DateTimeOffset _lastToastUtc = DateTimeOffset.MinValue;
     private CancellationTokenSource? _feedbackCts;
     private PolicyEngine _localPolicy = new();
     private bool _isHydratingSnapshot = true;
@@ -191,9 +211,12 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         SyncSettingsCheckboxesFromInput(_blockedSettingsItemsInput);
-        RefreshRunningApps();
+        RefreshCloudDrives();
+        _ = RefreshRunningAppsAsync();
         _isHydratingSnapshot = false;
     }
+
+    public event Action<BlockedEventRecord, BlockNotificationMode>? NewBlockedEventToast;
 
     public Func<string, string, bool>? ConfirmAction { get; set; }
 
@@ -235,6 +258,7 @@ public sealed partial class MainViewModel : ObservableObject
     public IReadOnlyList<KeywordBlockingScope> KeywordScopes { get; } = Enum.GetValues<KeywordBlockingScope>();
     public IReadOnlyList<SettingsControlLockMode> ControlLockModes { get; } = Enum.GetValues<SettingsControlLockMode>();
     public IReadOnlyList<AppIdentityRuleMode> AppIdentityModes { get; } = Enum.GetValues<AppIdentityRuleMode>();
+    public IReadOnlyList<BlockNotificationMode> BlockNotificationModes { get; } = Enum.GetValues<BlockNotificationMode>();
     public IReadOnlyList<RemoteBlocklistFeed> RemoteFeeds => RemoteBlocklistCatalog.AllFeeds;
 
     public ObservableCollection<CategoryPackItem> CategoryPackItems { get; } =
@@ -257,6 +281,8 @@ public sealed partial class MainViewModel : ObservableObject
     public ObservableCollection<PendingAppApprovalDisplayItem> PendingNewAppApprovals { get; } = [];
     public ObservableCollection<string> ActiveSettingsGuardRules { get; } = [];
     public ObservableCollection<RunningAppOption> RunningApps { get; } = [];
+    public ObservableCollection<ForcedExtensionDisplayItem> ForcedExtensionItems { get; } = [];
+    public ObservableCollection<CloudDriveLocation> DetectedCloudDrives { get; } = [];
 
     [ObservableProperty]
     private string _settingsSearchQuery = string.Empty;
@@ -788,13 +814,33 @@ public sealed partial class MainViewModel : ObservableObject
     private YouTubeRestrictionMode _selectedYouTubeMode = YouTubeRestrictionMode.Unrestricted;
 
     [ObservableProperty]
+    private BlockNotificationMode _selectedBlockNotificationMode = BlockNotificationMode.Compact;
+
+    [ObservableProperty]
+    private bool _allowChromeBrowser = true;
+
+    [ObservableProperty]
+    private bool _allowEdgeBrowser = true;
+
+    [ObservableProperty]
+    private bool _allowBraveBrowser = true;
+
+    [ObservableProperty]
+    private bool _allowFirefoxBrowser = true;
+
+    [ObservableProperty]
     private string _extensionRuleInput = string.Empty;
 
     [ObservableProperty]
     private string _forcedExtensionsInput = string.Empty;
 
+    partial void OnForcedExtensionsInputChanged(string value) => RebuildForcedExtensionItems();
+
     [ObservableProperty]
-    private string _extensionParsePreview = "Paste a Chrome Web Store URL, Edge Add-ons URL, Firefox ID, or preset ('uBlock Origin', 'uBlock Origin Lite', 'Bitwarden').";
+    private ForcedExtensionDisplayItem? _selectedForcedExtension;
+
+    [ObservableProperty]
+    private string _extensionParsePreview = "Paste a Chrome Web Store URL, Edge Add-ons URL, Firefox Add-ons URL, extension ID, or use a quick preset below.";
 
     // App Blocker & Schedules (Tabs 7 & 8)
     [ObservableProperty]
@@ -810,6 +856,11 @@ public sealed partial class MainViewModel : ObservableObject
     };
 
     [ObservableProperty]
+    private string _appPickerSearchText = string.Empty;
+
+    partial void OnAppPickerSearchTextChanged(string value) => ApplyAppPickerFilter();
+
+    [ObservableProperty]
     private RunningAppOption? _selectedRunningApp;
 
     partial void OnSelectedRunningAppChanged(RunningAppOption? value)
@@ -821,7 +872,18 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [ObservableProperty]
-    private AppIdentityRuleMode _selectedAppIdentityMode = AppIdentityRuleMode.PublisherSignature;
+    [NotifyPropertyChangedFor(nameof(AppIdentityModeDescription))]
+    private AppIdentityRuleMode _selectedAppIdentityMode = AppIdentityRuleMode.AutoSmartIdentity;
+
+    public string AppIdentityModeDescription => SelectedAppIdentityMode switch
+    {
+        AppIdentityRuleMode.AutoSmartIdentity => "Recommended: Checks Publisher signature, SHA-256 hash, install path, and original PE metadata together so renames and bypass copies stay locked while updates match smoothly.",
+        AppIdentityRuleMode.PublisherSignature => "Matches the Authenticode publisher certificate (survives app version updates and executable renames).",
+        AppIdentityRuleMode.ExactSha256Hash => "Pins the exact binary SHA-256 hash (survives renames and moves, requires updating if the app updates).",
+        AppIdentityRuleMode.InstallFolderPath => "Matches any executable launched inside that program's install folder.",
+        AppIdentityRuleMode.AppNameAndMetadata => "Matches original PE Product/Filename metadata and process name.",
+        _ => string.Empty
+    };
 
     partial void OnSelectedAppIdentityModeChanged(AppIdentityRuleMode value)
     {
@@ -901,10 +963,19 @@ public sealed partial class MainViewModel : ObservableObject
     private string _folderPathInput = @"C:\Users\Public\ProtectedVault";
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(FolderProtectionModeDescription))]
     private FolderProtectionMode _selectedFolderProtectionMode = FolderProtectionMode.StrictImmutableVault;
 
+    public string FolderProtectionModeDescription => SelectedFolderProtectionMode switch
+    {
+        FolderProtectionMode.PreventFolderDeleteAllowAppWrites => "Protects the folder against deletion or renaming while apps can still modify files inside.",
+        FolderProtectionMode.PreserveContentsAppendFriendly => "Allows creating new files inside the folder while blocking edits or deletions of existing files.",
+        FolderProtectionMode.StrictImmutableVault => "Maximum protection: Prevents renaming, editing, creating, or deleting any file in the folder until a 15m Update Window is granted.",
+        _ => string.Empty
+    };
+
     [ObservableProperty]
-    private string _folderValidationMessage = "Valid protectable path (safe for NTFS protection).";
+    private string _folderValidationMessage = "Valid protectable path (safe for file lock protection).";
 
     [ObservableProperty]
     private ProtectedFolderEntry? _selectedProtectedFolder;
@@ -914,6 +985,12 @@ public sealed partial class MainViewModel : ObservableObject
 
     [ObservableProperty]
     private ProtectedAppEntry? _selectedProtectedApp;
+
+    [ObservableProperty]
+    private CloudDriveLocation? _selectedCloudDrive;
+
+    [ObservableProperty]
+    private string _cloudBackupStatusText = "No local cloud sync folder detected yet.";
 
     // Recovery & Backups (Tab 10)
     [ObservableProperty]
@@ -1221,20 +1298,78 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private void AddParsedExtension()
+    private Task FetchAndAddExtensionAsync(CancellationToken cancellationToken) =>
+        ResolveAndAddExtensionAsync(ExtensionRuleInput, cancellationToken);
+
+    [RelayCommand]
+    private Task AddExtensionPresetAsync(string presetName, CancellationToken cancellationToken) =>
+        ResolveAndAddExtensionAsync(presetName, cancellationToken);
+
+    [RelayCommand]
+    private void RemoveSelectedForcedExtension()
     {
-        var parsed = BrowserExtensionParser.Parse(ExtensionRuleInput);
-        if (parsed is null)
+        if (SelectedForcedExtension is null)
         {
-            SetFeedback("Could not parse extension URL/ID. Try a Chrome/Edge/Firefox store link or preset name.", "Warning");
+            SetFeedback("Select an extension in the Forced Extensions list first.", "Warning");
             return;
         }
 
+        var removed = SelectedForcedExtension;
         var current = SplitTokens(ForcedExtensionsInput);
-        current.Add(parsed.NormalizedRule);
+        current.Remove(removed.NormalizedRule);
         ForcedExtensionsInput = string.Join(", ", current.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
-        ExtensionRuleInput = string.Empty;
-        SetFeedback($"Added '{parsed.NormalizedRule}' to Forced Extensions (click Apply Browser Hardening to save).", "Info");
+        RebuildForcedExtensionItems();
+        SetFeedback($"Removed '{removed.DisplayLabel}' from Forced Extensions. Click Apply Browser Hardening to enforce.", "Info");
+    }
+
+    private async Task ResolveAndAddExtensionAsync(string rawInput, CancellationToken cancellationToken)
+    {
+        var resolved = await BrowserExtensionLookupService.ResolveAsync(rawInput, cancellationToken);
+        if (resolved is null)
+        {
+            SetFeedback("Could not parse extension URL/ID. Try a Chrome/Edge/Firefox store link, extension ID, or preset button.", "Warning");
+            return;
+        }
+
+        _extensionNameCache[resolved.NormalizedRule] = resolved.DisplayName;
+        var current = SplitTokens(ForcedExtensionsInput);
+        current.Add(resolved.NormalizedRule);
+        ForcedExtensionsInput = string.Join(", ", current.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        RebuildForcedExtensionItems();
+
+        if (string.Equals(rawInput, ExtensionRuleInput, StringComparison.Ordinal))
+        {
+            ExtensionRuleInput = string.Empty;
+        }
+
+        ExtensionParsePreview = $"{resolved.DisplayName} ({resolved.StoreLabel}) -> {resolved.TargetBrowsers}";
+        SetFeedback($"Added '{resolved.DisplayName}' to Forced Extensions. Click Apply Browser Hardening to save.", "Info");
+    }
+
+    private void RebuildForcedExtensionItems()
+    {
+        var selectedRule = SelectedForcedExtension?.NormalizedRule;
+        var items = SplitTokens(ForcedExtensionsInput)
+            .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
+            .Select(rule =>
+            {
+                _extensionNameCache.TryGetValue(rule, out var cachedName);
+                var (displayLabel, targets) = BrowserExtensionLookupService.FormatDisplayLabel(rule, cachedName);
+                return new ForcedExtensionDisplayItem(rule, displayLabel, targets);
+            })
+            .ToList();
+        SyncCollection(ForcedExtensionItems, items, x => x.NormalizedRule, StringComparer.OrdinalIgnoreCase);
+        if (selectedRule is not null)
+        {
+            SelectedForcedExtension = ForcedExtensionItems.FirstOrDefault(x =>
+                string.Equals(x.NormalizedRule, selectedRule, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    [RelayCommand]
+    private void AddParsedExtension()
+    {
+        _ = ResolveAndAddExtensionAsync(ExtensionRuleInput, CancellationToken.None);
     }
 
     [RelayCommand]
@@ -1664,6 +1799,76 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         return Task.CompletedTask;
+    }
+
+    [RelayCommand]
+    private void RefreshCloudDrives()
+    {
+        var prevRoot = SelectedCloudDrive?.RootPath;
+        var drives = CloudBackupHelper.DetectCloudDrives();
+        SyncCollection(DetectedCloudDrives, drives.ToList(), d => d.RootPath, StringComparer.OrdinalIgnoreCase);
+        if (prevRoot is not null)
+        {
+            SelectedCloudDrive = DetectedCloudDrives.FirstOrDefault(d =>
+                string.Equals(d.RootPath, prevRoot, StringComparison.OrdinalIgnoreCase));
+        }
+
+        SelectedCloudDrive ??= DetectedCloudDrives.FirstOrDefault();
+        CloudBackupStatusText = DetectedCloudDrives.Count == 0
+            ? "No OneDrive, Google Drive, Dropbox, or iCloud Drive sync folder was found on this PC."
+            : $"Detected {DetectedCloudDrives.Count} cloud folder(s). Backup file: {SelectedCloudDrive?.BackupFilePath}";
+    }
+
+    partial void OnSelectedCloudDriveChanged(CloudDriveLocation? value)
+    {
+        if (value is not null)
+        {
+            CloudBackupStatusText = $"Ready: {value.BackupFilePath}";
+        }
+    }
+
+    public void SaveCloudBackup(string passphrase)
+    {
+        if (SelectedCloudDrive is null)
+        {
+            SetFeedback("No cloud sync folder selected. Click Refresh or check OneDrive/Google Drive/Dropbox/iCloud setup.", "Warning");
+            return;
+        }
+
+        try
+        {
+            var backup = _localPolicy.ExportBackup(DateTimeOffset.UtcNow);
+            CloudBackupHelper.SaveEncryptedBackup(SelectedCloudDrive.BackupFilePath, backup, passphrase);
+            CloudBackupStatusText = $"Saved encrypted backup at {DateTimeOffset.Now:t} -> {SelectedCloudDrive.BackupFilePath}";
+            SetFeedback($"Saved AES-256-GCM encrypted backup to {SelectedCloudDrive.ProviderName}.", "Success");
+        }
+        catch (Exception ex)
+        {
+            SetFeedback($"Cloud backup failed: {ex.Message}", "Error");
+        }
+    }
+
+    public async Task RestoreCloudBackupAsync(string passphrase, CancellationToken cancellationToken)
+    {
+        if (SelectedCloudDrive is null)
+        {
+            SetFeedback("No cloud sync folder selected.", "Warning");
+            return;
+        }
+
+        try
+        {
+            var payload = CloudBackupHelper.LoadEncryptedBackup(SelectedCloudDrive.BackupFilePath, passphrase);
+            var ok = await SendMutationAsync(IpcCommandType.ImportBackup, payload, cancellationToken);
+            if (ok)
+            {
+                CloudBackupStatusText = $"Restored encrypted backup from {SelectedCloudDrive.BackupFilePath}";
+            }
+        }
+        catch (Exception ex)
+        {
+            SetFeedback($"Cloud restore failed: {ex.Message}", "Error");
+        }
     }
 
     [RelayCommand]
@@ -2173,6 +2378,12 @@ public sealed partial class MainViewModel : ObservableObject
     private Task<bool> ApplyBrowserHardeningCoreAsync(CancellationToken cancellationToken)
     {
         var forced = SplitTokens(ForcedExtensionsInput);
+        var allowed = new HashSet<ManagedBrowserKind>();
+        if (AllowChromeBrowser) allowed.Add(ManagedBrowserKind.Chrome);
+        if (AllowEdgeBrowser) allowed.Add(ManagedBrowserKind.Edge);
+        if (AllowBraveBrowser) allowed.Add(ManagedBrowserKind.Brave);
+        if (AllowFirefoxBrowser) allowed.Add(ManagedBrowserKind.Firefox);
+
         var next = _localPolicy.Configuration.BrowserHardening with
         {
             ManagedBrowsersEnabled = ManagedBrowsersEnabled,
@@ -2189,6 +2400,7 @@ public sealed partial class MainViewModel : ObservableObject
             BlockInstallerDownloads = BlockInstallerDownloads,
             LockSafeSearchUrlParameters = LockSafeSearchUrlParameters,
             YouTubeMode = SelectedYouTubeMode,
+            AllowedManagedBrowsers = allowed,
             ForcedExtensions = forced
         };
         return SendMutationAsync(IpcCommandType.SetBrowserHardening, next, cancellationToken);
@@ -2244,6 +2456,17 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private Task SyncSystemClockAsync(CancellationToken cancellationToken) =>
         SendMutationAsync(IpcCommandType.SyncSystemClock, true, cancellationToken);
+
+    [RelayCommand]
+    private Task SyncTimeZoneAsync(CancellationToken cancellationToken) =>
+        SendMutationAsync(IpcCommandType.SyncTimeZone, true, cancellationToken);
+
+    [RelayCommand]
+    private Task ApplyBlockNotificationModeAsync(CancellationToken cancellationToken) =>
+        ApplyBlockNotificationModeCoreAsync(cancellationToken);
+
+    private Task<bool> ApplyBlockNotificationModeCoreAsync(CancellationToken cancellationToken) =>
+        SendMutationAsync(IpcCommandType.SetBlockNotificationMode, SelectedBlockNotificationMode, cancellationToken);
 
     [RelayCommand]
     private Task ApplyShieldsCoreAsync(CancellationToken cancellationToken) =>
@@ -2510,6 +2733,21 @@ public sealed partial class MainViewModel : ObservableObject
         await SendMutationAsync(
             IpcCommandType.ProtectFolder,
             new ProtectFolderDto(FolderPathInput.Trim(), displayName, SelectedFolderProtectionMode),
+            cancellationToken);
+    }
+
+    [RelayCommand]
+    private async Task GrantFolderUpdateWindowAsync(CancellationToken cancellationToken)
+    {
+        if (SelectedProtectedFolder is null)
+        {
+            SetFeedback("Select a protected folder in the list first.", "Warning");
+            return;
+        }
+
+        await SendMutationAsync(
+            IpcCommandType.GrantFolderUpdateWindow,
+            new GrantFolderUpdateWindowDto(SelectedProtectedFolder.Path, 15),
             cancellationToken);
     }
 
@@ -2963,11 +3201,55 @@ public sealed partial class MainViewModel : ObservableObject
                 string.Equals(p, selectedNetApp, StringComparison.OrdinalIgnoreCase));
         }
 
+        List<BlockedEventRecord> unseenBlocked = [];
+        if (!_hasInitialBlockedSnapshot)
+        {
+            foreach (var ev in snapshot.Stats.RecentBlockedEvents)
+            {
+                _seenBlockedEventIds.Add(ev.Id);
+            }
+
+            _hasInitialBlockedSnapshot = true;
+        }
+        else
+        {
+            foreach (var ev in snapshot.Stats.RecentBlockedEvents)
+            {
+                if (_seenBlockedEventIds.Add(ev.Id))
+                {
+                    unseenBlocked.Add(ev);
+                }
+            }
+
+            if (_seenBlockedEventIds.Count > 2000)
+            {
+                var keepIds = snapshot.Stats.RecentBlockedEvents.Select(e => e.Id).ToHashSet();
+                _seenBlockedEventIds.RemoveWhere(id => !keepIds.Contains(id));
+            }
+        }
+
         SyncCollection(AuditEntries, snapshot.AuditLog.AsEnumerable().Reverse().ToList(), e => e.Id);
         SyncCollection(RecentBlockedEvents, snapshot.Stats.RecentBlockedEvents.AsEnumerable().Reverse().ToList(), e => e.Id);
         RefreshAuditFilters();
         ConfirmSelectedPendingCommand.NotifyCanExecuteChanged();
         ApprovePendingNewAppCommand.NotifyCanExecuteChanged();
+
+        if (unseenBlocked.Count > 0 &&
+            snapshot.Configuration.BlockNotificationMode != BlockNotificationMode.Off &&
+            (DateTimeOffset.UtcNow - _lastToastUtc) >= TimeSpan.FromSeconds(2))
+        {
+            var newest = unseenBlocked.MaxBy(e => e.Timestamp);
+            if (newest is not null)
+            {
+                _lastToastUtc = DateTimeOffset.UtcNow;
+                NewBlockedEventToast?.Invoke(newest, snapshot.Configuration.BlockNotificationMode);
+            }
+        }
+
+        if (overwriteUserEdits || !_dirtySections.Contains("BlockNotifications"))
+        {
+            SelectedBlockNotificationMode = snapshot.Configuration.BlockNotificationMode;
+        }
 
         // During background 5s auto-refresh, don't clobber unsaved form inputs the user is actively typing!
         if (!overwriteUserEdits)
@@ -3074,7 +3356,12 @@ public sealed partial class MainViewModel : ObservableObject
         BlockInstallerDownloads = bh.BlockInstallerDownloads;
         LockSafeSearchUrlParameters = bh.LockSafeSearchUrlParameters;
         SelectedYouTubeMode = bh.YouTubeMode;
+        AllowChromeBrowser = bh.AllowedManagedBrowsers.Contains(ManagedBrowserKind.Chrome);
+        AllowEdgeBrowser = bh.AllowedManagedBrowsers.Contains(ManagedBrowserKind.Edge);
+        AllowBraveBrowser = bh.AllowedManagedBrowsers.Contains(ManagedBrowserKind.Brave);
+        AllowFirefoxBrowser = bh.AllowedManagedBrowsers.Contains(ManagedBrowserKind.Firefox);
         ForcedExtensionsInput = string.Join(", ", bh.ForcedExtensions.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        RebuildForcedExtensionItems();
 
         SelectedNewAppGuard = ab.NewAppGuard;
         BlockUnsignedOrTamperedApps = ab.BlockUnsignedOrTamperedApps;
@@ -3142,7 +3429,10 @@ public sealed partial class MainViewModel : ObservableObject
         nameof(DisableGuestAndProfileCreation) or nameof(DisableDeveloperTools) or nameof(BlockInternalEscapeRoutes) or
         nameof(BlockUnmanagedBrowsers) or nameof(BlockEmbeddedWebViewApps) or nameof(ProtectForcedExtensionSettingsOnDisk) or
         nameof(BlockInstallerDownloads) or nameof(LockSafeSearchUrlParameters) or nameof(ForceBrowserDoH) or
-        nameof(TextOnlyNoImagesMode) or nameof(SelectedYouTubeMode) or nameof(ForcedExtensionsInput) => "BrowserHardening",
+        nameof(TextOnlyNoImagesMode) or nameof(SelectedYouTubeMode) or nameof(ForcedExtensionsInput) or
+        nameof(AllowChromeBrowser) or nameof(AllowEdgeBrowser) or nameof(AllowBraveBrowser) or
+        nameof(AllowFirefoxBrowser) => "BrowserHardening",
+        nameof(SelectedBlockNotificationMode) => "BlockNotifications",
         nameof(FocusModeEnabled) or nameof(BlockUnsignedOrTamperedApps) or nameof(SelectedNewAppGuard) or
         nameof(AlwaysBlockedAppsInput) or nameof(FocusBlockedAppsInput) or nameof(ApprovedAppsInput) => "AppBlocker",
         nameof(ScheduleEnabled) or nameof(ScheduleStartHourText) or nameof(ScheduleStartMinuteText) or
@@ -3199,6 +3489,7 @@ public sealed partial class MainViewModel : ObservableObject
                     "Dns" => await ApplyDnsAndFirewallCoreAsync(cancellationToken),
                     "WebFilter" => await ApplyWebFilterCoreAsync(cancellationToken),
                     "BrowserHardening" => await ApplyBrowserHardeningCoreAsync(cancellationToken),
+                    "BlockNotifications" => await ApplyBlockNotificationModeCoreAsync(cancellationToken),
                     "AppBlocker" => await ApplyAppBlockerCoreAsync(cancellationToken),
                     "DailySchedule" => await ApplyDailyScheduleCoreAsync(cancellationToken),
                     "DailyAllowance" => await ApplyDailyAllowanceCoreAsync(cancellationToken),
@@ -3282,11 +3573,30 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private void RefreshRunningApps()
+    private async Task RefreshRunningAppsAsync()
+    {
+        var list = await Task.Run(AppIdentityInspector.ListInstalledAndRunningApps);
+        _allDiscoveredApps = list;
+        ApplyAppPickerFilter();
+    }
+
+    private void ApplyAppPickerFilter()
     {
         var prevPath = SelectedRunningApp?.ExecutablePath;
-        var list = AppIdentityInspector.ListRunningUserApps();
-        SyncCollection(RunningApps, list, a => a.ExecutablePath, StringComparer.OrdinalIgnoreCase);
+        var query = AppPickerSearchText.Trim();
+        IEnumerable<RunningAppOption> source = _allDiscoveredApps;
+        if (!string.IsNullOrWhiteSpace(query))
+        {
+            var terms = query.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            source = source.Where(a =>
+            {
+                var hay = $"{a.DisplayLabel} {a.ProcessName} {a.ExecutablePath}";
+                return terms.All(t => hay.Contains(t, StringComparison.OrdinalIgnoreCase));
+            });
+        }
+
+        var filtered = source.ToList();
+        SyncCollection(RunningApps, filtered, a => a.ExecutablePath, StringComparer.OrdinalIgnoreCase);
         if (prevPath is not null)
         {
             SelectedRunningApp = RunningApps.FirstOrDefault(a =>

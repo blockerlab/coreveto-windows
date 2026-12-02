@@ -845,7 +845,9 @@ public sealed class SecurityAndDnsUpgradesTests
         Assert.Equal(originalReady, vmEngine.PendingChanges[0].ReadyAt);
         Assert.Equal(originalExpires, vmEngine.PendingChanges[0].ExpiresAt);
         Assert.Equal(TimeSpan.Zero, vmEngine.PendingChanges[0].TentativeForwardShift);
-        Assert.Equal(1, vmEngine.PruneExpiredPendingChanges(resumedAt));
+        Assert.Equal(0, vmEngine.PruneExpiredPendingChanges(resumedAt));
+        Assert.Single(vmEngine.PendingChanges);
+        Assert.Equal(1, vmEngine.PruneExpiredPendingChanges(t0.AddHours(25)));
         Assert.Empty(vmEngine.PendingChanges);
 
         // 2. Real offline forward tamper (+2h ahead of real UTC) -> confirmed & retained until ReconcileAuthorizedClockSync fixes OS clock.
@@ -897,5 +899,185 @@ public sealed class SecurityAndDnsUpgradesTests
         var legacyJson = PolicyEngineJson.SerializeState(legacyEngine);
         var migrated = PolicyEngineJson.DeserializeState(legacyJson);
         Assert.Equal(CoreGuardConstants.DefaultRemoteListsBaseUrl, migrated.Configuration.RemoteLists.BaseUrl);
+    }
+
+    [Fact]
+    public void AutoApplyPendingChanges_24HourWindow_And_FolderProtectionHardening()
+    {
+        var t0 = new DateTimeOffset(2026, 12, 2, 12, 0, 0, TimeSpan.Zero);
+        var engine = new PolicyEngine();
+        Assert.Equal(TimeSpan.FromHours(24), CooldownSettings.ConfirmationWindow);
+
+        Assert.False(ResourceProtectionPolicy.IsSafeProtectableFolderPath(@"C:\Program Files\CoreGuard"));
+        Assert.False(ResourceProtectionPolicy.IsSafeProtectableFolderPath(@"C:\Program Files (x86)\CoreGuard\Sub"));
+        Assert.False(ResourceProtectionPolicy.IsSafeProtectableFolderPath(@"C:\ProgramData\CoreGuard"));
+        Assert.True(ResourceProtectionPolicy.IsSafeProtectableFolderPath(@"C:\Users\Public\SafeVault"));
+
+        engine.ProtectFolder(@"C:\Users\Public\SafeVault", "SafeVault", FolderProtectionMode.StrictImmutableVault, t0);
+        engine.ProtectApp(@"C:\Tools\SampleApp.exe", "SampleApp", immutable: true, pinnedThumbprint: "AABBCCDD", t0);
+        engine.SetDemoteAdminWhileLocked(true, t0);
+        engine.SetDnsEnabled(true, t0);
+
+        var protectedAppId = engine.Configuration.ResourceProtection.ProtectedApps[0].Id;
+        var folderWin = engine.GrantFolderUpdateWindow(@"C:\Users\Public\SafeVault", 15, t0);
+        var appWin = engine.GrantAppUpdateWindow(protectedAppId, 15, t0);
+        var adminWin = engine.RequestTemporaryAdminWindow(15, t0);
+        var manualDnsOff = engine.SetDnsEnabled(false, t0);
+
+        Assert.True(folderWin.QueuedChange!.AutoApplyWhenReady);
+        Assert.True(appWin.QueuedChange!.AutoApplyWhenReady);
+        Assert.True(adminWin.QueuedChange!.AutoApplyWhenReady);
+        Assert.False(manualDnsOff.QueuedChange!.AutoApplyWhenReady);
+
+        // Once cooldown ready time elapses (before 24h expiry), only auto-apply items apply automatically.
+        var applied = engine.ApplyReadyAutoPendingChanges(t0.AddHours(5));
+        Assert.Equal(3, applied);
+        Assert.NotNull(engine.Configuration.ResourceProtection.ProtectedFolders[0].UpdateWindowUntil);
+        Assert.NotNull(engine.Configuration.ResourceProtection.ProtectedApps[0].UpdateWindowUntil);
+        Assert.NotNull(engine.Configuration.Shields.TemporaryAdminWindowUntil);
+
+        // Manual loosening remains pending across the 24h confirmation window until explicitly confirmed.
+        Assert.Single(engine.PendingChanges);
+        Assert.Equal(manualDnsOff.QueuedChange.Id, engine.PendingChanges[0].Id);
+        Assert.True(engine.Configuration.Dns.Enabled);
+        Assert.True(engine.ConfirmPendingChange(manualDnsOff.QueuedChange.Id, t0.AddHours(5)).Succeeded);
+        Assert.False(engine.Configuration.Dns.Enabled);
+    }
+
+    [Fact]
+    public void AutoMultiIdentityTokens_SetTimeZoneTamper_FirefoxGeckoExtension_And_FullBackupImport()
+    {
+        var t0 = new DateTimeOffset(2026, 12, 2, 12, 0, 0, TimeSpan.Zero);
+
+        // 1. Auto multi-identity token blocks renamed copies and blocks impersonated allowlist renames.
+        var blockConfig = new PolicyConfiguration
+        {
+            AppBlocker = new AppBlockerPolicy
+            {
+                AlwaysBlockedAppIdentifiers =
+                [
+                    @"auto:signer=Distraction Corp|sha256=deadbeef1234|path=C:\Program Files\Distract\*|name=distract"
+                ],
+                ApprovedAppIdentifiers =
+                [
+                    @"auto:signer=Trusted IDE Inc|sha256=cafebabe5678|path=C:\Program Files\TrustedIDE\*|name=trustedide"
+                ]
+            },
+            BrowserHardening = new BrowserHardeningPolicy { ManagedBrowsersEnabled = true, BlockEmbeddedWebViewApps = true },
+            Shields = new ShieldProtectionPolicy { SystemTimeAndAuthProtectionEnabled = true }
+        };
+
+        var renamedBlocked = new ProcessInspectionInfo(
+            ProcessId: 101,
+            ProcessName: "totallynotdistract",
+            ExecutablePath: @"C:\Users\Test\Desktop\totallynotdistract.exe",
+            AuthenticodeValid: true,
+            AuthenticodeSigner: "CN=Distraction Corp",
+            Sha256Hash: "deadbeef1234");
+        var blockDecision = ProcessPolicyEvaluator.Evaluate(renamedBlocked, blockConfig, t0);
+        Assert.True(blockDecision.ShouldTerminate);
+
+        var impersonatedAllowed = new ProcessInspectionInfo(
+            ProcessId: 102,
+            ProcessName: "trustedide",
+            ExecutablePath: @"C:\Temp\FakeIDE\trustedide.exe",
+            OriginalFileName: "trustedide.exe",
+            AuthenticodeValid: false,
+            HasWebView2Engine: true,
+            Sha256Hash: "000011112222");
+        var allowBypassDecision = ProcessPolicyEvaluator.Evaluate(impersonatedAllowed, blockConfig, t0);
+        Assert.True(allowBypassDecision.ShouldTerminate);
+
+        // 2. Set-TimeZone CLI tamper is terminated when clock & timezone protection is active.
+        var tzShell = new ProcessInspectionInfo(
+            ProcessId: 103,
+            ProcessName: "powershell",
+            ExecutablePath: @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            CommandLine: "powershell.exe -Command \"Set-TimeZone -Id 'UTC'\"");
+        var tzDecision = ProcessPolicyEvaluator.Evaluate(tzShell, blockConfig, t0);
+        Assert.True(tzDecision.ShouldTerminate);
+
+        // 3. Bare Gecko {uuid} parses as FirefoxAddons, and BuildFirefoxPoliciesJson writes force_installed + install_url.
+        var parsedGuid = BrowserExtensionParser.Parse("{e7476172-097c-4b77-b56e-f5650945d51c}");
+        Assert.NotNull(parsedGuid);
+        Assert.Equal(ExtensionStoreKind.FirefoxAddons, parsedGuid!.Store);
+
+        var ffConfig = new PolicyConfiguration
+        {
+            BrowserHardening = new BrowserHardeningPolicy
+            {
+                ManagedBrowsersEnabled = true,
+                ForcedExtensions =
+                [
+                    "firefox:{e7476172-097c-4b77-b56e-f5650945d51c};https://addons.mozilla.org/firefox/downloads/file/123/ext.xpi"
+                ]
+            }
+        };
+        var ffJson = BrowserPolicyPayloadBuilder.BuildFirefoxPoliciesJson(ffConfig);
+        Assert.Contains("force_installed", ffJson, StringComparison.Ordinal);
+        Assert.Contains("https://addons.mozilla.org/firefox/downloads/file/123/ext.xpi", ffJson, StringComparison.Ordinal);
+        Assert.Contains("{e7476172-097c-4b77-b56e-f5650945d51c}", ffJson, StringComparison.Ordinal);
+
+        // 4. Full ImportBackup tightens BrowserHardening, AppBlocker, Shields, and BlockNotificationMode immediately.
+        var source = new PolicyEngine();
+        source.SetBlockNotificationMode(BlockNotificationMode.Detailed, t0);
+        source.SetBrowserHardening(
+            new BrowserHardeningPolicy { ManagedBrowsersEnabled = true, DisableIncognito = true },
+            t0);
+        source.SetAppBlocker(
+            new AppBlockerUpdateDto(
+                NewAppGuardMode.DelayBeforeLaunch,
+                ["discord"],
+                ["spotify"],
+                ["code"],
+                FocusModeEnabled: true,
+                BlockUnsignedOrTamperedApps: false),
+            t0);
+        var backup = source.ExportBackup(t0);
+
+        var target = new PolicyEngine();
+        var importRes = target.ImportBackup(backup, t0);
+        Assert.True(importRes.AppliedCount >= 3);
+        Assert.Equal(BlockNotificationMode.Detailed, target.Configuration.BlockNotificationMode);
+        Assert.True(target.Configuration.BrowserHardening.DisableIncognito);
+        Assert.True(target.Configuration.AppBlocker.FocusModeEnabled);
+        Assert.Contains("discord", target.Configuration.AppBlocker.AlwaysBlockedAppIdentifiers);
+    }
+
+    [Fact]
+    public void SharedHostDohPathBypass_ScopesActiveUpstreamToServiceOnly_AndSinkholesDohHostnames()
+    {
+        var strictDns = new DnsPolicy
+        {
+            Enabled = true,
+            Provider = DnsProvider.CleanBrowsingFamily,
+            FirewallMode = FirewallMode.StrictAntiBypass
+        };
+
+        var plan = WfpFilterPlanBuilder.Build(strictDns, [], captivePortalGraceActive: false);
+        Assert.True(plan.ScopeUpstreamDohToServiceOnly);
+        Assert.Contains(IPAddress.Parse("185.228.168.168"), plan.PermittedUpstreamDnsIps);
+        Assert.DoesNotContain(IPAddress.Parse("185.228.168.168"), plan.BlockedDohIpv4);
+        Assert.Contains(IPAddress.Parse("185.228.168.9"), plan.BlockedDohIpv4);
+        Assert.Contains(IPAddress.Parse("185.228.168.10"), plan.BlockedDohIpv4);
+
+        var disabledDns = new DnsPolicy
+        {
+            Enabled = false,
+            FirewallMode = FirewallMode.Standard,
+            BlockVpnTunnelPorts = true
+        };
+        var disabledPlan = WfpFilterPlanBuilder.Build(disabledDns, [], captivePortalGraceActive: false);
+        Assert.False(disabledPlan.ScopeUpstreamDohToServiceOnly);
+
+        var filter = new DnsFilterEngine();
+        filter.UpdateSnapshot(new PolicyConfiguration
+        {
+            Dns = strictDns
+        });
+
+        Assert.Equal(DnsDecisionKind.BlockSinkhole, filter.Evaluate("doh.cleanbrowsing.org").Kind);
+        Assert.Equal(DnsDecisionKind.BlockSinkhole, filter.Evaluate("dns.nextdns.io").Kind);
+        Assert.Equal(DnsDecisionKind.ForwardUpstream, filter.Evaluate("example.com").Kind);
     }
 }

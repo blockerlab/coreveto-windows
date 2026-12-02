@@ -16,17 +16,18 @@ public sealed class NtfsResourceProtector(
     ILogger<NtfsResourceProtector> logger,
     AuthenticodeVerifier authenticodeVerifier)
 {
+    private static readonly TimeSpan PeriodicReapplyInterval = TimeSpan.FromMinutes(5);
     private readonly HashSet<string> _trackedProtectedFolders = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, FolderProtectionMode> _appliedFolderModes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (FolderProtectionMode Mode, DateTimeOffset AppliedAtUtc)> _appliedFolderModes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DateTimeOffset> _appliedExecutableLocks = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _trackedProtectedApps = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _appliedExecutableLocks = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _lastTamperEventUtc = new(StringComparer.OrdinalIgnoreCase);
 
     public void Reconcile(
         ResourceProtectionPolicy policy,
         DateTimeOffset nowUtc,
         bool isUninstallAuthorized,
-        Action<string, string?, string?>? onAppVerification = null,
+        Action<string, string?, string?, string?>? onAppVerification = null,
         Action<BlockedEventRecord>? onTamperEvent = null)
     {
         var currentFolderPaths = policy.ProtectedFolders
@@ -47,23 +48,37 @@ public sealed class NtfsResourceProtector(
 
         foreach (var folder in policy.ProtectedFolders)
         {
-            if (!ResourceProtectionPolicy.IsSafeProtectableFolderPath(folder.Path) || !Directory.Exists(folder.Path))
+            if (!ResourceProtectionPolicy.IsSafeProtectableFolderPath(folder.Path) ||
+                !Directory.Exists(folder.Path) ||
+                IsReparsePoint(folder.Path))
             {
                 continue;
             }
 
-            if (isUninstallAuthorized)
+            var folderUpdateActive = folder.UpdateWindowUntil is { } folderUntil && nowUtc < folderUntil;
+            if (isUninstallAuthorized || folderUpdateActive)
             {
                 TryClearFolderDenyRules(folder.Path);
-                _trackedProtectedFolders.Remove(folder.Path);
+                if (isUninstallAuthorized)
+                {
+                    _trackedProtectedFolders.Remove(folder.Path);
+                }
+                else
+                {
+                    _trackedProtectedFolders.Add(folder.Path);
+                }
+
                 _appliedFolderModes.Remove(folder.Path);
             }
             else
             {
-                if (!_appliedFolderModes.TryGetValue(folder.Path, out var prevMode) || prevMode != folder.Mode)
+                var needsApply = !_appliedFolderModes.TryGetValue(folder.Path, out var prev) ||
+                                 prev.Mode != folder.Mode ||
+                                 nowUtc - prev.AppliedAtUtc >= PeriodicReapplyInterval;
+                if (needsApply)
                 {
                     TryApplyFolderProtection(folder.Path, folder.Mode);
-                    _appliedFolderModes[folder.Path] = folder.Mode;
+                    _appliedFolderModes[folder.Path] = (folder.Mode, nowUtc);
                 }
                 _trackedProtectedFolders.Add(folder.Path);
             }
@@ -86,7 +101,9 @@ public sealed class NtfsResourceProtector(
 
         foreach (var app in policy.ProtectedApps)
         {
-            if (string.IsNullOrWhiteSpace(app.ExecutablePath) || !File.Exists(app.ExecutablePath))
+            if (string.IsNullOrWhiteSpace(app.ExecutablePath) ||
+                !File.Exists(app.ExecutablePath) ||
+                IsReparsePoint(app.ExecutablePath))
             {
                 continue;
             }
@@ -94,10 +111,13 @@ public sealed class NtfsResourceProtector(
             var sig = authenticodeVerifier.VerifyFile(app.ExecutablePath);
             if (string.IsNullOrWhiteSpace(app.PinnedAuthenticodeThumbprint) && sig.IsValidSignature)
             {
-                onAppVerification?.Invoke(app.Id, sig.ThumbprintSha1, null);
+                onAppVerification?.Invoke(app.Id, sig.ThumbprintSha1, null, sig.SignerSubject);
             }
 
             var inUpdateWindow = app.UpdateWindowUntil is { } until && nowUtc < until;
+            var recentUpdateWindow = app.UpdateWindowUntil is { } pastUntil &&
+                                     nowUtc >= pastUntil &&
+                                     nowUtc - pastUntil <= TimeSpan.FromMinutes(10);
             if (!isUninstallAuthorized &&
                 !inUpdateWindow &&
                 !string.IsNullOrWhiteSpace(app.PinnedAuthenticodeThumbprint))
@@ -105,40 +125,69 @@ public sealed class NtfsResourceProtector(
                 if (!sig.IsValidSignature ||
                     !string.Equals(sig.ThumbprintSha1, app.PinnedAuthenticodeThumbprint, StringComparison.OrdinalIgnoreCase))
                 {
-                    var warn = $"Authenticode mismatch on protected executable {app.DisplayName}.";
-                    onAppVerification?.Invoke(app.Id, null, warn);
-                    if (!_lastTamperEventUtc.TryGetValue(app.Id, out var lastEvt) || nowUtc - lastEvt > TimeSpan.FromMinutes(5))
+                    // After an authorized update window ends, if the updated binary is signed by the same pinned publisher,
+                    // automatically re-pin the new certificate thumbprint instead of raising a false tamper alert.
+                    if (recentUpdateWindow &&
+                        sig.IsValidSignature &&
+                        !string.IsNullOrWhiteSpace(app.PinnedPublisherCn) &&
+                        !string.IsNullOrWhiteSpace(sig.SignerSubject) &&
+                        string.Equals(app.PinnedPublisherCn, sig.SignerSubject, StringComparison.OrdinalIgnoreCase))
                     {
-                        _lastTamperEventUtc[app.Id] = nowUtc;
-                        onTamperEvent?.Invoke(new BlockedEventRecord(
-                            Guid.NewGuid(),
-                            DateTimeOffset.Now,
-                            BlockedEventKind.TamperAttempt,
-                            app.DisplayName,
-                            warn));
+                        onAppVerification?.Invoke(app.Id, sig.ThumbprintSha1, null, sig.SignerSubject);
+                    }
+                    else
+                    {
+                        var warn = $"Authenticode mismatch on protected executable {app.DisplayName}.";
+                        onAppVerification?.Invoke(app.Id, null, warn, null);
+                        if (!_lastTamperEventUtc.TryGetValue(app.Id, out var lastEvt) || nowUtc - lastEvt > TimeSpan.FromMinutes(5))
+                        {
+                            _lastTamperEventUtc[app.Id] = nowUtc;
+                            onTamperEvent?.Invoke(new BlockedEventRecord(
+                                Guid.NewGuid(),
+                                DateTimeOffset.Now,
+                                BlockedEventKind.TamperAttempt,
+                                app.DisplayName,
+                                warn));
+                        }
                     }
                 }
-                else if (!string.IsNullOrEmpty(app.LastUpdateVerificationWarning))
+                else if (!string.IsNullOrEmpty(app.LastUpdateVerificationWarning) ||
+                         (string.IsNullOrWhiteSpace(app.PinnedPublisherCn) && !string.IsNullOrWhiteSpace(sig.SignerSubject)))
                 {
-                    onAppVerification?.Invoke(app.Id, null, null);
+                    onAppVerification?.Invoke(app.Id, null, null, sig.SignerSubject);
                 }
             }
 
             if (isUninstallAuthorized || !app.ProtectExecutableImmutable || inUpdateWindow)
             {
-                if (_appliedExecutableLocks.Remove(app.ExecutablePath) || isUninstallAuthorized)
+                if (_appliedExecutableLocks.Remove(app.ExecutablePath) || isUninstallAuthorized || inUpdateWindow)
                 {
                     TryClearFileDenyRules(app.ExecutablePath);
                 }
             }
             else
             {
-                if (_appliedExecutableLocks.Add(app.ExecutablePath))
+                var needsExeApply = !_appliedExecutableLocks.TryGetValue(app.ExecutablePath, out var lastExeUtc) ||
+                                    nowUtc - lastExeUtc >= PeriodicReapplyInterval;
+                if (needsExeApply)
                 {
                     TryApplyExecutableProtection(app.ExecutablePath);
+                    _appliedExecutableLocks[app.ExecutablePath] = nowUtc;
                 }
                 _trackedProtectedApps.Add(app.ExecutablePath);
             }
+        }
+    }
+
+    private static bool IsReparsePoint(string targetPath)
+    {
+        try
+        {
+            return (File.GetAttributes(targetPath) & FileAttributes.ReparsePoint) != 0;
+        }
+        catch
+        {
+            return true;
         }
     }
 

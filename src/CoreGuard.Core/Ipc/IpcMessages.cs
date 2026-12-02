@@ -48,7 +48,10 @@ public enum IpcCommandType
     DismissPendingNewApp,
     GetRemoteKeywords,
     GetHardwareSecurityAudit,
-    SyncSystemClock
+    SyncSystemClock,
+    SyncTimeZone,
+    GrantFolderUpdateWindow,
+    SetBlockNotificationMode
 }
 
 public sealed record SubmitGenericChangeDto(
@@ -71,6 +74,8 @@ public sealed record ProtectAppDto(
     string? PinnedAuthenticodeThumbprint = null);
 
 public sealed record GrantAppUpdateWindowDto(string AppId, int DurationMinutes = 15);
+
+public sealed record GrantFolderUpdateWindowDto(string Path, int DurationMinutes = 15);
 
 public sealed record DnsOptionsDto(
     bool DisableSmartMultiHomedNameResolution,

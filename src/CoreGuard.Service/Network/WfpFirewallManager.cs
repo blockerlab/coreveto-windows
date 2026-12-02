@@ -246,6 +246,24 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
                     }
                 }
 
+                // Prevent shared-host DoH path bypasses (e.g. doh.cleanbrowsing.org/doh/security-filter or /adult-filter,
+                // dns.nextdns.io/<other-profile>, freedns.controld.com/p0): only CoreGuard.Service.exe (Weight 14 ALE_APP_ID)
+                // may reach the active upstream DoH IP on TCP/UDP 443; every other process hits Weight 11 BLOCK.
+                if (plan.ScopeUpstreamDohToServiceOnly && selfAppIdBlob is not null)
+                {
+                    foreach (var upIp in plan.PermittedUpstreamDnsIps)
+                    {
+                        if (upIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                        {
+                            AddRemoteIpv4Block(engine, upIp, 443);
+                        }
+                        else if (upIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+                        {
+                            AddRemoteIpv6Block(engine, upIp, 443);
+                        }
+                    }
+                }
+
                 // 3. Block external & router DNS (UDP/TCP 53, TCP/UDP 853) on IPv4 + IPv6 (paired PERSISTENT + BOOTTIME) at WeightDnsPortBlock (13).
                 if (plan.BlockExternalDnsPorts)
                 {

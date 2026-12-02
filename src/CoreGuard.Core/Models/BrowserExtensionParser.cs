@@ -189,7 +189,7 @@ public static class BrowserExtensionParser
                 FriendlyName: null);
         }
 
-        if (trimmed.Contains('@') &&
+        if ((trimmed.Contains('@') || (trimmed.StartsWith('{') && trimmed.EndsWith('}') && trimmed.Length >= 8)) &&
             !trimmed.Contains("://", StringComparison.Ordinal) &&
             !trimmed.Any(char.IsWhiteSpace))
         {

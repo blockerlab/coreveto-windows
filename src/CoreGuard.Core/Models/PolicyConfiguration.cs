@@ -58,6 +58,13 @@ public enum CliSelfProtectionLevel
     Strict = 1
 }
 
+public enum BlockNotificationMode
+{
+    Off = 0,
+    Compact = 1,
+    Detailed = 2
+}
+
 public enum SettingsControlLockMode
 {
     Block,
@@ -428,6 +435,29 @@ public sealed record WebFilterPolicy
 
         return false;
     }
+
+    public bool Equals(WebFilterPolicy? other)
+    {
+        if (other is null) return false;
+        if (ReferenceEquals(this, other)) return true;
+        return BlockedDomains.SetEquals(other.BlockedDomains) &&
+               AllowedWebPatterns.SetEquals(other.AllowedWebPatterns) &&
+               BlockedKeywords.SetEquals(other.BlockedKeywords) &&
+               IgnoredKeywords.SetEquals(other.IgnoredKeywords) &&
+               AllowlistExemptsKeywords == other.AllowlistExemptsKeywords &&
+               AutoTrustSafeWindowsApps == other.AutoTrustSafeWindowsApps &&
+               TrustedScannerAppIdentifiers.SetEquals(other.TrustedScannerAppIdentifiers) &&
+               SafeSearchEnforced == other.SafeSearchEnforced &&
+               HostsProtectionEnabled == other.HostsProtectionEnabled &&
+               EnabledCategoryPacks.SetEquals(other.EnabledCategoryPacks) &&
+               KeywordScope == other.KeywordScope &&
+               SearchEngineMode == other.SearchEngineMode &&
+               ApprovedSearchEngineIds.SetEquals(other.ApprovedSearchEngineIds) &&
+               MixedServiceBlocks.SequenceEqual(other.MixedServiceBlocks);
+    }
+
+    public override int GetHashCode() => HashCode.Combine(
+        SafeSearchEnforced, HostsProtectionEnabled, KeywordScope, SearchEngineMode, AllowlistExemptsKeywords, AutoTrustSafeWindowsApps);
 }
 
 public sealed record RemoteBlocklistsPolicy
@@ -498,6 +528,34 @@ public sealed record BrowserHardeningPolicy
         BlockEmbeddedWebViewApps || BlockInternalBrowserEscapeRoutes || BlockInstallerDownloads ||
         YouTubeMode != YouTubeRestrictionMode.Unrestricted || LockSafeSearchUrlParameters ||
         BlockUnapprovedExtensions || AllowedManagedBrowsers.Count < 4;
+
+    public bool Equals(BrowserHardeningPolicy? other)
+    {
+        if (other is null) return false;
+        if (ReferenceEquals(this, other)) return true;
+        return ManagedBrowsersEnabled == other.ManagedBrowsersEnabled &&
+               DisableIncognito == other.DisableIncognito &&
+               DisableHistoryDeletion == other.DisableHistoryDeletion &&
+               DisableGuestAndProfileCreation == other.DisableGuestAndProfileCreation &&
+               DisableDeveloperTools == other.DisableDeveloperTools &&
+               TextOnlyNoImagesMode == other.TextOnlyNoImagesMode &&
+               ForcedExtensions.SetEquals(other.ForcedExtensions) &&
+               ForceBrowserDoH == other.ForceBrowserDoH &&
+               BlockUnmanagedBrowsers == other.BlockUnmanagedBrowsers &&
+               AutoDetectHeuristicBrowsers == other.AutoDetectHeuristicBrowsers &&
+               BlockEmbeddedWebViewApps == other.BlockEmbeddedWebViewApps &&
+               BlockedBrowserNames.SetEquals(other.BlockedBrowserNames) &&
+               BlockInternalBrowserEscapeRoutes == other.BlockInternalBrowserEscapeRoutes &&
+               BlockInstallerDownloads == other.BlockInstallerDownloads &&
+               YouTubeMode == other.YouTubeMode &&
+               LockSafeSearchUrlParameters == other.LockSafeSearchUrlParameters &&
+               AllowedManagedBrowsers.SetEquals(other.AllowedManagedBrowsers) &&
+               BlockUnapprovedExtensions == other.BlockUnapprovedExtensions &&
+               ProtectForcedExtensionSettingsOnDisk == other.ProtectForcedExtensionSettingsOnDisk;
+    }
+
+    public override int GetHashCode() => HashCode.Combine(
+        ManagedBrowsersEnabled, DisableIncognito, BlockUnmanagedBrowsers, BlockEmbeddedWebViewApps, YouTubeMode, LockSafeSearchUrlParameters);
 }
 
 public sealed record AppBlockerPolicy
@@ -612,6 +670,7 @@ public sealed record ProtectedAppEntry
     public bool ProtectExecutableImmutable { get; init; } = true;
     public DateTimeOffset? UpdateWindowUntil { get; init; }
     public string? PinnedAuthenticodeThumbprint { get; init; }
+    public string? PinnedPublisherCn { get; init; }
     public string? LastUpdateVerificationWarning { get; init; }
 }
 
@@ -620,6 +679,7 @@ public sealed record ProtectedFolderEntry
     public required string Path { get; init; }
     public required string DisplayName { get; init; }
     public FolderProtectionMode Mode { get; init; } = FolderProtectionMode.PreventFolderDeleteAllowAppWrites;
+    public DateTimeOffset? UpdateWindowUntil { get; init; }
 }
 
 public sealed record ResourceProtectionPolicy
@@ -664,7 +724,10 @@ public sealed record ResourceProtectionPolicy
             return false;
         }
 
-        if (normalized.StartsWith(@"C:\Windows\", StringComparison.OrdinalIgnoreCase))
+        if (normalized.StartsWith(@"C:\Windows\", StringComparison.OrdinalIgnoreCase) ||
+            normalized.StartsWith(@"C:\Program Files\CoreGuard", StringComparison.OrdinalIgnoreCase) ||
+            normalized.StartsWith(@"C:\Program Files (x86)\CoreGuard", StringComparison.OrdinalIgnoreCase) ||
+            normalized.StartsWith(@"C:\ProgramData\CoreGuard", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
@@ -698,6 +761,7 @@ public sealed record PolicyConfiguration
     public AppBlockerPolicy AppBlocker { get; init; } = new();
     public ShieldProtectionPolicy Shields { get; init; } = new();
     public ResourceProtectionPolicy ResourceProtection { get; init; } = new();
+    public BlockNotificationMode BlockNotificationMode { get; init; } = BlockNotificationMode.Compact;
 
     public bool HasActiveRestrictions =>
         Dns.HasActiveRestrictions ||

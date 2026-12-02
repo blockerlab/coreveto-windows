@@ -641,6 +641,38 @@ public sealed class NamedPipeIpcServer(
                     return new IpcResponse(request.RequestId, Ok: outcome.Succeeded, Message: outcome.Message);
                 }
 
+                case IpcCommandType.SyncTimeZone:
+                {
+                    var outcome = await timeSyncManager.SyncTimeZoneNowAsync(cancellationToken);
+                    TimeZoneInfo.ClearCachedData();
+                    if (outcome.Succeeded)
+                    {
+                        tamperWatcher.RequestImmediateReconcile("IPC SyncTimeZone");
+                    }
+                    return new IpcResponse(request.RequestId, Ok: outcome.Succeeded, Message: outcome.Message);
+                }
+
+                case IpcCommandType.GrantFolderUpdateWindow:
+                {
+                    var dto = DeserializePayload<GrantFolderUpdateWindowDto>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e =>
+                    {
+                        DefendClockBeforeAction(e, now);
+                        return e.GrantFolderUpdateWindow(dto.Path, dto.DurationMinutes, now);
+                    }, cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC GrantFolderUpdateWindow");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.SetBlockNotificationMode:
+                {
+                    var mode = DeserializePayload<BlockNotificationMode>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(
+                        e => e.SetBlockNotificationMode(mode, now),
+                        cancellationToken);
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
                 case IpcCommandType.CancelPendingChange:
                 {
                     var changeId = DeserializePayload<Guid>(request.PayloadJson);

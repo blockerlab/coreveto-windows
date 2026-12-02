@@ -1,7 +1,10 @@
 using System.Diagnostics;
 using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using Microsoft.Win32;
 
 namespace CoreGuard.App.Services;
 
@@ -25,6 +28,7 @@ public sealed record AppExecutableIdentity(
 
 public enum AppIdentityRuleMode
 {
+    AutoSmartIdentity,
     PublisherSignature,
     ExactSha256Hash,
     InstallFolderPath,
@@ -32,8 +36,9 @@ public enum AppIdentityRuleMode
 }
 
 /// <summary>
-/// Inspects local executables and running user processes so App Blocker rules can pin
-/// Authenticode Publisher, SHA-256 hash, install folder path, or PE metadata instead of weak .exe names.
+/// Inspects local executables, Start Menu / Registry installed applications, and running user processes
+/// so App Blocker rules can use smart multi-identity matching or pin Authenticode Publisher, SHA-256 hash,
+/// install folder path, or PE metadata instead of weak .exe names.
 /// </summary>
 public static class AppIdentityInspector
 {
@@ -42,6 +47,39 @@ public static class AppIdentityInspector
         "idle", "system", "registry", "smss", "csrss", "wininit", "services", "lsass",
         "svchost", "fontdrvhost", "dwm", "conhost", "coreguard.service", "coreguard.agent", "coreguard.app"
     };
+
+    private static readonly HashSet<string> NonAppExecutableSkip = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "msiexec", "cmd", "powershell", "pwsh", "conhost", "wscript", "cscript", "rundll32", "regsvr32"
+    };
+
+    public static List<RunningAppOption> ListInstalledAndRunningApps()
+    {
+        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var running = new List<RunningAppOption>();
+        foreach (var app in ListRunningUserApps())
+        {
+            var normalizedPath = NormalizePathSafe(app.ExecutablePath);
+            if (normalizedPath is null || !seenPaths.Add(normalizedPath))
+            {
+                continue;
+            }
+
+            var label = app.DisplayLabel.StartsWith("[Running] ", StringComparison.Ordinal)
+                ? app.DisplayLabel
+                : $"[Running] {app.DisplayLabel}";
+            running.Add(app with { ExecutablePath = normalizedPath, DisplayLabel = label });
+        }
+
+        var installed = new List<RunningAppOption>();
+        CollectStartMenuApps(seenPaths, installed);
+        CollectUninstallRegistryApps(seenPaths, installed);
+
+        var combined = new List<RunningAppOption>(running.Count + installed.Count);
+        combined.AddRange(running.OrderBy(a => a.DisplayLabel, StringComparer.OrdinalIgnoreCase));
+        combined.AddRange(installed.OrderBy(a => a.DisplayLabel, StringComparer.OrdinalIgnoreCase));
+        return combined;
+    }
 
     public static List<RunningAppOption> ListRunningUserApps()
     {
@@ -147,6 +185,7 @@ public static class AppIdentityInspector
 
     public static string BuildRuleToken(AppExecutableIdentity identity, AppIdentityRuleMode mode) => mode switch
     {
+        AppIdentityRuleMode.AutoSmartIdentity => BuildAutoSmartToken(identity),
         AppIdentityRuleMode.PublisherSignature => !string.IsNullOrWhiteSpace(identity.SignerCommonName)
             ? $"signer:{identity.SignerCommonName}"
             : (!string.IsNullOrWhiteSpace(identity.Sha256Hash) ? $"sha256:{identity.Sha256Hash}" : identity.ProcessName),
@@ -158,6 +197,357 @@ public static class AppIdentityInspector
             ? Path.GetFileNameWithoutExtension(identity.OriginalFileName)
             : identity.ProcessName
     };
+
+    private static string BuildAutoSmartToken(AppExecutableIdentity identity)
+    {
+        var parts = new List<string>(4);
+        if (!string.IsNullOrWhiteSpace(identity.SignerCommonName))
+        {
+            var signer = SanitizeAutoPart(identity.SignerCommonName);
+            if (!string.IsNullOrEmpty(signer))
+            {
+                parts.Add($"signer={signer}");
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(identity.Sha256Hash))
+        {
+            parts.Add($"sha256={identity.Sha256Hash.Trim()}");
+        }
+
+        var dir = Path.GetDirectoryName(identity.ExecutablePath)?.TrimEnd('\\');
+        if (!string.IsNullOrWhiteSpace(dir))
+        {
+            var safeDir = SanitizeAutoPart(dir);
+            if (!string.IsNullOrEmpty(safeDir))
+            {
+                parts.Add($"path={safeDir}\\*");
+            }
+        }
+
+        var rawName = !string.IsNullOrWhiteSpace(identity.OriginalFileName)
+            ? Path.GetFileNameWithoutExtension(identity.OriginalFileName)
+            : identity.ProcessName;
+        var safeName = SanitizeAutoPart(rawName);
+        if (!string.IsNullOrEmpty(safeName))
+        {
+            parts.Add($"name={safeName}");
+        }
+
+        return parts.Count > 0 ? "auto:" + string.Join('|', parts) : identity.ProcessName;
+    }
+
+    private static string SanitizeAutoPart(string? value) =>
+        string.IsNullOrWhiteSpace(value)
+            ? string.Empty
+            : value.Trim().Replace("|", string.Empty, StringComparison.Ordinal);
+
+    private static void CollectStartMenuApps(HashSet<string> seenPaths, List<RunningAppOption> installed)
+    {
+        var roots = new[]
+        {
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonStartMenu), "Programs"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs")
+        };
+
+        var shellType = Type.GetTypeFromProgID("WScript.Shell");
+        object? shellObj = null;
+        try
+        {
+            if (shellType is null)
+            {
+                return;
+            }
+
+            shellObj = Activator.CreateInstance(shellType);
+            if (shellObj is null || shellType is null)
+            {
+                return;
+            }
+
+            foreach (var root in roots)
+            {
+                if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
+                {
+                    continue;
+                }
+
+                foreach (var lnkPath in EnumerateFilesBounded(root, "*.lnk", maxDepth: 3))
+                {
+                    object? shortcut = null;
+                    try
+                    {
+                        shortcut = shellType.InvokeMember(
+                            "CreateShortcut",
+                            BindingFlags.InvokeMethod,
+                            null,
+                            shellObj,
+                            [lnkPath]);
+                        if (shortcut is null)
+                        {
+                            continue;
+                        }
+
+                        var targetObj = shortcut.GetType().InvokeMember(
+                            "TargetPath",
+                            BindingFlags.GetProperty,
+                            null,
+                            shortcut,
+                            null);
+                        var targetPath = targetObj as string;
+                        var displayName = Path.GetFileNameWithoutExtension(lnkPath);
+                        TryAddInstalledCandidate(targetPath, displayName, seenPaths, installed);
+                    }
+                    catch
+                    {
+                        // Skip unreadable or broken shortcuts.
+                    }
+                    finally
+                    {
+                        if (shortcut is not null && Marshal.IsComObject(shortcut))
+                        {
+                            Marshal.FinalReleaseComObject(shortcut);
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Ignore COM WScript.Shell initialization failure.
+        }
+        finally
+        {
+            if (shellObj is not null && Marshal.IsComObject(shellObj))
+            {
+                Marshal.FinalReleaseComObject(shellObj);
+            }
+        }
+    }
+
+    private static IEnumerable<string> EnumerateFilesBounded(string dir, string pattern, int maxDepth, int currentDepth = 0)
+    {
+        if (currentDepth > maxDepth)
+        {
+            yield break;
+        }
+
+        string[] files;
+        try
+        {
+            files = Directory.GetFiles(dir, pattern);
+        }
+        catch
+        {
+            yield break;
+        }
+
+        foreach (var f in files)
+        {
+            yield return f;
+        }
+
+        if (currentDepth == maxDepth)
+        {
+            yield break;
+        }
+
+        string[] subdirs;
+        try
+        {
+            subdirs = Directory.GetDirectories(dir);
+        }
+        catch
+        {
+            yield break;
+        }
+
+        foreach (var sub in subdirs)
+        {
+            foreach (var f in EnumerateFilesBounded(sub, pattern, maxDepth, currentDepth + 1))
+            {
+                yield return f;
+            }
+        }
+    }
+
+    private static void CollectUninstallRegistryApps(HashSet<string> seenPaths, List<RunningAppOption> installed)
+    {
+        const string uninstallSubKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+        (RegistryHive Hive, RegistryView View)[] locations =
+        [
+            (RegistryHive.LocalMachine, RegistryView.Registry64),
+            (RegistryHive.LocalMachine, RegistryView.Registry32),
+            (RegistryHive.CurrentUser, RegistryView.Default)
+        ];
+
+        foreach (var (hive, view) in locations)
+        {
+            try
+            {
+                using var baseKey = RegistryKey.OpenBaseKey(hive, view);
+                using var root = baseKey.OpenSubKey(uninstallSubKey, writable: false);
+                if (root is null)
+                {
+                    continue;
+                }
+
+                foreach (var subName in root.GetSubKeyNames())
+                {
+                    try
+                    {
+                        using var sub = root.OpenSubKey(subName, writable: false);
+                        var displayName = sub?.GetValue("DisplayName") as string;
+                        if (string.IsNullOrWhiteSpace(displayName))
+                        {
+                            continue;
+                        }
+
+                        var iconRaw = sub?.GetValue("DisplayIcon") as string;
+                        var exeCandidate = CleanExecutablePath(iconRaw);
+                        if (exeCandidate is not null &&
+                            TryAddInstalledCandidate(exeCandidate, displayName.Trim(), seenPaths, installed))
+                        {
+                            continue;
+                        }
+
+                        var installLocation = (sub?.GetValue("InstallLocation") as string)?.Trim().Trim('"');
+                        if (!string.IsNullOrWhiteSpace(installLocation) && Directory.Exists(installLocation))
+                        {
+                            var found = FindPrimaryExeInFolder(installLocation, displayName.Trim());
+                            if (found is not null)
+                            {
+                                TryAddInstalledCandidate(found, displayName.Trim(), seenPaths, installed);
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // Skip restricted uninstall subkeys.
+                    }
+                }
+            }
+            catch
+            {
+                // Skip inaccessible registry views.
+            }
+        }
+    }
+
+    private static string? CleanExecutablePath(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        var trimmed = raw.Trim();
+        if (trimmed.StartsWith('"'))
+        {
+            var closeQuote = trimmed.IndexOf('"', 1);
+            if (closeQuote > 1)
+            {
+                trimmed = trimmed[1..closeQuote];
+            }
+        }
+        else
+        {
+            var commaIdx = trimmed.LastIndexOf(',');
+            if (commaIdx > 0)
+            {
+                trimmed = trimmed[..commaIdx];
+            }
+        }
+
+        trimmed = Environment.ExpandEnvironmentVariables(trimmed.Trim().Trim('"'));
+        return trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? trimmed : null;
+    }
+
+    private static string? FindPrimaryExeInFolder(string folder, string displayName)
+    {
+        try
+        {
+            var candidates = Directory.GetFiles(folder, "*.exe", SearchOption.TopDirectoryOnly)
+                .Where(f =>
+                {
+                    var name = Path.GetFileNameWithoutExtension(f);
+                    return !ShouldSkipAppName(name);
+                })
+                .ToList();
+            if (candidates.Count == 0)
+            {
+                return null;
+            }
+
+            if (candidates.Count == 1)
+            {
+                return candidates[0];
+            }
+
+            var compactDisplay = new string(displayName.Where(char.IsLetterOrDigit).ToArray());
+            var matched = candidates.FirstOrDefault(c =>
+            {
+                var compactExe = new string(Path.GetFileNameWithoutExtension(c).Where(char.IsLetterOrDigit).ToArray());
+                return compactExe.Length >= 3 &&
+                       compactDisplay.Contains(compactExe, StringComparison.OrdinalIgnoreCase);
+            });
+            return matched;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool TryAddInstalledCandidate(
+        string? rawPath,
+        string? displayName,
+        HashSet<string> seenPaths,
+        List<RunningAppOption> installed)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            return false;
+        }
+
+        var normalized = NormalizePathSafe(Environment.ExpandEnvironmentVariables(rawPath));
+        if (normalized is null ||
+            !normalized.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+            !File.Exists(normalized))
+        {
+            return false;
+        }
+
+        var procName = Path.GetFileNameWithoutExtension(normalized);
+        if (ShouldSkipAppName(procName) || !seenPaths.Add(normalized))
+        {
+            return false;
+        }
+
+        var cleanTitle = string.IsNullOrWhiteSpace(displayName) ? procName : displayName.Trim();
+        installed.Add(new RunningAppOption(procName, normalized, $"[Installed] {cleanTitle} ({procName}.exe)"));
+        return true;
+    }
+
+    private static bool ShouldSkipAppName(string procName) =>
+        string.IsNullOrWhiteSpace(procName) ||
+        SelfAndSystemSkip.Contains(procName) ||
+        NonAppExecutableSkip.Contains(procName) ||
+        procName.StartsWith("coreguard", StringComparison.OrdinalIgnoreCase) ||
+        procName.StartsWith("unins", StringComparison.OrdinalIgnoreCase) ||
+        procName.Contains("uninstall", StringComparison.OrdinalIgnoreCase);
+
+    private static string? NormalizePathSafe(string rawPath)
+    {
+        try
+        {
+            return Path.GetFullPath(rawPath.Trim().Trim('"'));
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
     private static string? ExtractCommonName(string? subject)
     {
