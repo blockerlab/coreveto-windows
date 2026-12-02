@@ -449,6 +449,56 @@ public sealed class AuditFixRegressionTests
         Assert.True(sparseEngine.SetDnsEnabled(true, T0).AppliedImmediately);
     }
 
+    [Fact]
+    public void BrowserPolicyBuilder_RoutesViaLocalDnsEvenWhenForceBrowserDohSet_AndKeywordMatcherStripsZeroWidth()
+    {
+        var config = new PolicyConfiguration
+        {
+            Dns = new DnsPolicy { Enabled = true, FirewallMode = FirewallMode.StrictAntiBypass },
+            BrowserHardening = new BrowserHardeningPolicy { ManagedBrowsersEnabled = true, ForceBrowserDoH = true }
+        };
+
+        var chromePlan = BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Chrome);
+        Assert.Equal("off", chromePlan.StringPolicies["DnsOverHttpsMode"]);
+
+        var firefoxJson = BrowserPolicyPayloadBuilder.BuildFirefoxPoliciesJson(config);
+        Assert.Contains("\"Enabled\": false", firefoxJson, StringComparison.OrdinalIgnoreCase);
+
+        Assert.Equal("badword", CoreGuard.Core.Engine.CompiledKeywordMatcher.FindMatch(["b\u200Badw\u00ADord"], ["badword"]));
+    }
+
+    [Fact]
+    public void ReleaseSignatureVerifier_RejectsForeignProject_AndPreservesZipHashes()
+    {
+        var key = new byte[32];
+        System.Security.Cryptography.RandomNumberGenerator.Fill(key);
+        var pub = new Org.BouncyCastle.Crypto.Parameters.Ed25519PrivateKeyParameters(key, 0).GeneratePublicKey().GetEncoded();
+        var pubB64 = Convert.ToBase64String(pub);
+
+        var foreignManifest = new CoreGuard.Core.Security.ReleaseManifest(
+            Version: "1.0.1",
+            BuildNumber: 2,
+            AppBinarySha256: new string('a', 64),
+            ServiceBinarySha256: new string('b', 64),
+            AgentBinarySha256: new string('c', 64),
+            PublishedAtIso8601: "2026-12-02T23:00:00Z",
+            GitlabProject: "evil/fork");
+        var foreignEnv = CoreGuard.Core.Security.ReleaseSignatureVerifier.SignManifestForTesting(foreignManifest, key);
+        var foreignBytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(foreignEnv);
+        Assert.Throws<CoreGuard.Core.Security.ReleaseVerificationException>(() =>
+            CoreGuard.Core.Security.ReleaseSignatureVerifier.VerifyEnvelopeBytes(foreignBytes, pubB64));
+
+        var validManifest = foreignManifest with
+        {
+            GitlabProject = CoreGuard.Core.Security.ReleaseSignatureVerifier.OfficialGitlabProject,
+            ZipSha256ByRuntime = new Dictionary<string, string> { ["win-x64"] = new string('d', 64) }
+        };
+        var validEnv = CoreGuard.Core.Security.ReleaseSignatureVerifier.SignManifestForTesting(validManifest, key);
+        var validBytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(validEnv);
+        var verified = CoreGuard.Core.Security.ReleaseSignatureVerifier.VerifyEnvelopeBytes(validBytes, pubB64, "1.0.1");
+        Assert.Equal(new string('d', 64), verified.ZipSha256ByRuntime!["win-x64"]);
+    }
+
     private sealed class NonSeekableReadStream(Stream inner) : Stream
     {
         public override bool CanRead => true;

@@ -71,17 +71,22 @@ public sealed class AgentIpcClient
         }
     }
 
+    private static readonly TimeSpan IoTimeout = TimeSpan.FromSeconds(8);
+
     private static async Task<IpcResponse> SendAsync(IpcRequest request, CancellationToken cancellationToken)
     {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(IoTimeout);
+
         await using var pipe = new NamedPipeClientStream(
             serverName: ".",
             pipeName: CoreGuardConstants.IpcPipeName,
             direction: PipeDirection.InOut,
             options: PipeOptions.Asynchronous);
 
-        await pipe.ConnectAsync((int)ConnectTimeout.TotalMilliseconds, cancellationToken);
-        await IpcFraming.WriteFrameAsync(pipe, request, cancellationToken);
-        return await IpcFraming.ReadFrameAsync<IpcResponse>(pipe, cancellationToken)
+        await pipe.ConnectAsync((int)ConnectTimeout.TotalMilliseconds, timeoutCts.Token);
+        await IpcFraming.WriteFrameAsync(pipe, request, timeoutCts.Token);
+        return await IpcFraming.ReadFrameAsync<IpcResponse>(pipe, timeoutCts.Token)
             ?? new IpcResponse(request.RequestId, false, "Empty IPC response.");
     }
 }

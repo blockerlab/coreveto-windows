@@ -407,18 +407,25 @@ public sealed class WindowsTimeSyncManager(
             }
 
             CoreGuard.Service.Processes.WindowsProcessEnforcer.RegisterServiceOwnedPid(proc.Id);
-            var outTask = proc.StandardOutput.ReadToEndAsync();
-            var errTask = proc.StandardError.ReadToEndAsync();
-            if (!proc.WaitForExit(10_000))
+            try
             {
-                try { proc.Kill(entireProcessTree: true); } catch { /* ignore */ }
-                return (false, string.Empty, "Timed out.");
-            }
+                var outTask = proc.StandardOutput.ReadToEndAsync();
+                var errTask = proc.StandardError.ReadToEndAsync();
+                if (!proc.WaitForExit(10_000))
+                {
+                    try { proc.Kill(entireProcessTree: true); } catch { /* ignore */ }
+                    return (false, string.Empty, "Timed out.");
+                }
 
-            Task.WaitAll([outTask, errTask], millisecondsTimeout: 1_500);
-            return (proc.ExitCode == 0,
-                outTask.IsCompletedSuccessfully ? outTask.Result : string.Empty,
-                errTask.IsCompletedSuccessfully ? errTask.Result : string.Empty);
+                Task.WaitAll([outTask, errTask], millisecondsTimeout: 1_500);
+                return (proc.ExitCode == 0,
+                    outTask.IsCompletedSuccessfully ? outTask.Result : string.Empty,
+                    errTask.IsCompletedSuccessfully ? errTask.Result : string.Empty);
+            }
+            finally
+            {
+                CoreGuard.Service.Processes.WindowsProcessEnforcer.UnregisterServiceOwnedPid(proc.Id);
+            }
         }
         catch (Exception ex)
         {

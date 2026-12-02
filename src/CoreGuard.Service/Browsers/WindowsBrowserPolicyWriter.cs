@@ -229,6 +229,10 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
                 {
                     TryLockReadOnlyForNonSystem(policiesPath);
                 }
+                else if (!lockOnDisk && File.Exists(policiesPath) && IsLockedReadOnlyForNonSystem(policiesPath))
+                {
+                    TryRestoreInheritedAcl(policiesPath);
+                }
             }
             catch (Exception ex)
             {
@@ -299,6 +303,25 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
         catch (Exception ex)
         {
             logger.LogDebug(ex, "Could not harden NTFS ACL on {Path}.", filePath);
+        }
+    }
+
+    private void TryRestoreInheritedAcl(string filePath)
+    {
+        try
+        {
+            var info = new FileInfo(filePath);
+            var acl = info.GetAccessControl();
+            acl.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
+            foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+            {
+                acl.RemoveAccessRule(rule);
+            }
+            info.SetAccessControl(acl);
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "Could not restore inherited ACL on {Path}.", filePath);
         }
     }
 }

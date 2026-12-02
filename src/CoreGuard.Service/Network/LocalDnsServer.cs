@@ -434,9 +434,9 @@ public sealed class LocalDnsServer : ILocalDnsServer
                 }
             }
         }
-        finally
+        catch (Exception ex)
         {
-            _tcpConcurrency.Release();
+            _logger.LogDebug(ex, "TCP DNS client session failed.");
         }
     }
 

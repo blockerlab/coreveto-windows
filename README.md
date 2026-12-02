@@ -6,6 +6,11 @@ CoreGuard for Windows runs as a native Windows system service (`LocalSystem` in 
 
 Part of the open-source **CoreDPC / CoreGuard** ecosystem alongside [CoreDPC for Android](https://gitlab.com/blockerlab/coredpc) and [CoreGuard for macOS](https://gitlab.com/blockerlab/coreguard-mac), licensed under the **Apache License 2.0**.
 
+## Download & Install
+
+- **Official Releases (`win-x64`, `win-arm64`, `win-x86`):** [GitLab Releases](https://gitlab.com/blockerlab/coreguard-windows/-/releases)
+- Download the self-contained `.zip` package for your Windows architecture, extract it, and double-click **`Install-CoreGuard.cmd`** (or run `install-local-vm.ps1` as Administrator). No separate `.NET` runtime installation is required.
+
 ---
 
 ## Key Features (Product Overview)

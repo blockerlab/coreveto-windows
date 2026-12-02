@@ -37,6 +37,7 @@ public partial class BlockToastWindow : Window
             BlockedEventKind.ProcessTerminated => "App blocked",
             BlockedEventKind.KeywordMatch => "Content blocked",
             BlockedEventKind.TamperAttempt => "Tamper blocked",
+            BlockedEventKind.DnsBlocked => "DNS blocked",
             _ => "Blocked"
         };
 

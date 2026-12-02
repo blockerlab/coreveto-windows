@@ -519,10 +519,11 @@ public sealed class CompiledKeywordMatcher
 
     private static List<string> BuildTextVariants(string raw)
     {
-        var variants = new List<string>(2) { raw };
-        if (raw.Contains('+') || raw.Contains('%'))
+        var cleaned = StripInvisibleCharacters(raw);
+        var variants = new List<string>(2) { cleaned };
+        if (cleaned.Contains('+') || cleaned.Contains('%'))
         {
-            var plusDecoded = raw.Replace('+', ' ');
+            var plusDecoded = cleaned.Replace('+', ' ');
             string decoded;
             try
             {
@@ -533,7 +534,8 @@ public sealed class CompiledKeywordMatcher
                 decoded = plusDecoded;
             }
 
-            if (!string.IsNullOrEmpty(decoded) && !string.Equals(decoded, raw, StringComparison.Ordinal))
+            decoded = StripInvisibleCharacters(decoded);
+            if (!string.IsNullOrEmpty(decoded) && !string.Equals(decoded, cleaned, StringComparison.Ordinal))
             {
                 variants.Add(decoded);
             }
@@ -541,6 +543,44 @@ public sealed class CompiledKeywordMatcher
 
         return variants;
     }
+
+    private static string StripInvisibleCharacters(string input)
+    {
+        if (string.IsNullOrEmpty(input))
+        {
+            return input;
+        }
+
+        var hasInvisible = false;
+        foreach (var ch in input)
+        {
+            if (IsInvisibleFormattingChar(ch))
+            {
+                hasInvisible = true;
+                break;
+            }
+        }
+
+        if (!hasInvisible)
+        {
+            return input;
+        }
+
+        var buffer = new char[input.Length];
+        var len = 0;
+        foreach (var ch in input)
+        {
+            if (!IsInvisibleFormattingChar(ch))
+            {
+                buffer[len++] = ch;
+            }
+        }
+
+        return new string(buffer, 0, len);
+    }
+
+    private static bool IsInvisibleFormattingChar(char ch) =>
+        ch is '\u00AD' or '\u200B' or '\u200C' or '\u200D' or '\u200E' or '\u200F' or '\u2060' or '\uFEFF';
 
     private bool IsTextExemptedByAllowlist(string raw)
     {

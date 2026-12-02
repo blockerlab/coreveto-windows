@@ -77,7 +77,8 @@ public sealed record ReleaseManifest(
     string AgentBinarySha256,
     string PublishedAtIso8601,
     string GitlabProject,
-    string? InstallerSha256 = null);
+    string? InstallerSha256 = null,
+    IReadOnlyDictionary<string, string>? ZipSha256ByRuntime = null);
 
 public sealed record SignedReleaseEnvelope(
     string KeyId,
@@ -212,6 +213,14 @@ public static class ReleaseSignatureVerifier
             throw new ReleaseVerificationException(
                 ReleaseVerificationErrorKind.MalformedEnvelope,
                 "Signed manifest contains an invalid semantic version.");
+        }
+
+        if (!string.Equals(manifest.GitlabProject?.Trim(), OfficialGitlabProject, StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(manifest.GitlabProject?.Trim(), "blockerguy/coreguard-windows", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ReleaseVerificationException(
+                ReleaseVerificationErrorKind.MalformedEnvelope,
+                $"Signed manifest belongs to unexpected project '{manifest.GitlabProject}'.");
         }
 
         if (!string.IsNullOrWhiteSpace(currentInstalledVersion))

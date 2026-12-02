@@ -2068,7 +2068,7 @@
                                                     <StackPanel>
                                                         <TextBlock Text="{Binding Path}" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
                                                         <TextBlock Text="{Binding Mode}" FontSize="12" Foreground="{StaticResource CoreGuardTextSecondary}" />
-                                                        <TextBlock Text="{Binding UpdateWindowUntil, StringFormat='Update Window until (UTC): {0:u}', TargetNullValue=''}" FontSize="11" Foreground="{StaticResource CoreGuardWarningBrush}" />
+                                                        <TextBlock Text="{Binding UpdateWindowUntil, Converter={StaticResource LocalDateTime}, StringFormat='Update Window until: {0}', TargetNullValue=''}" FontSize="11" Foreground="{StaticResource CoreGuardWarningBrush}" />
                                                     </StackPanel>
                                                 </DataTemplate>
                                             </ListBox.ItemTemplate>
@@ -2122,7 +2122,7 @@
                                                         <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
                                                         <TextBlock Text="{Binding ExecutablePath}" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" />
                                                         <TextBlock Text="{Binding PinnedAuthenticodeThumbprint, StringFormat='Pinned SHA-1: {0}'}" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" />
-                                                        <TextBlock Text="{Binding UpdateWindowUntil, StringFormat='Update Window until (UTC): {0:u}', TargetNullValue=''}" FontSize="11" Foreground="{StaticResource CoreGuardWarningBrush}" />
+                                                        <TextBlock Text="{Binding UpdateWindowUntil, Converter={StaticResource LocalDateTime}, StringFormat='Update Window until: {0}', TargetNullValue=''}" FontSize="11" Foreground="{StaticResource CoreGuardWarningBrush}" />
                                                         <TextBlock Text="{Binding LastUpdateVerificationWarning}" FontSize="11" Foreground="{StaticResource CoreGuardWarningBrush}" TextWrapping="Wrap" />
                                                     </StackPanel>
                                                 </DataTemplate>

@@ -951,7 +951,7 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
 
     private static string BuildFingerprint(WfpFilterPlan plan) =>
         $"{plan.EnforcementActive}|{plan.BlockExternalDnsPorts}|{plan.BlockQuicUdp443}|{plan.BlockVpnTunnelPorts}|" +
-        $"{plan.BlockAllOutboundWeb}|{plan.AllowlistOnlyWeb}|" +
+        $"{plan.BlockAllOutboundWeb}|{plan.AllowlistOnlyWeb}|{plan.ScopeUpstreamDohToServiceOnly}|" +
         $"{string.Join(',', plan.BlockedDohIpv4.Select(i => i.ToString()).OrderBy(s => s, StringComparer.Ordinal))}|" +
         $"{string.Join(',', plan.BlockedDohIpv6.Select(i => i.ToString()).OrderBy(s => s, StringComparer.Ordinal))}|" +
         $"{string.Join(',', plan.PermittedUpstreamDnsIps.Select(i => i.ToString()).OrderBy(s => s, StringComparer.Ordinal))}|" +

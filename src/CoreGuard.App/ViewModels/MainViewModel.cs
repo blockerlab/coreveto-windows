@@ -1660,7 +1660,7 @@ public sealed partial class MainViewModel : ObservableObject
                     DisableGuestAndProfileCreation = true,
                     DisableDeveloperTools = true,
                     BlockInternalBrowserEscapeRoutes = true,
-                    ForceBrowserDoH = true,
+                    ForceBrowserDoH = !selection.EnableDns && curBh.ForceBrowserDoH,
                     LockSafeSearchUrlParameters = true,
                     ProtectForcedExtensionSettingsOnDisk = selection.EnableHostsAndImmutability || curBh.ProtectForcedExtensionSettingsOnDisk,
                     ForcedExtensions = curBh.ForcedExtensions
@@ -2841,19 +2841,25 @@ public sealed partial class MainViewModel : ObservableObject
             var keyB64 = string.IsNullOrWhiteSpace(ReleasePublicKeyInput)
                 ? CoreGuardConstants.ReleaseSigningPublicKeyBase64
                 : ReleasePublicKeyInput.Trim();
-            var manifest = ReleaseSignatureVerifier.VerifyEnvelopeBytes(envBytes, keyB64);
+            var currentInstalled = typeof(MainViewModel).Assembly.GetName().Version is { } asmVer
+                ? $"{asmVer.Major}.{asmVer.Minor}.{asmVer.Build}"
+                : null;
+            var manifest = ReleaseSignatureVerifier.VerifyEnvelopeBytes(envBytes, keyB64, currentInstalled);
 
             var pkgPath = ReleasePackagePathInput.Trim();
             if (!string.IsNullOrWhiteSpace(pkgPath) && File.Exists(pkgPath))
             {
                 var pkgName = Path.GetFileName(pkgPath);
                 var actualHex = ReleaseSignatureVerifier.ComputeFileSha256Hex(pkgPath);
+                var matchedZipRuntime = manifest.ZipSha256ByRuntime?
+                    .FirstOrDefault(kv => string.Equals(kv.Value, actualHex, StringComparison.OrdinalIgnoreCase)).Key;
                 string? matchedRole =
                     string.Equals(actualHex, manifest.AppBinarySha256, StringComparison.OrdinalIgnoreCase) ? "CoreGuard.App" :
                     string.Equals(actualHex, manifest.ServiceBinarySha256, StringComparison.OrdinalIgnoreCase) ? "CoreGuard.Service" :
                     string.Equals(actualHex, manifest.AgentBinarySha256, StringComparison.OrdinalIgnoreCase) ? "CoreGuard.Agent" :
                     !string.IsNullOrWhiteSpace(manifest.InstallerSha256) &&
                     string.Equals(actualHex, manifest.InstallerSha256, StringComparison.OrdinalIgnoreCase) ? "CoreGuard Setup Installer" :
+                    !string.IsNullOrWhiteSpace(matchedZipRuntime) ? $"CoreGuard Portable Package ({matchedZipRuntime})" :
                     null;
 
                 if (matchedRole is not null)
@@ -2862,7 +2868,7 @@ public sealed partial class MainViewModel : ObservableObject
                 }
                 else
                 {
-                    ReleaseVerificationResultText = $"Envelope OK (v{manifest.Version} #{manifest.BuildNumber}); '{pkgName}' SHA-256 ({actualHex[..16]}...) is not listed in App/Service/Agent/Installer hashes.";
+                    ReleaseVerificationResultText = $"Envelope OK (v{manifest.Version} #{manifest.BuildNumber}); '{pkgName}' SHA-256 ({actualHex[..16]}...) is not listed in App/Service/Agent/Installer/ZIP hashes.";
                 }
             }
             else

@@ -218,6 +218,7 @@ public partial class MainWindow : Window
 
             NewPasscodeBox.Password = string.Empty;
             OverridePasscodeBox.Password = string.Empty;
+            DashboardOverridePasscodeBox.Password = string.Empty;
             RecoveryPassphraseBox.Password = string.Empty;
             CloudBackupPassphraseBox.Password = string.Empty;
             _viewModel.RecoveryCardPayloadText = string.Empty;
@@ -770,7 +771,7 @@ public partial class MainWindow : Window
         _pickerTimer.Start();
     }
 
-    private void OnPickerTimerTick(object? sender, EventArgs e)
+    private async void OnPickerTimerTick(object? sender, EventArgs e)
     {
         if (!_viewModel.IsElementPickerActive)
         {
@@ -795,11 +796,6 @@ public partial class MainWindow : Window
                 if (!hovered.BoundingRectangle.IsEmpty)
                 {
                     _highlightOverlay ??= new PickerHighlightWindow();
-                    if (!_highlightOverlay.IsVisible)
-                    {
-                        _highlightOverlay.Show();
-                    }
-
                     var label = string.IsNullOrWhiteSpace(hovered.ElementName) ? hovered.ControlType : hovered.ElementName;
                     _highlightOverlay.UpdateTarget(hovered.BoundingRectangle, $"{hovered.ProcessName}: {label}", this);
                 }
@@ -833,9 +829,9 @@ public partial class MainWindow : Window
                 if (hovered is not null)
                 {
                     var dlg = new ElementPickerRuleDialog(_viewModel) { Owner = this };
-                    if (dlg.ShowDialog() == true && _viewModel.CanSubmitActions)
+                    if (dlg.ShowDialog() == true)
                     {
-                        _ = _viewModel.AddEncodedSettingsRuleCommand.ExecuteAsync(null);
+                        await _viewModel.AddEncodedSettingsRuleCommand.ExecuteAsync(null);
                     }
                 }
             }

@@ -109,9 +109,9 @@ public static class BrowserPolicyPayloadBuilder
             dwords["ForceYouTubeRestrict"] = bh.YouTubeMode == YouTubeRestrictionMode.Strict ? 2 : 1;
         }
 
-        // Disable browser-level external DoH bypass when CoreGuard DNS is active so traffic goes through
-        // CoreGuard's local 127.0.0.1:53 filtering DNS + WFP lock.
-        if (config.Dns.Enabled && !bh.ForceBrowserDoH)
+        // When CoreGuard DNS is active, route browsers through CoreGuard's local 127.0.0.1:53 filtering
+        // DoH proxy + WFP lock (direct browser DoH would be blocked by WFP ScopeUpstreamDohToServiceOnly).
+        if (config.Dns.Enabled)
         {
             strings["DnsOverHttpsMode"] = "off";
         }
@@ -320,7 +320,7 @@ public static class BrowserPolicyPayloadBuilder
                 policies["DisableForgetButton"] = true;
             }
 
-            if (config.Dns.Enabled && !bh.ForceBrowserDoH)
+            if (config.Dns.Enabled)
             {
                 policies["DNSOverHTTPS"] = new { Enabled = false, Locked = true };
             }

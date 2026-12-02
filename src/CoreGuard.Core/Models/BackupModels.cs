@@ -62,7 +62,8 @@ public enum BlockedEventKind
 {
     ProcessTerminated,
     KeywordMatch,
-    TamperAttempt
+    TamperAttempt,
+    DnsBlocked
 }
 
 public sealed record BlockedEventRecord(
@@ -79,6 +80,7 @@ public sealed class EnforcementStats
     public int TotalProcessBlocks { get; set; }
     public int TotalKeywordBlocks { get; set; }
     public int TotalTamperBlocks { get; set; }
+    public int TotalDnsBlocks { get; set; }
     public List<BlockedEventRecord> RecentBlockedEvents { get; init; } = [];
 
     public void Record(BlockedEventRecord record)
@@ -93,6 +95,9 @@ public sealed class EnforcementStats
                 break;
             case BlockedEventKind.TamperAttempt:
                 TotalTamperBlocks++;
+                break;
+            case BlockedEventKind.DnsBlocked:
+                TotalDnsBlocks++;
                 break;
         }
 

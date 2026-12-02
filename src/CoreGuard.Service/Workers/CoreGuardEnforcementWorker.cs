@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using CoreGuard.Core.Models;
 using CoreGuard.Core.Security;
 using CoreGuard.Service.Browsers;
@@ -48,6 +49,7 @@ public sealed class CoreGuardEnforcementWorker(
     private DateTimeOffset _lastOnlineClockCheckUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastClockAnchorPersistUtc = DateTimeOffset.MinValue;
     private bool _pendingOnlineClockVerification;
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _recentDnsBlockLogUtc = new(StringComparer.OrdinalIgnoreCase);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -55,6 +57,7 @@ public sealed class CoreGuardEnforcementWorker(
 
         await stateStore.InitializeAsync(stoppingToken);
         localDnsServer.OnAllowlistIpsChanged = () => tamperWatcher.RequestImmediateReconcile("Allowlist IP resolved");
+        localDnsServer.OnQueryBlocked = (domain, reason) => RecordDnsBlockSafely(domain, reason);
         tamperWatcher.Start(stoppingToken);
         etwProcessMonitor.Start(stoppingToken);
 
@@ -203,6 +206,50 @@ public sealed class CoreGuardEnforcementWorker(
         }
     }
 
+    private void RecordDnsBlockSafely(string domain, string reason)
+    {
+        if (string.IsNullOrWhiteSpace(domain))
+        {
+            return;
+        }
+
+        var nowUtc = DateTimeOffset.UtcNow;
+        if (_recentDnsBlockLogUtc.TryGetValue(domain, out var lastLog) && (nowUtc - lastLog) < TimeSpan.FromSeconds(10))
+        {
+            return;
+        }
+        _recentDnsBlockLogUtc[domain] = nowUtc;
+        if (_recentDnsBlockLogUtc.Count > 512)
+        {
+            foreach (var old in _recentDnsBlockLogUtc.Where(kv => (nowUtc - kv.Value) > TimeSpan.FromMinutes(5)).Select(kv => kv.Key).ToList())
+            {
+                _recentDnsBlockLogUtc.TryRemove(old, out _);
+            }
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var record = new BlockedEventRecord(
+                    Guid.NewGuid(),
+                    DateTimeOffset.Now,
+                    BlockedEventKind.DnsBlocked,
+                    domain.Trim(),
+                    string.IsNullOrWhiteSpace(reason) ? "Blocked by CoreGuard local DNS filter" : reason);
+                await stateStore.MutateAsync(engine =>
+                {
+                    engine.Stats.Record(record);
+                    return true;
+                }, CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(ex, "Failed persisting DNS block record for {Domain}.", domain);
+            }
+        }, CancellationToken.None);
+    }
+
     private async Task PersistProcessEnforcementResultsAsync(
         List<BlockedEventRecord> blockedEvents,
         List<PendingNewAppCandidate> pendingNewApps,
@@ -319,13 +366,13 @@ public sealed class CoreGuardEnforcementWorker(
                     var tickNow = checked((long)PInvoke.GetTickCount64());
                     var tamperConfirmed = await stateStore.MutateAsync(engine =>
                     {
-                        engine.ReconcileOnlineClockConsensus(
+                        var confirmed = engine.ReconcileOnlineClockConsensus(
                             DateTimeOffset.UtcNow,
                             realUtc,
                             tickNow,
                             stateStore.BootSessionId);
                         config = engine.Configuration;
-                        return true;
+                        return confirmed;
                     }, cancellationToken);
 
                     if (tamperConfirmed &&

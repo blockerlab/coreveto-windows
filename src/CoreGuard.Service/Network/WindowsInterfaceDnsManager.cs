@@ -186,7 +186,7 @@ public sealed class WindowsInterfaceDnsManager(ILogger<WindowsInterfaceDnsManage
     {
         using var proc = Process.Start(new ProcessStartInfo
         {
-            FileName = "netsh.exe",
+            FileName = Path.Combine(Environment.SystemDirectory, "netsh.exe"),
             Arguments = arguments,
             UseShellExecute = false,
             RedirectStandardOutput = true,

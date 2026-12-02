@@ -65,6 +65,18 @@ public sealed class ScreenElementPickerService
         }
 
         var processName = TryGetProcessName((int)pid);
+        if (string.Equals(processName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase))
+        {
+            var realPid = ResolveUwpChildProcessId(hwnd, pid);
+            if (realPid > 0 && realPid != SelfPid)
+            {
+                var uwpName = TryGetProcessName((int)realPid);
+                if (!string.IsNullOrWhiteSpace(uwpName))
+                {
+                    processName = uwpName;
+                }
+            }
+        }
         var windowTitle = ReadWindowTitle(hwnd);
 
         try
@@ -84,7 +96,7 @@ public sealed class ScreenElementPickerService
 
             var walker = TreeWalker.ControlViewWalker;
             var current = leaf;
-            for (var depth = 0; depth < 5 && current is not null; depth++)
+            for (var depth = 0; depth < 12 && current is not null; depth++)
             {
                 var cName = current.Current.Name;
                 var cAutoId = current.Current.AutomationId;
@@ -98,9 +110,11 @@ public sealed class ScreenElementPickerService
                 }
 
                 string? cVal = null;
+                bool hasInteractivePattern = cToggle is not null;
                 if (current.TryGetCurrentPattern(ValuePattern.Pattern, out var vObj) && vObj is ValuePattern vp)
                 {
                     cVal = vp.Current.Value;
+                    hasInteractivePattern = true;
                 }
                 else if (current.TryGetCurrentPattern(SelectionPattern.Pattern, out var sObj) && sObj is SelectionPattern sp)
                 {
@@ -109,6 +123,24 @@ public sealed class ScreenElementPickerService
                     {
                         cVal = sel[0].Current.Name;
                     }
+                    hasInteractivePattern = true;
+                }
+                else if (current.TryGetCurrentPattern(RangeValuePattern.Pattern, out var rvObj) && rvObj is RangeValuePattern rvp)
+                {
+                    cVal = rvp.Current.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    hasInteractivePattern = true;
+                }
+                else if (current.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var siObj) && siObj is SelectionItemPattern sip)
+                {
+                    if (sip.Current.IsSelected && !string.IsNullOrWhiteSpace(cName))
+                    {
+                        cVal = cName;
+                    }
+                    hasInteractivePattern = true;
+                }
+                else if (current.TryGetCurrentPattern(InvokePattern.Pattern, out _))
+                {
+                    hasInteractivePattern = true;
                 }
 
                 if (string.IsNullOrWhiteSpace(bestName) && !string.IsNullOrWhiteSpace(cName))
@@ -132,7 +164,7 @@ public sealed class ScreenElementPickerService
                     bestValue = cVal.Trim();
                 }
 
-                if (cToggle is not null || !string.IsNullOrWhiteSpace(cVal))
+                if (hasInteractivePattern && (!string.IsNullOrWhiteSpace(cName) || !string.IsNullOrWhiteSpace(cAutoId)))
                 {
                     // Prefer the interactive parent control's type & name if present.
                     if (!string.IsNullOrWhiteSpace(cName)) bestName = cName.Trim();
@@ -178,6 +210,28 @@ public sealed class ScreenElementPickerService
             return string.Empty;
         }
     }
+
+    private static uint ResolveUwpChildProcessId(nint frameHwnd, uint hostPid)
+    {
+        uint resolved = 0;
+        _ = EnumChildWindows(frameHwnd, (childHwnd, lParam) =>
+        {
+            _ = GetWindowThreadProcessId(childHwnd, out var childPid);
+            if (childPid != 0 && childPid != hostPid)
+            {
+                resolved = childPid;
+                return false;
+            }
+            return true;
+        }, nint.Zero);
+        return resolved;
+    }
+
+    private delegate bool EnumWindowsProc(nint hWnd, nint lParam);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumChildWindows(nint hwndParent, EnumWindowsProc lpEnumFunc, nint lParam);
 
     private static string ReadWindowTitle(nint hwnd)
     {
