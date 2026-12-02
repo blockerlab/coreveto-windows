@@ -5,7 +5,7 @@
 ;   ISCC.exe /DMyAppVersion=1.0.0 /DMyAppRid=win-x86 installer\CoreGuard.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "1.0.0"
 #endif
 
 #ifndef MyAppRid

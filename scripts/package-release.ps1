@@ -4,7 +4,7 @@
     Builds, tests, publishes, packages (Inno Setup 6), and optionally Ed25519-signs CoreGuard for Windows.
 #>
 param(
-    [string]$Version = "0.1.0",
+    [string]$Version = "1.0.0",
     [int]$BuildNumber = 1,
     [ValidateSet("win-x64", "win-arm64", "win-x86")]
     [string]$Runtime = "win-x64",

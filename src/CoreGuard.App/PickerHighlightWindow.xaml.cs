@@ -43,7 +43,13 @@ public partial class PickerHighlightWindow : Window
 
     public void UpdateTarget(Rect screenPixelsRect, string caption, Visual dpiReference)
     {
-        if (screenPixelsRect.IsEmpty || screenPixelsRect.Width <= 1 || screenPixelsRect.Height <= 1)
+        if (screenPixelsRect.IsEmpty ||
+            !double.IsFinite(screenPixelsRect.Left) ||
+            !double.IsFinite(screenPixelsRect.Top) ||
+            !double.IsFinite(screenPixelsRect.Width) ||
+            !double.IsFinite(screenPixelsRect.Height) ||
+            screenPixelsRect.Width <= 1 ||
+            screenPixelsRect.Height <= 1)
         {
             if (IsVisible)
             {

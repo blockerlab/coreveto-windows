@@ -2,7 +2,6 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
-        xmlns:conv="clr-namespace:CoreGuard.App.Converters"
         Title="CoreGuard for Windows"
         Icon="pack://application:,,,/Assets/CoreGuard.ico"
         Width="980"
@@ -12,11 +11,6 @@
         Background="{StaticResource CoreGuardWindowBackground}"
         Foreground="{StaticResource CoreGuardTextPrimary}"
         WindowStartupLocation="Manual">
-    <Window.Resources>
-        <conv:LocalDateTimeConverter x:Key="LocalDateTime" />
-        <conv:ZeroCountToVisibilityConverter x:Key="ZeroCountToVis" />
-        <BooleanToVisibilityConverter x:Key="BoolToVis" />
-    </Window.Resources>
 
     <Grid Background="{StaticResource CoreGuardWindowBackground}">
         <Grid.ColumnDefinitions>
