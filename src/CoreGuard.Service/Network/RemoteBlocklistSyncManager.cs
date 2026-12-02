@@ -3,6 +3,7 @@ using System.Text.Json;
 using CoreGuard.Core;
 using CoreGuard.Core.Engine;
 using CoreGuard.Core.Models;
+using CoreGuard.Core.Services;
 using Microsoft.Extensions.Logging;
 
 namespace CoreGuard.Service.Network;
@@ -272,7 +273,10 @@ public sealed class RemoteBlocklistSyncManager(
 
                 if (feed.Id.EndsWith("_keywords", StringComparison.Ordinal))
                 {
-                    keywords.Add(line.ToLowerInvariant());
+                    if (!RemoteKeywordFilter.ShouldExcludeRemoteKeyword(line))
+                    {
+                        keywords.Add(line.ToLowerInvariant());
+                    }
                 }
                 else if (feed.Id == "adult_subreddits")
                 {

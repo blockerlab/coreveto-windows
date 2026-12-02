@@ -223,6 +223,7 @@ public sealed record WebFilterPolicy
     public HashSet<string> IgnoredKeywords { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public bool AllowlistExemptsKeywords { get; init; } = true;
     public bool AutoTrustSafeWindowsApps { get; init; } = true;
+    public bool ScanTypedTextFields { get; init; } = true;
     public HashSet<string> TrustedScannerAppIdentifiers { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public bool SafeSearchEnforced { get; init; }
     public bool HostsProtectionEnabled { get; init; }
@@ -446,6 +447,7 @@ public sealed record WebFilterPolicy
                IgnoredKeywords.SetEquals(other.IgnoredKeywords) &&
                AllowlistExemptsKeywords == other.AllowlistExemptsKeywords &&
                AutoTrustSafeWindowsApps == other.AutoTrustSafeWindowsApps &&
+               ScanTypedTextFields == other.ScanTypedTextFields &&
                TrustedScannerAppIdentifiers.SetEquals(other.TrustedScannerAppIdentifiers) &&
                SafeSearchEnforced == other.SafeSearchEnforced &&
                HostsProtectionEnabled == other.HostsProtectionEnabled &&
@@ -457,7 +459,7 @@ public sealed record WebFilterPolicy
     }
 
     public override int GetHashCode() => HashCode.Combine(
-        SafeSearchEnforced, HostsProtectionEnabled, KeywordScope, SearchEngineMode, AllowlistExemptsKeywords, AutoTrustSafeWindowsApps);
+        SafeSearchEnforced, HostsProtectionEnabled, KeywordScope, SearchEngineMode, AllowlistExemptsKeywords, AutoTrustSafeWindowsApps, ScanTypedTextFields);
 }
 
 public sealed record RemoteBlocklistsPolicy

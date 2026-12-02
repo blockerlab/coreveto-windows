@@ -207,7 +207,8 @@ internal static class Program
                     continue;
                 }
 
-                var includeFocusedText = policy.WebFilter.KeywordScope == KeywordBlockingScope.BrowsersAndWindowContent;
+                var includeFocusedText = policy.WebFilter.ScanTypedTextFields &&
+                    policy.WebFilter.KeywordScope == KeywordBlockingScope.BrowsersAndWindowContent;
                 var fg = scanner.CaptureForegroundWindow(
                     includeFocusedText,
                     shouldSkipUia: (name, exePath) =>
@@ -235,7 +236,7 @@ internal static class Program
                     textList.Add(fg.BrowserAddressBarUrl);
                 }
 
-                if ((includeFocusedText || isBrowser) && !string.IsNullOrWhiteSpace(fg.FocusedElementText))
+                if (policy.WebFilter.ScanTypedTextFields && (includeFocusedText || isBrowser) && !string.IsNullOrWhiteSpace(fg.FocusedElementText))
                 {
                     textList.Add(fg.FocusedElementText);
                 }

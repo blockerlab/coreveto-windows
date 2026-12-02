@@ -229,9 +229,22 @@ public sealed class WindowsProcessEnforcer(
                 var isNonTempWindows = IsNonTempWindowsBinary(exePath);
                 if (!isNonTempWindows)
                 {
+                    if (config.BrowserHardening.BlockEmbeddedWebViewApps ||
+                        (config.BrowserHardening.BlockUnmanagedBrowsers && config.BrowserHardening.AutoDetectHeuristicBrowsers))
+                    {
+                        var artifacts = artifactInspector.InspectRuntimeArtifacts(proc, exePath);
+                        packageFamilyName = artifacts.PackageFamilyName;
+                        hasBrowserEngine = artifacts.HasEmbeddedBrowserEngine;
+                        hasWebView2 = artifacts.HasWebView2Engine;
+                    }
+
                     var needsSignatureCheck =
                         config.AppBlocker.BlockUnsignedOrTamperedApps ||
-                        NeedsSignatureRule(config);
+                        NeedsSignatureRule(config) ||
+                        (config.BrowserHardening.BlockEmbeddedWebViewApps &&
+                         config.WebFilter.AutoTrustSafeWindowsApps &&
+                         (hasWebView2 || hasBrowserEngine) &&
+                         IsWindowsInboxStoreOrProgramFilesMicrosoft(exePath));
                     if (needsSignatureCheck)
                     {
                         var sig = authenticodeVerifier.VerifyFile(exePath);
@@ -243,15 +256,6 @@ public sealed class WindowsProcessEnforcer(
                     if (ProcessPolicyEvaluator.NeedsSha256Hashing(config))
                     {
                         sha256Hash = TryComputeCachedSha256(exePath, lastWrite);
-                    }
-
-                    if (config.BrowserHardening.BlockEmbeddedWebViewApps ||
-                        (config.BrowserHardening.BlockUnmanagedBrowsers && config.BrowserHardening.AutoDetectHeuristicBrowsers))
-                    {
-                        var artifacts = artifactInspector.InspectRuntimeArtifacts(proc, exePath);
-                        packageFamilyName = artifacts.PackageFamilyName;
-                        hasBrowserEngine = artifacts.HasEmbeddedBrowserEngine;
-                        hasWebView2 = artifacts.HasWebView2Engine;
                     }
                 }
             }
@@ -339,6 +343,14 @@ public sealed class WindowsProcessEnforcer(
                !norm.StartsWith(@"C:\Windows\System32\Tasks\", StringComparison.OrdinalIgnoreCase) &&
                !norm.StartsWith(@"C:\Windows\System32\spool\drivers\color\", StringComparison.OrdinalIgnoreCase) &&
                !norm.StartsWith(@"C:\Windows\Registration\CRMLog\", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsWindowsInboxStoreOrProgramFilesMicrosoft(string exePath)
+    {
+        var norm = exePath.Trim().Replace('/', '\\');
+        return norm.StartsWith(@"C:\Program Files\WindowsApps\", StringComparison.OrdinalIgnoreCase) ||
+               norm.StartsWith(@"C:\Program Files\Microsoft\", StringComparison.OrdinalIgnoreCase) ||
+               norm.StartsWith(@"C:\Program Files (x86)\Microsoft\", StringComparison.OrdinalIgnoreCase);
     }
 
     private static readonly HashSet<string> CommandLineInspectTargets = new(StringComparer.OrdinalIgnoreCase)

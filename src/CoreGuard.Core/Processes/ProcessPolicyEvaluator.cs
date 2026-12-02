@@ -302,8 +302,11 @@ public static class ProcessPolicyEvaluator
                 .SelectMany(k => ManagedBrowserTokens.TryGetValue(k, out var t) ? t : [])
                 .Any(canonicalTokens.Contains);
             var isApproved = MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers, isAllowlist: true) is not null;
+            var isSafeMicrosoftInboxWebView =
+                config.WebFilter.AutoTrustSafeWindowsApps &&
+                IsSafeMicrosoftInboxWebViewApp(proc, canonicalTokens);
 
-            if (!isAllowedManaged && !isApproved)
+            if (!isAllowedManaged && !isApproved && !isSafeMicrosoftInboxWebView)
             {
                 return new ProcessEnforcementDecision(
                     true,
@@ -781,5 +784,69 @@ public static class ProcessPolicyEvaluator
         }
 
         return true;
+    }
+
+    private static bool IsSafeMicrosoftInboxWebViewApp(
+        ProcessInspectionInfo proc,
+        IReadOnlySet<string> canonicalTokens)
+    {
+        if (string.IsNullOrWhiteSpace(proc.ExecutablePath))
+        {
+            return false;
+        }
+
+        var isKnownBrowser = ManagedBrowserTokens.Values
+            .SelectMany(v => v)
+            .Any(canonicalTokens.Contains);
+        if (isKnownBrowser)
+        {
+            return false;
+        }
+
+        var normalized = proc.ExecutablePath.Trim().Replace('/', '\\');
+        const string windowsAppsPrefix = @"C:\Program Files\WindowsApps\";
+        var inWindowsApps = normalized.StartsWith(windowsAppsPrefix, StringComparison.OrdinalIgnoreCase);
+        var inMicrosoftProgramFiles =
+            normalized.StartsWith(@"C:\Program Files\Microsoft\", StringComparison.OrdinalIgnoreCase) ||
+            normalized.StartsWith(@"C:\Program Files (x86)\Microsoft\", StringComparison.OrdinalIgnoreCase);
+
+        if (!inWindowsApps && !inMicrosoftProgramFiles)
+        {
+            return false;
+        }
+
+        if (proc.AuthenticodeValid == true &&
+            !string.IsNullOrWhiteSpace(proc.AuthenticodeSigner) &&
+            (proc.AuthenticodeSigner.Contains("Microsoft Corporation", StringComparison.OrdinalIgnoreCase) ||
+             proc.AuthenticodeSigner.Contains("Microsoft Windows", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        if (inWindowsApps)
+        {
+            var remainder = normalized[windowsAppsPrefix.Length..];
+            var slashIdx = remainder.IndexOf('\\');
+            var packageFolder = slashIdx > 0 ? remainder[..slashIdx] : remainder;
+            var familyOrFolder = !string.IsNullOrWhiteSpace(proc.PackageFamilyName)
+                ? proc.PackageFamilyName.Trim()
+                : packageFolder;
+
+            var isMicrosoftPackage =
+                familyOrFolder.StartsWith("Microsoft.", StringComparison.OrdinalIgnoreCase) ||
+                familyOrFolder.StartsWith("MicrosoftWindows.", StringComparison.OrdinalIgnoreCase);
+            var hasMicrosoftPublisherHash =
+                familyOrFolder.Contains("_8wekyb3d8bbwe", StringComparison.OrdinalIgnoreCase) ||
+                familyOrFolder.Contains("_cw5n1h2txyewy", StringComparison.OrdinalIgnoreCase);
+
+            // Widgets / WidgetService / Copilot / PhoneExperienceHost live in TrustedInstaller-protected
+            // C:\Program Files\WindowsApps\Microsoft* packages with official Microsoft Store publisher IDs.
+            if (isMicrosoftPackage && hasMicrosoftPublisherHash)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

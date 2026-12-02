@@ -217,6 +217,9 @@ public static class BrowserPolicyPayloadBuilder
 
             if (parsed.Store == ExtensionStoreKind.BuiltInPreset)
             {
+                var chromiumUpdateUrl = browserKind == ManagedBrowserKind.Edge
+                    ? BrowserExtensionParser.EdgeUpdateUrl
+                    : BrowserExtensionParser.ChromeUpdateUrl;
                 switch (parsed.FriendlyName)
                 {
                     case "uBlock Origin Lite":
@@ -224,9 +227,7 @@ public static class BrowserPolicyPayloadBuilder
                             browserKind == ManagedBrowserKind.Edge
                                 ? "ddkjannfhhnihujecfhbmklehcfjeoed"
                                 : "ddkjiahejlhfcafbddmgiahcphecmpfh",
-                            browserKind == ManagedBrowserKind.Edge
-                                ? BrowserExtensionParser.EdgeUpdateUrl
-                                : BrowserExtensionParser.ChromeUpdateUrl);
+                            chromiumUpdateUrl);
                         break;
                     case "uBlock Origin":
                         // Chrome deprecated MV2 uBlock Origin; map Chrome to uBlock Origin Lite automatically.
@@ -242,6 +243,21 @@ public static class BrowserPolicyPayloadBuilder
                         {
                             AddForcedChromiumExt("cjpalhdlnbpafiamejdnhcphjbkeiagm", BrowserExtensionParser.ChromeUpdateUrl);
                         }
+                        break;
+                    case "Plucky Lite":
+                        if (browserKind == ManagedBrowserKind.Edge)
+                        {
+                            AddForcedChromiumExt("mbiehjpcjnckjbpegnahbjgeddpmeigj", BrowserExtensionParser.EdgeUpdateUrl);
+                        }
+                        break;
+                    case "AdGuard AdBlocker":
+                        AddForcedChromiumExt("bgnkhhnnamicmpeenaelnjfhikgbkllg", chromiumUpdateUrl);
+                        break;
+                    case "BlockSite":
+                        AddForcedChromiumExt("eiimnmioipafcokbfikbljfdeojpcgbh", chromiumUpdateUrl);
+                        break;
+                    case "Blocksi AI Web Filter":
+                        AddForcedChromiumExt("celjchjgliegnlalhjegfcaacphgdkij", chromiumUpdateUrl);
                         break;
                 }
             }
@@ -377,6 +393,15 @@ public static class BrowserPolicyPayloadBuilder
                     {
                         installation_mode = "force_installed",
                         install_url = "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi"
+                    };
+                }
+                else if (parsed.Store == ExtensionStoreKind.BuiltInPreset &&
+                         parsed.FriendlyName == "AdGuard AdBlocker")
+                {
+                    extSettings["adguardadblocker@adguard.com"] = new
+                    {
+                        installation_mode = "force_installed",
+                        install_url = "https://addons.mozilla.org/firefox/downloads/latest/adguard-adblocker/latest.xpi"
                     };
                 }
                 else if (parsed.Store == ExtensionStoreKind.FirefoxAddons)

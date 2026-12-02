@@ -888,9 +888,14 @@
                                         <CheckBox Content="Hide Windows Security / Defender page" IsChecked="{Binding HideSettingsDefender}" Margin="0,2" />
                                     </UniformGrid>
 
-                                    <TextBlock Text="Additional Settings &amp; Element Picker Rules (comma-separated)" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ui:TextBox PlaceholderText="lock_on:set time automatically, date &amp; time, proxy, vpn, other users, recovery"
+                                    <TextBlock Text="Additional Settings &amp; Element Picker Rules (one rule per line)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                    <ui:TextBox PlaceholderText="lock_on:set time automatically&#x0a;date &amp; time&#x0a;proxy&#x0a;vpn"
                                                 Text="{Binding BlockedSettingsItemsInput, UpdateSourceTrigger=PropertyChanged}"
+                                                AcceptsReturn="True"
+                                                TextWrapping="Wrap"
+                                                MinHeight="72"
+                                                MaxHeight="150"
+                                                VerticalScrollBarVisibility="Auto"
                                                 Margin="0,0,0,4" />
                                     <TextBlock Text="Use the checkboxes above for whole Settings pages, or build button/toggle-level rules in Element Picker (you can leave Date &amp; Time visible and lock only the 'Set time automatically' switch)."
                                                Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,12" />
@@ -994,21 +999,16 @@
                 <TabItem Header="Element Picker">
                     <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto">
                         <StackPanel MaxWidth="940" HorizontalAlignment="Stretch">
-                            <TextBlock Text="Element Picker &amp; Control Lock Rule Builder" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
+                            <TextBlock Text="Element Picker &amp; Control Locks" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
 
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel>
                                     <DockPanel Margin="0,0,0,6">
-                                        <Button DockPanel.Dock="Right"
-                                                Style="{StaticResource CoreGuardInfoButtonStyle}"
-                                                Click="OnInfoButtonClick"
-                                                Tag="CoreGuard's Desktop Session Guard automatically closes blocked Settings pages, re-locks toggled switches (even if changed in the background), blocks clicks on guarded controls, and intercepts TrapClose targets immediately." />
-                                        <Border DockPanel.Dock="Right" Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="AUTOMATIC" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
-                                        <TextBlock Text="{Binding AgentStatusText, StringFormat='Desktop Session Guard Status: {0}'}" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                        <Border DockPanel.Dock="Right" Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="{Binding AgentStatusText, StringFormat='GUARD: {0}'}" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                        <TextBlock Text="How Element Picker Works" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
                                     </DockPanel>
-                                    <TextBlock Text="Runs automatically in your desktop session to enforce Windows Settings toggles, desktop app controls, and blocked keywords. Stays on Standby until you enable Settings Guard or add Blocked Keywords."
-                                               TextWrapping="Wrap"
-                                               Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                    <TextBlock Text="Lock individual Windows Settings switches (like 'Set time automatically' or Defender toggles) or buttons inside any app without hiding the whole page:" TextWrapping="Wrap" Foreground="{StaticResource CoreGuardTextSecondary}" Margin="0,0,0,6" />
+                                    <TextBlock Text="1. Use a Quick 1-Click Lock below for common Windows Settings switches, OR&#x0a;2. Start the Live Screen Picker, hover any switch/button on screen, and press F8 — a popup opens automatically to choose how to lock it.&#x0a;3. CoreGuard's Desktop Session Guard stays active in the background and snaps locked toggles back if anything changes them." TextWrapping="Wrap" FontSize="12.5" Foreground="{StaticResource CoreGuardTextPrimary}" LineHeight="19" />
                                 </StackPanel>
                             </Border>
 
@@ -1018,18 +1018,39 @@
                                         <Button DockPanel.Dock="Right"
                                                 Style="{StaticResource CoreGuardInfoButtonStyle}"
                                                 Click="OnInfoButtonClick"
-                                                Tag="1. Click Start Live Screen Picker.&#x0a;2. Hover any toggle, slider, button, or tab in Windows Settings or desktop apps — CoreGuard reads its live label, current ON/OFF state, and text value automatically.&#x0a;3. Press F8 (or Ctrl+Shift+Click) to open the Capture Rule Popup where you pick LockOn, LockOff, LockValue, Block, or TrapClose and add the rule in 1 click." />
-                                        <Border DockPanel.Dock="Right" Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="POPUP WORKFLOW" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
-                                        <TextBlock Text="1. Live Screen Picker (Press F8 to Capture &amp; Configure)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                                Tag="One-click rules automatically enable Settings Guard and keep the control locked in your chosen state even if changed in the background." />
+                                        <Border DockPanel.Dock="Right" Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="1-CLICK" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                        <TextBlock Text="1. Quick Windows Settings Locks" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
                                     </DockPanel>
-                                    <TextBlock Text="Click Start, hover over any switch/button/tab (you'll see a live highlight box + current state), and press F8 or Ctrl+Shift+Click — a popup opens immediately so you can configure and lock it."
+                                    <TextBlock Text="Recommended common protections — click any preset to add and enforce immediately:" Style="{StaticResource CoreGuardFieldHintStyle}" />
+                                    <WrapPanel Margin="0,4,0,2">
+                                        <ui:Button Content="+ Lock 'Set time automatically' ON" Appearance="Secondary" Command="{Binding AddPresetLockSetTimeAutoCommand}" Margin="0,0,8,6" />
+                                        <ui:Button Content="+ Lock SmartScreen ON" Appearance="Secondary" Command="{Binding AddPresetLockSmartScreenCommand}" Margin="0,0,8,6" />
+                                        <ui:Button Content="+ Block Proxy Settings" Appearance="Secondary" Command="{Binding AddPresetBlockProxyPageCommand}" Margin="0,0,8,6" />
+                                        <ui:Button Content="+ Block VPN Settings" Appearance="Secondary" Command="{Binding AddPresetBlockVpnPageCommand}" Margin="0,0,8,6" />
+                                        <ui:Button Content="+ Block Date &amp; Time Page" Appearance="Secondary" Command="{Binding AddPresetBlockDateAndTimePageCommand}" Margin="0,0,8,6" />
+                                    </WrapPanel>
+                                </StackPanel>
+                            </Border>
+
+                            <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
+                                <StackPanel IsEnabled="{Binding CanSubmitActions}">
+                                    <DockPanel Margin="0,0,0,4">
+                                        <Button DockPanel.Dock="Right"
+                                                Style="{StaticResource CoreGuardInfoButtonStyle}"
+                                                Click="OnInfoButtonClick"
+                                                Tag="Step 1: Click Start Live Screen Picker.&#x0a;Step 2: Move your cursor over any toggle, dropdown, button, or tab in Windows Settings or an app (CoreGuard highlights it and reads its live ON/OFF state or value).&#x0a;Step 3: Press F8 (or Ctrl+Shift+Click). A Capture Popup opens automatically where you pick Lock ON, Lock OFF, Lock Exact Value, Block, or Close Window on Match.&#x0a;Step 4: Press Esc anytime if you want to cancel picking without adding a rule." />
+                                        <Border DockPanel.Dock="Right" Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="F8 POPUP" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                        <TextBlock Text="2. Live Screen Picker (Capture Any Control)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                    </DockPanel>
+                                    <TextBlock Text="1. Click Start   •   2. Open Settings or your target app &amp; hover the control   •   3. Press F8 to open the Lock Popup (Esc to cancel)"
                                                Style="{StaticResource CoreGuardFieldHintStyle}" />
 
                                     <WrapPanel Margin="0,4,0,10">
                                         <ui:Button Click="OnToggleElementPickerClick" Appearance="Primary" Margin="0,0,8,6">
                                             <ui:Button.Style>
                                                 <Style TargetType="ui:Button" BasedOn="{StaticResource {x:Type ui:Button}}">
-                                                    <Setter Property="Content" Value="Start Live Screen Picker (F8 / Ctrl+Shift+Click / Esc)" />
+                                                    <Setter Property="Content" Value="Start Live Screen Picker (Hover Control &amp; Press F8)" />
                                                     <Style.Triggers>
                                                         <DataTrigger Binding="{Binding IsElementPickerActive}" Value="True">
                                                             <Setter Property="Content" Value="Stop Screen Picker (Esc to Cancel)" />
@@ -1052,10 +1073,10 @@
                                         <Button DockPanel.Dock="Right"
                                                 Style="{StaticResource CoreGuardInfoButtonStyle}"
                                                 Click="OnInfoButtonClick"
-                                                Tag="LockOn / LockOff / LockValue actively snap the control back to your chosen state (both on click and in background sweeps). TrapClose minimizes/closes the window if opened." />
-                                        <TextBlock Text="2. Active Guarded Controls &amp; Rules" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                                Tag="How rule prefixes work:&#x0a;• lock_on / lock_off / lock_value: Automatically reverts the toggle or value if clicked OR changed in the background.&#x0a;• block: Blocks/closes the control or Settings page.&#x0a;• trapclose: Closes the window immediately when matched." />
+                                        <TextBlock Text="3. Active Guarded Rules" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
                                     </DockPanel>
-                                    <TextBlock Text="Control-level rules (lock_on, lock_off, lock_value) lock specific switches/values while keeping the rest of that Windows Settings page usable. Removing active rules respects cooldown."
+                                    <TextBlock Text="lock_on / lock_off / lock_value = auto-restores control (even in background)  |  No prefix / block = closes or blocks page  |  trapclose = closes matching window"
                                                Style="{StaticResource CoreGuardFieldHintStyle}" />
                                     <Grid Margin="0,4,0,10">
                                         <ListBox ItemsSource="{Binding ActiveSettingsGuardRules}"
@@ -1074,53 +1095,44 @@
                                                    VerticalAlignment="Center"
                                                    IsHitTestVisible="False" />
                                     </Grid>
-                                    <ui:Button Content="Remove Selected Rule (Cooldown)" Appearance="Secondary" Command="{Binding RemoveSelectedSettingsGuardRuleCommand}" />
+                                    <ui:Button Content="Remove Selected Rule (Respects Cooldown)" Appearance="Secondary" Command="{Binding RemoveSelectedSettingsGuardRuleCommand}" />
                                 </StackPanel>
                             </Border>
 
                             <Border Style="{StaticResource CoreGuardCardStyle}">
-                                <StackPanel IsEnabled="{Binding CanSubmitActions}">
-                                    <DockPanel Margin="0,0,0,6">
-                                        <Button DockPanel.Dock="Right"
-                                                Style="{StaticResource CoreGuardInfoButtonStyle}"
-                                                Click="OnInfoButtonClick"
-                                                Tag="Use 1-click presets to lock sensitive Windows Settings switches ON/OFF or manually build a UI Automation rule for any Settings page or desktop app button." />
-                                        <TextBlock Text="3. Quick Windows Settings Presets &amp; Manual Rule Builder" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
-                                    </DockPanel>
-                                    <TextBlock Text="1-Click Windows Settings Locks:" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextSecondary}" Margin="0,0,0,6" />
-                                    <WrapPanel Margin="0,0,0,12">
-                                        <ui:Button Content="+ Lock 'Set time automatically' ON" Appearance="Secondary" Command="{Binding AddPresetLockSetTimeAutoCommand}" Margin="0,0,6,6" />
-                                        <ui:Button Content="+ Block Proxy Settings" Appearance="Secondary" Command="{Binding AddPresetBlockProxyPageCommand}" Margin="0,0,6,6" />
-                                        <ui:Button Content="+ Block VPN Settings" Appearance="Secondary" Command="{Binding AddPresetBlockVpnPageCommand}" Margin="0,0,6,6" />
-                                        <ui:Button Content="+ Block Date &amp; Time Page" Appearance="Secondary" Command="{Binding AddPresetBlockDateAndTimePageCommand}" Margin="0,0,6,6" />
-                                        <ui:Button Content="+ Lock SmartScreen ON" Appearance="Secondary" Command="{Binding AddPresetLockSmartScreenCommand}" Margin="0,0,6,6" />
-                                    </WrapPanel>
+                                <Expander Header="Advanced: Manual Rule Builder (Optional)"
+                                          IsExpanded="False"
+                                          Foreground="{StaticResource CoreGuardTextPrimary}"
+                                          FontWeight="SemiBold">
+                                    <StackPanel IsEnabled="{Binding CanSubmitActions}" Margin="0,10,0,0">
+                                        <TextBlock Text="Build or edit a control lock rule by hand if you cannot use the F8 Live Screen Picker." Style="{StaticResource CoreGuardFieldHintStyle}" />
 
-                                    <TextBlock Text="Manual Target Name (optional if you didn't use F8 popup)" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ui:TextBox Text="{Binding PickerTargetNameInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,6" />
+                                        <TextBlock Text="Target Name or Label" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ui:TextBox Text="{Binding PickerTargetNameInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,6" />
 
-                                    <StackPanel Margin="0,0,0,8">
-                                        <TextBlock Text="{Binding PickerCapturedAutomationId, StringFormat='Captured AutomationId: {0}'}" FontSize="11.5" Foreground="{StaticResource CoreGuardAccentBrush}" Margin="0,0,0,4" />
-                                        <CheckBox Content="Match using captured AutomationId instead of display label" IsChecked="{Binding PickerUseAutomationId}" />
-                                        <TextBlock Text="Helpful if two controls share the same text or labels change dynamically." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+                                        <StackPanel Margin="0,0,0,8">
+                                            <TextBlock Text="{Binding PickerCapturedAutomationId, StringFormat='Captured AutomationId: {0}'}" FontSize="11.5" Foreground="{StaticResource CoreGuardAccentBrush}" Margin="0,0,0,4" />
+                                            <CheckBox Content="Match using captured AutomationId instead of display label" IsChecked="{Binding PickerUseAutomationId}" />
+                                            <TextBlock Text="Useful when two controls share the same text or when labels localize/change." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+                                        </StackPanel>
+
+                                        <TextBlock Text="Target App Process (optional — auto-filled for non-Settings apps)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ui:TextBox PlaceholderText="e.g. discord, slack (leave unchecked below for Windows Settings)" Text="{Binding PickerProcessNameInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,6" />
+                                        <CheckBox Content="Scope rule to this app only (for non-Settings desktop apps)" IsChecked="{Binding PickerScopeToApp}" />
+                                        <TextBlock Text="Restricts enforcement to controls inside that app rather than Windows Settings." Style="{StaticResource CoreGuardCheckboxHintStyle}" Margin="0,0,0,8" />
+
+                                        <TextBlock Text="Enforcement Mode" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                        <ComboBox ItemsSource="{Binding ControlLockModes}" SelectedItem="{Binding SelectedControlLockMode}" AutomationProperties.Name="Settings Control Lock Mode" Margin="0,0,0,4" />
+                                        <TextBlock Text="{Binding ControlLockModeDescription}" Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,10" />
+
+                                        <StackPanel Visibility="{Binding IsPickerLockValueMode, Converter={StaticResource BoolToVis}}" Margin="0,0,0,10">
+                                            <TextBlock Text="Required Exact Value (for LockValue mode)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                                            <ui:TextBox PlaceholderText="Exact required value" Text="{Binding PickerLockValueInput, UpdateSourceTrigger=PropertyChanged}" />
+                                        </StackPanel>
+
+                                        <ui:Button Content="Add Control Lock Rule &amp; Enable Settings Guard" Appearance="Primary" Command="{Binding AddEncodedSettingsRuleCommand}" />
                                     </StackPanel>
-
-                                    <TextBlock Text="Target App Process (optional — auto-filled for desktop apps)" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ui:TextBox PlaceholderText="e.g. discord, slack (leave unchecked below for Windows Settings)" Text="{Binding PickerProcessNameInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,6" />
-                                    <CheckBox Content="Scope rule to this app only (recommended for non-Settings desktop apps)" IsChecked="{Binding PickerScopeToApp}" />
-                                    <TextBlock Text="Lets Desktop Session Guard monitor and enforce LockOn/LockOff/Block/TrapClose (instant escape/close) on controls inside that app." Style="{StaticResource CoreGuardCheckboxHintStyle}" Margin="0,0,0,8" />
-
-                                    <TextBlock Text="Enforcement Mode (Block, LockOn, LockOff, LockValue, or TrapClose)" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <ComboBox ItemsSource="{Binding ControlLockModes}" SelectedItem="{Binding SelectedControlLockMode}" AutomationProperties.Name="Settings Control Lock Mode" Margin="0,0,0,4" />
-                                    <TextBlock Text="{Binding ControlLockModeDescription}" Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,10" />
-
-                                    <StackPanel Visibility="{Binding IsPickerLockValueMode, Converter={StaticResource BoolToVis}}" Margin="0,0,0,10">
-                                        <TextBlock Text="Required Value (for LockValue mode)" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                        <ui:TextBox PlaceholderText="Exact required value" Text="{Binding PickerLockValueInput, UpdateSourceTrigger=PropertyChanged}" />
-                                    </StackPanel>
-
-                                    <ui:Button Content="Add Control Lock Rule &amp; Enable Settings Guard" Appearance="Primary" Command="{Binding AddEncodedSettingsRuleCommand}" />
-                                </StackPanel>
+                                </Expander>
                             </Border>
                         </StackPanel>
                     </ScrollViewer>
@@ -1424,6 +1436,14 @@
                                     </StackPanel>
                                     <TextBlock Text="Skips keyword scanning on safe Windows desktop apps like Settings, Explorer, and Task Manager to reduce overhead." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
 
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="Scan Live Text Fields While Typing" IsChecked="{Binding ScanTypedTextFields}" />
+                                        <Button Style="{StaticResource CoreGuardInfoButtonStyle}"
+                                                Click="OnInfoButtonClick"
+                                                Tag="CoreGuard does not press Backspace — when enabled, it reads the active text box and immediately closes or clears the tab/window if a blocked keyword is typed. Uncheck to avoid interrupting search bars or chat fields while still scanning committed window titles and loaded browser URLs." />
+                                    </StackPanel>
+                                    <TextBlock Text="Uncheck to stop closing tabs/windows mid-typing inside search bars or text boxes; committed window titles and loaded URLs stay filtered." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
                                     <UniformGrid Columns="2" Margin="0,0,0,10">
                                         <StackPanel Margin="0,0,8,0">
                                             <TextBlock Text="Search Engine Enforcement" FontWeight="SemiBold" Margin="0,0,0,4" />
@@ -1553,7 +1573,7 @@
                                         <TextBlock Text="Managed Browser Policies &amp; Escape Hardening" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
                                     </DockPanel>
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                        <CheckBox Content="Enable Managed Browser Enterprise Policies (System Policies + Firefox policies.json)" IsChecked="{Binding ManagedBrowsersEnabled}" FontWeight="SemiBold" />
+                                        <CheckBox Content="Enable Managed Browser Policies (Chrome, Edge, Brave, Firefox)" IsChecked="{Binding ManagedBrowsersEnabled}" FontWeight="SemiBold" />
                                         <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
                                     </StackPanel>
                                     <TextBlock Text="Master switch for Chrome, Edge, Brave, and Firefox system policies enforced by CoreGuard." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
@@ -1617,15 +1637,9 @@
                                         <Border Style="{StaticResource AdvancedBadgeBorderStyle}"><TextBlock Text="ADVANCED" Style="{StaticResource AdvancedBadgeTextStyle}" /></Border>
                                         <Button Style="{StaticResource CoreGuardInfoButtonStyle}"
                                                 Click="OnInfoButtonClick"
-                                                Tag="Blocks desktop apps that embed a hidden mini-browser (like Electron, Chromium CEF, or WebView2) outside C:\Windows\. Add desktop apps you trust (like VS Code or Discord) to Approved Apps on the App Blocker tab so they are never blocked." />
+                                                Tag="Blocks third-party desktop apps that embed a hidden mini-browser (Electron, Chromium CEF, or WebView2) outside C:\Windows\. Signed built-in Windows apps (such as Windows Widgets and Microsoft Copilot) are automatically spared unless you explicitly block them on App Blocker. Add trusted apps like VS Code or Discord to Approved Apps on the App Blocker tab." />
                                     </StackPanel>
-                                    <TextBlock Text="Blocks embedded-browser apps (except Windows system apps). Apps added to 'Approved Apps' on the App Blocker tab are automatically skipped and will not be blocked." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
-
-                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                        <CheckBox Content="Protect Forced Extension Policy Files Immutable on Disk" IsChecked="{Binding ProtectForcedExtensionSettingsOnDisk}" />
-                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
-                                    </StackPanel>
-                                    <TextBlock Text="Applies strict file permissions so forced browser extension policy files cannot be deleted or edited manually." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+                                    <TextBlock Text="Blocks third-party embedded-browser apps while sparing built-in Microsoft inbox apps (Widgets, Copilot) and your Approved Apps." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
 
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                         <CheckBox Content="Block Installer Downloads (.exe / .msi / .msix)" IsChecked="{Binding BlockInstallerDownloads}" />
@@ -1678,11 +1692,24 @@
                                         <ui:Button Grid.Column="1" Content="Lookup &amp; Add" Appearance="Secondary" Command="{Binding FetchAndAddExtensionCommand}" />
                                     </Grid>
                                     <WrapPanel Margin="0,0,0,8">
-                                        <TextBlock Text="Quick Presets:" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource CoreGuardTextSecondary}" Margin="0,0,8,4" />
-                                        <ui:Button Content="+ uBlock Origin" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="uBlock Origin" Margin="0,0,8,4" />
-                                        <ui:Button Content="+ uBlock Origin Lite" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="uBlock Origin Lite" Margin="0,0,8,4" />
+                                        <TextBlock Text="Quick Presets:" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource CoreGuardTextSecondary}" Margin="0,0,8,6" />
+                                        <ui:Button Content="+ uBlock Origin" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="uBlock Origin" Margin="0,0,8,6" />
+                                        <ui:Button Content="+ uBlock Origin Lite" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="uBlock Origin Lite" Margin="0,0,8,6" />
+                                        <ui:Button Content="+ Plucky Lite (Edge)" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="Plucky Lite" Margin="0,0,8,6" />
+                                        <ui:Button Content="+ AdGuard AdBlocker" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="AdGuard AdBlocker" Margin="0,0,8,6" />
+                                        <ui:Button Content="+ BlockSite" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="BlockSite" Margin="0,0,8,6" />
+                                        <ui:Button Content="+ Blocksi AI Web Filter" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="Blocksi AI Web Filter" Margin="0,0,8,6" />
                                     </WrapPanel>
                                     <TextBlock Text="{Binding ExtensionParsePreview}" TextWrapping="Wrap" Foreground="{StaticResource CoreGuardTextSecondary}" FontSize="12" Margin="0,0,0,8" />
+
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,0,2">
+                                        <CheckBox Content="Protect Forced Extension Policy Files Immutable on Disk" IsChecked="{Binding ProtectForcedExtensionSettingsOnDisk}" />
+                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                        <Button Style="{StaticResource CoreGuardInfoButtonStyle}"
+                                                Click="OnInfoButtonClick"
+                                                Tag="Locks the browser's enterprise policy files (Firefox policies.json and system policy locks) with read-only SYSTEM permissions so forced extensions cannot be uninstalled or disabled. CoreGuard intentionally does NOT lock Chrome/Edge extension internal profile folders (Local Extension Settings), so extension updates and your configuration changes continue working normally." />
+                                    </StackPanel>
+                                    <TextBlock Text="Locks extension policy files without freezing extension data folders, so forced extensions stay tamper-proof while updates and settings keep working." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
 
                                     <Grid Margin="0,0,0,10">
                                         <ListBox ItemsSource="{Binding ForcedExtensionItems}"
@@ -1992,6 +2019,12 @@
                     <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto">
                         <StackPanel MaxWidth="940" HorizontalAlignment="Stretch" IsEnabled="{Binding CanSubmitActions}">
                             <TextBlock Text="App &amp; Folder Protector (File Lock &amp; Signature Pinning)" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
+                            <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
+                                <StackPanel>
+                                    <TextBlock Text="How App &amp; Folder Protection Works" FontWeight="SemiBold" FontSize="15" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,6" />
+                                    <TextBlock Text="1. Choose a Folder or App: Pick a specific program or directory you want to protect against tampering (for example, another filter or game folder). System folders and your user root are automatically refused for safety.&#x0a;2. Pick a Protection Mode:&#x0a;   • Read-Only / Prevent Deletion &amp; Edits (Recommended): apps can run and read files, but nobody (even admins) can delete, rename, or modify them. Note: apps that write logs or updates into the locked folder itself may fail until unlocked.&#x0a;   • Strict Vault (Block All Access): denies reading, running, or opening files inside until unlocked.&#x0a;3. Cooldown &amp; Updates: Locking applies immediately; unlocking or pinning edits wait out cooldown. Use 'Grant 15m Update Window' whenever you need a short scheduled window to update a locked app or folder." TextWrapping="Wrap" FontSize="12.5" Foreground="{StaticResource CoreGuardTextSecondary}" LineHeight="19" />
+                                </StackPanel>
+                            </Border>
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel>
                                     <DockPanel Margin="0,0,0,6">

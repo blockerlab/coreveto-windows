@@ -30,14 +30,25 @@ public static class BrowserExtensionParser
     private static readonly Dictionary<string, string> BuiltInPresets = new(StringComparer.OrdinalIgnoreCase)
     {
         ["ublock origin"] = "uBlock Origin",
-        ["ublock origin lite"] = "uBlock Origin Lite"
+        ["ublock origin lite"] = "uBlock Origin Lite",
+        ["plucky lite"] = "Plucky Lite",
+        ["plucky"] = "Plucky Lite",
+        ["adguard adblocker"] = "AdGuard AdBlocker",
+        ["adguard"] = "AdGuard AdBlocker",
+        ["blocksite"] = "BlockSite",
+        ["blocksi"] = "Blocksi AI Web Filter",
+        ["blocksi ai web filter"] = "Blocksi AI Web Filter"
     };
 
     private static readonly Dictionary<string, IReadOnlyList<string>> BuiltInChromiumExtensionIds =
         new(StringComparer.OrdinalIgnoreCase)
         {
             ["ublock origin"] = ["cjpalhdlnbpafiamejdnhcphjbkeiagm", "odfafepnkmbhccpbejgmiehpchacaeak"],
-            ["ublock origin lite"] = ["ddkjiahejlhfcafbddmgiahcphecmpfh"]
+            ["ublock origin lite"] = ["ddkjiahejlhfcafbddmgiahcphecmpfh", "ddkjannfhhnihujecfhbmklehcfjeoed"],
+            ["plucky lite"] = ["mbiehjpcjnckjbpegnahbjgeddpmeigj"],
+            ["adguard adblocker"] = ["bgnkhhnnamicmpeenaelnjfhikgbkllg"],
+            ["blocksite"] = ["eiimnmioipafcokbfikbljfdeojpcgbh"],
+            ["blocksi ai web filter"] = ["celjchjgliegnlalhjegfcaacphgdkij"]
         };
 
     private static readonly HashSet<string> ChromeIgnoredSlugs = new(StringComparer.OrdinalIgnoreCase)
@@ -112,9 +123,22 @@ public static class BrowserExtensionParser
         if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) && !string.IsNullOrWhiteSpace(uri.Host))
         {
             var host = uri.Host.ToLowerInvariant();
+            var scheme = uri.Scheme.ToLowerInvariant();
             var segments = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
 
-            if (host is "chromewebstore.google.com" or "chrome.google.com")
+            if (scheme is "extension" or "chrome-extension" && IsValidChromiumExtensionId(host))
+            {
+                var isEdgePlucky = string.Equals(host, "mbiehjpcjnckjbpegnahbjgeddpmeigj", StringComparison.Ordinal);
+                var updateUrl = isEdgePlucky ? EdgeUpdateUrl : ChromeUpdateUrl;
+                var store = isEdgePlucky ? ExtensionStoreKind.EdgeAddons : ExtensionStoreKind.ChromeWebStore;
+                return new ParsedBrowserExtension(
+                    NormalizedRule: $"{host};{updateUrl}",
+                    ExtensionId: host,
+                    UpdateUrl: updateUrl,
+                    Store: store,
+                    FriendlyName: isEdgePlucky ? "Plucky Lite" : null);
+            }
+            else if (host is "chromewebstore.google.com" or "chrome.google.com")
             {
                 var match = ExtractStoreMatch(segments, ChromeIgnoredSlugs);
                 if (match is not null)
@@ -212,11 +236,14 @@ public static class BrowserExtensionParser
     public static string DescribeTargetBrowsers(ParsedBrowserExtension parsed) => parsed.Store switch
     {
         ExtensionStoreKind.ChromeWebStore => "Chrome / Brave / Edge (Chromium store policy)",
-        ExtensionStoreKind.EdgeAddons => "Microsoft Edge only",
+        ExtensionStoreKind.EdgeAddons => "Microsoft Edge (Edge Add-ons)",
         ExtensionStoreKind.FirefoxAddons => "Firefox only",
-        ExtensionStoreKind.BuiltInPreset => parsed.FriendlyName is "uBlock Origin" or "uBlock Origin Lite"
-            ? "Chrome / Edge / Brave / Firefox"
-            : "Chrome / Edge / Brave",
+        ExtensionStoreKind.BuiltInPreset => parsed.FriendlyName switch
+        {
+            "uBlock Origin" or "uBlock Origin Lite" or "AdGuard AdBlocker" => "Chrome / Edge / Brave / Firefox",
+            "Plucky Lite" => "Microsoft Edge (Edge Add-ons)",
+            _ => "Chrome / Edge / Brave"
+        },
         _ => "Chromium (Chrome / Edge / Brave) or Custom"
     };
 

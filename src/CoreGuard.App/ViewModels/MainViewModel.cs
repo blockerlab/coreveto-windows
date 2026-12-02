@@ -571,7 +571,7 @@ public sealed partial class MainViewModel : ObservableObject
     private CliSelfProtectionLevel _selectedCliSelfProtectionLevel = CliSelfProtectionLevel.Balanced;
 
     [ObservableProperty]
-    private string _blockedSettingsItemsInput = string.Join(", ", ShieldProtectionPolicy.DefaultBlockedSettingsItems);
+    private string _blockedSettingsItemsInput = string.Join(Environment.NewLine, ShieldProtectionPolicy.DefaultBlockedSettingsItems);
 
     [ObservableProperty]
     private bool _hideSettingsDateAndTime = true;
@@ -597,12 +597,12 @@ public sealed partial class MainViewModel : ObservableObject
         SyncSettingsCheckboxesFromInput(value);
     }
 
-    partial void OnHideSettingsDateAndTimeChanged(bool value) => ToggleBlockedSettingsToken("date & time", value);
-    partial void OnHideSettingsProxyChanged(bool value) => ToggleBlockedSettingsToken("proxy", value);
-    partial void OnHideSettingsVpnChanged(bool value) => ToggleBlockedSettingsToken("vpn", value);
-    partial void OnHideSettingsOtherUsersChanged(bool value) => ToggleBlockedSettingsToken("other users", value);
+    partial void OnHideSettingsDateAndTimeChanged(bool value) => ToggleBlockedSettingsToken("date & time", value, "dateandtime");
+    partial void OnHideSettingsProxyChanged(bool value) => ToggleBlockedSettingsToken("proxy", value, "network-proxy");
+    partial void OnHideSettingsVpnChanged(bool value) => ToggleBlockedSettingsToken("vpn", value, "network-vpn");
+    partial void OnHideSettingsOtherUsersChanged(bool value) => ToggleBlockedSettingsToken("other users", value, "accounts-otherusers");
     partial void OnHideSettingsRecoveryChanged(bool value) => ToggleBlockedSettingsToken("recovery", value);
-    partial void OnHideSettingsDefenderChanged(bool value) => ToggleBlockedSettingsToken("windows defender", value);
+    partial void OnHideSettingsDefenderChanged(bool value) => ToggleBlockedSettingsToken("windows defender", value, "windowsdefender");
 
     // Element Picker / Settings Control Rule Builder (Tab 3)
     [ObservableProperty]
@@ -760,6 +760,9 @@ public sealed partial class MainViewModel : ObservableObject
 
     [ObservableProperty]
     private bool _autoTrustSafeWindowsApps = true;
+
+    [ObservableProperty]
+    private bool _scanTypedTextFields = true;
 
     [ObservableProperty]
     private string _trustedScannerAppsInput = string.Empty;
@@ -2202,6 +2205,7 @@ public sealed partial class MainViewModel : ObservableObject
             SafeSearchEnforced = SafeSearchEnforced,
             HostsProtectionEnabled = HostsProtectionEnabled,
             AutoTrustSafeWindowsApps = AutoTrustSafeWindowsApps,
+            ScanTypedTextFields = ScanTypedTextFields,
             TrustedScannerAppIdentifiers = SplitTokens(TrustedScannerAppsInput),
             EnabledCategoryPacks = enabledPacks,
             MixedServiceBlocks = mixedBlocks,
@@ -2489,7 +2493,7 @@ public sealed partial class MainViewModel : ObservableObject
             LockEnforcementFilesImmutable: LockEnforcementFilesImmutable,
             BlockVpnAndProxyAppsWhenLocked: BlockVpnAndProxyAppsWhenLocked,
             ProtectSensitiveSettingsPanesWhenLocked: ProtectSensitiveSettingsPanesWhenLocked,
-            BlockedSettingsItems: [.. SplitTokens(BlockedSettingsItemsInput)],
+            BlockedSettingsItems: [.. SplitLines(BlockedSettingsItemsInput)],
             BlockVirtualizationAndWslWhenLocked: BlockVirtualizationAndWslWhenLocked,
             CliSelfProtectionLevel: SelectedCliSelfProtectionLevel,
             BlockUsbBootAndDiskToolsWhenLocked: BlockUsbBootAndDiskToolsWhenLocked,
@@ -2501,14 +2505,22 @@ public sealed partial class MainViewModel : ObservableObject
             return false;
         }
 
+        var shieldsFeedback = ActionFeedbackMessage;
         var desiredAllowedTools = SplitTokens(ExemptShellTokensInput);
         var curOsLocks = _localPolicy.Configuration.Shields.OsTamperLocks;
         if (!desiredAllowedTools.SetEquals(curOsLocks.ExemptShellAndAdminTokens))
         {
-            return await SendMutationAsync(
+            var osOk = await SendMutationAsync(
                 IpcCommandType.SetOsTamperLocks,
                 curOsLocks with { ExemptShellAndAdminTokens = desiredAllowedTools },
                 cancellationToken);
+            if (osOk &&
+                shieldsFeedback.Contains("immediately", StringComparison.OrdinalIgnoreCase) &&
+                ActionFeedbackMessage.Contains("queued", StringComparison.OrdinalIgnoreCase))
+            {
+                SetFeedback("System Shields tightening applied immediately; Allowed Developer Tools change queued behind cooldown.", "Warning");
+            }
+            return osOk;
         }
 
         return true;
@@ -2689,7 +2701,7 @@ public sealed partial class MainViewModel : ObservableObject
             return Task.FromResult(false);
         }
 
-        var opts = new AppLockerOptions
+        var opts = _localPolicy.Configuration.Shields.AppLocker with
         {
             Mode = SelectedAppLockerMode,
             BlockUnmanagedBrowsers = AppLockerBlockUnmanagedBrowsers,
@@ -3274,7 +3286,7 @@ public sealed partial class MainViewModel : ObservableObject
         BlockRemovableUsbStorageWhenLocked = shields.BlockRemovableUsbStorageWhenLocked;
         ProtectRecoveryAndBootEntryWhenLocked = shields.ProtectRecoveryAndBootEntryWhenLocked;
         SelectedCliSelfProtectionLevel = shields.CliSelfProtectionLevel;
-        BlockedSettingsItemsInput = string.Join(", ", shields.BlockedSettingsItems.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        BlockedSettingsItemsInput = string.Join(Environment.NewLine, shields.BlockedSettingsItems.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
         SyncSettingsCheckboxesFromInput(BlockedSettingsItemsInput);
 
         var osLocks = shields.OsTamperLocks;
@@ -3326,6 +3338,7 @@ public sealed partial class MainViewModel : ObservableObject
         SafeSearchEnforced = wf.SafeSearchEnforced;
         HostsProtectionEnabled = wf.HostsProtectionEnabled;
         AutoTrustSafeWindowsApps = wf.AutoTrustSafeWindowsApps;
+        ScanTypedTextFields = wf.ScanTypedTextFields;
         TrustedScannerAppsInput = string.Join(", ", wf.TrustedScannerAppIdentifiers.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
         SelectedSearchEngineMode = wf.SearchEngineMode;
         SelectedKeywordScope = wf.KeywordScope;
@@ -3421,7 +3434,7 @@ public sealed partial class MainViewModel : ObservableObject
         nameof(SelectedFirewallMode) or nameof(AutoBindInterfaceDns) or nameof(EnforceSafeSearchAtDns) or
         nameof(BlockQuicAndDohBypassIps) or nameof(BlockVpnTunnelPorts) or nameof(DisableSmhnr) or
         nameof(CaptivePortalBypassAllowed) or nameof(RemoteListsEnabled) or nameof(DnsAllowedDomainsInput) => "Dns",
-        nameof(SafeSearchEnforced) or nameof(HostsProtectionEnabled) or nameof(AutoTrustSafeWindowsApps) or
+        nameof(SafeSearchEnforced) or nameof(HostsProtectionEnabled) or nameof(AutoTrustSafeWindowsApps) or nameof(ScanTypedTextFields) or
         nameof(SelectedSearchEngineMode) or nameof(SelectedKeywordScope) or nameof(BlockedDomainsInput) or
         nameof(AllowedWebPatternsInput) or nameof(BlockedKeywordsInput) or nameof(IgnoredKeywordsInput) or
         nameof(TrustedScannerAppsInput) => "WebFilter",
@@ -3520,23 +3533,30 @@ public sealed partial class MainViewModel : ObservableObject
         SetFeedback("Discarded unsaved edits and restored active policy values.", "Info");
     }
 
-    private void ToggleBlockedSettingsToken(string token, bool enable)
+    private static HashSet<string> SplitLines(string raw) =>
+        raw.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+           .Where(s => !string.IsNullOrWhiteSpace(s))
+           .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    private void ToggleBlockedSettingsToken(string token, bool enable, params string[] aliases)
     {
         if (_syncingSettingsCheckboxes) return;
         _syncingSettingsCheckboxes = true;
         try
         {
-            var items = SplitTokens(BlockedSettingsItemsInput);
+            var items = SplitLines(BlockedSettingsItemsInput);
             if (enable)
             {
                 items.Add(token);
             }
             else
             {
-                items.RemoveWhere(t => MatchesSettingsTokenOrUri(t, token));
+                items.RemoveWhere(t =>
+                    MatchesSettingsTokenOrUri(t, token) ||
+                    aliases.Any(alias => MatchesSettingsTokenOrUri(t, alias)));
             }
 
-            BlockedSettingsItemsInput = string.Join(", ", items.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+            BlockedSettingsItemsInput = string.Join(Environment.NewLine, items.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
         }
         finally
         {
@@ -3549,7 +3569,7 @@ public sealed partial class MainViewModel : ObservableObject
         _syncingSettingsCheckboxes = true;
         try
         {
-            var items = SplitTokens(input);
+            var items = SplitLines(input);
             HideSettingsDateAndTime = items.Any(t => MatchesSettingsTokenOrUri(t, "date & time") || MatchesSettingsTokenOrUri(t, "dateandtime"));
             HideSettingsProxy = items.Any(t => MatchesSettingsTokenOrUri(t, "proxy") || MatchesSettingsTokenOrUri(t, "network-proxy"));
             HideSettingsVpn = items.Any(t => MatchesSettingsTokenOrUri(t, "vpn") || MatchesSettingsTokenOrUri(t, "network-vpn"));

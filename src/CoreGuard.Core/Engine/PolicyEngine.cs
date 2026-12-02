@@ -517,6 +517,7 @@ public sealed class PolicyEngine
             (current.HostsProtectionEnabled && !normalized.HostsProtectionEnabled) ||
             (!current.AllowlistExemptsKeywords && normalized.AllowlistExemptsKeywords) ||
             (!current.AutoTrustSafeWindowsApps && normalized.AutoTrustSafeWindowsApps) ||
+            (current.ScanTypedTextFields && !normalized.ScanTypedTextFields) ||
             normalized.KeywordScope < current.KeywordScope ||
             normalized.SearchEngineMode < current.SearchEngineMode ||
             (current.SearchEngineMode != SearchEngineEnforcementMode.Unrestricted &&

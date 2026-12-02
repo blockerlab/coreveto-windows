@@ -8,6 +8,7 @@ using CoreGuard.Core.Models;
 using CoreGuard.Core.Network;
 using CoreGuard.Core.Processes;
 using CoreGuard.Core.Security;
+using CoreGuard.Core.Services;
 using Xunit;
 
 namespace CoreGuard.Core.Tests;
@@ -1079,5 +1080,168 @@ public sealed class SecurityAndDnsUpgradesTests
         Assert.Equal(DnsDecisionKind.BlockSinkhole, filter.Evaluate("doh.cleanbrowsing.org").Kind);
         Assert.Equal(DnsDecisionKind.BlockSinkhole, filter.Evaluate("dns.nextdns.io").Kind);
         Assert.Equal(DnsDecisionKind.ForwardUpstream, filter.Evaluate("example.com").Kind);
+    }
+
+    [Fact]
+    public void ProcessPolicyEvaluator_SparesVerifiedMicrosoftInboxWebViewApps_WhileBlockingSpoofedOrExplicitlyBlockedOnes()
+    {
+        var now = new DateTimeOffset(2026, 6, 1, 10, 0, 0, TimeSpan.Zero);
+        var config = new PolicyConfiguration
+        {
+            WebFilter = new WebFilterPolicy { AutoTrustSafeWindowsApps = true },
+            BrowserHardening = new BrowserHardeningPolicy { BlockEmbeddedWebViewApps = true }
+        };
+
+        // Windows Widgets & Microsoft Copilot under TrustedInstaller-protected WindowsApps are spared.
+        var widgets = new ProcessInspectionInfo(
+            301,
+            "Widgets",
+            @"C:\Program Files\WindowsApps\MicrosoftWindows.Client.WebExperience_524.1000.0.0_x64__cw5n1h2txyewy\Dashboard\Widgets.exe",
+            AuthenticodeValid: true,
+            AuthenticodeSigner: "CN=Microsoft Windows, O=Microsoft Corporation",
+            PackageFamilyName: "MicrosoftWindows.Client.WebExperience_cw5n1h2txyewy",
+            HasWebView2Engine: true);
+        Assert.False(ProcessPolicyEvaluator.Evaluate(widgets, config, now).ShouldTerminate);
+
+        var copilot = new ProcessInspectionInfo(
+            302,
+            "Copilot",
+            @"C:\Program Files\WindowsApps\Microsoft.Copilot_1.0.0.0_arm64__8wekyb3d8bbwe\Copilot.exe",
+            PackageFamilyName: "Microsoft.Copilot_8wekyb3d8bbwe",
+            HasWebView2Engine: true);
+        Assert.False(ProcessPolicyEvaluator.Evaluate(copilot, config, now).ShouldTerminate);
+
+        // Spoofed binary outside WindowsApps with WebView2 is strictly blocked.
+        var spoofed = new ProcessInspectionInfo(
+            303,
+            "Widgets",
+            @"C:\Temp\Widgets.exe",
+            HasWebView2Engine: true);
+        Assert.True(ProcessPolicyEvaluator.Evaluate(spoofed, config, now).ShouldTerminate);
+
+        // Explicit AlwaysBlockedApps still overrides and blocks Widgets if desired.
+        var explicitBlockConfig = config with
+        {
+            AppBlocker = new AppBlockerPolicy
+            {
+                AlwaysBlockedAppIdentifiers = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "widgets" }
+            }
+        };
+        Assert.True(ProcessPolicyEvaluator.Evaluate(widgets, explicitBlockConfig, now).ShouldTerminate);
+    }
+
+    [Fact]
+    public void RemoteKeywordFilter_ExcludesNoisyAndUnder3CharTerms_WhilePreservingExplicitAdultKeywords()
+    {
+        Assert.True(RemoteKeywordFilter.ShouldExcludeRemoteKeyword("mofo"));
+        Assert.True(RemoteKeywordFilter.ShouldExcludeRemoteKeyword("Bikini Bottom"));
+        Assert.True(RemoteKeywordFilter.ShouldExcludeRemoteKeyword("la perla"));
+        Assert.True(RemoteKeywordFilter.ShouldExcludeRemoteKeyword("LaPerla"));
+        Assert.True(RemoteKeywordFilter.ShouldExcludeRemoteKeyword("ab"));
+        Assert.True(RemoteKeywordFilter.ShouldExcludeRemoteKeyword("  "));
+
+        Assert.False(RemoteKeywordFilter.ShouldExcludeRemoteKeyword("xxx"));
+        Assert.False(RemoteKeywordFilter.ShouldExcludeRemoteKeyword("pornography"));
+        Assert.False(RemoteKeywordFilter.ShouldExcludeRemoteKeyword("adultkeyword1"));
+    }
+
+    [Fact]
+    public void PolicyEngine_ScanTypedTextFields_EnforcesAsymmetricCooldown()
+    {
+        var t0 = new DateTimeOffset(2026, 6, 1, 10, 0, 0, TimeSpan.Zero);
+        var engine = new PolicyEngine();
+        Assert.True(engine.Configuration.WebFilter.ScanTypedTextFields);
+
+        // Activate restrictions first so loosening queues cooldown.
+        var tightenFilter = engine.SetWebFilter(
+            engine.Configuration.WebFilter with
+            {
+                BlockedKeywords = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "badword" },
+                ScanTypedTextFields = true
+            },
+            t0);
+        Assert.True(tightenFilter.AppliedImmediately);
+
+        // Turning off ScanTypedTextFields is loosening -> queued behind Standard cooldown.
+        var disableTypedScan = engine.SetWebFilter(
+            engine.Configuration.WebFilter with { ScanTypedTextFields = false },
+            t0.AddSeconds(1));
+        Assert.False(disableTypedScan.AppliedImmediately);
+        Assert.NotNull(disableTypedScan.QueuedChange);
+        Assert.True(engine.Configuration.WebFilter.ScanTypedTextFields);
+
+        var confirmed = engine.ConfirmPendingChange(disableTypedScan.QueuedChange!.Id, disableTypedScan.QueuedChange.ReadyAt);
+        Assert.True(confirmed.Succeeded);
+        Assert.False(engine.Configuration.WebFilter.ScanTypedTextFields);
+
+        // Turning it back ON tightens -> applies immediately.
+        var reenable = engine.SetWebFilter(
+            engine.Configuration.WebFilter with { ScanTypedTextFields = true },
+            disableTypedScan.QueuedChange.ReadyAt.AddSeconds(1));
+        Assert.True(reenable.AppliedImmediately);
+        Assert.True(engine.Configuration.WebFilter.ScanTypedTextFields);
+    }
+
+    [Fact]
+    public void BrowserExtensions_SupportPluckyLiteAdGuardBlockSiteAndBlocksiPresets()
+    {
+        var pluckyUri = BrowserExtensionParser.Parse("extension://mbiehjpcjnckjbpegnahbjgeddpmeigj/");
+        Assert.NotNull(pluckyUri);
+        Assert.Equal("mbiehjpcjnckjbpegnahbjgeddpmeigj", pluckyUri!.ExtensionId);
+        Assert.Equal(ExtensionStoreKind.EdgeAddons, pluckyUri.Store);
+
+        var config = new PolicyConfiguration
+        {
+            BrowserHardening = new BrowserHardeningPolicy
+            {
+                ManagedBrowsersEnabled = true,
+                ForcedExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    "Plucky Lite",
+                    "AdGuard AdBlocker",
+                    "BlockSite",
+                    "Blocksi AI Web Filter"
+                }
+            }
+        };
+
+        var chromePlan = BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Chrome);
+        Assert.Contains(chromePlan.ExtensionInstallForcelist, x => x.StartsWith("bgnkhhnnamicmpeenaelnjfhikgbkllg;", StringComparison.Ordinal));
+        Assert.Contains(chromePlan.ExtensionInstallForcelist, x => x.StartsWith("eiimnmioipafcokbfikbljfdeojpcgbh;", StringComparison.Ordinal));
+        Assert.Contains(chromePlan.ExtensionInstallForcelist, x => x.StartsWith("celjchjgliegnlalhjegfcaacphgdkij;", StringComparison.Ordinal));
+        Assert.DoesNotContain(chromePlan.ExtensionInstallForcelist, x => x.StartsWith("mbiehjpcjnckjbpegnahbjgeddpmeigj;", StringComparison.Ordinal));
+
+        var edgePlan = BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Edge);
+        Assert.Contains(edgePlan.ExtensionInstallForcelist, x => x == $"mbiehjpcjnckjbpegnahbjgeddpmeigj;{BrowserExtensionParser.EdgeUpdateUrl}");
+
+        var firefoxJson = BrowserPolicyPayloadBuilder.BuildFirefoxPoliciesJson(config);
+        Assert.Contains("adguardadblocker@adguard.com", firefoxJson, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void PolicyEngine_SetShieldsCore_TighteningWithCommaRuleAppliesImmediately()
+    {
+        var t0 = new DateTimeOffset(2026, 6, 1, 10, 0, 0, TimeSpan.Zero);
+        var engine = new PolicyEngine();
+
+        var initialDto = new ShieldsCoreUpdateDto(
+            ServiceDaclHardeningEnabled: false,
+            SafeModeRegistrationEnabled: true,
+            SystemTimeAndAuthProtectionEnabled: true,
+            BlockShellsAndAdminToolsWhenLocked: true,
+            LockEnforcementFilesImmutable: true,
+            BlockVpnAndProxyAppsWhenLocked: true,
+            ProtectSensitiveSettingsPanesWhenLocked: true,
+            BlockedSettingsItems: ["lock_on:Set time, date and zone", "proxy"],
+            BlockVirtualizationAndWslWhenLocked: false,
+            CliSelfProtectionLevel: CliSelfProtectionLevel.Balanced);
+        Assert.True(engine.SetShieldsCore(initialDto, t0).AppliedImmediately);
+
+        // Tightening another shield while preserving the full comma-containing rule must apply immediately.
+        var tightenDto = initialDto with { BlockVirtualizationAndWslWhenLocked = true };
+        var res = engine.SetShieldsCore(tightenDto, t0.AddSeconds(5));
+        Assert.True(res.AppliedImmediately);
+        Assert.True(engine.Configuration.Shields.BlockVirtualizationAndWslWhenLocked);
+        Assert.Empty(engine.PendingChanges);
     }
 }
