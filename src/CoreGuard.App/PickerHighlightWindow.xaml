@@ -13,7 +13,10 @@
         Width="100"
         Height="100">
     <Grid IsHitTestVisible="False">
-        <Border BorderBrush="#FF4F8CFF"
+        <Border x:Name="HighlightBorder"
+                HorizontalAlignment="Left"
+                VerticalAlignment="Top"
+                BorderBrush="#FF4F8CFF"
                 BorderThickness="3"
                 CornerRadius="4"
                 Background="#1A4F8CFF"

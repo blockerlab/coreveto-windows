@@ -9,6 +9,7 @@
         WindowStartupLocation="CenterOwner"
         Background="{StaticResource CoreGuardWindowBackground}"
         Foreground="{StaticResource CoreGuardTextPrimary}">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
     <Grid Margin="20">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
@@ -55,4 +56,5 @@
             <ui:Button Content="Apply Selected Setup" Appearance="Primary" Click="OnApplyClick" />
         </StackPanel>
     </Grid>
+    </ScrollViewer>
 </Window>

@@ -18,7 +18,7 @@ public static partial class SafeSearchDnsCatalog
     public const string YouTubeStrictTarget = "restrict.youtube.com";
     public const string YouTubeModerateTarget = "restrictmoderate.youtube.com";
 
-    [GeneratedRegex(@"^(www\.|images\.|encrypted\.)?google\.(com|[a-z]{2}|com?\.[a-z]{2})$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^(www\.|images\.|encrypted\.|news\.|video\.|maps\.|scholar\.|lens\.)?google\.(com|cat|[a-z]{2}|com?\.[a-z]{2})$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex GoogleSearchHostRegex();
 
     [GeneratedRegex(@"^(www\.|m\.|images\.|video\.)?(yandex\.(com|ru|eu|kz|by|uz|ua|az|fr|org|net|tj|tm|kg|md|ge|ee|lt|lv|com\.tr|co\.il)|ya\.ru)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
@@ -38,7 +38,7 @@ public static partial class SafeSearchDnsCatalog
 
     private static readonly HashSet<string> BingDomains = new(StringComparer.OrdinalIgnoreCase)
     {
-        "bing.com", "www.bing.com", "cn.bing.com"
+        "bing.com", "www.bing.com", "www2.bing.com", "www4.bing.com", "m.bing.com", "global.bing.com", "cn.bing.com"
     };
 
     private static readonly HashSet<string> DuckDuckGoDomains = new(StringComparer.OrdinalIgnoreCase)
@@ -50,8 +50,27 @@ public static partial class SafeSearchDnsCatalog
     private static readonly HashSet<string> YouTubeDomains = new(StringComparer.OrdinalIgnoreCase)
     {
         "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
-        "youtubei.googleapis.com", "youtube.googleapis.com", "www.youtube-nocookie.com"
+        "kids.youtube.com", "tv.youtube.com", "gaming.youtube.com",
+        "youtubei.googleapis.com", "youtube.googleapis.com",
+        "youtube-nocookie.com", "www.youtube-nocookie.com", "youtu.be"
     };
+
+    public static bool IsSafeSearchOrYouTubeHost(string qname)
+    {
+        var normalized = qname.Trim().TrimEnd('.').ToLowerInvariant();
+        if (string.IsNullOrEmpty(normalized))
+        {
+            return false;
+        }
+
+        return YouTubeDomains.Contains(normalized) ||
+               IsGoogleSearchHost(normalized) ||
+               BingDomains.Contains(normalized) ||
+               DuckDuckGoDomains.Contains(normalized) ||
+               normalized == "search.brave.com" ||
+               IsYandexSearchHost(normalized) ||
+               normalized is "pixabay.com" or "www.pixabay.com";
+    }
 
     public static string? ResolveSafeSearchCnameTarget(
         string qname,

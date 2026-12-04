@@ -10,4 +10,5 @@ if ! command -v dotnet >/dev/null 2>&1; then
   exit 1
 fi
 
+dotnet build CoreGuard.sln -c Release --nologo -v minimal
 dotnet test tests/CoreGuard.Core.Tests/CoreGuard.Core.Tests.csproj -c Release --verbosity normal

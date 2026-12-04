@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -34,8 +35,11 @@ public sealed class StateStore(ILogger<StateStore> logger)
         out uint lpdwDisposition);
 
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly ConcurrentDictionary<uint, long> _agentHeartbeatsBySession = new();
     private PolicyEngine _engine = new();
     private long _lastAgentHeartbeatTicks = -1;
+    private int _statsDirty;
+    private long _lastStatsFlushTicks = DateTimeOffset.UtcNow.UtcTicks;
     private volatile bool _wfpActive;
     private volatile bool _localDnsActive;
     private volatile bool _pendingOnlineClockVerification;
@@ -129,6 +133,7 @@ public sealed class StateStore(ILogger<StateStore> logger)
                 {
                     var json = await File.ReadAllTextAsync(StateFilePath, cancellationToken);
                     _engine = PolicyEngineJson.DeserializeState(json);
+                    _pendingOnlineClockVerification = _engine.ClockAnchor?.PendingOnlineClockVerification ?? false;
                     logger.LogInformation("Loaded CoreGuard state ({PendingCount} pending change(s), {AuditCount} audit entries).",
                         _engine.PendingChanges.Count, _engine.AuditLog.Count);
                     return;
@@ -145,19 +150,21 @@ public sealed class StateStore(ILogger<StateStore> logger)
                         {
                             var bakJson = await File.ReadAllTextAsync(BackupStateFilePath, cancellationToken);
                             _engine = PolicyEngineJson.DeserializeState(bakJson);
-                            await PersistLockedAsync(cancellationToken);
+                            _pendingOnlineClockVerification = _engine.ClockAnchor?.PendingOnlineClockVerification ?? false;
+                            await PersistLockedAsync(CancellationToken.None);
                             logger.LogWarning("Recovered CoreGuard state from {BakPath} ({PendingCount} pending change(s)).",
                                 BackupStateFilePath, _engine.PendingChanges.Count);
                             return;
                         }
                         catch (Exception bakEx) when (bakEx is not OperationCanceledException)
                         {
-                            logger.LogError(bakEx, "Fallback state.json.bak also failed to parse; initializing clean state.");
+                            logger.LogError(bakEx, "Fallback state.json.bak also failed to parse; initializing safe default state.");
                         }
                     }
 
-                    _engine = new PolicyEngine();
-                    await PersistLockedAsync(cancellationToken);
+                    _engine = PolicyEngine.CreateRecommendedInitialState();
+                    _pendingOnlineClockVerification = false;
+                    await PersistLockedAsync(CancellationToken.None);
                 }
             }
             else if (File.Exists(BackupStateFilePath))
@@ -166,22 +173,25 @@ public sealed class StateStore(ILogger<StateStore> logger)
                 {
                     var bakJson = await File.ReadAllTextAsync(BackupStateFilePath, cancellationToken);
                     _engine = PolicyEngineJson.DeserializeState(bakJson);
-                    await PersistLockedAsync(cancellationToken);
+                    _pendingOnlineClockVerification = _engine.ClockAnchor?.PendingOnlineClockVerification ?? false;
+                    await PersistLockedAsync(CancellationToken.None);
                     logger.LogWarning("Recovered missing state.json from {BakPath}.", BackupStateFilePath);
                     return;
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    logger.LogError(ex, "Failed to recover state.json from .bak; initializing fresh state.");
+                    logger.LogError(ex, "Failed to recover state.json from .bak; initializing safe default state.");
                 }
 
-                _engine = new PolicyEngine();
-                await PersistLockedAsync(cancellationToken);
+                _engine = PolicyEngine.CreateRecommendedInitialState();
+                _pendingOnlineClockVerification = false;
+                await PersistLockedAsync(CancellationToken.None);
             }
             else
             {
                 _engine = PolicyEngine.CreateRecommendedInitialState();
-                await PersistLockedAsync(cancellationToken);
+                _pendingOnlineClockVerification = false;
+                await PersistLockedAsync(CancellationToken.None);
                 logger.LogInformation("Initialized fresh CoreGuard state with recommended safe defaults at {Path}.", StateFilePath);
             }
         }
@@ -220,15 +230,23 @@ public sealed class StateStore(ILogger<StateStore> logger)
             try
             {
                 result = mutator(_engine);
+                if (_engine.ClockAnchor is not null)
+                {
+                    _pendingOnlineClockVerification = _engine.ClockAnchor.PendingOnlineClockVerification;
+                }
+
                 if (shouldPersist(result))
                 {
-                    await PersistLockedAsync(cancellationToken);
+                    await PersistLockedAsync(CancellationToken.None);
+                    Volatile.Write(ref _statsDirty, 0);
+                    Interlocked.Exchange(ref _lastStatsFlushTicks, DateTimeOffset.UtcNow.UtcTicks);
                 }
             }
             catch
             {
                 // Roll back in-memory state if mutator or disk persistence failed so RAM and disk never diverge.
                 _engine = PolicyEngineJson.DeserializeState(preMutationSnapshot);
+                _pendingOnlineClockVerification = _engine.ClockAnchor?.PendingOnlineClockVerification ?? false;
                 throw;
             }
 
@@ -240,11 +258,101 @@ public sealed class StateStore(ILogger<StateStore> logger)
         }
     }
 
-    public void RecordAgentHeartbeat(DateTimeOffset utcNow) =>
-        Interlocked.Exchange(ref _lastAgentHeartbeatTicks, utcNow.UtcTicks);
+    public async Task SetPendingOnlineClockVerificationAsync(bool pending, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            _pendingOnlineClockVerification = pending;
+            if (_engine.ClockAnchor is not null && _engine.ClockAnchor.PendingOnlineClockVerification != pending)
+            {
+                _engine.ClockAnchor = _engine.ClockAnchor with { PendingOnlineClockVerification = pending };
+                await PersistLockedAsync(CancellationToken.None);
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
 
-    public bool IsAgentConnected(DateTimeOffset utcNow) =>
-        LastAgentHeartbeatUtc is { } last && (utcNow - last) <= TimeSpan.FromSeconds(30);
+    public async Task RecordBlockedEventAsync(BlockedEventRecord record, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            _engine.Stats.Record(record);
+            Volatile.Write(ref _statsDirty, 1);
+            var nowTicks = DateTimeOffset.UtcNow.UtcTicks;
+            var elapsed = TimeSpan.FromTicks(nowTicks - Interlocked.Read(ref _lastStatsFlushTicks));
+            if (elapsed >= TimeSpan.FromSeconds(15))
+            {
+                await PersistLockedAsync(CancellationToken.None);
+                Volatile.Write(ref _statsDirty, 0);
+                Interlocked.Exchange(ref _lastStatsFlushTicks, nowTicks);
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task FlushPendingStatsAsync(CancellationToken cancellationToken)
+    {
+        if (Volatile.Read(ref _statsDirty) == 0)
+        {
+            return;
+        }
+
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (Volatile.Read(ref _statsDirty) == 0)
+            {
+                return;
+            }
+
+            await PersistLockedAsync(CancellationToken.None);
+            Volatile.Write(ref _statsDirty, 0);
+            Interlocked.Exchange(ref _lastStatsFlushTicks, DateTimeOffset.UtcNow.UtcTicks);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public void RecordAgentHeartbeat(DateTimeOffset utcNow) =>
+        RecordAgentHeartbeat(1, utcNow);
+
+    public void RecordAgentHeartbeat(uint sessionId, DateTimeOffset utcNow)
+    {
+        _agentHeartbeatsBySession[sessionId] = utcNow.UtcTicks;
+        Interlocked.Exchange(ref _lastAgentHeartbeatTicks, utcNow.UtcTicks);
+    }
+
+    public bool IsAgentConnectedForSession(uint sessionId, DateTimeOffset utcNow) =>
+        _agentHeartbeatsBySession.TryGetValue(sessionId, out var ticks) &&
+        (utcNow - new DateTimeOffset(ticks, TimeSpan.Zero)) <= TimeSpan.FromSeconds(30);
+
+    public bool IsAgentConnected(DateTimeOffset utcNow)
+    {
+        if (LastAgentHeartbeatUtc is { } last && (utcNow - last) <= TimeSpan.FromSeconds(30))
+        {
+            return true;
+        }
+
+        foreach (var ticks in _agentHeartbeatsBySession.Values)
+        {
+            if ((utcNow - new DateTimeOffset(ticks, TimeSpan.Zero)) <= TimeSpan.FromSeconds(30))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private async Task PersistLockedAsync(CancellationToken cancellationToken)
     {
@@ -261,7 +369,7 @@ public sealed class StateStore(ILogger<StateStore> logger)
             bufferSize: 4096,
             FileOptions.WriteThrough))
         {
-            await fs.WriteAsync(bytes, cancellationToken);
+            await fs.WriteAsync(bytes, CancellationToken.None);
             fs.Flush(flushToDisk: true);
         }
 
@@ -278,6 +386,60 @@ public sealed class StateStore(ILogger<StateStore> logger)
         }
 
         TryHardenFileAcl(StateFilePath);
+    }
+
+    public void UnlockDataDirectoryForUninstall()
+    {
+        try
+        {
+            if (!Directory.Exists(StateDirectory))
+            {
+                return;
+            }
+
+            var adminSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+
+            var dirInfo = new DirectoryInfo(StateDirectory);
+            var dirSec = dirInfo.GetAccessControl();
+            dirSec.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
+            dirSec.SetAccessRule(new FileSystemAccessRule(
+                systemSid,
+                FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+            dirSec.SetAccessRule(new FileSystemAccessRule(
+                adminSid,
+                FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+            dirInfo.SetAccessControl(dirSec);
+
+            foreach (var filePath in Directory.EnumerateFiles(StateDirectory, "*", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    var fi = new FileInfo(filePath);
+                    var fSec = fi.GetAccessControl();
+                    fSec.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
+                    fSec.SetAccessRule(new FileSystemAccessRule(systemSid, FileSystemRights.FullControl, AccessControlType.Allow));
+                    fSec.SetAccessRule(new FileSystemAccessRule(adminSid, FileSystemRights.FullControl, AccessControlType.Allow));
+                    fi.SetAccessControl(fSec);
+                }
+                catch
+                {
+                    // Best-effort per-file unlock during uninstall.
+                }
+            }
+
+            logger.LogInformation("Unlocked CoreGuard data directory ACLs at {Path} for authorized uninstall.", StateDirectory);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException or IOException or PrivilegeNotHeldException)
+        {
+            logger.LogWarning(ex, "Could not unlock CoreGuard data directory {Path} during uninstall.", StateDirectory);
+        }
     }
 
     private void TryHardenDirectoryAcl(string path)

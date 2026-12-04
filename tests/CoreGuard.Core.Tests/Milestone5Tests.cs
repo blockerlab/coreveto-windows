@@ -68,7 +68,7 @@ public sealed class Milestone5Tests
     public void ServiceHardeningDefinitions_HardenedSddlStripsAdminStopDeleteWriteDac_StandardRestoresIt()
     {
         Assert.Contains("(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)", ServiceHardeningDefinitions.HardenedServiceSddl);
-        Assert.Contains("(A;;CCLCSWRPLO;;;BA)", ServiceHardeningDefinitions.HardenedServiceSddl);
+        Assert.Contains("(A;;CCLCSWRPLORC;;;BA)", ServiceHardeningDefinitions.HardenedServiceSddl);
         Assert.DoesNotContain("WP;;;BA", ServiceHardeningDefinitions.HardenedServiceSddl);
         Assert.DoesNotContain("SD;;;BA", ServiceHardeningDefinitions.HardenedServiceSddl);
         Assert.DoesNotContain("WD;;;BA", ServiceHardeningDefinitions.HardenedServiceSddl);

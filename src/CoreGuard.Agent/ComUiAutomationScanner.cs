@@ -21,10 +21,33 @@ public sealed record ForegroundWindowSnapshot(
     string? ExecutablePath = null,
     string? BrowserAddressBarUrl = null);
 
+public sealed record LockedControlHitBox(
+    int Left,
+    int Top,
+    int Right,
+    int Bottom,
+    string Label,
+    string Reason,
+    bool CloseWindow)
+{
+    public bool Contains(int x, int y) => x >= Left - 2 && x <= Right + 2 && y >= Top - 2 && y <= Bottom + 2;
+}
+
+public sealed record CachedLockedWindowSnapshot(
+    nint WindowHandle,
+    string ProcessName,
+    string WindowTitle,
+    bool CloseEntireWindow,
+    string? WindowCloseReason,
+    bool FocusedControlIsLocked,
+    string? FocusedLockReason,
+    IReadOnlyList<LockedControlHitBox> HitBoxes,
+    long UpdatedTickMs);
+
 /// <summary>
 /// High-speed native COM UI Automation (IUIAutomation via CsWin32) scanner for Session 1+.
-/// Uses per-thread [ThreadStatic] COM RCWs so STA hook threads and MTA background threads never
-/// cross COM apartment boundaries, and pre-filters by target process via Win32 before any COM call.
+/// Uses per-thread [ThreadStatic] CUIAutomation8 (250ms/500ms COM timeouts) + pre-populated
+/// lock-free hit-rect snapshots so WH_MOUSE_LL / WH_KEYBOARD_LL hooks execute in O(1) memory lookups.
 /// </summary>
 public sealed class ComUiAutomationScanner
 {
@@ -32,7 +55,11 @@ public sealed class ComUiAutomationScanner
     private static IUIAutomation? t_automation;
 
     private readonly ConcurrentDictionary<int, (string Name, string? FullPath, long TickMs)> _processNameCache = new();
-    private readonly ConcurrentDictionary<nint, (bool IsSettings, long TickMs)> _appFrameCache = new();
+    private readonly ConcurrentDictionary<nint, (string Name, string? FullPath, long TickMs)> _appFrameCache = new();
+    private readonly ConcurrentDictionary<nint, CachedLockedWindowSnapshot> _lockedWindowCache = new();
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int vKey);
 
     private static IUIAutomation? GetThreadAutomation()
     {
@@ -43,13 +70,40 @@ public sealed class ComUiAutomationScanner
 
         try
         {
-            t_automation = (IUIAutomation)new CUIAutomation();
+            var auto = (IUIAutomation)new CUIAutomation8();
+            if (OperatingSystem.IsWindowsVersionAtLeast(8) && auto is IUIAutomation2 uia2)
+            {
+                uia2.ConnectionTimeout = 250;
+                uia2.TransactionTimeout = 500;
+            }
+
+            t_automation = auto;
             return t_automation;
         }
         catch (Exception)
         {
-            return null;
+            try
+            {
+                t_automation = (IUIAutomation)new CUIAutomation();
+                return t_automation;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
         }
+    }
+
+    public CachedLockedWindowSnapshot? GetCachedLockedWindow(nint hwnd)
+    {
+        if (hwnd != 0 &&
+            _lockedWindowCache.TryGetValue(hwnd, out var snap) &&
+            Environment.TickCount64 - snap.UpdatedTickMs <= 10_000)
+        {
+            return snap;
+        }
+
+        return null;
     }
 
     public static bool IsSettingsHostProcess(string processName) =>
@@ -80,6 +134,13 @@ public sealed class ComUiAutomationScanner
 
         var title = ReadWindowTitle(hwnd);
         var (processName, exePath) = ResolveProcessIdentity((int)pid);
+        if (string.Equals(processName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase) &&
+            ResolveHostedUwpChildProcess(hwnd) is { } hosted)
+        {
+            processName = hosted.Name;
+            exePath = hosted.FullPath;
+        }
+
         string? focusedText = null;
         string? addressBarUrl = null;
         var shouldReadFocused = includeFocusedText || (includeFocusedTextForBrowsers && scanBrowserAddressBar);
@@ -93,7 +154,7 @@ public sealed class ComUiAutomationScanner
                 if (shouldReadFocused && uia is not null)
                 {
                     focused = uia.GetFocusedElement();
-                    if (focused is not null)
+                    if (focused is not null && focused.CurrentIsPassword == 0)
                     {
                         var name = SafeBstr(focused.CurrentName);
                         var value = TryReadValuePattern(focused);
@@ -144,9 +205,14 @@ public sealed class ComUiAutomationScanner
                 try
                 {
                     var ctrlType = current.CurrentControlType;
-                    if (ctrlType == UIA_CONTROLTYPE_ID.UIA_DocumentControlTypeId)
+                    if (ctrlType == UIA_CONTROLTYPE_ID.UIA_DocumentControlTypeId ||
+                        ctrlType == UIA_CONTROLTYPE_ID.UIA_TabControlTypeId ||
+                        ctrlType == UIA_CONTROLTYPE_ID.UIA_MenuBarControlTypeId ||
+                        ctrlType == UIA_CONTROLTYPE_ID.UIA_MenuControlTypeId ||
+                        ctrlType == UIA_CONTROLTYPE_ID.UIA_ListControlTypeId ||
+                        ctrlType == UIA_CONTROLTYPE_ID.UIA_TreeControlTypeId)
                     {
-                        // Never traverse webpage DOM nodes.
+                        // Prune webpage DOM, tab strips, menus, and lists during browser address bar lookup.
                         continue;
                     }
 
@@ -154,6 +220,7 @@ public sealed class ComUiAutomationScanner
                     {
                         var name = SafeBstr(current.CurrentName) ?? string.Empty;
                         var autoId = SafeBstr(current.CurrentAutomationId) ?? string.Empty;
+                        var className = SafeBstr(current.CurrentClassName) ?? string.Empty;
                         var looksLikeAddressBar =
                             name.Contains("address", StringComparison.OrdinalIgnoreCase) ||
                             name.Contains("search with", StringComparison.OrdinalIgnoreCase) ||
@@ -161,7 +228,8 @@ public sealed class ComUiAutomationScanner
                             autoId.Equals("urlbar-input", StringComparison.OrdinalIgnoreCase) ||
                             autoId.Equals("addressEditBox", StringComparison.OrdinalIgnoreCase) ||
                             autoId.Equals("view_1022", StringComparison.OrdinalIgnoreCase) ||
-                            autoId.Equals("OmniboxViewViews", StringComparison.OrdinalIgnoreCase);
+                            autoId.Equals("OmniboxViewViews", StringComparison.OrdinalIgnoreCase) ||
+                            className.Equals("OmniboxViewViews", StringComparison.OrdinalIgnoreCase);
 
                         if (looksLikeAddressBar)
                         {
@@ -177,11 +245,20 @@ public sealed class ComUiAutomationScanner
                     while (child is not null)
                     {
                         var next = walker.GetNextSiblingElement(child);
-                        if (queue.Count < 512)
+                        try
                         {
-                            queue.Enqueue(child);
+                            if (queue.Count < 512)
+                            {
+                                queue.Enqueue(child);
+                            }
+                            else
+                            {
+                                ReleaseCom(child);
+                                ReleaseCom(next);
+                                break;
+                            }
                         }
-                        else
+                        catch
                         {
                             ReleaseCom(child);
                         }
@@ -250,18 +327,23 @@ public sealed class ComUiAutomationScanner
         }
 
         processName = ResolveProcessName((int)pid);
-        var isSettingsHost = IsSettingsHostProcess(processName);
-        var isCustomMonitored = customMonitoredProcesses is not null && customMonitoredProcesses.Contains(processName);
-        if (!isSettingsHost && !isCustomMonitored)
+        windowTitle = ReadWindowTitle(hwnd);
+
+        if (string.Equals(processName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase) &&
+            ResolveHostedUwpChildProcess(hwnd) is { } hosted &&
+            !string.IsNullOrEmpty(hosted.Name))
+        {
+            processName = hosted.Name;
+        }
+
+        if (PolicyConfiguration.IsProtectedFromBlocking(processName))
         {
             return false;
         }
 
-        windowTitle = ReadWindowTitle(hwnd);
-        if (isSettingsHost &&
-            !isCustomMonitored &&
-            string.Equals(processName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase) &&
-            !IsApplicationFrameSettingsWindow(hwnd, windowTitle))
+        var isSettingsHost = IsSettingsHostProcess(processName);
+        var isCustomMonitored = customMonitoredProcesses is not null && customMonitoredProcesses.Contains(processName);
+        if (!isSettingsHost && !isCustomMonitored)
         {
             return false;
         }
@@ -270,20 +352,16 @@ public sealed class ComUiAutomationScanner
         return true;
     }
 
-    private unsafe bool IsApplicationFrameSettingsWindow(HWND frameHwnd, string windowTitle)
+    private unsafe (string Name, string? FullPath)? ResolveHostedUwpChildProcess(HWND frameHwnd)
     {
-        if (string.Equals(windowTitle, "Settings", StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
         var now = Environment.TickCount64;
         if (_appFrameCache.TryGetValue((nint)frameHwnd.Value, out var cached) && now - cached.TickMs < 5_000)
         {
-            return cached.IsSettings;
+            return string.IsNullOrEmpty(cached.Name) ? null : (cached.Name, cached.FullPath);
         }
 
-        var isSettings = false;
+        string resolvedName = string.Empty;
+        string? resolvedPath = null;
         var visited = 0;
         PInvoke.EnumChildWindows(frameHwnd, (child, _) =>
         {
@@ -294,11 +372,16 @@ public sealed class ComUiAutomationScanner
 
             uint childPid = 0;
             PInvoke.GetWindowThreadProcessId(child, &childPid);
-            if (childPid != 0 &&
-                string.Equals(ResolveProcessName((int)childPid), "SystemSettings", StringComparison.OrdinalIgnoreCase))
+            if (childPid != 0)
             {
-                isSettings = true;
-                return false;
+                var (name, fullPath) = ResolveProcessIdentity((int)childPid);
+                if (!string.IsNullOrEmpty(name) &&
+                    !string.Equals(name, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase))
+                {
+                    resolvedName = name;
+                    resolvedPath = fullPath;
+                    return false;
+                }
             }
 
             return true;
@@ -309,8 +392,8 @@ public sealed class ComUiAutomationScanner
             _appFrameCache.Clear();
         }
 
-        _appFrameCache[(nint)frameHwnd.Value] = (isSettings, now);
-        return isSettings;
+        _appFrameCache[(nint)frameHwnd.Value] = (resolvedName, resolvedPath, now);
+        return string.IsNullOrEmpty(resolvedName) ? null : (resolvedName, resolvedPath);
     }
 
     public unsafe SettingsUiElementInfo? InspectFocusedSettingsElement(string processName, string windowTitle)
@@ -477,25 +560,44 @@ public sealed class ComUiAutomationScanner
             return false;
         }
 
-        Span<INPUT> inputs =
-        [
-            CreateKeyInput(VIRTUAL_KEY.VK_CONTROL, keyUp: false),
-            CreateKeyInput(VIRTUAL_KEY.VK_W, keyUp: false),
-            CreateKeyInput(VIRTUAL_KEY.VK_W, keyUp: true),
-            CreateKeyInput(VIRTUAL_KEY.VK_CONTROL, keyUp: true)
-        ];
+        // Release held modifier keys (Alt/Shift/Win) so Ctrl+W cleanly closes a tab instead of triggering Alt+Ctrl+W.
+        var inputs = new List<INPUT>(8);
+        foreach (var extraMod in new[] { VIRTUAL_KEY.VK_SHIFT, VIRTUAL_KEY.VK_MENU, VIRTUAL_KEY.VK_LWIN, VIRTUAL_KEY.VK_RWIN })
+        {
+            if ((GetAsyncKeyState((int)extraMod) & 0x8000) != 0)
+            {
+                inputs.Add(CreateKeyInput(extraMod, keyUp: true));
+            }
+        }
 
-        return PInvoke.SendInput(inputs, Marshal.SizeOf<INPUT>()) == (uint)inputs.Length;
+        inputs.Add(CreateKeyInput(VIRTUAL_KEY.VK_CONTROL, keyUp: false));
+        inputs.Add(CreateKeyInput(VIRTUAL_KEY.VK_W, keyUp: false));
+        inputs.Add(CreateKeyInput(VIRTUAL_KEY.VK_W, keyUp: true));
+        inputs.Add(CreateKeyInput(VIRTUAL_KEY.VK_CONTROL, keyUp: true));
+
+        var arr = inputs.ToArray();
+        return PInvoke.SendInput(arr, Marshal.SizeOf<INPUT>()) == (uint)arr.Length;
     }
 
-    public void CloseWindow(nint hwndValue)
+    public unsafe bool CloseWindow(nint hwndValue)
     {
         if (hwndValue == 0)
         {
-            return;
+            return false;
         }
 
-        PInvoke.PostMessage(new HWND(hwndValue), PInvoke.WM_CLOSE, default, default);
+        uint pid = 0;
+        PInvoke.GetWindowThreadProcessId(new HWND(hwndValue), &pid);
+        if (pid != 0)
+        {
+            var procName = ResolveProcessName((int)pid);
+            if (PolicyConfiguration.IsProtectedFromBlocking(procName))
+            {
+                return false;
+            }
+        }
+
+        return PInvoke.PostMessage(new HWND(hwndValue), PInvoke.WM_CLOSE, default, default);
     }
 
     private static INPUT CreateKeyInput(VIRTUAL_KEY key, bool keyUp)
@@ -584,6 +686,11 @@ public sealed class ComUiAutomationScanner
             return null;
         }
 
+        if (PolicyConfiguration.IsProtectedFromBlocking(procName))
+        {
+            return null;
+        }
+
         // Immediate window-level TrapClose check (closes on open/focus, no click needed).
         var pageDecision = SettingsGuardRules.EvaluateUiInteraction(
             new SettingsUiElementInfo(procName, winTitle, null, null, null),
@@ -591,22 +698,27 @@ public sealed class ComUiAutomationScanner
             isEnforcementActive: true);
         if (pageDecision.CloseWindow)
         {
-            CloseWindow(targetHwnd);
-            return (winTitle, pageDecision.Reason ?? $"Closed restricted window '{winTitle}'.");
+            var closeReason = pageDecision.Reason ?? $"Closed restricted window '{winTitle}'.";
+            _lockedWindowCache[targetHwnd] = new CachedLockedWindowSnapshot(
+                targetHwnd, procName, winTitle, CloseEntireWindow: true, closeReason,
+                FocusedControlIsLocked: false, null, [], Environment.TickCount64);
+            if (CloseWindow(targetHwnd))
+            {
+                return (winTitle, closeReason);
+            }
+
+            return null;
         }
 
-        // Parse active LockOn/LockOff/LockValue/TrapClose rules targeting this process (or Windows Settings).
         var procToken = SettingsGuardRules.NormalizeProcessToken(procName);
-        var activeControlRules = config.Shields.BlockedSettingsItems
+        var hasRulesForProc = config.Shields.BlockedSettingsItems
             .Select(SettingsGuardRules.ParseRule)
-            .Where(r => r is not null &&
-                        (string.IsNullOrWhiteSpace(r.ProcessName) || string.Equals(r.ProcessName, procToken, StringComparison.OrdinalIgnoreCase)) &&
-                        r.Mode is SettingsControlLockMode.LockOn or SettingsControlLockMode.LockOff or SettingsControlLockMode.LockValue or SettingsControlLockMode.TrapClose)
-            .Cast<ParsedSettingsRule>()
-            .ToList();
-
-        if (activeControlRules.Count == 0)
+            .Any(r => r is not null &&
+                      (string.IsNullOrWhiteSpace(r.ProcessName) ||
+                       string.Equals(r.ProcessName, procToken, StringComparison.OrdinalIgnoreCase)));
+        if (!hasRulesForProc)
         {
+            _lockedWindowCache.TryRemove(targetHwnd, out _);
             return null;
         }
 
@@ -627,11 +739,32 @@ public sealed class ComUiAutomationScanner
             return null;
         }
 
+        var hitBoxes = new List<LockedControlHitBox>();
+        var focusedLocked = false;
+        string? focusedReason = null;
+        (string Target, string Reason)? pendingResult = null;
+
         IUIAutomationElement? root = null;
+        IUIAutomationElement? focusedEl = null;
         IUIAutomationTreeWalker? walker = null;
         var queue = new Queue<IUIAutomationElement>();
         try
         {
+            focusedEl = uia.GetFocusedElement();
+            if (focusedEl is not null)
+            {
+                var focusedInfo = InspectElementWithAncestorWalk(uia, focusedEl, procName, winTitle);
+                if (focusedInfo is not null)
+                {
+                    var focusedDec = SettingsGuardRules.EvaluateUiInteraction(focusedInfo, config.Shields, isEnforcementActive: true);
+                    if (focusedDec.BlockInput)
+                    {
+                        focusedLocked = true;
+                        focusedReason = focusedDec.Reason;
+                    }
+                }
+            }
+
             root = uia.ElementFromHandle(new HWND(targetHwnd));
             walker = uia.ControlViewWalker;
             if (root is null || walker is null)
@@ -656,8 +789,37 @@ public sealed class ComUiAutomationScanner
 
                     var elName = SafeBstr(current.CurrentName);
                     var elAutoId = SafeBstr(current.CurrentAutomationId);
+                    var elControlType = current.CurrentControlType.ToString();
+                    var elInfo = new SettingsUiElementInfo(procName, winTitle, elName, elAutoId, elControlType);
+                    var elDecision = SettingsGuardRules.EvaluateUiInteraction(elInfo, config.Shields, isEnforcementActive: true);
+                    if (elDecision.BlockInput && hitBoxes.Count < 128)
+                    {
+                        var rect = current.CurrentBoundingRectangle;
+                        if (rect.right > rect.left && rect.bottom > rect.top)
+                        {
+                            hitBoxes.Add(new LockedControlHitBox(
+                                rect.left,
+                                rect.top,
+                                rect.right,
+                                rect.bottom,
+                                elName ?? elAutoId ?? winTitle,
+                                elDecision.Reason ?? "Blocked restricted Settings interaction.",
+                                elDecision.CloseWindow));
+                        }
+                    }
 
-                    foreach (var rule in activeControlRules)
+                    if (elDecision.CloseWindow && pendingResult is null && CloseWindow(targetHwnd))
+                    {
+                        var label = !string.IsNullOrWhiteSpace(elName) ? elName : winTitle;
+                        pendingResult = (label, elDecision.Reason ?? $"Auto-closed restricted view '{label}'.");
+                    }
+
+                    foreach (var rule in config.Shields.BlockedSettingsItems
+                                 .Select(SettingsGuardRules.ParseRule)
+                                 .Where(r => r is not null &&
+                                             (string.IsNullOrWhiteSpace(r.ProcessName) || string.Equals(r.ProcessName, procToken, StringComparison.OrdinalIgnoreCase)) &&
+                                             r.Mode is SettingsControlLockMode.LockOn or SettingsControlLockMode.LockOff or SettingsControlLockMode.LockValue or SettingsControlLockMode.TrapClose)
+                                 .Cast<ParsedSettingsRule>())
                     {
                         var compactTarget = SettingsGuardRules.NormalizeCompact(rule.TargetTerm);
                         var matchesName = !string.IsNullOrWhiteSpace(elName) &&
@@ -676,8 +838,11 @@ public sealed class ComUiAutomationScanner
                         var label = !string.IsNullOrWhiteSpace(elName) ? elName : rule.TargetTerm;
                         if (rule.Mode == SettingsControlLockMode.TrapClose)
                         {
-                            CloseWindow(targetHwnd);
-                            return (label, $"Auto-closed restricted view '{label}'.");
+                            if (pendingResult is null && CloseWindow(targetHwnd))
+                            {
+                                pendingResult = (label, $"Auto-closed restricted view '{label}'.");
+                            }
+                            continue;
                         }
 
                         if (rule.Mode is SettingsControlLockMode.LockOn or SettingsControlLockMode.LockOff)
@@ -692,7 +857,7 @@ public sealed class ComUiAutomationScanner
                                     if (state is { } isOn && isOn != desiredOn && TryInvokeToggle(toggleTarget))
                                     {
                                         var stateLabel = desiredOn ? "ON" : "OFF";
-                                        return (label, $"Reverted '{label}' back {stateLabel} ({rule.RawRule}).");
+                                        pendingResult ??= (label, $"Reverted '{label}' back {stateLabel} ({rule.RawRule}).");
                                     }
                                 }
                                 finally
@@ -707,11 +872,27 @@ public sealed class ComUiAutomationScanner
                         else if (rule.Mode == SettingsControlLockMode.LockValue && !string.IsNullOrEmpty(rule.LockedValue))
                         {
                             var currentVal = TryReadValuePattern(current);
-                            if (currentVal is not null &&
-                                !string.Equals(currentVal.Trim(), rule.LockedValue, StringComparison.OrdinalIgnoreCase) &&
-                                TrySetValue(current, rule.LockedValue))
+                            if (currentVal is not null)
                             {
-                                return (label, $"Restored '{label}' to locked value '{rule.LockedValue}'.");
+                                if (!string.Equals(currentVal.Trim(), rule.LockedValue, StringComparison.OrdinalIgnoreCase) &&
+                                    TrySetValue(current, rule.LockedValue))
+                                {
+                                    pendingResult ??= (label, $"Restored '{label}' to locked value '{rule.LockedValue}'.");
+                                }
+                            }
+                            else if (double.TryParse(rule.LockedValue, System.Globalization.NumberStyles.Float,
+                                         System.Globalization.CultureInfo.InvariantCulture, out var targetNum) &&
+                                     TryReadRangeValuePattern(current) is { } curNum &&
+                                     Math.Abs(curNum - targetNum) > 0.001 &&
+                                     TrySetRangeValue(current, targetNum))
+                            {
+                                pendingResult ??= (label, $"Restored '{label}' to locked value '{rule.LockedValue}'.");
+                            }
+                            else if (TryReadSelectionPattern(current) is { } curSel &&
+                                     !string.Equals(curSel.Trim(), rule.LockedValue, StringComparison.OrdinalIgnoreCase) &&
+                                     TrySelectChildItem(walker, current, rule.LockedValue))
+                            {
+                                pendingResult ??= (label, $"Restored '{label}' selection to '{rule.LockedValue}'.");
                             }
                         }
                     }
@@ -727,6 +908,8 @@ public sealed class ComUiAutomationScanner
                         else
                         {
                             ReleaseCom(child);
+                            ReleaseCom(next);
+                            break;
                         }
 
                         child = next;
@@ -753,11 +936,21 @@ public sealed class ComUiAutomationScanner
                 ReleaseCom(queue.Dequeue());
             }
 
+            ReleaseCom(focusedEl);
             ReleaseCom(root);
             ReleaseCom(walker);
         }
 
-        return null;
+        if (_lockedWindowCache.Count >= 64)
+        {
+            _lockedWindowCache.Clear();
+        }
+
+        _lockedWindowCache[targetHwnd] = new CachedLockedWindowSnapshot(
+            targetHwnd, procName, winTitle, CloseEntireWindow: false, null,
+            focusedLocked, focusedReason, hitBoxes, Environment.TickCount64);
+
+        return pendingResult;
     }
 
     private static bool TryInvokeToggle(IUIAutomationElement element)
@@ -810,6 +1003,101 @@ public sealed class ComUiAutomationScanner
             }
 
             ReleaseCom(obj);
+        }
+
+        return false;
+    }
+
+    private static double? TryReadRangeValuePattern(IUIAutomationElement element)
+    {
+        object? obj = null;
+        try
+        {
+            obj = element.GetCurrentPattern(UIA_PATTERN_ID.UIA_RangeValuePatternId);
+            if (obj is IUIAutomationRangeValuePattern range)
+            {
+                return range.CurrentValue;
+            }
+        }
+        catch
+        {
+            // RangeValuePattern unsupported.
+        }
+        finally
+        {
+            ReleaseCom(obj);
+        }
+
+        return null;
+    }
+
+    private static bool TrySetRangeValue(IUIAutomationElement element, double targetValue)
+    {
+        object? obj = null;
+        try
+        {
+            obj = element.GetCurrentPattern(UIA_PATTERN_ID.UIA_RangeValuePatternId);
+            if (obj is IUIAutomationRangeValuePattern range)
+            {
+                var clamped = Math.Clamp(targetValue, range.CurrentMinimum, range.CurrentMaximum);
+                range.SetValue(clamped);
+                return true;
+            }
+        }
+        catch
+        {
+            // RangeValuePattern read-only or unsupported.
+        }
+        finally
+        {
+            ReleaseCom(obj);
+        }
+
+        return false;
+    }
+
+    private static bool TrySelectChildItem(IUIAutomationTreeWalker walker, IUIAutomationElement container, string targetName)
+    {
+        IUIAutomationElement? child = null;
+        try
+        {
+            child = walker.GetFirstChildElement(container);
+            var depth = 0;
+            while (child is not null && depth < 64)
+            {
+                depth++;
+                var name = SafeBstr(child.CurrentName);
+                if (!string.IsNullOrWhiteSpace(name) &&
+                    name.Trim().Equals(targetName.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    object? selObj = null;
+                    try
+                    {
+                        selObj = child.GetCurrentPattern(UIA_PATTERN_ID.UIA_SelectionItemPatternId);
+                        if (selObj is IUIAutomationSelectionItemPattern selItem)
+                        {
+                            selItem.Select();
+                            return true;
+                        }
+                    }
+                    finally
+                    {
+                        ReleaseCom(selObj);
+                    }
+                }
+
+                var next = walker.GetNextSiblingElement(child);
+                ReleaseCom(child);
+                child = next;
+            }
+        }
+        catch
+        {
+            // SelectionItemPattern error.
+        }
+        finally
+        {
+            ReleaseCom(child);
         }
 
         return false;

@@ -56,6 +56,7 @@ public partial class BlockToastWindow : Window
             SecondaryText.Visibility = Visibility.Collapsed;
         }
 
+        Opacity = 0;
         if (!IsVisible)
         {
             Show();
@@ -65,6 +66,7 @@ public partial class BlockToastWindow : Window
         var workArea = SystemParameters.WorkArea;
         Left = workArea.Right - ActualWidth - 16;
         Top = workArea.Bottom - ActualHeight - 16;
+        Opacity = 1;
 
         _dismissTimer.Stop();
         _dismissTimer.Start();

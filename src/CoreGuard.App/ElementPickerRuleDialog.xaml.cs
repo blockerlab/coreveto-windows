@@ -8,7 +8,9 @@ public partial class ElementPickerRuleDialog : Window
     public ElementPickerRuleDialog(MainViewModel viewModel)
     {
         InitializeComponent();
+        MaxHeight = Math.Max(360, SystemParameters.WorkArea.Height - 32);
         DataContext = viewModel;
+        SourceInitialized += (_, _) => MainWindow.ApplyDarkCaption(this);
     }
 
     private void OnAddRuleClick(object sender, RoutedEventArgs e)

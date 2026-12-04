@@ -36,11 +36,13 @@ public sealed class CaptivePortalGraceTracker
 
         if (!captivePortalDetected)
         {
-            // Normal internet connectivity restored -> immediately end active grace period.
+            // Normal internet connectivity restored -> immediately end active grace period and
+            // enforce reprobe cooldown so alternating spoofed portal responses cannot grant unlimited bypasses.
             if (_graceExpiresUtc is not null)
             {
                 _graceStartedUtc = null;
                 _graceExpiresUtc = null;
+                _cooldownUntilUtc = now + ReprobeCooldown;
             }
 
             return new CaptivePortalState(false, false, null, "Direct internet connectivity confirmed.");

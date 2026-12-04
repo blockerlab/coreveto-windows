@@ -73,8 +73,11 @@ case "$cmd" in
       fi
     fi
 
+    staged="${dst}.restoring.$$"
+    rm -rf "$staged"
+    cp -c -R "$src" "$staged"
     rm -rf "$dst"
-    cp -c -R "$src" "$dst"
+    mv "$staged" "$dst"
     echo "Restored VM '$vm_name' from APFS snapshot '$snap_name'."
     ;;
 

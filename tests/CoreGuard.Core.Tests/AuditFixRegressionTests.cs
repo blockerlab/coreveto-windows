@@ -1,5 +1,7 @@
 using CoreGuard.Core.Browsers;
+using CoreGuard.Core.Dns;
 using CoreGuard.Core.Engine;
+using CoreGuard.Core.Hosts;
 using CoreGuard.Core.Ipc;
 using CoreGuard.Core.Models;
 using CoreGuard.Core.Network;
@@ -497,6 +499,350 @@ public sealed class AuditFixRegressionTests
         var validBytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(validEnv);
         var verified = CoreGuard.Core.Security.ReleaseSignatureVerifier.VerifyEnvelopeBytes(validBytes, pubB64, "1.0.1");
         Assert.Equal(new string('d', 64), verified.ZipSha256ByRuntime!["win-x64"]);
+    }
+
+    [Fact]
+    public void PolicyEngine_RejectsOutOfRangeEnums_AndProtectsReservedSystemKeys()
+    {
+        var engine = new PolicyEngine();
+        Assert.Throws<ArgumentOutOfRangeException>(() => engine.SetFirewallMode((FirewallMode)999, T0));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            engine.SetBrowserHardening(new BrowserHardeningPolicy { YouTubeMode = (YouTubeRestrictionMode)999 }, T0));
+
+        // Reserved system pending keys cannot be overwritten or confirmed arbitrarily via generic SubmitChange/CancelPending
+        Assert.Throws<ArgumentException>(() =>
+            engine.SubmitChange("system.uninstall", "Bypass", ChangeDirection.Loosening, PolicyChangeSeverity.Critical, "{}", T0));
+
+        // Enable a lock so uninstall requires cooldown authorization
+        Assert.True(engine.SetDnsEnabled(true, T0).AppliedImmediately);
+        var uninstall = engine.RequestUninstall(T0);
+        Assert.False(uninstall.AppliedImmediately);
+        var q = Assert.Single(engine.PendingChanges);
+        Assert.Equal("system.uninstall", q.DeduplicationKey);
+    }
+
+    [Fact]
+    public void MonotonicClockAnchor_DetectsCrossRebootTamper_AndOnlineConsensusNeverExtendsAllowance()
+    {
+        var engine = new PolicyEngine();
+        Assert.True(engine.SetPasscode("secret-123", null, T0).AppliedImmediately);
+        Assert.True(engine.SetDnsEnabled(true, T0).AppliedImmediately);
+        var loosen = engine.SetDnsEnabled(false, T0);
+        var pending = Assert.Single(engine.PendingChanges);
+
+        // First baseline observation in Boot 1
+        var initEval = engine.DefendClockTamper(new SystemBootClockReading("boot-1", 10_000, T0));
+        Assert.False(initEval.TamperDetected);
+
+        // Reboot into Boot 2 with clock set backward by 2 hours -> cross-reboot backward jump detected & flagged for online check
+        var rebootBack = engine.DefendClockTamper(new SystemBootClockReading("boot-2", 5_000, T0.AddHours(-2)));
+        Assert.True(rebootBack.TamperDetected);
+        Assert.True(rebootBack.RequiresOnlineVerification);
+        Assert.NotNull(engine.ClockAnchor);
+        Assert.True(engine.ClockAnchor!.PendingOnlineClockVerification);
+
+        // Even after state serialization/deserialization, PendingOnlineClockVerification stays true
+        var json = PolicyEngineJson.SerializeState(engine);
+        var reloaded = PolicyEngineJson.DeserializeState(json);
+        Assert.True(reloaded.ClockAnchor?.PendingOnlineClockVerification);
+
+        // Forward offline jump ahead of real UTC by 3 hours -> consensus pushes cooldown out instead of letting tampered clock expire it
+        var readyBefore = pending.ReadyAt;
+        var aheadLocal = T0.AddHours(3);
+        var realUtc = T0.AddMinutes(1);
+        var neutralized = reloaded.ReconcileOnlineClockConsensus(aheadLocal, realUtc, 20_000, "boot-2");
+        Assert.True(neutralized);
+        Assert.True(reloaded.PendingChanges[0].ReadyAt > readyBefore);
+        Assert.False(reloaded.ClockAnchor!.PendingOnlineClockVerification);
+
+        // Reconciling when local clock is BEHIND real UTC must NOT advance active expiry or ReadyAt prematurely
+        var readyAfterNeutralize = reloaded.PendingChanges[0].ReadyAt;
+        var behindResult = reloaded.ReconcileOnlineClockConsensus(T0, T0.AddMinutes(20), 30_000, "boot-2");
+        Assert.False(behindResult);
+        Assert.Equal(readyAfterNeutralize, reloaded.PendingChanges[0].ReadyAt);
+    }
+
+    [Fact]
+    public void CaptivePortalGraceTracker_EnforcesCooldown_AndInternetBlackoutRemainsBlocked()
+    {
+        var tracker = new CaptivePortalGraceTracker();
+        var s1 = tracker.EvaluateProbe(captivePortalDetected: true, captivePortalBypassAllowed: true, T0);
+        Assert.True(s1.GraceActive);
+
+        // Connectivity restored early -> ends grace & starts reprobe cooldown
+        var s2 = tracker.EvaluateProbe(captivePortalDetected: false, captivePortalBypassAllowed: true, T0.AddSeconds(30));
+        Assert.False(s2.GraceActive);
+
+        // Repeated portal detection inside cooldown must NOT grant immediate bypass
+        var s3 = tracker.EvaluateProbe(captivePortalDetected: true, captivePortalBypassAllowed: true, T0.AddMinutes(2));
+        Assert.False(s3.GraceActive);
+
+        // Verify grace NEVER bypasses InternetBlackout inside DnsFilterEngine
+        var dnsEngine = new DnsFilterEngine();
+        dnsEngine.UpdateSnapshot(
+            new PolicyConfiguration { Dns = new DnsPolicy { Enabled = true, FirewallMode = FirewallMode.InternetBlackout } },
+            remoteDomains: null,
+            captivePortalGraceActive: true);
+        Assert.Equal(DnsDecisionKind.ForwardUpstream, dnsEngine.Evaluate("www.msftconnecttest.com").Kind);
+    }
+
+    [Fact]
+    public void DnsWireCodec_HandlesMalformedHeadersPointerLoopsAny_AndExtractsCnameTargets()
+    {
+        // Too short packet -> false
+        Assert.False(DnsWireCodec.TryParseQuery([1, 2, 3, 4], out _));
+
+        // Compression pointer self-loop in QNAME -> false
+        var loopPacket = new byte[16];
+        loopPacket[5] = 1; // QDCOUNT = 1
+        loopPacket[12] = 0xC0;
+        loopPacket[13] = 12; // points back to offset 12
+        Assert.False(DnsWireCodec.TryParseQuery(loopPacket, out _));
+
+        // Build query for ANY record
+        var anyQuery = DnsWireCodec.BuildQueryPacket("example.com", DnsRecordType.ANY, 0x1234);
+        Assert.True(DnsWireCodec.TryParseQuery(anyQuery, out var parsedAny));
+        Assert.Equal(DnsRecordType.ANY, parsedAny!.Question.Type);
+
+        // ExtractCnameTargets reads CNAME target from synthesized CNAME+A packet
+        var cnameResp = DnsWireCodec.BuildCnameAndAddressResponse(
+            DnsWireCodec.TryParseQuery(DnsWireCodec.BuildQueryPacket("www.google.com", DnsRecordType.A, 1), out var gq) ? gq! : throw new InvalidOperationException(),
+            "forcesafesearch.google.com",
+            [System.Net.IPAddress.Parse("216.239.38.120")],
+            ttlSeconds: 60);
+        var cnames = DnsWireCodec.ExtractCnameTargets(cnameResp);
+        Assert.Contains("forcesafesearch.google.com", cnames, StringComparer.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void DnsFilterEngine_BlocksCanaryDohAndHttpsSvcbWhenBlocked()
+    {
+        var engine = new DnsFilterEngine();
+        engine.UpdateSnapshot(
+            new PolicyConfiguration
+            {
+                Dns = new DnsPolicy { Enabled = true, FirewallMode = FirewallMode.Standard },
+                WebFilter = new WebFilterPolicy
+                {
+                    BlockedDomains = new HashSet<string>(["blocked-site.example"], StringComparer.OrdinalIgnoreCase)
+                }
+            });
+
+        Assert.Equal(DnsDecisionKind.BlockSinkhole, engine.Evaluate("use-application-dns.net", DnsRecordType.A).Kind);
+        Assert.Equal(DnsDecisionKind.BlockSinkhole, engine.Evaluate("_dns.resolver.arpa", DnsRecordType.SVCB).Kind);
+        Assert.Equal(DnsDecisionKind.BlockSinkhole, engine.Evaluate("blocked-site.example", DnsRecordType.HTTPS).Kind);
+        Assert.Equal(DnsDecisionKind.BlockSinkhole, engine.Evaluate("blocked-site.example", DnsRecordType.SVCB).Kind);
+    }
+
+    [Fact]
+    public void HostsFileFormatter_RecoversWhenEndMarkerMissing_AndPreservesUserLines()
+    {
+        var corruptedHosts = "127.0.0.1 localhost\n# BEGIN COREGUARD HOSTS\n0.0.0.0 stale.example\n10.0.0.5 my-dev-box\n";
+        var merged = HostsFileFormatter.MergeHostsContent(corruptedHosts, ["blocked.example"], enabled: true);
+
+        Assert.Contains("127.0.0.1 localhost", merged);
+        Assert.DoesNotContain("stale.example", merged);
+        Assert.Contains("blocked.example", merged);
+        Assert.Contains(HostsFileFormatter.BeginMarker, merged);
+        Assert.Contains(HostsFileFormatter.EndMarker, merged);
+    }
+
+    [Fact]
+    public void BrowserPolicyPayloadBuilder_CoversFirefoxDoH_ImagesAllowed_EdgeVsChrome_AndBraveFlags()
+    {
+        var config = new PolicyConfiguration
+        {
+            Dns = new DnsPolicy { Enabled = false, Provider = DnsProvider.CloudflareFamily },
+            BrowserHardening = new BrowserHardeningPolicy
+            {
+                ManagedBrowsersEnabled = true,
+                ForceBrowserDoH = true,
+                BlockInternalBrowserEscapeRoutes = true,
+                TextOnlyNoImagesMode = true,
+                ForcedExtensions = ["cjpalhdlnbpafiamejdnhcphjbkeiagm;https://clients2.google.com/service/update2/crx"]
+            },
+            WebFilter = new WebFilterPolicy
+            {
+                AllowedWebPatterns = new HashSet<string>(["allowed-site.example"], StringComparer.OrdinalIgnoreCase)
+            }
+        };
+
+        var chromePlan = BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Chrome);
+        Assert.Equal("secure", chromePlan.StringPolicies["DnsOverHttpsMode"]);
+        Assert.Contains("https://[*.]allowed-site.example", chromePlan.ImagesAllowedForUrls);
+        Assert.NotEmpty(chromePlan.ExtensionInstallForcelist);
+
+        var edgePlan = BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Edge);
+        Assert.Equal(0, edgePlan.DwordPolicies["HubsSidebarEnabled"]);
+
+        var bravePlan = BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Brave);
+        Assert.Equal(1, bravePlan.DwordPolicies["TorDisabled"]);
+        Assert.Equal(1, bravePlan.DwordPolicies["BraveVPNDisabled"]);
+        Assert.Equal(0, bravePlan.DwordPolicies["BraveAIChatEnabled"]);
+
+        var firefoxJson = BrowserPolicyPayloadBuilder.BuildFirefoxPoliciesJson(config);
+        Assert.Contains("cloudflare", firefoxJson, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void ProcessPolicyEvaluator_BlocksTempRenamedBrowser_HandlesNullPath_AutoRules_AndSparesInboxApps()
+    {
+        var config = new PolicyConfiguration
+        {
+            BrowserHardening = new BrowserHardeningPolicy
+            {
+                ManagedBrowsersEnabled = true,
+                BlockUnmanagedBrowsers = true,
+                BlockEmbeddedWebViewApps = true,
+                AllowedManagedBrowsers = [ManagedBrowserKind.Edge]
+            },
+            AppBlocker = new AppBlockerPolicy
+            {
+                AlwaysBlockedAppIdentifiers = new HashSet<string>(["auto:signer=Evil Inc|name=badtool"], StringComparer.OrdinalIgnoreCase)
+            }
+        };
+
+        // chrome.exe dropped into user %TEMP% bypasses path exemption and is blocked when Chrome is not allowed
+        var tempChrome = new ProcessInspectionInfo(5001, "chrome", @"C:\Users\you\AppData\Local\Temp\chrome.exe");
+        Assert.True(ProcessPolicyEvaluator.Evaluate(tempChrome, config, T0).ShouldTerminate);
+
+        // Null executable path does not throw
+        var noPath = new ProcessInspectionInfo(5002, "svchost", null);
+        _ = ProcessPolicyEvaluator.Evaluate(noPath, config, T0);
+
+        // auto: rule matches signer + metadata
+        var evilMatch = new ProcessInspectionInfo(5003, "renamed", @"C:\Tools\renamed.exe", AuthenticodeValid: true, AuthenticodeSigner: "Evil Inc");
+        Assert.True(ProcessPolicyEvaluator.Evaluate(evilMatch, config, T0).ShouldTerminate);
+
+        // Inbox WindowsApps Widgets/Copilot signed by Microsoft are spared by EmbeddedWebView check
+        var copilot = new ProcessInspectionInfo(
+            5004,
+            "Copilot",
+            @"C:\Program Files\WindowsApps\Microsoft.Copilot_1.0\Copilot.exe",
+            AuthenticodeValid: true,
+            AuthenticodeSigner: "Microsoft Corporation",
+            HasWebView2Engine: true);
+        Assert.False(ProcessPolicyEvaluator.Evaluate(copilot, config, T0).ShouldTerminate);
+    }
+
+    [Fact]
+    public void SettingsGuardRules_SafeFolders_CatalogBaselines_SemVer_RecoveryCrypto_AndAppLocker_WorkCorrectly()
+    {
+        // SettingsGuardRules: lock_off, trap_close/trapclose, unscoped host, large string safety
+        var parsedLockOff = SettingsGuardRules.ParseRule("lock_off@SystemSettings:location");
+        Assert.NotNull(parsedLockOff);
+        Assert.Equal(SettingsControlLockMode.LockOff, parsedLockOff!.Mode);
+
+        var parsedTrap1 = SettingsGuardRules.ParseRule("trap_close@control:uninstall");
+        var parsedTrap2 = SettingsGuardRules.ParseRule("trapclose@control:uninstall");
+        Assert.Equal(SettingsControlLockMode.TrapClose, parsedTrap1?.Mode);
+        Assert.Equal(SettingsControlLockMode.TrapClose, parsedTrap2?.Mode);
+
+        // Oversized input does not cause StackOverflow or exception in NormalizeCompact (uses ArrayPool >512 chars)
+        var bigText = new string('x', 50_000);
+        Assert.Equal(50_000, SettingsGuardRules.NormalizeCompact(bigText).Length);
+
+        // Safe folder validator rejects system/user root & CoreGuard install/data dirs, accepts valid vault
+        Assert.False(ResourceProtectionPolicy.IsSafeProtectableFolderPath(@"C:\Windows\System32"));
+        Assert.False(ResourceProtectionPolicy.IsSafeProtectableFolderPath(@"C:\ProgramData\CoreGuard"));
+        Assert.False(ResourceProtectionPolicy.IsSafeProtectableFolderPath(@"C:\Users\you"));
+        Assert.True(ResourceProtectionPolicy.IsSafeProtectableFolderPath(@"C:\Users\Public\ProtectedVault"));
+
+        // Preserved catalog counts
+        Assert.Equal(14, RemoteBlocklistCatalog.AllFeeds.Count);
+        Assert.Equal(53, SearchEngineCatalog.AlternativeSearchDomains.Count);
+
+        // SemanticVersion pre-release anti-downgrade ordering
+        Assert.True(SemanticVersion.TryParse("1.0.1-rc.1", out var rc1));
+        Assert.True(SemanticVersion.TryParse("1.0.1", out var ga));
+        Assert.True(rc1 < ga);
+
+        // ProfileRecoveryCardCrypto PBKDF2 v2 round-trip + wrong passphrase rejection
+        var card = ProfileRecoveryCardCrypto.Encrypt(
+            new ProfileRecoveryCardPayload(T0, "dns-pass", "browser-pass"),
+            "Strong-Passphrase-99");
+        Assert.Equal(ProfileRecoveryCardCrypto.CurrentSchemaVersion, card.SchemaVersion);
+        var dec = ProfileRecoveryCardCrypto.Decrypt(card, "Strong-Passphrase-99");
+        Assert.Equal("dns-pass", dec.DnsRemovalPasscode);
+        Assert.Throws<ProfileRecoveryCardException>(() => ProfileRecoveryCardCrypto.Decrypt(card, "Wrong-Passphrase"));
+
+        // AppLockerPolicyBuilder expands auto: rules (X.500 DN Publisher rule + Path fallback) & blocks Desktop/Documents scripts
+        var alXml = AppLockerPolicyBuilder.BuildXml(new PolicyConfiguration
+        {
+            AppBlocker = new AppBlockerPolicy
+            {
+                AlwaysBlockedAppIdentifiers = new HashSet<string>(
+                [
+                    "auto:signer=O=Discord Inc., C=US|path=C:\\Users\\you\\AppData\\Local\\Discord\\app.exe",
+                    "auto:signer=FallbackOnly|path=C:\\Tools\\fallback-app.exe"
+                ], StringComparer.OrdinalIgnoreCase)
+            },
+            Shields = new ShieldProtectionPolicy
+            {
+                BlockShellsAndAdminToolsWhenLocked = true,
+                AppLocker = new AppLockerOptions
+                {
+                    Mode = AppLockerEnforcementMode.Enforce,
+                    BlockAlwaysBlockedApps = true,
+                    BlockShellsAndAdminTools = true
+                }
+            }
+        });
+        Assert.Contains("O=Discord Inc., C=US", alXml, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(@"C:\Tools\fallback-app.exe", alXml, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(@"Desktop\*", alXml, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(@"Documents\*", alXml, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void RecommendedInitialState_AfterJsonRoundTrip_AllowsImmediateFirstPasscode_AndStillBlocksPasscodeAfterTightening()
+    {
+        var fresh = PolicyEngine.CreateRecommendedInitialState();
+        var freshJson = PolicyEngineJson.SerializeState(fresh);
+        var restoredFresh = PolicyEngineJson.DeserializeState(freshJson);
+
+        Assert.Equal(fresh.Configuration, restoredFresh.Configuration);
+
+        var immediatePass = restoredFresh.SetPasscode("first-pass-123", null, T0);
+        Assert.True(immediatePass.AppliedImmediately);
+        Assert.Empty(restoredFresh.PendingChanges);
+        Assert.NotNull(restoredFresh.PasscodeDigest);
+
+        // Once the user tightens additional restrictions beyond the initial baseline without setting a passcode first,
+        // adding a passcode afterward MUST still require cooldown to prevent backdoor overrides.
+        var tightened = PolicyEngineJson.DeserializeState(freshJson);
+        Assert.True(tightened.SetDnsEnabled(true, T0).AppliedImmediately);
+        var queuedPass = tightened.SetPasscode("late-pass-123", null, T0.AddMinutes(1));
+        Assert.False(queuedPass.AppliedImmediately);
+        Assert.Single(tightened.PendingChanges);
+        Assert.Null(tightened.PasscodeDigest);
+    }
+
+    [Fact]
+    public void ProcessPolicyEvaluator_SparesSignedMicrosoftOneDrive_WhileBlockingUnsignedImpostorUnderOneDriveFolder()
+    {
+        var config = new PolicyConfiguration
+        {
+            WebFilter = new WebFilterPolicy { AutoTrustSafeWindowsApps = true },
+            BrowserHardening = new BrowserHardeningPolicy { BlockEmbeddedWebViewApps = true }
+        };
+
+        var signedOneDrive = new ProcessInspectionInfo(
+            6001,
+            "OneDrive.Sync.Service",
+            @"C:\Users\you\AppData\Local\Microsoft\OneDrive\25.209\OneDrive.Sync.Service.exe",
+            AuthenticodeValid: true,
+            AuthenticodeSigner: "Microsoft Corporation",
+            HasWebView2Engine: true);
+        Assert.False(ProcessPolicyEvaluator.Evaluate(signedOneDrive, config, T0).ShouldTerminate);
+
+        var unsignedImpostor = new ProcessInspectionInfo(
+            6002,
+            "OneDrive",
+            @"C:\Users\you\AppData\Local\Microsoft\OneDrive\25.209\OneDrive.exe",
+            AuthenticodeValid: false,
+            HasWebView2Engine: true);
+        Assert.True(ProcessPolicyEvaluator.Evaluate(unsignedImpostor, config, T0).ShouldTerminate);
     }
 
     private sealed class NonSeekableReadStream(Stream inner) : Stream

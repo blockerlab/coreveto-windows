@@ -190,6 +190,57 @@ public static class AppLockerPolicyBuilder
                     continue;
                 }
 
+                if (trimmed.StartsWith("auto:", StringComparison.OrdinalIgnoreCase))
+                {
+                    string? signer = null;
+                    string? path = null;
+                    string? name = null;
+                    foreach (var part in trimmed["auto:".Length..].Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    {
+                        var eq = part.IndexOf('=');
+                        if (eq <= 0 || eq >= part.Length - 1) continue;
+                        var k = part[..eq].Trim().ToLowerInvariant();
+                        var v = part[(eq + 1)..].Trim();
+                        if (k == "signer") signer = v;
+                        else if (k == "path") path = v;
+                        else if (k == "name") name = v;
+                    }
+
+                    if (!string.IsNullOrEmpty(signer) && IsValidX500PublisherDn(signer))
+                    {
+                        exeCollection.Add(CreatePublisherRule(
+                            $"deny-auto-pub:{signer}",
+                            $"{RuleNamePrefix}Deny Auto Publisher {signer}",
+                            "S-1-1-0",
+                            "Deny",
+                            signer));
+                    }
+                    else if (!string.IsNullOrEmpty(path))
+                    {
+                        exeCollection.Add(CreatePathRule(
+                            $"deny-auto-path:{path}",
+                            $"{RuleNamePrefix}Deny Auto Path {path}",
+                            "Everyone",
+                            "S-1-1-0",
+                            "Deny",
+                            path));
+                    }
+                    else if (!string.IsNullOrEmpty(name))
+                    {
+                        var p = name.Contains('\\') || name.Contains('%')
+                            ? name
+                            : name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? $@"*\{name}" : $@"*\{name}.exe";
+                        exeCollection.Add(CreatePathRule(
+                            $"deny-auto-name:{p}",
+                            $"{RuleNamePrefix}Deny Auto App {name}",
+                            "Everyone",
+                            "S-1-1-0",
+                            "Deny",
+                            p));
+                    }
+                    continue;
+                }
+
                 if (trimmed.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) ||
                     trimmed.StartsWith("thumbprint:", StringComparison.OrdinalIgnoreCase))
                 {
@@ -337,6 +388,20 @@ public static class AppLockerPolicyBuilder
                 "S-1-1-0",
                 "Deny",
                 @"%USERPROFILE%\AppData\Local\Temp\*"));
+            scriptCollection.Add(CreatePathRule(
+                "coreguard-script-deny-desktop",
+                $"{RuleNamePrefix}Deny Scripts on Desktop",
+                "Everyone",
+                "S-1-1-0",
+                "Deny",
+                @"%USERPROFILE%\Desktop\*"));
+            scriptCollection.Add(CreatePathRule(
+                "coreguard-script-deny-documents",
+                $"{RuleNamePrefix}Deny Scripts in Documents",
+                "Everyone",
+                "S-1-1-0",
+                "Deny",
+                @"%USERPROFILE%\Documents\*"));
         }
         root.Add(scriptCollection);
 

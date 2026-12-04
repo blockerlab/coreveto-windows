@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 using CoreGuard.Core.Models;
@@ -20,7 +21,7 @@ public sealed class CompiledKeywordMatcher
     private readonly List<string> _fallbackSymbolKeywords = [];
     private readonly Dictionary<string, List<IndexedPhrase>> _multiWordPhrasesByToken = new(StringComparer.Ordinal);
     private readonly Dictionary<string, List<string>> _longSingleWordsByTranspositionSig = new(StringComparer.Ordinal);
-    private readonly List<string> _ignoredKeywords = [];
+    private readonly List<Regex> _ignoredKeywordRegexes = [];
     private readonly List<string> _normalizedAllowedPatterns = [];
     private readonly bool _allowlistExemptsKeywords;
 
@@ -75,10 +76,14 @@ public sealed class CompiledKeywordMatcher
             var seenIgnored = new HashSet<string>(StringComparer.Ordinal);
             foreach (var raw in ignoredKeywords)
             {
-                var cleaned = raw.Trim().ToLowerInvariant();
+                var cleaned = NormalizeUnicodeAndConfusables(raw).Trim().ToLowerInvariant();
                 if (!string.IsNullOrEmpty(cleaned) && seenIgnored.Add(cleaned))
                 {
-                    _ignoredKeywords.Add(cleaned);
+                    var prefix = IsWordChar(cleaned[0]) ? @"\b" : string.Empty;
+                    var suffix = IsWordChar(cleaned[^1]) ? @"\b" : string.Empty;
+                    _ignoredKeywordRegexes.Add(new Regex(
+                        prefix + Regex.Escape(cleaned) + suffix,
+                        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant));
                 }
             }
         }
@@ -106,15 +111,16 @@ public sealed class CompiledKeywordMatcher
 
         var textList = texts as IList<string> ?? texts.ToList();
 
+        // If any browser URL item in this evaluation matches an allowed web pattern, exempt the call
+        // (so an allowlisted page's WindowTitle does not override its allowlisted URL).
+        if (_allowlistExemptsKeywords && _normalizedAllowedPatterns.Count > 0 && textList.Any(IsTextExemptedByAllowlist))
+        {
+            return null;
+        }
+
         foreach (var raw in textList)
         {
             if (string.IsNullOrEmpty(raw))
-            {
-                continue;
-            }
-
-            // Allowlist exemption applies per-URL item using host/path rules BEFORE URL decoding/keyword matching.
-            if (_allowlistExemptsKeywords && _normalizedAllowedPatterns.Count > 0 && IsTextExemptedByAllowlist(raw))
             {
                 continue;
             }
@@ -481,19 +487,19 @@ public sealed class CompiledKeywordMatcher
             }
         }
 
-        var rest = word[1..].ToCharArray();
-        Array.Sort(rest);
-        return word[0] + new string(rest);
+        var sorted = word.ToCharArray();
+        Array.Sort(sorted);
+        return new string(sorted);
     }
 
     private static bool IsSingleAdjacentTransposition(string a, string b)
     {
-        if (a.Length != b.Length || a.Length < 2 || a[0] != b[0] || string.Equals(a, b, StringComparison.Ordinal))
+        if (a.Length != b.Length || a.Length < 2 || string.Equals(a, b, StringComparison.Ordinal))
         {
             return false;
         }
 
-        for (var i = 1; i < a.Length - 1; i++)
+        for (var i = 0; i < a.Length - 1; i++)
         {
             if (a[i] != b[i])
             {
@@ -519,11 +525,12 @@ public sealed class CompiledKeywordMatcher
 
     private static List<string> BuildTextVariants(string raw)
     {
-        var cleaned = StripInvisibleCharacters(raw);
-        var variants = new List<string>(2) { cleaned };
-        if (cleaned.Contains('+') || cleaned.Contains('%'))
+        var cleaned = NormalizeUnicodeAndConfusables(StripInvisibleCharacters(raw));
+        var variants = new List<string>(3) { cleaned };
+        var current = cleaned;
+        for (var pass = 0; pass < 3 && (current.Contains('+') || current.Contains('%')); pass++)
         {
-            var plusDecoded = cleaned.Replace('+', ' ');
+            var plusDecoded = current.Replace('+', ' ');
             string decoded;
             try
             {
@@ -534,15 +541,60 @@ public sealed class CompiledKeywordMatcher
                 decoded = plusDecoded;
             }
 
-            decoded = StripInvisibleCharacters(decoded);
-            if (!string.IsNullOrEmpty(decoded) && !string.Equals(decoded, cleaned, StringComparison.Ordinal))
+            decoded = NormalizeUnicodeAndConfusables(StripInvisibleCharacters(decoded));
+            if (string.IsNullOrEmpty(decoded) || string.Equals(decoded, current, StringComparison.Ordinal))
             {
-                variants.Add(decoded);
+                break;
             }
+
+            variants.Add(decoded);
+            current = decoded;
         }
 
         return variants;
     }
+
+    private static string NormalizeUnicodeAndConfusables(string input)
+    {
+        if (string.IsNullOrEmpty(input))
+        {
+            return input;
+        }
+
+        var nfkc = input.Normalize(NormalizationForm.FormKC);
+        var decomposed = nfkc.Normalize(NormalizationForm.FormD);
+        var sb = new StringBuilder(decomposed.Length);
+        foreach (var ch in decomposed)
+        {
+            var cat = CharUnicodeInfo.GetUnicodeCategory(ch);
+            if (cat is UnicodeCategory.NonSpacingMark or UnicodeCategory.Format)
+            {
+                continue;
+            }
+
+            sb.Append(MapConfusable(ch));
+        }
+
+        return sb.ToString().Normalize(NormalizationForm.FormC);
+    }
+
+    private static char MapConfusable(char ch) => ch switch
+    {
+        '\u0430' or '\u0410' or '\u03B1' or '\u0391' => 'a', // Cyrillic/Greek a/A
+        '\u0435' or '\u0415' or '\u03B5' or '\u0395' => 'e', // Cyrillic/Greek e/E
+        '\u043E' or '\u041E' or '\u03BF' or '\u039F' => 'o', // Cyrillic/Greek o/O
+        '\u0440' or '\u0420' or '\u03C1' or '\u03A1' => 'p', // Cyrillic/Greek p/P
+        '\u0441' or '\u0421' => 'c', // Cyrillic c/C
+        '\u0443' or '\u0423' => 'y', // Cyrillic y/Y
+        '\u0445' or '\u0425' or '\u03C7' or '\u03A7' => 'x', // Cyrillic/Greek x/X
+        '\u0456' or '\u0406' or '\u03B9' or '\u0399' => 'i', // Cyrillic/Greek i/I
+        '\u043A' or '\u041A' or '\u03BA' or '\u039A' => 'k', // Cyrillic/Greek k/K
+        '\u043C' or '\u041C' or '\u039C' => 'm', // Cyrillic/Greek M
+        '\u0422' or '\u03A4' => 't', // Cyrillic/Greek T
+        '\u0412' or '\u0392' => 'b', // Cyrillic/Greek B
+        '\u041D' or '\u0397' => 'h', // Cyrillic/Greek H
+        _ => ch
+    };
 
     private static string StripInvisibleCharacters(string input)
     {
@@ -580,6 +632,7 @@ public sealed class CompiledKeywordMatcher
     }
 
     private static bool IsInvisibleFormattingChar(char ch) =>
+        CharUnicodeInfo.GetUnicodeCategory(ch) == UnicodeCategory.Format ||
         ch is '\u00AD' or '\u200B' or '\u200C' or '\u200D' or '\u200E' or '\u200F' or '\u2060' or '\uFEFF';
 
     private bool IsTextExemptedByAllowlist(string raw)
@@ -608,26 +661,15 @@ public sealed class CompiledKeywordMatcher
 
     private string ScrubIgnoredKeywords(string text)
     {
-        if (_ignoredKeywords.Count == 0)
+        if (_ignoredKeywordRegexes.Count == 0)
         {
             return text;
         }
 
         var result = text;
-        foreach (var ignored in _ignoredKeywords)
+        foreach (var regex in _ignoredKeywordRegexes)
         {
-            if (string.IsNullOrEmpty(ignored))
-            {
-                continue;
-            }
-
-            var prefix = IsWordChar(ignored[0]) ? @"\b" : string.Empty;
-            var suffix = IsWordChar(ignored[^1]) ? @"\b" : string.Empty;
-            result = Regex.Replace(
-                result,
-                prefix + Regex.Escape(ignored) + suffix,
-                " ",
-                RegexOptions.IgnoreCase);
+            result = regex.Replace(result, " ");
         }
 
         return result;
@@ -741,17 +783,26 @@ public sealed class CompiledKeywordMatcher
     {
         var result = new List<string>();
         var current = new StringBuilder();
+        char? prev = null;
 
         foreach (var ch in text)
         {
             if (IsWordChar(ch))
             {
+                if (prev is { } p && char.IsLower(p) && char.IsUpper(ch) && current.Length > 0)
+                {
+                    result.Add(current.ToString());
+                    current.Clear();
+                }
+
                 current.Append(char.ToLowerInvariant(ch));
+                prev = ch;
             }
             else if (current.Length > 0)
             {
                 result.Add(current.ToString());
                 current.Clear();
+                prev = null;
             }
         }
 

@@ -139,13 +139,15 @@ public sealed class CatalogAndSecurityTests
     [Fact]
     public void SemanticVersion_ParsesPrefixesTwoOrThreeParts_AndComparesMonotonically()
     {
-        Assert.True(SemanticVersion.TryParse("v1.2.3-beta.1+meta", out var v123));
-        Assert.Equal(new SemanticVersion(1, 2, 3), v123);
+        Assert.True(SemanticVersion.TryParse("v1.2.3-beta.1+meta", out var v123Beta));
+        Assert.Equal(new SemanticVersion(1, 2, 3, "beta.1"), v123Beta);
+        Assert.True(SemanticVersion.TryParse("1.2.3", out var v123Stable));
+        Assert.True(v123Stable > v123Beta);
 
         Assert.True(SemanticVersion.TryParse("1.2", out var v120));
         Assert.Equal(new SemanticVersion(1, 2, 0), v120);
 
-        Assert.True(v123 > v120);
+        Assert.True(v123Beta > v120);
         Assert.False(SemanticVersion.TryParse("not-a-version", out _));
     }
 }

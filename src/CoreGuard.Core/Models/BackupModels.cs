@@ -85,7 +85,13 @@ public sealed class EnforcementStats
 
     public void Record(BlockedEventRecord record)
     {
-        switch (record.Kind)
+        var sanitized = record with
+        {
+            Target = Truncate(record.Target, 256),
+            Reason = Truncate(record.Reason, 512)
+        };
+
+        switch (sanitized.Kind)
         {
             case BlockedEventKind.ProcessTerminated:
                 TotalProcessBlocks++;
@@ -101,11 +107,21 @@ public sealed class EnforcementStats
                 break;
         }
 
-        RecentBlockedEvents.Add(record);
+        RecentBlockedEvents.Add(sanitized);
         if (RecentBlockedEvents.Count > MaxRecentEvents)
         {
             RecentBlockedEvents.RemoveRange(0, RecentBlockedEvents.Count - MaxRecentEvents);
         }
+    }
+
+    private static string Truncate(string? value, int maxLen)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return string.Empty;
+        }
+
+        return value.Length <= maxLen ? value : value[..maxLen];
     }
 }
 

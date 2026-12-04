@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using CoreGuard.Core.Models;
 
 namespace CoreGuard.Core.Dns;
@@ -100,8 +101,7 @@ public static class DnsOverrideValidator
         foreach (var token in tokens)
         {
             if (IPAddress.TryParse(token.Trim(), out var ip) &&
-                !ip.Equals(IPAddress.Any) &&
-                !ip.Equals(IPAddress.IPv6Any) &&
+                IsAllowedOverrideAddress(ip) &&
                 seen.Add(ip.ToString()))
             {
                 results.Add(ip);
@@ -109,6 +109,36 @@ public static class DnsOverrideValidator
         }
 
         return results;
+    }
+
+    public static bool IsAllowedOverrideAddress(IPAddress ip)
+    {
+        if (ip.Equals(IPAddress.Any) ||
+            ip.Equals(IPAddress.IPv6Any) ||
+            IPAddress.IsLoopback(ip) ||
+            ip.IsIPv6LinkLocal ||
+            ip.IsIPv6Multicast ||
+            ip.IsIPv6SiteLocal)
+        {
+            return false;
+        }
+
+        if (ip.IsIPv4MappedToIPv6)
+        {
+            return IsAllowedOverrideAddress(ip.MapToIPv4());
+        }
+
+        if (ip.AddressFamily == AddressFamily.InterNetwork)
+        {
+            var b = ip.GetAddressBytes();
+            // Reject 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16 (link-local), 224.0.0.0/4+ (multicast/reserved)
+            if (b[0] is 0 or 127 || (b[0] == 169 && b[1] == 254) || b[0] >= 224)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public static bool IsValidHostName(string host)

@@ -5,7 +5,7 @@ using Org.BouncyCastle.Crypto.Signers;
 
 namespace CoreGuard.Core.Security;
 
-public readonly record struct SemanticVersion(int Major, int Minor, int Patch) : IComparable<SemanticVersion>
+public readonly record struct SemanticVersion(int Major, int Minor, int Patch, string? PreRelease = null) : IComparable<SemanticVersion>
 {
     public static bool TryParse(string? raw, out SemanticVersion version)
     {
@@ -21,10 +21,23 @@ public readonly record struct SemanticVersion(int Major, int Minor, int Patch) :
             s = s[1..];
         }
 
-        var cutIdx = s.IndexOfAny(['-', '+']);
-        if (cutIdx >= 0)
+        var metaIdx = s.IndexOf('+');
+        if (metaIdx >= 0)
         {
-            s = s[..cutIdx];
+            s = s[..metaIdx];
+        }
+
+        string? preRelease = null;
+        var dashIdx = s.IndexOf('-');
+        if (dashIdx >= 0)
+        {
+            preRelease = s[(dashIdx + 1)..];
+            if (string.IsNullOrWhiteSpace(preRelease))
+            {
+                return false;
+            }
+
+            s = s[..dashIdx];
         }
 
         var parts = s.Split('.');
@@ -45,7 +58,7 @@ public readonly record struct SemanticVersion(int Major, int Minor, int Patch) :
             return false;
         }
 
-        version = new SemanticVersion(major, minor, patch);
+        version = new SemanticVersion(major, minor, patch, preRelease);
         return true;
     }
 
@@ -58,7 +71,63 @@ public readonly record struct SemanticVersion(int Major, int Minor, int Patch) :
         }
 
         c = Minor.CompareTo(other.Minor);
-        return c != 0 ? c : Patch.CompareTo(other.Patch);
+        if (c != 0)
+        {
+            return c;
+        }
+
+        c = Patch.CompareTo(other.Patch);
+        if (c != 0)
+        {
+            return c;
+        }
+
+        if (string.IsNullOrEmpty(PreRelease) && string.IsNullOrEmpty(other.PreRelease))
+        {
+            return 0;
+        }
+
+        // Stable release > any pre-release of same Major.Minor.Patch.
+        if (string.IsNullOrEmpty(PreRelease))
+        {
+            return 1;
+        }
+
+        if (string.IsNullOrEmpty(other.PreRelease))
+        {
+            return -1;
+        }
+
+        var aParts = PreRelease.Split('.');
+        var bParts = other.PreRelease.Split('.');
+        var len = Math.Min(aParts.Length, bParts.Length);
+        for (var i = 0; i < len; i++)
+        {
+            var aIsNum = int.TryParse(aParts[i], out var aNum);
+            var bIsNum = int.TryParse(bParts[i], out var bNum);
+            if (aIsNum && bIsNum)
+            {
+                var numCmp = aNum.CompareTo(bNum);
+                if (numCmp != 0)
+                {
+                    return numCmp;
+                }
+            }
+            else if (aIsNum != bIsNum)
+            {
+                return aIsNum ? -1 : 1;
+            }
+            else
+            {
+                var strCmp = string.CompareOrdinal(aParts[i], bParts[i]);
+                if (strCmp != 0)
+                {
+                    return strCmp;
+                }
+            }
+        }
+
+        return aParts.Length.CompareTo(bParts.Length);
     }
 
     public static bool operator <(SemanticVersion left, SemanticVersion right) => left.CompareTo(right) < 0;
@@ -66,7 +135,9 @@ public readonly record struct SemanticVersion(int Major, int Minor, int Patch) :
     public static bool operator <=(SemanticVersion left, SemanticVersion right) => left.CompareTo(right) <= 0;
     public static bool operator >=(SemanticVersion left, SemanticVersion right) => left.CompareTo(right) >= 0;
 
-    public override string ToString() => $"{Major}.{Minor}.{Patch}";
+    public override string ToString() => string.IsNullOrEmpty(PreRelease)
+        ? $"{Major}.{Minor}.{Patch}"
+        : $"{Major}.{Minor}.{Patch}-{PreRelease}";
 }
 
 public sealed record ReleaseManifest(
@@ -78,7 +149,8 @@ public sealed record ReleaseManifest(
     string PublishedAtIso8601,
     string GitlabProject,
     string? InstallerSha256 = null,
-    IReadOnlyDictionary<string, string>? ZipSha256ByRuntime = null);
+    IReadOnlyDictionary<string, string>? ZipSha256ByRuntime = null,
+    string? KeyId = null);
 
 public sealed record SignedReleaseEnvelope(
     string KeyId,
@@ -215,6 +287,14 @@ public static class ReleaseSignatureVerifier
                 "Signed manifest contains an invalid semantic version.");
         }
 
+        if (!string.IsNullOrWhiteSpace(manifest.KeyId) &&
+            !string.Equals(manifest.KeyId.Trim(), envelope.KeyId.Trim(), StringComparison.Ordinal))
+        {
+            throw new ReleaseVerificationException(
+                ReleaseVerificationErrorKind.MalformedEnvelope,
+                $"Manifest keyId '{manifest.KeyId}' does not match envelope keyId '{envelope.KeyId}'.");
+        }
+
         if (!string.Equals(manifest.GitlabProject?.Trim(), OfficialGitlabProject, StringComparison.OrdinalIgnoreCase) &&
             !string.Equals(manifest.GitlabProject?.Trim(), "blockerguy/coreguard-windows", StringComparison.OrdinalIgnoreCase))
         {
@@ -249,14 +329,23 @@ public static class ReleaseSignatureVerifier
         string keyId = CoreGuardConstants.ReleaseSigningKeyId)
     {
         var manifestBytes = JsonSerializer.SerializeToUtf8Bytes(manifest, JsonOptions);
+        return SignManifestBytes(manifestBytes, privateKey32Bytes, keyId);
+    }
+
+    public static SignedReleaseEnvelope SignManifestBytes(
+        ReadOnlySpan<byte> manifestUtf8Bytes,
+        byte[] privateKey32Bytes,
+        string keyId = CoreGuardConstants.ReleaseSigningKeyId)
+    {
+        var raw = manifestUtf8Bytes.ToArray();
         var signer = new Ed25519Signer();
         signer.Init(true, new Ed25519PrivateKeyParameters(privateKey32Bytes, 0));
-        signer.BlockUpdate(manifestBytes, 0, manifestBytes.Length);
+        signer.BlockUpdate(raw, 0, raw.Length);
         var sig = signer.GenerateSignature();
 
         return new SignedReleaseEnvelope(
             KeyId: keyId,
-            ManifestJsonBase64: Convert.ToBase64String(manifestBytes),
+            ManifestJsonBase64: Convert.ToBase64String(raw),
             SignatureBase64: Convert.ToBase64String(sig));
     }
 

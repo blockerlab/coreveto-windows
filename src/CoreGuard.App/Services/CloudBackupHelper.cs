@@ -33,12 +33,15 @@ public sealed record EncryptedCloudBackupEnvelope(
 /// </summary>
 public static class CloudBackupHelper
 {
-    private const int CurrentVersion = 1;
-    private const int KdfIterations = 100_000;
-    private const int SaltSize = 16;
-    private const int NonceSize = 12;
-    private const int TagSize = 16;
-    private const int KeySize = 32;
+    public const int CurrentVersion = 2;
+    public const int KdfIterations = 210_000;
+    public const int SaltSize = 32;
+    public const int NonceSize = 12;
+    public const int TagSize = 16;
+    public const int KeySize = 32;
+
+    private static byte[] BuildAad(int version) =>
+        Encoding.UTF8.GetBytes($"CoreGuardCloudBackup|v{version}");
 
     public static IReadOnlyList<CloudDriveLocation> DetectCloudDrives()
     {
@@ -113,7 +116,7 @@ public static class CloudBackupHelper
         try
         {
             using var aes = new AesGcm(key, TagSize);
-            aes.Encrypt(nonce, plaintext, ciphertext, tag);
+            aes.Encrypt(nonce, plaintext, ciphertext, tag, BuildAad(CurrentVersion));
         }
         finally
         {
@@ -145,7 +148,7 @@ public static class CloudBackupHelper
         File.Move(tempPath, filePath, overwrite: true);
     }
 
-    public static CoreGuardBackupPayload LoadEncryptedBackup(string filePath, string passphrase)
+    public static CoreGuardBackupPayload LoadEncryptedBackup(string filePath, string passphrase, bool allowPlaintextFallback = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
         if (!File.Exists(filePath))
@@ -161,29 +164,42 @@ public static class CloudBackupHelper
         }
         catch
         {
-            // Fall through to plain JSON backup parsing below.
+            // Fall through to plaintext check below.
         }
 
         if (envelope is not null &&
-            !string.IsNullOrWhiteSpace(envelope.CiphertextBase64) &&
-            !string.IsNullOrWhiteSpace(envelope.SaltBase64) &&
-            !string.IsNullOrWhiteSpace(envelope.NonceBase64) &&
-            !string.IsNullOrWhiteSpace(envelope.TagBase64))
+            (!string.IsNullOrWhiteSpace(envelope.CiphertextBase64) ||
+             !string.IsNullOrWhiteSpace(envelope.SaltBase64) ||
+             !string.IsNullOrWhiteSpace(envelope.NonceBase64) ||
+             !string.IsNullOrWhiteSpace(envelope.TagBase64)))
         {
+            if (string.IsNullOrWhiteSpace(envelope.CiphertextBase64) ||
+                string.IsNullOrWhiteSpace(envelope.SaltBase64) ||
+                string.IsNullOrWhiteSpace(envelope.NonceBase64) ||
+                string.IsNullOrWhiteSpace(envelope.TagBase64))
+            {
+                throw new InvalidDataException("Cloud backup envelope is missing required cryptographic fields.");
+            }
+
             if (string.IsNullOrWhiteSpace(passphrase))
             {
                 throw new InvalidOperationException("Enter the passphrase used to encrypt this cloud backup.");
             }
 
-            if (envelope.Iterations < 10_000)
+            if (envelope.Iterations is < 10_000 or > 2_000_000)
             {
-                throw new InvalidDataException("Cloud backup header has an invalid key derivation iteration count.");
+                throw new InvalidDataException("Cloud backup header has an out-of-range key derivation iteration count.");
             }
 
             var salt = Convert.FromBase64String(envelope.SaltBase64);
             var nonce = Convert.FromBase64String(envelope.NonceBase64);
             var tag = Convert.FromBase64String(envelope.TagBase64);
             var ciphertext = Convert.FromBase64String(envelope.CiphertextBase64);
+            if (salt.Length < 16 || nonce.Length != NonceSize || tag.Length != TagSize)
+            {
+                throw new InvalidDataException("Cloud backup envelope contains invalid cryptographic metadata lengths.");
+            }
+
             var plaintext = new byte[ciphertext.Length];
             var key = Rfc2898DeriveBytes.Pbkdf2(
                 Encoding.UTF8.GetBytes(passphrase),
@@ -195,7 +211,15 @@ public static class CloudBackupHelper
             try
             {
                 using var aes = new AesGcm(key, TagSize);
-                aes.Decrypt(nonce, ciphertext, tag, plaintext);
+                if (envelope.Version >= 2)
+                {
+                    aes.Decrypt(nonce, ciphertext, tag, plaintext, BuildAad(envelope.Version));
+                }
+                else
+                {
+                    aes.Decrypt(nonce, ciphertext, tag, plaintext);
+                }
+
                 var decodedJson = Encoding.UTF8.GetString(plaintext);
                 return PolicyEngineJson.DeserializeBackup(decodedJson);
             }
@@ -208,6 +232,11 @@ public static class CloudBackupHelper
                 CryptographicOperations.ZeroMemory(key);
                 CryptographicOperations.ZeroMemory(plaintext);
             }
+        }
+
+        if (!allowPlaintextFallback)
+        {
+            throw new InvalidDataException("Selected file is not an encrypted CoreGuard cloud backup.");
         }
 
         return PolicyEngineJson.DeserializeBackup(rawJson);

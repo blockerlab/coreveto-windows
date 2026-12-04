@@ -35,6 +35,7 @@ public partial class MainWindow : Window
     private System.Windows.Controls.Primitives.Popup? _infoPopup;
     private bool _allowExit;
     private bool _isAutoRefreshing;
+    private int _hiddenRefreshTicks;
 
     public MainWindow()
     {
@@ -71,12 +72,13 @@ public partial class MainWindow : Window
         Loaded += OnLoaded;
         Closing += OnWindowClosing;
         Closed += OnWindowClosed;
+        Application.Current.SessionEnding += OnSessionEnding;
     }
 
     protected override void OnSourceInitialized(EventArgs e)
     {
         base.OnSourceInitialized(e);
-        ApplyNativeDarkTitleBar();
+        ApplyDarkCaption(this);
     }
 
     private void FitWithinWorkArea()
@@ -87,6 +89,9 @@ public partial class MainWindow : Window
             return;
         }
 
+        MinWidth = Math.Min(MinWidth, work.Width);
+        MinHeight = Math.Min(MinHeight, work.Height);
+
         Width = Math.Max(MinWidth, Math.Min(980, work.Width - 24));
         Height = Math.Max(MinHeight, Math.Min(680, work.Height - 24));
         if (Width > work.Width) Width = work.Width;
@@ -96,11 +101,11 @@ public partial class MainWindow : Window
         Top = Math.Max(work.Top, work.Top + (work.Height - Height) / 2.0);
     }
 
-    private void ApplyNativeDarkTitleBar()
+    public static void ApplyDarkCaption(Window window)
     {
         try
         {
-            var hwnd = new WindowInteropHelper(this).Handle;
+            var hwnd = new WindowInteropHelper(window).Handle;
             if (hwnd == nint.Zero)
             {
                 return;
@@ -222,14 +227,33 @@ public partial class MainWindow : Window
             RecoveryPassphraseBox.Password = string.Empty;
             CloudBackupPassphraseBox.Password = string.Empty;
             _viewModel.RecoveryCardPayloadText = string.Empty;
+            if (_infoPopup is not null)
+            {
+                _infoPopup.IsOpen = false;
+            }
+            if (_viewModel.IsElementPickerActive)
+            {
+                StopElementPicker("Screen picker stopped.");
+            }
             e.Cancel = true;
             Hide();
         }
     }
 
+    private void OnSessionEnding(object? sender, SessionEndingCancelEventArgs e)
+    {
+        _allowExit = true;
+        DisposeTrayResources();
+    }
+
     private void OnWindowClosed(object? sender, EventArgs e)
     {
+        Application.Current.SessionEnding -= OnSessionEnding;
         _viewModel.NewBlockedEventToast -= OnNewBlockedEventToast;
+        if (_infoPopup is not null)
+        {
+            _infoPopup.IsOpen = false;
+        }
         _blockToast?.Close();
         _blockToast = null;
         _highlightOverlay?.Close();
@@ -240,6 +264,11 @@ public partial class MainWindow : Window
         _countdownTimer.Tick -= OnCountdownTick;
         _pickerTimer.Stop();
         _pickerTimer.Tick -= OnPickerTimerTick;
+        DisposeTrayResources();
+    }
+
+    private void DisposeTrayResources()
+    {
         if (_trayIcon is not null)
         {
             _trayIcon.MouseClick -= OnTrayMouseClick;
@@ -277,9 +306,27 @@ public partial class MainWindow : Window
 
     private async void OnAutoRefreshTick(object? sender, EventArgs e)
     {
-        if (_isAutoRefreshing || _viewModel.IsBusy || !IsVisible || WindowState == WindowState.Minimized)
+        if (_isAutoRefreshing || _viewModel.IsBusy)
         {
             return;
+        }
+
+        // Keep lightweight background polling alive at ~15s when hidden to tray so BlockToastWindow alerts still fire.
+        if (!IsVisible || WindowState == WindowState.Minimized)
+        {
+            if (_blockToast is null && _viewModel.SelectedBlockNotificationMode == BlockNotificationMode.Off)
+            {
+                return;
+            }
+
+            if ((++_hiddenRefreshTicks % 3) != 0)
+            {
+                return;
+            }
+        }
+        else
+        {
+            _hiddenRefreshTicks = 0;
         }
 
         _isAutoRefreshing = true;
@@ -566,7 +613,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnBrowsePickedAppExeClick(object sender, RoutedEventArgs e)
+    private async void OnBrowsePickedAppExeClick(object sender, RoutedEventArgs e)
     {
         try
         {
@@ -577,7 +624,7 @@ public partial class MainWindow : Window
             };
             if (dlg.ShowDialog() == Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.FileName))
             {
-                _viewModel.InspectAppExecutable(dlg.FileName);
+                await _viewModel.InspectAppExecutableAsync(dlg.FileName);
             }
         }
         catch (Exception ex)
@@ -668,13 +715,13 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnGenerateRecoveryCardClick(object sender, RoutedEventArgs e)
+    private async void OnGenerateRecoveryCardClick(object sender, RoutedEventArgs e)
     {
         try
         {
             var pass = RecoveryPassphraseBox.Password;
-            _viewModel.GenerateEncryptedRecoveryCard(pass);
             RecoveryPassphraseBox.Password = string.Empty;
+            await _viewModel.GenerateEncryptedRecoveryCardAsync(pass);
         }
         catch (Exception ex)
         {
@@ -696,12 +743,13 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnSaveCloudBackupClick(object sender, RoutedEventArgs e)
+    private async void OnSaveCloudBackupClick(object sender, RoutedEventArgs e)
     {
         try
         {
             var pass = CloudBackupPassphraseBox.Password;
-            _viewModel.SaveCloudBackup(pass);
+            CloudBackupPassphraseBox.Password = string.Empty;
+            await _viewModel.SaveCloudBackupAsync(pass);
         }
         catch (Exception ex)
         {
@@ -745,12 +793,30 @@ public partial class MainWindow : Window
                     }
 
                     Activate();
-                    _viewModel.SelectedTabIndex = 11;
+                    SelectAuditLogTab();
                 }
             };
 
             _blockToast.ShowToast(ev, mode);
         });
+    }
+
+    private void SelectAuditLogTab()
+    {
+        if (MainTabControl is not null)
+        {
+            for (var i = 0; i < MainTabControl.Items.Count; i++)
+            {
+                if (MainTabControl.Items[i] is System.Windows.Controls.TabItem tab &&
+                    string.Equals(tab.Header?.ToString(), "Audit Log", StringComparison.OrdinalIgnoreCase))
+                {
+                    _viewModel.SelectedTabIndex = i;
+                    return;
+                }
+            }
+        }
+
+        _viewModel.SelectedTabIndex = 11;
     }
 
     private void OnToggleElementPickerClick(object sender, RoutedEventArgs e)

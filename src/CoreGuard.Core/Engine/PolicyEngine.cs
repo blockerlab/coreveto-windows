@@ -80,8 +80,34 @@ public sealed class PolicyEngine
         };
     }
 
+    private static readonly string[] ReservedDeduplicationKeyPrefixes =
+    [
+        "system.", "passcode.", "dns.", "shields.", "appBlocker.",
+        "cooldown.", "resource.", "browser.", "web.filter", "osLocks.",
+        "appLocker.", "allowance.", "backup."
+    ];
+
+    private static void EnsureDefined<TEnum>(TEnum value, string paramName) where TEnum : struct, Enum
+    {
+        if (!Enum.IsDefined(value))
+        {
+            throw new ArgumentOutOfRangeException(paramName, value, $"Invalid {typeof(TEnum).Name} value.");
+        }
+    }
+
+    private bool IsUnmodifiedRecommendedInitialBaseline() =>
+        Configuration == CreateRecommendedInitialState().Configuration;
+
+    private static HashSet<string> CleanStringSet(IEnumerable<string>? items) =>
+        items is null
+            ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            : items.Where(s => !string.IsNullOrWhiteSpace(s))
+                   .Select(s => s.Trim())
+                   .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>
     /// Low-level generic change evaluator for IPC mutations and custom rule changes.
+    /// Rejects reserved internal policy deduplication keys to prevent severity downgrades or payload injection.
     /// </summary>
     public ChangeSubmissionResult SubmitChange(
         string deduplicationKey,
@@ -92,16 +118,31 @@ public sealed class PolicyEngine
         DateTimeOffset now,
         TimeSpan? customDelay = null)
     {
+        EnsureDefined(direction, nameof(direction));
+        EnsureDefined(severity, nameof(severity));
+
+        if (string.IsNullOrWhiteSpace(deduplicationKey))
+        {
+            throw new ArgumentException("Deduplication key cannot be empty.", nameof(deduplicationKey));
+        }
+
+        var trimmedKey = deduplicationKey.Trim();
+        if (ReservedDeduplicationKeyPrefixes.Any(p =>
+            trimmedKey.StartsWith(p, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new ArgumentException($"Reserved policy key '{trimmedKey}' cannot be submitted via generic SubmitChange.", nameof(deduplicationKey));
+        }
+
         PruneExpiredPendingChanges(now);
 
         if (direction == ChangeDirection.Tightening && Cooldown.PermitDirectTightening)
         {
-            CancelPendingByKey(deduplicationKey, now);
+            CancelPendingByKey(trimmedKey, now);
             AppendAudit(now, AuditActionKind.AppliedImmediately, summary);
             return new ChangeSubmissionResult(true, null, "Applied immediately (tightening).");
         }
 
-        return QueuePending(deduplicationKey, summary, severity, payloadJson, now, customDelay);
+        return QueuePending(trimmedKey, summary, severity, payloadJson, now, customDelay);
     }
 
     public ChangeSubmissionResult SetCooldownSettings(
@@ -187,7 +228,14 @@ public sealed class PolicyEngine
             return new ChangeSubmissionResult(false, null, "Current emergency passcode is invalid.");
         }
 
-        var canApplyImmediately = PasscodeDigest is null && !Configuration.HasActiveRestrictions;
+        if (PasscodeLockoutUntil is { } activeLock && now < activeLock)
+        {
+            var remainingMins = Math.Max(1, (int)Math.Ceiling((activeLock - now).TotalMinutes));
+            return new ChangeSubmissionResult(false, null, $"Too many failed passcode attempts. Try again in {remainingMins} min.");
+        }
+
+        var canApplyImmediately = PasscodeDigest is null &&
+                                  (!Configuration.HasActiveRestrictions || IsUnmodifiedRecommendedInitialBaseline());
         var nextDigest = PasscodeDigest.Create(newPasscode);
         if (canApplyImmediately)
         {
@@ -282,6 +330,11 @@ public sealed class PolicyEngine
             }
         };
 
+        if (ClockAnchor is not null && ClockAnchor.TentativeLockedUntilShift != TimeSpan.Zero)
+        {
+            ClockAnchor = ClockAnchor with { TentativeLockedUntilShift = TimeSpan.Zero };
+        }
+
         for (var i = 0; i < PendingChanges.Count; i++)
         {
             if (PendingChanges[i].ReadyAt < until)
@@ -300,6 +353,7 @@ public sealed class PolicyEngine
 
     public ChangeSubmissionResult SetFirewallMode(FirewallMode targetMode, DateTimeOffset now)
     {
+        EnsureDefined(targetMode, nameof(targetMode));
         PruneExpiredPendingChanges(now);
         if (Configuration.Dns.FirewallMode == targetMode)
         {
@@ -441,14 +495,26 @@ public sealed class PolicyEngine
 
     public ChangeSubmissionResult SetBrowserHardening(BrowserHardeningPolicy next, DateTimeOffset now)
     {
+        EnsureDefined(next.YouTubeMode, nameof(next.YouTubeMode));
+        foreach (var b in next.AllowedManagedBrowsers)
+        {
+            EnsureDefined(b, nameof(next.AllowedManagedBrowsers));
+        }
+
         PruneExpiredPendingChanges(now);
         var current = Configuration.BrowserHardening;
         var normalized = next with
         {
-            ForcedExtensions = new HashSet<string>(next.ForcedExtensions, StringComparer.OrdinalIgnoreCase),
-            BlockedBrowserNames = new HashSet<string>(next.BlockedBrowserNames, StringComparer.OrdinalIgnoreCase),
+            ForcedExtensions = CleanStringSet(next.ForcedExtensions),
+            BlockedBrowserNames = CleanStringSet(next.BlockedBrowserNames),
             AllowedManagedBrowsers = new HashSet<ManagedBrowserKind>(next.AllowedManagedBrowsers)
         };
+
+        var browserRestrictionsActive =
+            current.ManagedBrowsersEnabled ||
+            current.BlockUnmanagedBrowsers ||
+            current.BlockEmbeddedWebViewApps ||
+            Configuration.AppBlocker.NewAppGuard != NewAppGuardMode.Off;
 
         var isLoosening =
             (current.ManagedBrowsersEnabled && !normalized.ManagedBrowsersEnabled) ||
@@ -457,8 +523,9 @@ public sealed class PolicyEngine
             (current.DisableGuestAndProfileCreation && !normalized.DisableGuestAndProfileCreation) ||
             (current.DisableDeveloperTools && !normalized.DisableDeveloperTools) ||
             (current.TextOnlyNoImagesMode && !normalized.TextOnlyNoImagesMode) ||
-            (current.ForceBrowserDoH && !normalized.ForceBrowserDoH) ||
+            (current.ForceBrowserDoH && !normalized.ForceBrowserDoH && !Configuration.Dns.Enabled) ||
             (current.BlockUnmanagedBrowsers && !normalized.BlockUnmanagedBrowsers) ||
+            (current.AutoDetectHeuristicBrowsers && !normalized.AutoDetectHeuristicBrowsers) ||
             (current.BlockEmbeddedWebViewApps && !normalized.BlockEmbeddedWebViewApps) ||
             (current.BlockInternalBrowserEscapeRoutes && !normalized.BlockInternalBrowserEscapeRoutes) ||
             (current.BlockInstallerDownloads && !normalized.BlockInstallerDownloads) ||
@@ -467,7 +534,7 @@ public sealed class PolicyEngine
             (current.ProtectForcedExtensionSettingsOnDisk && !normalized.ProtectForcedExtensionSettingsOnDisk) ||
             normalized.YouTubeMode < current.YouTubeMode ||
             current.ForcedExtensions.Any(e => !normalized.ForcedExtensions.Contains(e)) ||
-            (current.ManagedBrowsersEnabled && normalized.AllowedManagedBrowsers.Any(b => !current.AllowedManagedBrowsers.Contains(b))) ||
+            (browserRestrictionsActive && normalized.AllowedManagedBrowsers.Any(b => !current.AllowedManagedBrowsers.Contains(b))) ||
             (current.BlockUnmanagedBrowsers && current.BlockedBrowserNames.Any(b => !normalized.BlockedBrowserNames.Contains(b)));
 
         if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
@@ -488,21 +555,47 @@ public sealed class PolicyEngine
 
     public ChangeSubmissionResult SetWebFilter(WebFilterPolicy next, DateTimeOffset now)
     {
+        EnsureDefined(next.KeywordScope, nameof(next.KeywordScope));
+        EnsureDefined(next.SearchEngineMode, nameof(next.SearchEngineMode));
+        foreach (var pack in next.EnabledCategoryPacks)
+        {
+            EnsureDefined(pack, nameof(next.EnabledCategoryPacks));
+        }
+
+        foreach (var mb in next.MixedServiceBlocks)
+        {
+            EnsureDefined(mb.Service, nameof(next.MixedServiceBlocks));
+            EnsureDefined(mb.Scope, nameof(next.MixedServiceBlocks));
+        }
+
         PruneExpiredPendingChanges(now);
         var current = Configuration.WebFilter;
+        var dedupedMixed = next.MixedServiceBlocks
+            .GroupBy(m => m.Service)
+            .Select(g => g.OrderBy(m => m.Scope switch
+            {
+                MixedServiceScope.AppAndWeb => 0,
+                MixedServiceScope.AppOnly => 1,
+                MixedServiceScope.WebOnly => 2,
+                _ => 3
+            }).First())
+            .ToList();
+
         var normalized = next with
         {
-            BlockedDomains = new HashSet<string>(next.BlockedDomains, StringComparer.OrdinalIgnoreCase),
-            AllowedWebPatterns = new HashSet<string>(next.AllowedWebPatterns, StringComparer.OrdinalIgnoreCase),
-            BlockedKeywords = new HashSet<string>(next.BlockedKeywords, StringComparer.OrdinalIgnoreCase),
-            IgnoredKeywords = new HashSet<string>(next.IgnoredKeywords, StringComparer.OrdinalIgnoreCase),
-            TrustedScannerAppIdentifiers = new HashSet<string>(next.TrustedScannerAppIdentifiers, StringComparer.OrdinalIgnoreCase),
-            ApprovedSearchEngineIds = new HashSet<string>(next.ApprovedSearchEngineIds, StringComparer.OrdinalIgnoreCase),
+            BlockedDomains = CleanStringSet(next.BlockedDomains),
+            AllowedWebPatterns = CleanStringSet(next.AllowedWebPatterns),
+            BlockedKeywords = CleanStringSet(next.BlockedKeywords),
+            IgnoredKeywords = CleanStringSet(next.IgnoredKeywords),
+            TrustedScannerAppIdentifiers = CleanStringSet(next.TrustedScannerAppIdentifiers),
+            ApprovedSearchEngineIds = CleanStringSet(next.ApprovedSearchEngineIds),
             EnabledCategoryPacks = new HashSet<BlocklistCategoryPack>(next.EnabledCategoryPacks),
-            MixedServiceBlocks = [.. next.MixedServiceBlocks]
+            MixedServiceBlocks = dedupedMixed
         };
 
-        var currentMixedMap = current.MixedServiceBlocks.ToDictionary(m => m.Service, m => m.Scope);
+        var currentMixedMap = current.MixedServiceBlocks
+            .GroupBy(m => m.Service)
+            .ToDictionary(g => g.Key, g => g.First().Scope);
         var nextMixedMap = normalized.MixedServiceBlocks.ToDictionary(m => m.Service, m => m.Scope);
         var mixedLoosened = currentMixedMap.Any(kv =>
         {
@@ -512,9 +605,12 @@ public sealed class PolicyEngine
             return kv.Value != nextScope && nextScope != MixedServiceScope.AppAndWeb;
         });
 
-        var isLoosening =
+        var coreGuardLoosened =
             (current.SafeSearchEnforced && !normalized.SafeSearchEnforced) ||
-            (current.HostsProtectionEnabled && !normalized.HostsProtectionEnabled) ||
+            (current.HostsProtectionEnabled && !normalized.HostsProtectionEnabled);
+
+        var isLoosening =
+            coreGuardLoosened ||
             (!current.AllowlistExemptsKeywords && normalized.AllowlistExemptsKeywords) ||
             (!current.AutoTrustSafeWindowsApps && normalized.AutoTrustSafeWindowsApps) ||
             (current.ScanTypedTextFields && !normalized.ScanTypedTextFields) ||
@@ -541,7 +637,7 @@ public sealed class PolicyEngine
         return QueuePending(
             "web.filter",
             "Relax Web & Keyword Filter rules",
-            PolicyChangeSeverity.Standard,
+            coreGuardLoosened ? PolicyChangeSeverity.Critical : PolicyChangeSeverity.Standard,
             JsonSerializer.Serialize(normalized, PolicyEngineJson.Options),
             now);
     }
@@ -550,16 +646,14 @@ public sealed class PolicyEngine
     {
         PruneExpiredPendingChanges(now);
         next = next.Normalized();
-        var current = Configuration.AppBlocker.DailySchedule;
+        var current = Configuration.AppBlocker.DailySchedule.Normalized();
 
         var isLoosening =
             (current.Enabled && !next.Enabled) ||
             (current.Enabled && current.EnforcesInternetBlackout && !next.EnforcesInternetBlackout) ||
             (current.Enabled && current.EnforcesFocusAppsAndWeb && !next.EnforcesFocusAppsAndWeb) ||
             (current.Enabled && current.EnforcesScreenLock && !next.EnforcesScreenLock) ||
-            (current.Enabled && current.ActiveWeekdays.Any(d => !next.ActiveWeekdays.Contains(d))) ||
-            (current.Enabled && next.StartHour * 60 + next.StartMinute != current.StartHour * 60 + current.StartMinute) ||
-            (current.Enabled && next.EndHour * 60 + next.EndMinute != current.EndHour * 60 + current.EndMinute);
+            (current.Enabled && !next.CoversAllMinutesOf(current));
 
         if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
         {
@@ -616,20 +710,18 @@ public sealed class PolicyEngine
 
     public ChangeSubmissionResult SetAppBlocker(Ipc.AppBlockerUpdateDto dto, DateTimeOffset now)
     {
+        EnsureDefined(dto.NewAppGuard, nameof(dto.NewAppGuard));
         PruneExpiredPendingChanges(now);
         var current = Configuration.AppBlocker;
-        var nextAlways = dto.AlwaysBlockedAppIdentifiers
-            .Select(s => s.Trim())
-            .Where(s => !string.IsNullOrEmpty(s))
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var nextBlocked = dto.BlockedAppIdentifiers
-            .Select(s => s.Trim())
-            .Where(s => !string.IsNullOrEmpty(s))
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var nextApproved = dto.ApprovedAppIdentifiers
-            .Select(s => s.Trim())
-            .Where(s => !string.IsNullOrEmpty(s))
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var nextAlways = CleanStringSet(dto.AlwaysBlockedAppIdentifiers);
+        var nextBlocked = CleanStringSet(dto.BlockedAppIdentifiers);
+        var nextApproved = CleanStringSet(dto.ApprovedAppIdentifiers);
+
+        var allowlistEnforced =
+            current.NewAppGuard != NewAppGuardMode.Off ||
+            current.BlockUnsignedOrTamperedApps ||
+            Configuration.BrowserHardening.BlockEmbeddedWebViewApps ||
+            Configuration.BrowserHardening.AutoDetectHeuristicBrowsers;
 
         var isLoosening =
             dto.NewAppGuard < current.NewAppGuard ||
@@ -637,7 +729,7 @@ public sealed class PolicyEngine
             (current.FocusModeEnabled && !dto.FocusModeEnabled) ||
             current.AlwaysBlockedAppIdentifiers.Any(a => !nextAlways.Contains(a)) ||
             current.BlockedAppIdentifiers.Any(a => !nextBlocked.Contains(a)) ||
-            (current.NewAppGuard != NewAppGuardMode.Off && nextApproved.Any(a => !current.ApprovedAppIdentifiers.Contains(a)));
+            (allowlistEnforced && nextApproved.Any(a => !current.ApprovedAppIdentifiers.Contains(a)));
 
         if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
         {
@@ -668,12 +760,14 @@ public sealed class PolicyEngine
 
     public ChangeSubmissionResult SetShieldsCore(Ipc.ShieldsCoreUpdateDto dto, DateTimeOffset now)
     {
+        EnsureDefined(dto.CliSelfProtectionLevel, nameof(dto.CliSelfProtectionLevel));
         PruneExpiredPendingChanges(now);
         var current = Configuration.Shields;
-        var nextItems = dto.BlockedSettingsItems
-            .Select(s => s.Trim())
-            .Where(s => !string.IsNullOrEmpty(s))
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var nextItems = CleanStringSet(dto.BlockedSettingsItems);
+
+        var settingsItemsLoosened =
+            current.ProtectSensitiveSettingsPanesWhenLocked &&
+            current.BlockedSettingsItems.Any(i => !nextItems.Contains(i));
 
         var isLoosening =
             (current.ServiceDaclHardeningEnabled && !dto.ServiceDaclHardeningEnabled) ||
@@ -688,7 +782,7 @@ public sealed class PolicyEngine
             (current.BlockRemovableUsbStorageWhenLocked && !dto.BlockRemovableUsbStorageWhenLocked) ||
             (current.ProtectRecoveryAndBootEntryWhenLocked && !dto.ProtectRecoveryAndBootEntryWhenLocked) ||
             dto.CliSelfProtectionLevel < current.CliSelfProtectionLevel ||
-            (current.ProtectSensitiveSettingsPanesWhenLocked && current.BlockedSettingsItems.Any(i => !nextItems.Contains(i)));
+            settingsItemsLoosened;
 
         if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
         {
@@ -716,12 +810,23 @@ public sealed class PolicyEngine
             return new ChangeSubmissionResult(true, null, "System Shields & Settings Guard applied immediately.");
         }
 
+        TimeSpan? customDelay = null;
+        if (settingsItemsLoosened)
+        {
+            var maxDelay = current.MaximumActiveSettingsRuleCustomDelay();
+            if (maxDelay > TimeSpan.Zero)
+            {
+                customDelay = maxDelay;
+            }
+        }
+
         return QueuePending(
             "shields.core",
             "Relax System Shields or Settings Guard rules",
             PolicyChangeSeverity.Critical,
             JsonSerializer.Serialize(dto, PolicyEngineJson.Options),
-            now);
+            now,
+            customDelay);
     }
 
     public ChangeSubmissionResult SetDnsCustomOverrides(IReadOnlyList<CustomDnsOverrideRule> next, DateTimeOffset now)
@@ -732,6 +837,7 @@ public sealed class PolicyEngine
 
         foreach (var raw in next)
         {
+            EnsureDefined(raw.Kind, nameof(raw.Kind));
             if (!DnsOverrideValidator.TryNormalize(raw, out var norm, out var error) || norm is null)
             {
                 throw new ArgumentException(error ?? "Invalid custom DNS override rule.", nameof(next));
@@ -744,12 +850,61 @@ public sealed class PolicyEngine
         }
 
         var current = Configuration.Dns.CustomOverrides;
+        var currentByDomain = current.ToDictionary(r => r.DomainPattern, StringComparer.OrdinalIgnoreCase);
         var nextByDomain = normalized.ToDictionary(r => r.DomainPattern, StringComparer.OrdinalIgnoreCase);
-        var isLoosening = current.Any(existing =>
-            !nextByDomain.TryGetValue(existing.DomainPattern, out var updated) ||
-            updated.Kind != existing.Kind ||
-            !string.Equals(updated.Target, existing.Target, StringComparison.OrdinalIgnoreCase) ||
-            updated.MirrorToHosts != existing.MirrorToHosts);
+
+        var blockedHosts = Configuration.WebFilter.EffectiveHostBlockedDomains();
+        var enforceSafeOrYt = Configuration.Dns.EnforceSafeSearchAtDns ||
+                              Configuration.WebFilter.SafeSearchEnforced ||
+                              Configuration.BrowserHardening.YouTubeMode != YouTubeRestrictionMode.Unrestricted;
+
+        var addedUnsafeOverride = normalized.Any(rule =>
+        {
+            if (currentByDomain.ContainsKey(rule.DomainPattern))
+            {
+                return false;
+            }
+
+            var bare = rule.DomainPattern.StartsWith("*.", StringComparison.Ordinal)
+                ? rule.DomainPattern[2..]
+                : rule.DomainPattern;
+
+            if (blockedHosts.Contains(bare))
+            {
+                return true;
+            }
+
+            if (enforceSafeOrYt && SafeSearchDnsCatalog.IsSafeSearchOrYouTubeHost(bare))
+            {
+                // Allow reinforcing SafeSearch/YouTube targets, block arbitrary override targets.
+                var expectedSafe = SafeSearchDnsCatalog.ResolveSafeSearchCnameTarget(
+                    bare,
+                    Configuration.Dns.EnforceSafeSearchAtDns || Configuration.WebFilter.SafeSearchEnforced,
+                    Configuration.BrowserHardening.YouTubeMode);
+                if (expectedSafe is not null &&
+                    (rule.Kind != DnsOverrideKind.Cname ||
+                     !string.Equals(rule.Target, expectedSafe, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return true;
+                }
+            }
+
+            if (Configuration.Dns.FirewallMode == FirewallMode.AllowlistOnly &&
+                !Configuration.Dns.AllowedDomains.Contains(bare))
+            {
+                return true;
+            }
+
+            return false;
+        });
+
+        var isLoosening =
+            addedUnsafeOverride ||
+            current.Any(existing =>
+                !nextByDomain.TryGetValue(existing.DomainPattern, out var updated) ||
+                updated.Kind != existing.Kind ||
+                !string.Equals(updated.Target, existing.Target, StringComparison.OrdinalIgnoreCase) ||
+                updated.MirrorToHosts != existing.MirrorToHosts);
 
         if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
         {
@@ -774,6 +929,7 @@ public sealed class PolicyEngine
     {
         PruneExpiredPendingChanges(now);
         var normalized = next
+            .Where(d => !string.IsNullOrWhiteSpace(d))
             .Select(d => d.Trim().TrimEnd('.').ToLowerInvariant())
             .Where(d => !string.IsNullOrEmpty(d))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -806,6 +962,7 @@ public sealed class PolicyEngine
     {
         PruneExpiredPendingChanges(now);
         var normalized = next
+            .Where(p => !string.IsNullOrWhiteSpace(p))
             .Select(p => p.Trim().Replace('/', '\\'))
             .Where(p => !string.IsNullOrEmpty(p))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -865,12 +1022,19 @@ public sealed class PolicyEngine
             ProtectExecutableImmutable = immutable,
             UpdateWindowUntil = existing?.UpdateWindowUntil,
             PinnedAuthenticodeThumbprint = !string.IsNullOrWhiteSpace(pinnedThumbprint)
-                ? pinnedThumbprint
+                ? pinnedThumbprint.Trim()
                 : existing?.PinnedAuthenticodeThumbprint,
+            PinnedPublisherCn = existing?.PinnedPublisherCn,
             LastUpdateVerificationWarning = existing?.LastUpdateVerificationWarning
         };
 
-        var isLoosening = existing is not null && existing.ProtectExecutableImmutable && !immutable;
+        var thumbprintChanged = existing is not null &&
+            !string.IsNullOrWhiteSpace(existing.PinnedAuthenticodeThumbprint) &&
+            !string.IsNullOrWhiteSpace(pinnedThumbprint) &&
+            !string.Equals(existing.PinnedAuthenticodeThumbprint, pinnedThumbprint.Trim(), StringComparison.OrdinalIgnoreCase);
+
+        var isLoosening = existing is not null &&
+            ((existing.ProtectExecutableImmutable && !immutable) || thumbprintChanged);
         if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
         {
             var next = Configuration.ResourceProtection.ProtectedApps
@@ -1168,26 +1332,32 @@ public sealed class PolicyEngine
 
     public ChangeSubmissionResult SetOsTamperLocks(OsTamperLockOptions next, DateTimeOffset now)
     {
+        EnsureDefined(next.CommandPromptLock, nameof(next.CommandPromptLock));
         PruneExpiredPendingChanges(now);
         var current = Configuration.Shields.OsTamperLocks;
+        var normalized = next with
+        {
+            ExemptShellAndAdminTokens = CleanStringSet(next.ExemptShellAndAdminTokens),
+            CustomBlockedProcessTokens = CleanStringSet(next.CustomBlockedProcessTokens)
+        };
 
         var isLoosening =
-            (current.DisableTaskManager && !next.DisableTaskManager) ||
-            (current.DisableRegistryTools && !next.DisableRegistryTools) ||
+            (current.DisableTaskManager && !normalized.DisableTaskManager) ||
+            (current.DisableRegistryTools && !normalized.DisableRegistryTools) ||
             (current.CommandPromptLock != CommandPromptLockMode.Off &&
-             (next.CommandPromptLock == CommandPromptLockMode.Off ||
+             (normalized.CommandPromptLock == CommandPromptLockMode.Off ||
               (current.CommandPromptLock == CommandPromptLockMode.BlockAll &&
-               next.CommandPromptLock == CommandPromptLockMode.BlockInteractiveAllowScripts))) ||
-            (current.HideRunDialog && !next.HideRunDialog) ||
-            (current.DisableControlPanelAndSettings && !next.DisableControlPanelAndSettings) ||
-            next.ExemptShellAndAdminTokens.Any(t => !current.ExemptShellAndAdminTokens.Contains(t)) ||
-            current.CustomBlockedProcessTokens.Any(t => !next.CustomBlockedProcessTokens.Contains(t));
+               normalized.CommandPromptLock == CommandPromptLockMode.BlockInteractiveAllowScripts))) ||
+            (current.HideRunDialog && !normalized.HideRunDialog) ||
+            (current.DisableControlPanelAndSettings && !normalized.DisableControlPanelAndSettings) ||
+            normalized.ExemptShellAndAdminTokens.Any(t => !current.ExemptShellAndAdminTokens.Contains(t)) ||
+            current.CustomBlockedProcessTokens.Any(t => !normalized.CustomBlockedProcessTokens.Contains(t));
 
         if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
         {
             Configuration = Configuration with
             {
-                Shields = Configuration.Shields with { OsTamperLocks = next }
+                Shields = Configuration.Shields with { OsTamperLocks = normalized }
             };
             CancelPendingByKey("shields.osTamperLocks", now);
             AppendAudit(now, AuditActionKind.AppliedImmediately, "Updated optional OS Tamper Locks");
@@ -1198,41 +1368,50 @@ public sealed class PolicyEngine
             "shields.osTamperLocks",
             "Relax optional OS Tamper Locks (TaskMgr/Regedit/CMD)",
             PolicyChangeSeverity.Critical,
-            JsonSerializer.Serialize(next, PolicyEngineJson.Options),
+            JsonSerializer.Serialize(normalized, PolicyEngineJson.Options),
             now);
     }
 
     public ChangeSubmissionResult SetAppLockerOptions(AppLockerOptions next, DateTimeOffset now)
     {
+        EnsureDefined(next.Mode, nameof(next.Mode));
         PruneExpiredPendingChanges(now);
         var current = Configuration.Shields.AppLocker;
+        var normalized = next with
+        {
+            CustomDenyPaths = CleanStringSet(next.CustomDenyPaths),
+            CustomAllowPaths = CleanStringSet(next.CustomAllowPaths),
+            CustomDenyHashes = next.CustomDenyHashes?.ToList() ?? [],
+            CustomAllowPublisherNames = CleanStringSet(next.CustomAllowPublisherNames)
+        };
 
         var isLoosening =
-            next.Mode < current.Mode ||
-            (current.BlockUnmanagedBrowsers && !next.BlockUnmanagedBrowsers) ||
-            (current.BlockAlwaysBlockedApps && !next.BlockAlwaysBlockedApps) ||
-            (current.BlockShellsAndAdminTools && !next.BlockShellsAndAdminTools) ||
-            (current.QuarantineUserDirectories && !next.QuarantineUserDirectories) ||
-            current.CustomDenyPaths.Any(p => !next.CustomDenyPaths.Contains(p)) ||
-            next.CustomAllowPaths.Any(p => !current.CustomAllowPaths.Contains(p)) ||
-            next.CustomAllowPublisherNames.Any(p => !current.CustomAllowPublisherNames.Contains(p));
+            normalized.Mode < current.Mode ||
+            (current.BlockUnmanagedBrowsers && !normalized.BlockUnmanagedBrowsers) ||
+            (current.BlockAlwaysBlockedApps && !normalized.BlockAlwaysBlockedApps) ||
+            (current.BlockShellsAndAdminTools && !normalized.BlockShellsAndAdminTools) ||
+            (current.QuarantineUserDirectories && !normalized.QuarantineUserDirectories) ||
+            current.CustomDenyPaths.Any(p => !normalized.CustomDenyPaths.Contains(p)) ||
+            current.CustomDenyHashes.Any(h => !normalized.CustomDenyHashes.Contains(h)) ||
+            normalized.CustomAllowPaths.Any(p => !current.CustomAllowPaths.Contains(p)) ||
+            normalized.CustomAllowPublisherNames.Any(p => !current.CustomAllowPublisherNames.Contains(p));
 
         if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
         {
             Configuration = Configuration with
             {
-                Shields = Configuration.Shields with { AppLocker = next }
+                Shields = Configuration.Shields with { AppLocker = normalized }
             };
             CancelPendingByKey("shields.appLocker", now);
-            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Updated AppLocker pre-launch mode ({next.Mode})");
-            return new ChangeSubmissionResult(true, null, $"AppLocker updated ({next.Mode}).");
+            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Updated AppLocker pre-launch mode ({normalized.Mode})");
+            return new ChangeSubmissionResult(true, null, $"AppLocker updated ({normalized.Mode}).");
         }
 
         return QueuePending(
             "shields.appLocker",
-            $"Relax AppLocker policy (mode: {next.Mode})",
+            $"Relax AppLocker policy (mode: {normalized.Mode})",
             PolicyChangeSeverity.Critical,
-            JsonSerializer.Serialize(next, PolicyEngineJson.Options),
+            JsonSerializer.Serialize(normalized, PolicyEngineJson.Options),
             now);
     }
 
@@ -1257,6 +1436,7 @@ public sealed class PolicyEngine
 
     public ChangeSubmissionResult ProtectFolder(string folderPath, string displayName, FolderProtectionMode mode, DateTimeOffset now)
     {
+        EnsureDefined(mode, nameof(mode));
         PruneExpiredPendingChanges(now);
         if (!ResourceProtectionPolicy.IsSafeProtectableFolderPath(folderPath))
         {
@@ -1354,12 +1534,20 @@ public sealed class PolicyEngine
         }
 
         var remaining = Math.Max(0, (allowance.DailyBudgetMinutes * 60) - lease.SecondsUsedToday);
+        if (lease.IsActive(localNow) && lease.ActiveUntil is { } currentUntil)
+        {
+            var unusedActiveSeconds = Math.Max(0, (int)Math.Floor((currentUntil - localNow).TotalSeconds));
+            remaining += unusedActiveSeconds;
+            lease = lease with { SecondsUsedToday = Math.Max(0, lease.SecondsUsedToday - unusedActiveSeconds) };
+        }
+
         if (remaining <= 0)
         {
             return new ChangeSubmissionResult(false, null, "Daily Allowance budget is exhausted for today.");
         }
 
-        var grantSeconds = Math.Min(Math.Max(60, requestedMinutes * 60), remaining);
+        var clampedMinutes = Math.Clamp(requestedMinutes, 1, 1440);
+        var grantSeconds = Math.Min(clampedMinutes * 60, remaining);
         var updatedLease = lease with
         {
             DayKey = todayKey,
@@ -1483,6 +1671,10 @@ public sealed class PolicyEngine
 
         FailedPasscodeAttempts = 0;
         PasscodeLockoutUntil = null;
+        if (PasscodeDigest.Version < PasscodeDigest.CurrentVersion)
+        {
+            PasscodeDigest = PasscodeDigest.Create(passcode);
+        }
 
         var index = PendingChanges.FindIndex(c => c.Id == changeId);
         if (index < 0)
@@ -1566,6 +1758,18 @@ public sealed class PolicyEngine
     /// </summary>
     public BackupImportResult ImportBackup(CoreGuardBackupPayload backup, DateTimeOffset now)
     {
+        ArgumentNullException.ThrowIfNull(backup);
+        if (backup.Configuration is null || backup.Cooldown is null)
+        {
+            throw new ArgumentException("Backup payload is missing Configuration or Cooldown.", nameof(backup));
+        }
+
+        // Normalize nested null collections/objects before diffing so malformed backups cannot NRE.
+        var tempEngine = new PolicyEngine { Configuration = backup.Configuration, Cooldown = backup.Cooldown };
+        tempEngine.NormalizeAfterDeserialization();
+        var incomingCfg = tempEngine.Configuration;
+        var incomingCooldown = tempEngine.Cooldown;
+
         var applied = 0;
         var queued = 0;
 
@@ -1581,38 +1785,36 @@ public sealed class PolicyEngine
             }
         }
 
-        if (backup.Cooldown != Cooldown)
+        if (incomingCooldown != Cooldown)
         {
             Track(SetCooldownSettings(
-                backup.Cooldown.StandardDelay,
-                backup.Cooldown.CriticalMinimumDelay,
-                backup.Cooldown.PermitDirectTightening,
+                incomingCooldown.StandardDelay,
+                incomingCooldown.CriticalMinimumDelay,
+                incomingCooldown.PermitDirectTightening,
                 now));
         }
 
-        if (backup.Configuration.Dns.Enabled != Configuration.Dns.Enabled)
-        {
-            Track(SetDnsEnabled(backup.Configuration.Dns.Enabled, now));
-        }
-
-        if (backup.Configuration.Dns.FirewallMode != Configuration.Dns.FirewallMode)
-        {
-            Track(SetFirewallMode(backup.Configuration.Dns.FirewallMode, now));
-        }
-
-        if (backup.Configuration.Dns.Provider != Configuration.Dns.Provider &&
-            backup.Configuration.Dns.Provider.TryValidate(out _))
-        {
-            Track(SetDnsProvider(backup.Configuration.Dns.Provider, now));
-        }
-
-        var incomingDns = backup.Configuration.Dns;
+        var incomingDns = incomingCfg.Dns;
         var currentDns = Configuration.Dns;
+
+        // Configure provider, allowlist, options, and custom overrides BEFORE enabling DNS / AllowlistOnly
+        // so valid imported presets & allowlists are not falsely queued behind 4-hour Critical cooldowns.
+        if (!incomingDns.AllowedDomains.SetEquals(currentDns.AllowedDomains))
+        {
+            Track(SetDnsAllowedDomains([.. incomingDns.AllowedDomains], now));
+        }
+
+        if (incomingDns.Provider != currentDns.Provider &&
+            incomingDns.Provider.TryValidate(out _))
+        {
+            Track(SetDnsProvider(incomingDns.Provider, now));
+        }
+
         if (incomingDns.DisableSmartMultiHomedNameResolution != currentDns.DisableSmartMultiHomedNameResolution ||
             incomingDns.CaptivePortalBypassAllowed != currentDns.CaptivePortalBypassAllowed ||
             incomingDns.AutoBindInterfaceDns != currentDns.AutoBindInterfaceDns ||
             incomingDns.EnforceSafeSearchAtDns != currentDns.EnforceSafeSearchAtDns ||
-            backup.Configuration.RemoteLists.Enabled != Configuration.RemoteLists.Enabled ||
+            incomingCfg.RemoteLists.Enabled != Configuration.RemoteLists.Enabled ||
             incomingDns.BlockQuicAndDohBypassIps != currentDns.BlockQuicAndDohBypassIps ||
             incomingDns.BlockVpnTunnelPorts != currentDns.BlockVpnTunnelPorts)
         {
@@ -1621,15 +1823,19 @@ public sealed class PolicyEngine
                 incomingDns.CaptivePortalBypassAllowed,
                 incomingDns.AutoBindInterfaceDns,
                 incomingDns.EnforceSafeSearchAtDns,
-                backup.Configuration.RemoteLists.Enabled,
+                incomingCfg.RemoteLists.Enabled,
                 now,
                 incomingDns.BlockQuicAndDohBypassIps,
                 incomingDns.BlockVpnTunnelPorts));
         }
 
-        if (!incomingDns.AllowedDomains.SetEquals(currentDns.AllowedDomains))
+        if (incomingDns.WfpPortBlockEnabled != currentDns.WfpPortBlockEnabled)
         {
-            Track(SetDnsAllowedDomains([.. incomingDns.AllowedDomains], now));
+            if (incomingDns.WfpPortBlockEnabled || !Configuration.HasActiveRestrictions)
+            {
+                Configuration = Configuration with { Dns = Configuration.Dns with { WfpPortBlockEnabled = incomingDns.WfpPortBlockEnabled } };
+                applied++;
+            }
         }
 
         if (!incomingDns.CustomOverrides.SequenceEqual(currentDns.CustomOverrides))
@@ -1642,14 +1848,42 @@ public sealed class PolicyEngine
             Track(SetNetworkBlockedApps([.. incomingDns.NetworkBlockedAppPaths], now));
         }
 
-        if (backup.Configuration.Shields.DemoteAdminWhileLocked != Configuration.Shields.DemoteAdminWhileLocked)
+        if (incomingDns.Enabled != Configuration.Dns.Enabled)
         {
-            Track(SetDemoteAdminWhileLocked(backup.Configuration.Shields.DemoteAdminWhileLocked, now));
+            Track(SetDnsEnabled(incomingDns.Enabled, now));
+        }
+
+        if (incomingDns.FirewallMode != Configuration.Dns.FirewallMode)
+        {
+            Track(SetFirewallMode(incomingDns.FirewallMode, now));
+        }
+
+        // Preserve non-toggle RemoteLists settings (feed selections / sync interval).
+        var mergedRemote = Configuration.RemoteLists with
+        {
+            AutoSyncEnabled = incomingCfg.RemoteLists.AutoSyncEnabled,
+            AutoSyncIntervalHours = incomingCfg.RemoteLists.AutoSyncIntervalHours,
+            SyncAdultFeeds = incomingCfg.RemoteLists.SyncAdultFeeds,
+            SyncProxyFeeds = incomingCfg.RemoteLists.SyncProxyFeeds,
+            SyncAiNsfwFeeds = incomingCfg.RemoteLists.SyncAiNsfwFeeds,
+            SyncAnonViewerFeeds = incomingCfg.RemoteLists.SyncAnonViewerFeeds,
+            SearchEngineFeedMode = incomingCfg.RemoteLists.SearchEngineFeedMode,
+            SyncUnmanagedProxyBrowsers = incomingCfg.RemoteLists.SyncUnmanagedProxyBrowsers,
+            SyncHageziDohBypassIps = incomingCfg.RemoteLists.SyncHageziDohBypassIps
+        };
+        if (mergedRemote != Configuration.RemoteLists)
+        {
+            Configuration = Configuration with { RemoteLists = mergedRemote };
+        }
+
+        if (incomingCfg.Shields.DemoteAdminWhileLocked != Configuration.Shields.DemoteAdminWhileLocked)
+        {
+            Track(SetDemoteAdminWhileLocked(incomingCfg.Shields.DemoteAdminWhileLocked, now));
         }
 
         // Preserve existing per-domain import behavior for WebFilter.BlockedDomains while also
         // importing remaining WebFilter settings when changed.
-        var addedDomains = backup.Configuration.WebFilter.BlockedDomains
+        var addedDomains = incomingCfg.WebFilter.BlockedDomains
             .Where(d => !Configuration.WebFilter.BlockedDomains.Contains(d))
             .ToList();
         if (addedDomains.Count > 0)
@@ -1664,7 +1898,7 @@ public sealed class PolicyEngine
         }
 
         var removedDomains = Configuration.WebFilter.BlockedDomains
-            .Where(d => !backup.Configuration.WebFilter.BlockedDomains.Contains(d))
+            .Where(d => !incomingCfg.WebFilter.BlockedDomains.Contains(d))
             .ToList();
         if (removedDomains.Count > 0)
         {
@@ -1676,7 +1910,7 @@ public sealed class PolicyEngine
                 now));
         }
 
-        var incomingWfNoDomains = backup.Configuration.WebFilter with
+        var incomingWfNoDomains = incomingCfg.WebFilter with
         {
             BlockedDomains = Configuration.WebFilter.BlockedDomains
         };
@@ -1685,12 +1919,12 @@ public sealed class PolicyEngine
             Track(SetWebFilter(incomingWfNoDomains, now));
         }
 
-        if (backup.Configuration.BrowserHardening != Configuration.BrowserHardening)
+        if (incomingCfg.BrowserHardening != Configuration.BrowserHardening)
         {
-            Track(SetBrowserHardening(backup.Configuration.BrowserHardening, now));
+            Track(SetBrowserHardening(incomingCfg.BrowserHardening, now));
         }
 
-        var incomingAb = backup.Configuration.AppBlocker;
+        var incomingAb = incomingCfg.AppBlocker;
         var curAb = Configuration.AppBlocker;
         if (incomingAb.NewAppGuard != curAb.NewAppGuard ||
             incomingAb.FocusModeEnabled != curAb.FocusModeEnabled ||
@@ -1720,7 +1954,7 @@ public sealed class PolicyEngine
             Track(SetDailyAllowance(incomingAb.DailyAllowance, now));
         }
 
-        var inSh = backup.Configuration.Shields;
+        var inSh = incomingCfg.Shields;
         var curSh = Configuration.Shields;
         if (inSh.ServiceDaclHardeningEnabled != curSh.ServiceDaclHardeningEnabled ||
             inSh.SafeModeRegistrationEnabled != curSh.SafeModeRegistrationEnabled ||
@@ -1754,6 +1988,32 @@ public sealed class PolicyEngine
                 now));
         }
 
+        if (inSh.AdminPrivilegeCustomDelay is { } inAdminDelay &&
+            (Configuration.Shields.AdminPrivilegeCustomDelay is null || inAdminDelay > Configuration.Shields.AdminPrivilegeCustomDelay))
+        {
+            Configuration = Configuration with
+            {
+                Shields = Configuration.Shields with { AdminPrivilegeCustomDelay = inAdminDelay }
+            };
+        }
+
+        if (inSh.SettingsRuleCustomDelays.Count > 0)
+        {
+            var mergedDelays = new Dictionary<string, TimeSpan>(Configuration.Shields.SettingsRuleCustomDelays, StringComparer.OrdinalIgnoreCase);
+            foreach (var (k, v) in inSh.SettingsRuleCustomDelays)
+            {
+                if (!mergedDelays.TryGetValue(k, out var existingDelay) || v > existingDelay)
+                {
+                    mergedDelays[k] = v;
+                }
+            }
+
+            Configuration = Configuration with
+            {
+                Shields = Configuration.Shields with { SettingsRuleCustomDelays = mergedDelays }
+            };
+        }
+
         if (inSh.OsTamperLocks != curSh.OsTamperLocks)
         {
             Track(SetOsTamperLocks(inSh.OsTamperLocks, now));
@@ -1764,7 +2024,7 @@ public sealed class PolicyEngine
             Track(SetAppLockerOptions(inSh.AppLocker, now));
         }
 
-        foreach (var folder in backup.Configuration.ResourceProtection.ProtectedFolders)
+        foreach (var folder in incomingCfg.ResourceProtection.ProtectedFolders)
         {
             if (ResourceProtectionPolicy.IsSafeProtectableFolderPath(folder.Path))
             {
@@ -1777,7 +2037,18 @@ public sealed class PolicyEngine
             }
         }
 
-        foreach (var app in backup.Configuration.ResourceProtection.ProtectedApps)
+        var incomingFolderPaths = incomingCfg.ResourceProtection.ProtectedFolders
+            .Select(f => f.Path.Trim().Replace('/', '\\').TrimEnd('\\'))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var existingFolder in Configuration.ResourceProtection.ProtectedFolders.ToList())
+        {
+            if (!incomingFolderPaths.Contains(existingFolder.Path))
+            {
+                Track(UnprotectFolder(existingFolder.Path, now));
+            }
+        }
+
+        foreach (var app in incomingCfg.ResourceProtection.ProtectedApps)
         {
             var curApp = Configuration.ResourceProtection.ProtectedApps
                 .FirstOrDefault(a => string.Equals(a.ExecutablePath, app.ExecutablePath, StringComparison.OrdinalIgnoreCase));
@@ -1787,9 +2058,20 @@ public sealed class PolicyEngine
             }
         }
 
-        if (backup.Configuration.BlockNotificationMode != Configuration.BlockNotificationMode)
+        var incomingAppPaths = incomingCfg.ResourceProtection.ProtectedApps
+            .Select(a => a.ExecutablePath.Trim().Replace('/', '\\'))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var existingApp in Configuration.ResourceProtection.ProtectedApps.ToList())
         {
-            SetBlockNotificationMode(backup.Configuration.BlockNotificationMode, now);
+            if (!incomingAppPaths.Contains(existingApp.ExecutablePath))
+            {
+                Track(UnprotectApp(existingApp.Id, now));
+            }
+        }
+
+        if (incomingCfg.BlockNotificationMode != Configuration.BlockNotificationMode)
+        {
+            SetBlockNotificationMode(incomingCfg.BlockNotificationMode, now);
             applied++;
         }
 
@@ -1812,16 +2094,20 @@ public sealed class PolicyEngine
             return new ClockTamperEvaluation(false, TimeSpan.Zero, false);
         }
 
-        var highestObserved = reading.WallClockUtc > ClockAnchor.HighestObservedUtc
-            ? reading.WallClockUtc
-            : ClockAnchor.HighestObservedUtc;
+        var pendingOnline = ClockAnchor.PendingOnlineClockVerification;
+        var highestObserved = pendingOnline
+            ? ClockAnchor.HighestObservedUtc
+            : (reading.WallClockUtc > ClockAnchor.HighestObservedUtc
+                ? reading.WallClockUtc
+                : ClockAnchor.HighestObservedUtc);
 
         if (!string.Equals(ClockAnchor.BootSessionId, reading.BootSessionId, StringComparison.Ordinal) ||
             reading.TickCount64Milliseconds < ClockAnchor.TickCount64Milliseconds)
         {
             var suspiciousBackward = reading.WallClockUtc < ClockAnchor.HighestObservedUtc - ClockSkewThreshold;
-            var suspiciousLargeForward = reading.WallClockUtc > ClockAnchor.HighestObservedUtc + TimeSpan.FromMinutes(30);
-            var anchorHighWater = suspiciousLargeForward
+            var suspiciousLargeForward = reading.WallClockUtc > ClockAnchor.HighestObservedUtc + TimeSpan.FromMinutes(5);
+            var nextPendingOnline = pendingOnline || suspiciousBackward || suspiciousLargeForward;
+            var anchorHighWater = nextPendingOnline
                 ? ClockAnchor.HighestObservedUtc
                 : highestObserved;
 
@@ -1831,7 +2117,8 @@ public sealed class PolicyEngine
                 reading.WallClockUtc,
                 anchorHighWater,
                 ClockAnchor.TentativeLockedUntilShift,
-                ClockAnchor.TentativePasscodeLockoutShift);
+                ClockAnchor.TentativePasscodeLockoutShift,
+                nextPendingOnline);
 
             if (suspiciousBackward)
             {
@@ -1845,7 +2132,7 @@ public sealed class PolicyEngine
                     "Cross-reboot backward clock jump detected"));
             }
 
-            return new ClockTamperEvaluation(suspiciousBackward, TimeSpan.Zero, suspiciousBackward || suspiciousLargeForward);
+            return new ClockTamperEvaluation(suspiciousBackward, TimeSpan.Zero, nextPendingOnline);
         }
 
         var elapsedMonotonic = TimeSpan.FromMilliseconds(
@@ -1861,8 +2148,9 @@ public sealed class PolicyEngine
                 reading.WallClockUtc,
                 highestObserved,
                 ClockAnchor.TentativeLockedUntilShift,
-                ClockAnchor.TentativePasscodeLockoutShift);
-            return new ClockTamperEvaluation(false, TimeSpan.Zero, false);
+                ClockAnchor.TentativePasscodeLockoutShift,
+                pendingOnline);
+            return new ClockTamperEvaluation(false, TimeSpan.Zero, pendingOnline);
         }
 
         if (skew.Duration() <= ClockSkewThreshold)
@@ -1875,8 +2163,9 @@ public sealed class PolicyEngine
                 expectedWallUtc,
                 ClockAnchor.HighestObservedUtc,
                 ClockAnchor.TentativeLockedUntilShift,
-                ClockAnchor.TentativePasscodeLockoutShift);
-            return new ClockTamperEvaluation(false, TimeSpan.Zero, false);
+                ClockAnchor.TentativePasscodeLockoutShift,
+                pendingOnline);
+            return new ClockTamperEvaluation(false, TimeSpan.Zero, pendingOnline);
         }
 
         var isForwardSkew = skew > TimeSpan.Zero;
@@ -1903,26 +2192,57 @@ public sealed class PolicyEngine
             };
         }
 
-        if (skew < TimeSpan.Zero && Configuration.AppBlocker.ActiveAllowanceLease.ActiveUntil is { } leaseUntil)
+        if (isForwardSkew && Configuration.AppBlocker.PendingNewAppApprovals.Count > 0)
         {
+            var shiftedApprovals = Configuration.AppBlocker.PendingNewAppApprovals
+                .Select(a => a with { ReadyAtUtc = SafeShiftDateTimeOffset(a.ReadyAtUtc, skew) })
+                .ToList();
             Configuration = Configuration with
             {
-                AppBlocker = Configuration.AppBlocker with
-                {
-                    ActiveAllowanceLease = Configuration.AppBlocker.ActiveAllowanceLease with
-                    {
-                        ActiveUntil = SafeShiftDateTimeOffset(leaseUntil, skew)
-                    }
-                }
+                AppBlocker = Configuration.AppBlocker with { PendingNewAppApprovals = shiftedApprovals }
             };
         }
 
-        if (skew < TimeSpan.Zero && Configuration.Shields.TemporaryAdminWindowUntil is { } adminUntil)
+        if (skew < TimeSpan.Zero)
         {
-            Configuration = Configuration with
+            if (Configuration.AppBlocker.ActiveAllowanceLease.ActiveUntil is { } leaseUntil)
             {
-                Shields = Configuration.Shields with { TemporaryAdminWindowUntil = SafeShiftDateTimeOffset(adminUntil, skew) }
-            };
+                Configuration = Configuration with
+                {
+                    AppBlocker = Configuration.AppBlocker with
+                    {
+                        ActiveAllowanceLease = Configuration.AppBlocker.ActiveAllowanceLease with
+                        {
+                            ActiveUntil = SafeShiftDateTimeOffset(leaseUntil, skew)
+                        }
+                    }
+                };
+            }
+
+            if (Configuration.Shields.TemporaryAdminWindowUntil is { } adminUntil)
+            {
+                Configuration = Configuration with
+                {
+                    Shields = Configuration.Shields with { TemporaryAdminWindowUntil = SafeShiftDateTimeOffset(adminUntil, skew) }
+                };
+            }
+
+            if (Configuration.ResourceProtection.ProtectedApps.Any(a => a.UpdateWindowUntil is not null) ||
+                Configuration.ResourceProtection.ProtectedFolders.Any(f => f.UpdateWindowUntil is not null))
+            {
+                Configuration = Configuration with
+                {
+                    ResourceProtection = Configuration.ResourceProtection with
+                    {
+                        ProtectedApps = Configuration.ResourceProtection.ProtectedApps
+                            .Select(a => a.UpdateWindowUntil is { } u ? a with { UpdateWindowUntil = SafeShiftDateTimeOffset(u, skew) } : a)
+                            .ToList(),
+                        ProtectedFolders = Configuration.ResourceProtection.ProtectedFolders
+                            .Select(f => f.UpdateWindowUntil is { } u ? f with { UpdateWindowUntil = SafeShiftDateTimeOffset(u, skew) } : f)
+                            .ToList()
+                    }
+                };
+            }
         }
 
         if (isForwardSkew && PasscodeLockoutUntil is { } lockoutUntil)
@@ -1931,13 +2251,15 @@ public sealed class PolicyEngine
             PasscodeLockoutUntil = SafeShiftDateTimeOffset(lockoutUntil, skew);
         }
 
+        var nextPending = pendingOnline || isForwardSkew;
         ClockAnchor = new MonotonicClockAnchor(
             reading.BootSessionId,
             reading.TickCount64Milliseconds,
             reading.WallClockUtc,
-            highestObserved,
+            nextPending ? ClockAnchor.HighestObservedUtc : highestObserved,
             tentativeLockedShift,
-            tentativePasscodeShift);
+            tentativePasscodeShift,
+            nextPending);
 
         AppendAudit(
             reading.WallClockUtc,
@@ -1985,7 +2307,7 @@ public sealed class PolicyEngine
                 newHighWater = localWallUtc;
             }
 
-            ClockAnchor = new MonotonicClockAnchor(bootSessionId, tick64, localWallUtc, newHighWater);
+            ClockAnchor = new MonotonicClockAnchor(bootSessionId, tick64, localWallUtc, newHighWater, PendingOnlineClockVerification: false);
             return false;
         }
 
@@ -2008,23 +2330,18 @@ public sealed class PolicyEngine
             }
         }
 
-        if (nextAppBlocker.ActiveAllowanceLease.ActiveUntil is { } leaseUntil)
+        if (nextAppBlocker.PendingNewAppApprovals.Count > 0)
         {
             nextAppBlocker = nextAppBlocker with
             {
-                ActiveAllowanceLease = nextAppBlocker.ActiveAllowanceLease with
-                {
-                    ActiveUntil = SafeShiftDateTimeOffset(leaseUntil, localAhead)
-                }
+                PendingNewAppApprovals = nextAppBlocker.PendingNewAppApprovals
+                    .Select(a => a with { ReadyAtUtc = SafeShiftDateTimeOffset(a.ReadyAtUtc, localAhead) })
+                    .ToList()
             };
         }
 
-        var nextShields = Configuration.Shields;
-        if (nextShields.TemporaryAdminWindowUntil is { } adminUntil)
-        {
-            nextShields = nextShields with { TemporaryAdminWindowUntil = SafeShiftDateTimeOffset(adminUntil, localAhead) };
-        }
-
+        // Never shift permissive windows (ActiveAllowanceLease / TemporaryAdminWindowUntil) FORWARD on tamper;
+        // pull them back / expire them to prevent a duration multiplier when clock is restored.
         if (PasscodeLockoutUntil is { } lockoutUntil)
         {
             var remPasscode = localAhead - (previousAnchor?.TentativePasscodeLockoutShift ?? TimeSpan.Zero);
@@ -2036,12 +2353,11 @@ public sealed class PolicyEngine
 
         Configuration = Configuration with
         {
-            AppBlocker = nextAppBlocker,
-            Shields = nextShields
+            AppBlocker = nextAppBlocker
         };
 
         var cappedHighWater = onlineUtc > existingHighWater ? onlineUtc : existingHighWater;
-        ClockAnchor = new MonotonicClockAnchor(bootSessionId, tick64, localWallUtc, cappedHighWater);
+        ClockAnchor = new MonotonicClockAnchor(bootSessionId, tick64, localWallUtc, cappedHighWater, PendingOnlineClockVerification: false);
         Stats.Record(new BlockedEventRecord(
             Guid.NewGuid(),
             onlineUtc,
@@ -2071,13 +2387,53 @@ public sealed class PolicyEngine
                 PendingChanges[i] = PendingChanges[i].ShiftBy(delta) with { TentativeForwardShift = TimeSpan.Zero };
             }
 
-            if (Configuration.AppBlocker.LockedUntil is { } lockedUntil)
+            var nextAb = Configuration.AppBlocker;
+            if (nextAb.LockedUntil is { } lockedUntil)
             {
-                Configuration = Configuration with
+                nextAb = nextAb with { LockedUntil = SafeShiftDateTimeOffset(lockedUntil, delta) };
+            }
+
+            if (nextAb.ActiveAllowanceLease.ActiveUntil is { } leaseUntil)
+            {
+                nextAb = nextAb with
                 {
-                    AppBlocker = Configuration.AppBlocker with { LockedUntil = SafeShiftDateTimeOffset(lockedUntil, delta) }
+                    ActiveAllowanceLease = nextAb.ActiveAllowanceLease with
+                    {
+                        ActiveUntil = SafeShiftDateTimeOffset(leaseUntil, delta)
+                    }
                 };
             }
+
+            if (nextAb.PendingNewAppApprovals.Count > 0)
+            {
+                nextAb = nextAb with
+                {
+                    PendingNewAppApprovals = nextAb.PendingNewAppApprovals
+                        .Select(a => a with { ReadyAtUtc = SafeShiftDateTimeOffset(a.ReadyAtUtc, delta) })
+                        .ToList()
+                };
+            }
+
+            var nextSh = Configuration.Shields;
+            if (nextSh.TemporaryAdminWindowUntil is { } adminUntil)
+            {
+                nextSh = nextSh with { TemporaryAdminWindowUntil = SafeShiftDateTimeOffset(adminUntil, delta) };
+            }
+
+            Configuration = Configuration with
+            {
+                AppBlocker = nextAb,
+                Shields = nextSh,
+                ResourceProtection = Configuration.ResourceProtection with
+                {
+                    ProtectedApps = Configuration.ResourceProtection.ProtectedApps
+                        .Select(a => a.UpdateWindowUntil is { } u ? a with { UpdateWindowUntil = SafeShiftDateTimeOffset(u, delta) } : a)
+                        .ToList(),
+                    ProtectedFolders = Configuration.ResourceProtection.ProtectedFolders
+                        .Select(f => f.UpdateWindowUntil is { } u ? f with { UpdateWindowUntil = SafeShiftDateTimeOffset(u, delta) } : f)
+                        .ToList()
+                }
+            };
 
             if (PasscodeLockoutUntil is { } lockoutUntil)
             {
@@ -2091,7 +2447,7 @@ public sealed class PolicyEngine
 
         var existingHighWater = ClockAnchor?.HighestObservedUtc ?? afterUtc;
         var nextHighWater = afterUtc > existingHighWater ? afterUtc : existingHighWater;
-        ClockAnchor = new MonotonicClockAnchor(bootSessionId, tick64, afterUtc, nextHighWater);
+        ClockAnchor = new MonotonicClockAnchor(bootSessionId, tick64, afterUtc, nextHighWater, PendingOnlineClockVerification: false);
     }
 
     private void RollbackTentativeShifts()
@@ -2306,14 +2662,35 @@ public sealed class PolicyEngine
             case "browser.hardening":
                 if (JsonSerializer.Deserialize<BrowserHardeningPolicy>(pending.PayloadJson, PolicyEngineJson.Options) is { } browserPolicy)
                 {
-                    Configuration = Configuration with { BrowserHardening = browserPolicy };
+                    Configuration = Configuration with
+                    {
+                        BrowserHardening = browserPolicy with
+                        {
+                            ForcedExtensions = CleanStringSet(browserPolicy.ForcedExtensions),
+                            BlockedBrowserNames = CleanStringSet(browserPolicy.BlockedBrowserNames),
+                            AllowedManagedBrowsers = new HashSet<ManagedBrowserKind>(browserPolicy.AllowedManagedBrowsers)
+                        }
+                    };
                 }
                 break;
 
             case "web.filter":
                 if (JsonSerializer.Deserialize<WebFilterPolicy>(pending.PayloadJson, PolicyEngineJson.Options) is { } webFilter)
                 {
-                    Configuration = Configuration with { WebFilter = webFilter };
+                    Configuration = Configuration with
+                    {
+                        WebFilter = webFilter with
+                        {
+                            BlockedDomains = CleanStringSet(webFilter.BlockedDomains),
+                            AllowedWebPatterns = CleanStringSet(webFilter.AllowedWebPatterns),
+                            BlockedKeywords = CleanStringSet(webFilter.BlockedKeywords),
+                            IgnoredKeywords = CleanStringSet(webFilter.IgnoredKeywords),
+                            TrustedScannerAppIdentifiers = CleanStringSet(webFilter.TrustedScannerAppIdentifiers),
+                            ApprovedSearchEngineIds = CleanStringSet(webFilter.ApprovedSearchEngineIds),
+                            EnabledCategoryPacks = new HashSet<BlocklistCategoryPack>(webFilter.EnabledCategoryPacks),
+                            MixedServiceBlocks = webFilter.MixedServiceBlocks ?? []
+                        }
+                    };
                 }
                 break;
 
@@ -2326,9 +2703,9 @@ public sealed class PolicyEngine
                         {
                             NewAppGuard = appDto.NewAppGuard,
                             BlockUnsignedOrTamperedApps = appDto.BlockUnsignedOrTamperedApps,
-                            AlwaysBlockedAppIdentifiers = appDto.AlwaysBlockedAppIdentifiers.ToHashSet(StringComparer.OrdinalIgnoreCase),
-                            BlockedAppIdentifiers = appDto.BlockedAppIdentifiers.ToHashSet(StringComparer.OrdinalIgnoreCase),
-                            ApprovedAppIdentifiers = appDto.ApprovedAppIdentifiers.ToHashSet(StringComparer.OrdinalIgnoreCase),
+                            AlwaysBlockedAppIdentifiers = CleanStringSet(appDto.AlwaysBlockedAppIdentifiers),
+                            BlockedAppIdentifiers = CleanStringSet(appDto.BlockedAppIdentifiers),
+                            ApprovedAppIdentifiers = CleanStringSet(appDto.ApprovedAppIdentifiers),
                             FocusModeEnabled = appDto.FocusModeEnabled
                         }
                     };
@@ -2349,7 +2726,7 @@ public sealed class PolicyEngine
                             LockEnforcementFilesImmutable = shieldDto.LockEnforcementFilesImmutable,
                             BlockVpnAndProxyAppsWhenLocked = shieldDto.BlockVpnAndProxyAppsWhenLocked,
                             ProtectSensitiveSettingsPanesWhenLocked = shieldDto.ProtectSensitiveSettingsPanesWhenLocked,
-                            BlockedSettingsItems = shieldDto.BlockedSettingsItems.ToHashSet(StringComparer.OrdinalIgnoreCase),
+                            BlockedSettingsItems = CleanStringSet(shieldDto.BlockedSettingsItems),
                             BlockVirtualizationAndWslWhenLocked = shieldDto.BlockVirtualizationAndWslWhenLocked,
                             BlockUsbBootAndDiskToolsWhenLocked = shieldDto.BlockUsbBootAndDiskToolsWhenLocked,
                             BlockRemovableUsbStorageWhenLocked = shieldDto.BlockRemovableUsbStorageWhenLocked,
@@ -2409,7 +2786,14 @@ public sealed class PolicyEngine
                 {
                     Configuration = Configuration with
                     {
-                        Shields = Configuration.Shields with { OsTamperLocks = osLocks }
+                        Shields = Configuration.Shields with
+                        {
+                            OsTamperLocks = osLocks with
+                            {
+                                ExemptShellAndAdminTokens = CleanStringSet(osLocks.ExemptShellAndAdminTokens),
+                                CustomBlockedProcessTokens = CleanStringSet(osLocks.CustomBlockedProcessTokens)
+                            }
+                        }
                     };
                 }
                 break;
@@ -2419,7 +2803,16 @@ public sealed class PolicyEngine
                 {
                     Configuration = Configuration with
                     {
-                        Shields = Configuration.Shields with { AppLocker = appLocker }
+                        Shields = Configuration.Shields with
+                        {
+                            AppLocker = appLocker with
+                            {
+                                CustomDenyPaths = CleanStringSet(appLocker.CustomDenyPaths),
+                                CustomAllowPaths = CleanStringSet(appLocker.CustomAllowPaths),
+                                CustomDenyHashes = appLocker.CustomDenyHashes ?? [],
+                                CustomAllowPublisherNames = CleanStringSet(appLocker.CustomAllowPublisherNames)
+                            }
+                        }
                     };
                 }
                 break;
@@ -2579,6 +2972,7 @@ public sealed class PolicyEngine
                 TotalProcessBlocks = Stats.TotalProcessBlocks,
                 TotalKeywordBlocks = Stats.TotalKeywordBlocks,
                 TotalTamperBlocks = Stats.TotalTamperBlocks,
+                TotalDnsBlocks = Stats.TotalDnsBlocks,
                 RecentBlockedEvents = []
             };
         }

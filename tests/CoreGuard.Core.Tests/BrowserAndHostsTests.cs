@@ -40,7 +40,7 @@ public sealed class BrowserAndHostsTests
         var chromePlan = BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Chrome);
         Assert.Equal(CoreGuardConstants.ChromiumMaxUrlBlocklistEntries, chromePlan.UrlBlocklist.Count);
         Assert.Contains("chrome://extensions", chromePlan.UrlBlocklist);
-        Assert.Contains("*://*.google.*/*safe=off*", chromePlan.UrlBlocklist);
+        Assert.Contains("*://*.google.com/*safe=off*", chromePlan.UrlBlocklist);
         Assert.Contains("*://*/*.exe*", chromePlan.UrlBlocklist);
 
         Assert.Equal(1, chromePlan.DwordPolicies["IncognitoModeAvailability"]);

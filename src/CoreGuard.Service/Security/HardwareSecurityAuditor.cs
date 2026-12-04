@@ -356,16 +356,28 @@ public sealed partial class HardwareSecurityAuditor
             }
 
             var acl = key.GetAccessControl(AccessControlSections.Access);
+            if (!acl.AreAccessRulesProtected)
+            {
+                return false;
+            }
+
+            var systemSid = new System.Security.Principal.SecurityIdentifier(
+                System.Security.Principal.WellKnownSidType.LocalSystemSid, null);
+            const RegistryRights writeRights = RegistryRights.SetValue | RegistryRights.CreateSubKey |
+                                               RegistryRights.Delete | RegistryRights.ChangePermissions |
+                                               RegistryRights.TakeOwnership;
+
             foreach (RegistryAccessRule rule in acl.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)))
             {
-                if (rule.AccessControlType == AccessControlType.Deny &&
-                    (rule.RegistryRights & RegistryRights.SetValue) != 0)
+                if (rule.AccessControlType == AccessControlType.Allow &&
+                    !rule.IdentityReference.Equals(systemSid) &&
+                    (rule.RegistryRights & writeRights) != 0)
                 {
-                    return true;
+                    return false;
                 }
             }
 
-            return false;
+            return true;
         }
         catch
         {

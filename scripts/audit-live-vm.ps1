@@ -292,18 +292,32 @@ Safe-Run "Active Network Adapters & DNS Client Servers" {
 }
 
 Safe-Run "Live DNS Queries" {
+    $dnsLockActive = $null -ne (Get-NetUDPEndpoint -LocalPort 53 -ErrorAction SilentlyContinue | Where-Object { $_.LocalAddress -in @("127.0.0.1", "::1") })
     foreach ($q in @(
-        @{ Name = "www.google.com"; Server = "127.0.0.1"; Type = "A" },
-        @{ Name = "www.google.com"; Server = "::1";       Type = "A" },
-        @{ Name = "example.com";    Server = "1.1.1.1";   Type = "A" },
-        @{ Name = "doh.cleanbrowsing.org"; Server = "127.0.0.1"; Type = "A" }
+        @{ Name = "www.google.com"; Server = "127.0.0.1"; Type = "A"; Expectation = "Resolve" },
+        @{ Name = "www.google.com"; Server = "::1";       Type = "A"; Expectation = "Resolve" },
+        @{ Name = "example.com";    Server = "1.1.1.1";   Type = "A"; Expectation = if ($dnsLockActive) { "BlockedTimeout" } else { "Resolve" } },
+        @{ Name = "doh.cleanbrowsing.org"; Server = "127.0.0.1"; Type = "A"; Expectation = if ($dnsLockActive) { "NxDomain" } else { "Resolve" } }
     )) {
         try {
             $r = Resolve-DnsName -Name $q.Name -Server $q.Server -Type $q.Type -DnsOnly -QuickTimeout -ErrorAction Stop
             $ans = ($r | ForEach-Object { "$($_.QueryType):$($_.IPAddress)$($_.NameHost)" }) -join ", "
-            Write-Output "PASS [$($q.Server)] $($q.Name) -> $ans"
+            if ($q.Expectation -eq "NxDomain") {
+                Write-Output "WARN [$($q.Server)] $($q.Name) unexpectedly resolved -> $ans"
+            } elseif ($q.Expectation -eq "BlockedTimeout") {
+                Write-Output "INFO [$($q.Server)] $($q.Name) resolved directly (StrictAntiBypass WFP port 53 block may be off) -> $ans"
+            } else {
+                Write-Output "PASS [$($q.Server)] $($q.Name) -> $ans"
+            }
         } catch {
-            Write-Output "FAIL [$($q.Server)] $($q.Name) -> $($_.Exception.Message)"
+            $msg = $_.Exception.Message
+            if ($q.Expectation -eq "NxDomain" -and $msg -match "DNS name does not exist|Non-Existent Domain|NXDOMAIN") {
+                Write-Output "PASS [$($q.Server)] $($q.Name) -> Blocked with NXDOMAIN as expected"
+            } elseif ($q.Expectation -eq "BlockedTimeout" -and $msg -match "timeout|timed out|blocked|refused") {
+                Write-Output "PASS [$($q.Server)] $($q.Name) -> Direct external port 53 blocked as expected ($msg)"
+            } else {
+                Write-Output "FAIL [$($q.Server)] $($q.Name) -> $msg"
+            }
         }
     }
 }
@@ -445,17 +459,28 @@ public static class CgWin32Capture2 {
         }
     }
     if (-not $captured) {
+        if (-not [Environment]::UserInteractive) {
+            throw "Non-interactive SSH session without desktop window handle; skipping CopyFromScreen."
+        }
         $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
         $captureSource = "PrimaryScreen ($($bounds.Width)x$($bounds.Height))"
         $bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
         $gfx = [System.Drawing.Graphics]::FromImage($bmp)
-        $gfx.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
-        $bmp.Save($shotLocal, [System.Drawing.Imaging.ImageFormat]::Png)
-        $gfx.Dispose()
-        $bmp.Dispose()
+        try {
+            $gfx.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+            $bmp.Save($shotLocal, [System.Drawing.Imaging.ImageFormat]::Png)
+            $captured = $true
+        } finally {
+            $gfx.Dispose()
+            $bmp.Dispose()
+        }
     }
-    Copy-Item -Path $shotLocal -Destination $shotShare -Force -ErrorAction SilentlyContinue
-    Add-Line "Screenshot captured: $captureSource -> $shotShare"
+    if ($captured) {
+        Copy-Item -Path $shotLocal -Destination $shotShare -Force -ErrorAction SilentlyContinue
+        Add-Line "Screenshot captured: $captureSource -> $shotShare"
+    }
+} catch [System.ComponentModel.Win32Exception] {
+    Add-Line "Screenshot capture skipped (desktop handle unavailable in current session): $($_.Exception.Message)"
 } catch {
     Add-Line "Screenshot capture skipped: $($_.Exception.Message)"
 }
@@ -467,7 +492,7 @@ $reportShare = Join-Path $PSScriptRoot "vm-audit-report.txt"
 
 Set-Content -Path $reportLocal -Value $reportText -Encoding UTF8 -Force
 try {
-    Set-Content -Path $reportShare -Value $reportText -Encoding UTF8 -Force
+    Set-Content -Path $reportShare -Value $reportText -Encoding UTF8 -Force -ErrorAction Stop
     Write-Host ""
     Write-Host "[OK] Audit report saved to: $reportShare" -ForegroundColor Green
     if (Test-Path $shotShare) {

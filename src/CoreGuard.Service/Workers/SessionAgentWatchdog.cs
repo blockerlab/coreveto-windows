@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using CoreGuard.Service.Storage;
 using Microsoft.Extensions.Logging;
@@ -10,8 +11,9 @@ namespace CoreGuard.Service.Workers;
 
 /// <summary>
 /// Session 0 -> Session 1+ interactive agent watchdog.
-/// Monitors CoreGuard.Agent's 30-second heartbeat and respawns CoreGuard.Agent.exe inside the active
-/// interactive user desktop (winsta0\default) via WTSQueryUserToken + DuplicateTokenEx + CreateProcessAsUser.
+/// Enumerates all active interactive Windows sessions via WTSEnumerateSessionsW,
+/// monitors each session's 30-second heartbeat, and respawns CoreGuard.Agent.exe inside any
+/// active session desktop (winsta0\default) via WTSQueryUserToken + DuplicateTokenEx + CreateProcessAsUser.
 /// </summary>
 public sealed class SessionAgentWatchdog(
     StateStore stateStore,
@@ -19,21 +21,47 @@ public sealed class SessionAgentWatchdog(
 {
     private const uint NoActiveSession = 0xFFFFFFFF;
     private static readonly TimeSpan RestartThrottle = TimeSpan.FromSeconds(30);
-    private DateTimeOffset _lastLaunchAttemptUtc = DateTimeOffset.MinValue;
+    private readonly ConcurrentDictionary<uint, DateTimeOffset> _lastLaunchAttemptBySession = new();
+
+    private enum WtsConnectStateClass
+    {
+        WTSActive = 0,
+        WTSConnected = 1,
+        WTSConnectQuery = 2,
+        WTSShadow = 3,
+        WTSDisconnected = 4,
+        WTSIdle = 5,
+        WTSListen = 6,
+        WTSReset = 7,
+        WTSDown = 8,
+        WTSInit = 9
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WTS_SESSION_INFO
+    {
+        public uint SessionId;
+        public nint pWinStationName;
+        public WtsConnectStateClass State;
+    }
+
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    private static extern bool WTSEnumerateSessionsW(
+        nint hServer,
+        uint reserved,
+        uint version,
+        out nint ppSessionInfo,
+        out uint pCount);
+
+    [DllImport("wtsapi32.dll")]
+    private static extern void WTSFreeMemory(nint pMemory);
 
     public void EnsureAgentRunningIfNeeded(DateTimeOffset nowUtc, bool agentRequired)
     {
-        if (!agentRequired || stateStore.IsAgentConnected(nowUtc))
+        if (!agentRequired)
         {
             return;
         }
-
-        if (nowUtc - _lastLaunchAttemptUtc < RestartThrottle)
-        {
-            return;
-        }
-
-        _lastLaunchAttemptUtc = nowUtc;
 
         var agentExePath = ResolveAgentExecutablePath();
         if (agentExePath is null)
@@ -44,7 +72,23 @@ public sealed class SessionAgentWatchdog(
 
         try
         {
-            LaunchAgentInActiveSession(agentExePath);
+            var sessions = EnumerateActiveUserSessionIds();
+            foreach (var sessionId in sessions)
+            {
+                if (stateStore.IsAgentConnectedForSession(sessionId, nowUtc))
+                {
+                    continue;
+                }
+
+                if (_lastLaunchAttemptBySession.TryGetValue(sessionId, out var lastAttempt) &&
+                    nowUtc - lastAttempt < RestartThrottle)
+                {
+                    continue;
+                }
+
+                _lastLaunchAttemptBySession[sessionId] = nowUtc;
+                LaunchAgentInSession(sessionId, agentExePath);
+            }
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or PlatformNotSupportedException)
         {
@@ -56,10 +100,44 @@ public sealed class SessionAgentWatchdog(
         }
     }
 
-    private unsafe void LaunchAgentInActiveSession(string agentExePath)
+    private static List<uint> EnumerateActiveUserSessionIds()
     {
-        var sessionId = PInvoke.WTSGetActiveConsoleSessionId();
-        if (sessionId == NoActiveSession)
+        var sessions = new List<uint>();
+        if (WTSEnumerateSessionsW(nint.Zero, 0, 1, out var pInfo, out var count) && pInfo != nint.Zero)
+        {
+            try
+            {
+                var size = Marshal.SizeOf<WTS_SESSION_INFO>();
+                for (var i = 0; i < count; i++)
+                {
+                    var info = Marshal.PtrToStructure<WTS_SESSION_INFO>(pInfo + (i * size));
+                    if (info.SessionId > 0 && info.State == WtsConnectStateClass.WTSActive)
+                    {
+                        sessions.Add(info.SessionId);
+                    }
+                }
+            }
+            finally
+            {
+                WTSFreeMemory(pInfo);
+            }
+        }
+
+        if (sessions.Count == 0)
+        {
+            var activeConsole = PInvoke.WTSGetActiveConsoleSessionId();
+            if (activeConsole != NoActiveSession && activeConsole > 0)
+            {
+                sessions.Add(activeConsole);
+            }
+        }
+
+        return sessions;
+    }
+
+    private unsafe void LaunchAgentInSession(uint sessionId, string agentExePath)
+    {
+        if (sessionId == NoActiveSession || sessionId == 0)
         {
             return;
         }

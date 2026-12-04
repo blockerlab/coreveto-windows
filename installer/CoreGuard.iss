@@ -1,11 +1,11 @@
 ; CoreGuard for Windows — Production Inno Setup 6 Installer Script
 ; Compiles on Windows with Inno Setup 6:
-;   ISCC.exe /DMyAppVersion=1.0.1 /DMyAppRid=win-x64 installer\CoreGuard.iss
-;   ISCC.exe /DMyAppVersion=1.0.1 /DMyAppRid=win-arm64 installer\CoreGuard.iss
-;   ISCC.exe /DMyAppVersion=1.0.1 /DMyAppRid=win-x86 installer\CoreGuard.iss
+;   ISCC.exe /DMyAppVersion=1.0.2 /DMyAppRid=win-x64 installer\CoreGuard.iss
+;   ISCC.exe /DMyAppVersion=1.0.2 /DMyAppRid=win-arm64 installer\CoreGuard.iss
+;   ISCC.exe /DMyAppVersion=1.0.2 /DMyAppRid=win-x86 installer\CoreGuard.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.1"
+  #define MyAppVersion "1.0.2"
 #endif
 
 #ifndef MyAppRid
@@ -55,10 +55,10 @@ DisableProgramGroupPage=yes
 CloseApplications=yes
 
 [Files]
-Source: "..\dist\publish\App\*";     DestDir: "{app}\App";     Excludes: "*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\dist\publish\Agent\*";   DestDir: "{app}\Agent";   Excludes: "*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\dist\publish\Service\*"; DestDir: "{app}\Service"; Excludes: "*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\LICENSE";                DestDir: "{app}";         Flags: ignoreversion
+Source: "..\dist\publish\{#MyAppRid}\App\*";     DestDir: "{app}\App";     Excludes: "*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\publish\{#MyAppRid}\Agent\*";   DestDir: "{app}\Agent";   Excludes: "*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\publish\{#MyAppRid}\Service\*"; DestDir: "{app}\Service"; Excludes: "*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\LICENSE";                            DestDir: "{app}";         Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\App\{#MyAppExeName}"; IconFilename: "{app}\App\{#MyAppExeName}"
@@ -72,7 +72,7 @@ Filename: "{sys}\sc.exe"; Parameters: "failure {#MyServiceName} reset= 86400 act
 Filename: "{sys}\sc.exe"; Parameters: "start {#MyServiceName}"; Flags: runhidden waituntilterminated
 
 ; Register SYSTEM recovery watchdog Scheduled Task ensuring CoreGuardService stays running every 5 minutes
-Filename: "{sys}\schtasks.exe"; Parameters: "/Create /F /RU SYSTEM /SC MINUTE /MO 5 /TN ""{#MyWatchdogTaskName}"" /TR ""{sys}\sc.exe start {#MyServiceName}"""; Flags: runhidden waituntilterminated
+Filename: "{sys}\schtasks.exe"; Parameters: "/Create /F /RU SYSTEM /SC MINUTE /MO 5 /TN ""{#MyWatchdogTaskName}"" /TR ""{sys}\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command if ((Get-Service {#MyServiceName} -ErrorAction SilentlyContinue).Status -ne 'Running') {{ Start-Service {#MyServiceName} }}"""; Flags: runhidden waituntilterminated
 
 Filename: "{app}\App\{#MyAppExeName}"; Description: "Launch CoreGuard"; Flags: nowait postinstall skipifsilent
 
@@ -86,24 +86,67 @@ Filename: "{sys}\sc.exe"; Parameters: "stop {#MyServiceName}"; Flags: runhidden 
 Filename: "{sys}\sc.exe"; Parameters: "delete {#MyServiceName}"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteCoreGuardService"
 
 [Code]
-#if MyAppRid == "win-x86"
+function IsUninstallAuthorized(): Boolean;
+var
+  AuthVal: Cardinal;
+begin
+  Result := RegQueryDWordValue(HKLM, 'SOFTWARE\CoreGuard', 'UninstallAuthorized', AuthVal) and (AuthVal = 1);
+end;
+
 function InitializeSetup(): Boolean;
 begin
   Result := True;
+#if MyAppRid == "win-x86"
   // Prevent running 32-bit CoreGuardService under WoW64 on 64-bit Windows (where HKLM/System32 redirection breaks enforcement).
   if IsWin64 then
   begin
     MsgBox('This 32-bit (win-x86) installer is for native 32-bit Windows 10 only. Please install the native 64-bit (win-x64 or win-arm64) CoreGuard setup on 64-bit Windows.', mbCriticalError, MB_OK);
     Result := False;
+    exit;
+  end;
+#endif
+end;
+
+function InitializeUninstall(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := True;
+  if Exec(ExpandConstant('{sys}\sc.exe'), 'query {#MyServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+  begin
+    if not IsUninstallAuthorized() then
+    begin
+      MsgBox('CoreGuard Anti-Tamper Protection is currently locked.' + #13#10 + #13#10 +
+        'To uninstall cleanly, open CoreGuard -> Cooldown & Anti-Tampering -> Request Uninstall (or authorize via your Emergency Override Passcode) and wait for authorization before running Uninstall.',
+        mbCriticalError, MB_OK);
+      Result := False;
+    end;
   end;
 end;
-#endif
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode, WaitMs: Integer;
+  InstalledVerStr: String;
+  InstalledVer, NewVer: Int64;
+  ServiceRunningAfterStop: Boolean;
 begin
   Result := '';
+
+  // Block version downgrades unless uninstall/downgrade is explicitly authorized.
+  if not IsUninstallAuthorized() and
+     RegQueryStringValue(HKLM, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8E7B42A1-4D9C-4E12-9B3C-6F1C9D4A2E71}_is1', 'DisplayVersion', InstalledVerStr) then
+  begin
+    if StrToVersion(InstalledVerStr, InstalledVer) and StrToVersion('{#MyAppVersion}', NewVer) then
+    begin
+      if NewVer < InstalledVer then
+      begin
+        Result := 'Installing an older CoreGuard version (' + '{#MyAppVersion}' + ' < ' + InstalledVerStr + ') is blocked while anti-tamper protection is active.';
+        exit;
+      end;
+    end;
+  end;
+
   // Cleanly stop watchdog, UI, Agent, and Service prior to overwriting DLLs on upgrade.
   Exec(ExpandConstant('{sys}\schtasks.exe'), '/Change /TN "{#MyWatchdogTaskName}" /DISABLE', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM CoreGuard.App.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
@@ -112,12 +155,23 @@ begin
   Exec(ExpandConstant('{sys}\sc.exe'), 'stop {#MyServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
   WaitMs := 0;
+  ServiceRunningAfterStop := False;
   while WaitMs < 10000 do
   begin
     if not Exec(ExpandConstant('{sys}\cmd.exe'), '/C tasklist /FI "IMAGENAME eq CoreGuard.Service.exe" | find /I "CoreGuard.Service.exe" >NUL', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
       break;
     Sleep(400);
     WaitMs := WaitMs + 400;
+  end;
+
+  if Exec(ExpandConstant('{sys}\cmd.exe'), '/C tasklist /FI "IMAGENAME eq CoreGuard.Service.exe" | find /I "CoreGuard.Service.exe" >NUL', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+    ServiceRunningAfterStop := True;
+
+  if ServiceRunningAfterStop then
+  begin
+    Exec(ExpandConstant('{sys}\schtasks.exe'), '/Change /TN "{#MyWatchdogTaskName}" /ENABLE', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Result := 'CoreGuardService could not be stopped (Access Denied or service lock active). Authorize upgrade/uninstall or unlock Service DACL Protection before upgrading.';
+    exit;
   end;
 end;
 

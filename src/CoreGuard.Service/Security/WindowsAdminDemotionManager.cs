@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using CoreGuard.Core;
 using CoreGuard.Core.Models;
@@ -23,12 +24,34 @@ public sealed class WindowsAdminDemotionManager(
     private const uint ErrorMemberInAlias = 1378;
     private const uint ErrorMemberNotInAlias = 1377;
     private const uint MaxPreferredLength = 0xFFFFFFFF;
+    private const uint UfAccountDisable = 0x0002;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct USER_INFO_1
+    {
+        public string? usri1_name;
+        public string? usri1_password;
+        public uint usri1_password_age;
+        public uint usri1_priv;
+        public string? usri1_home_dir;
+        public string? usri1_comment;
+        public uint usri1_flags;
+        public string? usri1_script_path;
+    }
+
+    [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint NetUserGetInfo(
+        string? servername,
+        string username,
+        uint level,
+        out nint bufptr);
 
     public async Task ReconcileAsync(DateTimeOffset nowUtc, CancellationToken cancellationToken)
     {
         try
         {
             var currentAdmins = await GetCurrentAdminMemberSidsAsync(cancellationToken);
+            var builtInAdminEnabled = IsBuiltInAdministratorEnabled(currentAdmins);
             var (config, isUninstallAuthorized, trackedDemoted) = await stateStore.ReadAsync(
                 e => (e.Configuration, e.IsUninstallAuthorized, e.DemotedAdminUserSids.ToList()),
                 cancellationToken);
@@ -38,7 +61,8 @@ public sealed class WindowsAdminDemotionManager(
                 isUninstallAuthorized,
                 currentAdmins,
                 trackedDemoted,
-                nowUtc);
+                nowUtc,
+                builtInAdminEnabled);
 
             foreach (var sid in plan.SidsToRestore)
             {
@@ -113,7 +137,7 @@ public sealed class WindowsAdminDemotionManager(
     private void TerminateStaleInteractiveShells()
     {
         // Close lingering interactive Session 1+ admin shells opened prior to demotion (never touch Session 0/SSH).
-        string[] shellNames = ["cmd", "powershell", "pwsh", "wt", "regedit", "mmc"];
+        string[] shellNames = ["cmd", "powershell", "pwsh", "wt", "regedit", "mmc", "taskmgr"];
         foreach (var name in shellNames)
         {
             try
@@ -138,11 +162,59 @@ public sealed class WindowsAdminDemotionManager(
 
     private static string ResolveLocalizedAdminGroupName()
     {
-        var adminGroupSid = new SecurityIdentifier(CoreGuardConstants.BuiltinAdministratorsSid);
-        var ntAccount = (NTAccount)adminGroupSid.Translate(typeof(NTAccount));
-        var fullName = ntAccount.Value;
-        var slashIdx = fullName.IndexOf('\\');
-        return slashIdx >= 0 ? fullName[(slashIdx + 1)..] : fullName;
+        try
+        {
+            var adminGroupSid = new SecurityIdentifier(CoreGuardConstants.BuiltinAdministratorsSid);
+            var ntAccount = (NTAccount)adminGroupSid.Translate(typeof(NTAccount));
+            var fullName = ntAccount.Value;
+            var slashIdx = fullName.IndexOf('\\');
+            return slashIdx >= 0 ? fullName[(slashIdx + 1)..] : fullName;
+        }
+        catch (IdentityNotMappedException)
+        {
+            return "Administrators";
+        }
+    }
+
+    private unsafe bool IsBuiltInAdministratorEnabled(IReadOnlyList<string> currentAdmins)
+    {
+        try
+        {
+            var rid500SidString = currentAdmins.FirstOrDefault(s =>
+                s.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) &&
+                s.EndsWith("-500", StringComparison.OrdinalIgnoreCase));
+            if (rid500SidString is null)
+            {
+                return false;
+            }
+
+            var sid = new SecurityIdentifier(rid500SidString);
+            var ntAccount = (NTAccount)sid.Translate(typeof(NTAccount));
+            var fullName = ntAccount.Value;
+            var slashIdx = fullName.IndexOf('\\');
+            var userName = slashIdx >= 0 ? fullName[(slashIdx + 1)..] : fullName;
+
+            var status = NetUserGetInfo(null, userName, 1, out var buf);
+            if (status != NerrSuccess || buf == nint.Zero)
+            {
+                return false;
+            }
+
+            try
+            {
+                var info = Marshal.PtrToStructure<USER_INFO_1>(buf);
+                return (info.usri1_flags & UfAccountDisable) == 0;
+            }
+            finally
+            {
+                PInvoke.NetApiBufferFree((void*)buf);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "Could not determine RID-500 built-in Administrator enabled status; assuming disabled.");
+            return false;
+        }
     }
 
     private unsafe IReadOnlyList<string> EnumerateLocalAdminMemberSidsInternal()

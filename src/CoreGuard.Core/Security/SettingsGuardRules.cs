@@ -1,3 +1,4 @@
+using System.Buffers;
 using CoreGuard.Core.Models;
 
 namespace CoreGuard.Core.Security;
@@ -44,13 +45,16 @@ public static class SettingsGuardRules
     private static readonly Dictionary<string, string[]> RuleToSettingsUris = new(StringComparer.OrdinalIgnoreCase)
     {
         ["date & time"] = ["dateandtime", "regionformatting"],
+        ["date and time"] = ["dateandtime", "regionformatting"],
         ["set time automatically"] = ["dateandtime"],
         ["set time and date automatically"] = ["dateandtime"],
         ["proxy"] = ["network-proxy"],
-        ["vpn"] = ["network-vpn"],
+        ["internet properties"] = ["network-proxy"],
+        ["vpn"] = ["network-vpn", "network-wifisettings", "network-ethernet"],
+        ["network connections"] = ["network-vpn", "network-wifisettings", "network-ethernet"],
         ["other users"] = ["accounts-otherusers", "accounts-family"],
         ["users & groups"] = ["accounts-otherusers", "accounts-family"],
-        ["recovery"] = ["recovery"],
+        ["recovery"] = ["recovery", "windowsupdate", "troubleshoot"],
         ["startup disk"] = ["recovery"],
         ["sharing"] = ["network-mobilehotspot", "crossdevice"],
         ["windows defender"] = ["windowsdefender"]
@@ -85,8 +89,10 @@ public static class SettingsGuardRules
                 {
                     var p = ParseRule(r);
                     return p is not null &&
-                           p.Mode is SettingsControlLockMode.LockOn or SettingsControlLockMode.LockOff or SettingsControlLockMode.LockValue &&
-                           p.TargetTerm.Contains("time", StringComparison.OrdinalIgnoreCase);
+                           string.IsNullOrWhiteSpace(p.ProcessName) &&
+                           p.Mode == SettingsControlLockMode.LockOn &&
+                           (string.Equals(p.TargetTerm, "set time automatically", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(p.TargetTerm, "set time and date automatically", StringComparison.OrdinalIgnoreCase));
                 });
 
             if (!hasSpecificTimeToggleRule)
@@ -208,6 +214,7 @@ public static class SettingsGuardRules
                 case "lock_off":
                     return string.IsNullOrEmpty(rest) ? null : new ParsedSettingsRule(trimmed, SettingsControlLockMode.LockOff, rest, null, procName);
                 case "trap_close":
+                case "trapclose":
                     return string.IsNullOrEmpty(rest) ? null : new ParsedSettingsRule(trimmed, SettingsControlLockMode.TrapClose, rest, null, procName);
                 case "lock_value":
                 {
@@ -252,17 +259,45 @@ public static class SettingsGuardRules
             return string.Empty;
         }
 
-        Span<char> buf = stackalloc char[value.Length];
-        var len = 0;
-        foreach (var ch in value)
+        if (value.Length <= 512)
         {
-            if (char.IsLetterOrDigit(ch))
+            Span<char> buf = stackalloc char[value.Length];
+            var len = 0;
+            foreach (var ch in value)
             {
-                buf[len++] = char.ToLowerInvariant(ch);
+                if (char.IsLetterOrDigit(ch))
+                {
+                    buf[len++] = char.ToLowerInvariant(ch);
+                }
             }
+
+            return new string(buf[..len]);
         }
 
-        return new string(buf[..len]);
+        var rented = ArrayPool<char>.Shared.Rent(value.Length);
+        try
+        {
+            var len = 0;
+            foreach (var ch in value)
+            {
+                if (char.IsLetterOrDigit(ch))
+                {
+                    rented[len++] = char.ToLowerInvariant(ch);
+                }
+            }
+
+            return new string(rented, 0, len);
+        }
+        finally
+        {
+            ArrayPool<char>.Shared.Return(rented);
+        }
+    }
+
+    public static bool IsSettingsHostProcess(string? processName)
+    {
+        var token = NormalizeProcessToken(processName);
+        return token is "systemsettings" or "applicationframehost" or "control" or "rundll32";
     }
 
     public static string NormalizeProcessToken(string? processName)
@@ -320,6 +355,7 @@ public static class SettingsGuardRules
         }
 
         var elementProc = NormalizeProcessToken(element.ProcessName);
+        var isSettingsHost = IsSettingsHostProcess(elementProc);
         foreach (var rawRule in shields.BlockedSettingsItems)
         {
             var rule = ParseRule(rawRule);
@@ -328,8 +364,14 @@ public static class SettingsGuardRules
                 continue;
             }
 
-            if (!string.IsNullOrWhiteSpace(rule.ProcessName) &&
-                !string.Equals(rule.ProcessName, elementProc, StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrWhiteSpace(rule.ProcessName))
+            {
+                if (!string.Equals(rule.ProcessName, elementProc, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+            }
+            else if (!isSettingsHost)
             {
                 continue;
             }

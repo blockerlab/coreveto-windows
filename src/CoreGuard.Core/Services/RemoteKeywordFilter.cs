@@ -24,7 +24,7 @@ public static class RemoteKeywordFilter
         }
 
         var trimmed = keyword.Trim();
-        if (trimmed.Length < 3)
+        if (trimmed.Length < 3 || !trimmed.Any(char.IsLetterOrDigit))
         {
             return true;
         }

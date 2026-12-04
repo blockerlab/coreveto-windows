@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text;
 using CoreGuard.Core;
 using CoreGuard.Core.Hosts;
 using CoreGuard.Core.Models;
@@ -17,6 +18,7 @@ public sealed partial class WindowsHostsFileManager(ILogger<WindowsHostsFileMana
 {
     private const int MaxHostsDomainsWhenLocalDnsActive = 5_000;
     private const int MaxHostsDomainsFallback = 20_000;
+    private readonly SemaphoreSlim _reconcileGate = new(1, 1);
 
     public string HostsFilePath { get; init; } = CoreGuardConstants.Paths.HostsFile;
     public bool IsHostsLockedImmutable { get; private set; }
@@ -35,14 +37,22 @@ public sealed partial class WindowsHostsFileManager(ILogger<WindowsHostsFileMana
         bool lockImmutable = false,
         bool isUninstallAuthorized = false)
     {
+        await _reconcileGate.WaitAsync(cancellationToken);
         try
         {
             var existing = File.Exists(HostsFilePath)
                 ? await File.ReadAllTextAsync(HostsFilePath, cancellationToken)
                 : string.Empty;
 
-            var combined = webFilter.EffectiveHostBlockedDomains();
+            var explicitDomains = webFilter.EffectiveHostBlockedDomains();
             var cap = localDnsActive ? MaxHostsDomainsWhenLocalDnsActive : MaxHostsDomainsFallback;
+            var combined = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var d in explicitDomains)
+            {
+                if (combined.Count >= cap) break;
+                combined.Add(d);
+            }
 
             // When LocalDnsServer is NOT running, fold high-priority remote domains up to a safe Dnscache cap.
             if (!localDnsActive && webFilter.HostsProtectionEnabled && combined.Count < cap)
@@ -67,11 +77,6 @@ public sealed partial class WindowsHostsFileManager(ILogger<WindowsHostsFileMana
                 }
             }
 
-            if (combined.Count > cap)
-            {
-                combined = combined.Take(cap).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            }
-
             var updated = HostsFileFormatter.MergeHostsContent(
                 existing,
                 combined,
@@ -92,9 +97,17 @@ public sealed partial class WindowsHostsFileManager(ILogger<WindowsHostsFileMana
                     }
                 }
 
-                var tmpPath = HostsFilePath + ".coreguard.tmp";
-                await File.WriteAllTextAsync(tmpPath, updated, cancellationToken);
-                File.Move(tmpPath, HostsFilePath, overwrite: true);
+                await WriteHostsInPlaceWithRetryAsync(updated, cancellationToken);
+
+                var staleTmp = HostsFilePath + ".coreguard.tmp";
+                try
+                {
+                    if (File.Exists(staleTmp)) File.Delete(staleTmp);
+                }
+                catch
+                {
+                    // Best-effort cleanup of any legacy temp file.
+                }
 
                 TryFlushDnsCache();
                 logger.LogInformation("Updated hosts file ({Count} blocked domains, {Overrides} static overrides).",
@@ -102,7 +115,7 @@ public sealed partial class WindowsHostsFileManager(ILogger<WindowsHostsFileMana
                     isUninstallAuthorized ? 0 : (customOverrides?.Count(o => o.Kind == DnsOverrideKind.StaticIp && o.MirrorToHosts) ?? 0));
             }
 
-            if (shouldLockAcl && File.Exists(HostsFilePath) && !IsHostsLockedImmutable)
+            if (shouldLockAcl && File.Exists(HostsFilePath) && (!IsHostsLockedImmutable || !string.Equals(existing, updated, StringComparison.Ordinal)))
             {
                 TryApplyImmutableAcl();
             }
@@ -111,9 +124,54 @@ public sealed partial class WindowsHostsFileManager(ILogger<WindowsHostsFileMana
                 TryClearImmutableAcl();
             }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Failed to reconcile hosts file at {Path}.", HostsFilePath);
+        }
+        finally
+        {
+            _reconcileGate.Release();
+        }
+    }
+
+    private async Task WriteHostsInPlaceWithRetryAsync(string updatedContent, CancellationToken cancellationToken)
+    {
+        var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        var bytes = utf8NoBom.GetBytes(updatedContent);
+        var parentDir = Path.GetDirectoryName(HostsFilePath);
+        if (!string.IsNullOrWhiteSpace(parentDir))
+        {
+            Directory.CreateDirectory(parentDir);
+        }
+
+        const int maxAttempts = 5;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                // Write in-place with FileShare.ReadWrite so Windows Dnscache open handles never trigger MoveFile AccessDenied.
+                using var fs = new FileStream(
+                    HostsFilePath,
+                    FileMode.OpenOrCreate,
+                    FileAccess.Write,
+                    FileShare.ReadWrite,
+                    bufferSize: 4096,
+                    useAsync: true);
+                fs.SetLength(0);
+                fs.Seek(0, SeekOrigin.Begin);
+                await fs.WriteAsync(bytes, cancellationToken);
+                await fs.FlushAsync(cancellationToken);
+                return;
+            }
+            catch (Exception ex) when ((ex is UnauthorizedAccessException or IOException) && attempt < maxAttempts)
+            {
+                TryClearImmutableAcl();
+                await Task.Delay(attempt * 100, cancellationToken);
+            }
         }
     }
 
@@ -123,16 +181,25 @@ public sealed partial class WindowsHostsFileManager(ILogger<WindowsHostsFileMana
         {
             var info = new FileInfo(HostsFilePath);
             var acl = info.GetAccessControl();
-            var usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+            var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
             var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            var usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
 
-            RemoveExistingDenyRules(acl, usersSid);
-            RemoveExistingDenyRules(acl, adminsSid);
+            if (IsAclAlreadyHardened(acl, systemSid, adminsSid, usersSid))
+            {
+                IsHostsLockedImmutable = true;
+                return;
+            }
 
-            const FileSystemRights denyRights = FileSystemRights.Write | FileSystemRights.Delete |
-                                                FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
-            acl.AddAccessRule(new FileSystemAccessRule(usersSid, denyRights, AccessControlType.Deny));
-            acl.AddAccessRule(new FileSystemAccessRule(adminsSid, denyRights, AccessControlType.Deny));
+            acl.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            foreach (FileSystemAccessRule rule in acl.GetAccessRules(includeExplicit: true, includeInherited: false, typeof(SecurityIdentifier)))
+            {
+                acl.RemoveAccessRule(rule);
+            }
+
+            acl.SetAccessRule(new FileSystemAccessRule(systemSid, FileSystemRights.FullControl, AccessControlType.Allow));
+            acl.SetAccessRule(new FileSystemAccessRule(adminsSid, FileSystemRights.ReadAndExecute, AccessControlType.Allow));
+            acl.SetAccessRule(new FileSystemAccessRule(usersSid, FileSystemRights.ReadAndExecute, AccessControlType.Allow));
             info.SetAccessControl(acl);
             IsHostsLockedImmutable = true;
         }
@@ -142,14 +209,74 @@ public sealed partial class WindowsHostsFileManager(ILogger<WindowsHostsFileMana
         }
     }
 
+    private static bool IsAclAlreadyHardened(
+        FileSecurity acl,
+        SecurityIdentifier systemSid,
+        SecurityIdentifier adminsSid,
+        SecurityIdentifier usersSid)
+    {
+        if (!acl.AreAccessRulesProtected)
+        {
+            return false;
+        }
+
+        var hasSystemFull = false;
+        var hasAdminsRx = false;
+        var hasUsersRx = false;
+        var rules = acl.GetAccessRules(includeExplicit: true, includeInherited: false, typeof(SecurityIdentifier));
+        foreach (FileSystemAccessRule rule in rules)
+        {
+            if (rule.AccessControlType != AccessControlType.Allow)
+            {
+                return false;
+            }
+
+            if (rule.IdentityReference.Equals(systemSid) && rule.FileSystemRights.HasFlag(FileSystemRights.FullControl))
+            {
+                hasSystemFull = true;
+            }
+            else if (rule.IdentityReference.Equals(adminsSid) &&
+                     (rule.FileSystemRights & FileSystemRights.Write) == 0 &&
+                     rule.FileSystemRights.HasFlag(FileSystemRights.ReadAndExecute))
+            {
+                hasAdminsRx = true;
+            }
+            else if (rule.IdentityReference.Equals(usersSid) &&
+                     (rule.FileSystemRights & FileSystemRights.Write) == 0 &&
+                     rule.FileSystemRights.HasFlag(FileSystemRights.ReadAndExecute))
+            {
+                hasUsersRx = true;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        return hasSystemFull && hasAdminsRx && hasUsersRx;
+    }
+
     private void TryClearImmutableAcl()
     {
         try
         {
             var info = new FileInfo(HostsFilePath);
             var acl = info.GetAccessControl();
-            RemoveExistingDenyRules(acl, new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null));
-            RemoveExistingDenyRules(acl, new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
+            var usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+            var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+
+            RemoveExistingDenyRules(acl, usersSid);
+            RemoveExistingDenyRules(acl, adminsSid);
+            acl.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
+            foreach (FileSystemAccessRule rule in acl.GetAccessRules(includeExplicit: true, includeInherited: false, typeof(SecurityIdentifier)))
+            {
+                acl.RemoveAccessRule(rule);
+            }
+
+            acl.SetAccessRule(new FileSystemAccessRule(systemSid, FileSystemRights.FullControl, AccessControlType.Allow));
+            acl.SetAccessRule(new FileSystemAccessRule(adminsSid, FileSystemRights.FullControl, AccessControlType.Allow));
+            acl.SetAccessRule(new FileSystemAccessRule(usersSid, FileSystemRights.ReadAndExecute, AccessControlType.Allow));
             info.SetAccessControl(acl);
             IsHostsLockedImmutable = false;
         }

@@ -12,6 +12,9 @@ public sealed record PasscodeDigest(string SaltBase64, string HashBase64)
     public const int SaltByteLength = 32;
     public const int CurrentVersion = 2;
     public const int CurrentIterations = 210_000;
+    public const int MinPasswordLength = 6;
+    public const int MinAllowedIterations = 100_000;
+    public const int MaxAllowedIterations = 2_000_000;
 
     public int Version { get; init; } = 1;
     public int Iterations { get; init; }
@@ -21,6 +24,11 @@ public sealed record PasscodeDigest(string SaltBase64, string HashBase64)
         if (string.IsNullOrWhiteSpace(passcode))
         {
             throw new ArgumentException("Passcode cannot be empty.", nameof(passcode));
+        }
+
+        if (passcode.Length < MinPasswordLength)
+        {
+            throw new ArgumentException($"Passcode must be at least {MinPasswordLength} characters long.", nameof(passcode));
         }
 
         var salt = RandomNumberGenerator.GetBytes(SaltByteLength);
@@ -56,7 +64,12 @@ public sealed record PasscodeDigest(string SaltBase64, string HashBase64)
         byte[] candidateHash;
         if (Version >= 2)
         {
-            var iterations = Iterations > 0 ? Iterations : CurrentIterations;
+            var iterations = Iterations == 0 ? CurrentIterations : Iterations;
+            if (iterations is < MinAllowedIterations or > MaxAllowedIterations)
+            {
+                return false;
+            }
+
             candidateHash = ComputePbkdf2Hash(salt, candidate, iterations);
         }
         else

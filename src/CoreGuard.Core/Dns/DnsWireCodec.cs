@@ -60,8 +60,8 @@ public static class DnsWireCodec
         var flags = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(2, 2));
         var qdCount = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(4, 2));
 
-        // QR bit (0x8000) must be 0 for a query, and at least 1 question is required.
-        if ((flags & 0x8000) != 0 || qdCount == 0)
+        // QR bit (0x8000) must be 0 for a standard query, and exactly 1 question is required.
+        if ((flags & 0x8000) != 0 || qdCount != 1)
         {
             return false;
         }
@@ -167,11 +167,12 @@ public static class DnsWireCodec
         Buffer.BlockCopy(query.RawBytes, 12, resp, 12, qLen);
 
         var offset = 12 + qLen;
+        var rrType = expectedFamily == AddressFamily.InterNetworkV6 ? (ushort)DnsRecordType.AAAA : (ushort)DnsRecordType.A;
         foreach (var addr in matching)
         {
             var bytes = addr.GetAddressBytes();
             BinaryPrimitives.WriteUInt16BigEndian(resp.AsSpan(offset, 2), 0xC00C);
-            BinaryPrimitives.WriteUInt16BigEndian(resp.AsSpan(offset + 2, 2), (ushort)query.Question.Type);
+            BinaryPrimitives.WriteUInt16BigEndian(resp.AsSpan(offset + 2, 2), rrType);
             BinaryPrimitives.WriteUInt16BigEndian(resp.AsSpan(offset + 4, 2), ClassInternet);
             BinaryPrimitives.WriteUInt32BigEndian(resp.AsSpan(offset + 6, 4), ttlSeconds);
             BinaryPrimitives.WriteUInt16BigEndian(resp.AsSpan(offset + 10, 2), (ushort)bytes.Length);
@@ -401,6 +402,57 @@ public static class DnsWireCodec
         return results;
     }
 
+    public static IReadOnlyList<string> ExtractCnameTargets(byte[] responsePacket)
+    {
+        var results = new List<string>();
+        if (responsePacket.Length < 12)
+        {
+            return results;
+        }
+
+        var qdCount = BinaryPrimitives.ReadUInt16BigEndian(responsePacket.AsSpan(4, 2));
+        var anCount = BinaryPrimitives.ReadUInt16BigEndian(responsePacket.AsSpan(6, 2));
+        var offset = 12;
+
+        for (var q = 0; q < qdCount; q++)
+        {
+            if (!TryReadDomainName(responsePacket, offset, out _, out offset) || offset + 4 > responsePacket.Length)
+            {
+                return results;
+            }
+
+            offset += 4;
+        }
+
+        for (var a = 0; a < anCount; a++)
+        {
+            if (!TryReadDomainName(responsePacket, offset, out _, out offset) || offset + 10 > responsePacket.Length)
+            {
+                break;
+            }
+
+            var rtype = (DnsRecordType)BinaryPrimitives.ReadUInt16BigEndian(responsePacket.AsSpan(offset, 2));
+            var rdLen = BinaryPrimitives.ReadUInt16BigEndian(responsePacket.AsSpan(offset + 8, 2));
+            offset += 10;
+
+            if (offset + rdLen > responsePacket.Length)
+            {
+                break;
+            }
+
+            if (rtype == DnsRecordType.CNAME &&
+                TryReadDomainName(responsePacket, offset, out var target, out _) &&
+                !string.IsNullOrWhiteSpace(target))
+            {
+                results.Add(target);
+            }
+
+            offset += rdLen;
+        }
+
+        return results;
+    }
+
     public static byte[] EncodeDomainName(string domainName)
     {
         var trimmed = domainName.Trim().TrimEnd('.').ToLowerInvariant();
@@ -440,6 +492,8 @@ public static class DnsWireCodec
         var pos = startOffset;
         var jumped = false;
         var jumpCount = 0;
+        var wireBytes = 1; // count terminating zero byte
+        var maxAllowedPointer = packet.Length;
 
         while (pos < packet.Length)
         {
@@ -463,7 +517,7 @@ public static class DnsWireCodec
                 }
 
                 var pointer = ((len & 0x3F) << 8) | packet[pos + 1];
-                if (pointer >= packet.Length)
+                if (pointer < 12 || pointer >= pos || pointer >= maxAllowedPointer)
                 {
                     return false;
                 }
@@ -474,11 +528,18 @@ public static class DnsWireCodec
                     jumped = true;
                 }
 
+                maxAllowedPointer = pos;
                 pos = pointer;
                 continue;
             }
 
             if ((len & 0xC0) != 0 || pos + 1 + len > packet.Length)
+            {
+                return false;
+            }
+
+            wireBytes += 1 + len;
+            if (wireBytes > 255)
             {
                 return false;
             }

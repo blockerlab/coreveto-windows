@@ -1,3 +1,6 @@
+using System.Net.Security;
+using System.Security.Cryptography.X509Certificates;
+
 namespace CoreGuard.Core.Security;
 
 public sealed record OnlineClockVerificationResult(
@@ -22,40 +25,26 @@ public static class OnlineClockVerifier
         "https://www.microsoft.com"
     ];
 
-    /// <summary>
-    /// Plain HTTP fallback endpoints used when a large BIOS/system clock jump causes TLS certificate
-    /// NotBefore/NotAfter validation errors on HTTPS probes before NTP/HTTP time sync runs.
-    /// </summary>
-    public static IReadOnlyList<string> HttpFallbackProbeUrls { get; } =
-    [
-        "http://www.msftconnecttest.com/connecttest.txt",
-        "http://detectportal.firefox.com/success.txt",
-        "http://captive.apple.com/hotspot-detect.html"
-    ];
-
     public static OnlineClockVerificationResult EvaluateSamples(
         IReadOnlyList<DateTimeOffset> serverDatesUtc,
         DateTimeOffset localWallUtc,
         TimeSpan? tolerance = null)
     {
         var tol = tolerance ?? DefaultTolerance;
-        if (serverDatesUtc.Count == 0)
+        if (serverDatesUtc.Count < 2)
         {
-            return new OnlineClockVerificationResult(false, 0, null, TimeSpan.Zero, false);
+            return new OnlineClockVerificationResult(false, serverDatesUtc.Count, null, TimeSpan.Zero, false);
         }
 
         var sorted = serverDatesUtc.OrderBy(d => d).ToList();
         var median = sorted[sorted.Count / 2];
 
-        // If 2+ samples were retrieved, require at least two sources within 60s of the median
-        // so a single misconfigured proxy/server cannot create a false positive.
-        if (sorted.Count >= 2)
+        // Require at least two independent HTTPS sources within 60s of the median
+        // so a single misconfigured proxy/server cannot forge consensus.
+        var agreeing = sorted.Count(d => (d - median).Duration() <= TimeSpan.FromSeconds(60));
+        if (agreeing < 2)
         {
-            var agreeing = sorted.Count(d => (d - median).Duration() <= TimeSpan.FromSeconds(60));
-            if (agreeing < 2)
-            {
-                return new OnlineClockVerificationResult(false, sorted.Count, null, TimeSpan.Zero, false);
-            }
+            return new OnlineClockVerificationResult(false, sorted.Count, null, TimeSpan.Zero, false);
         }
 
         var skew = localWallUtc - median;
@@ -78,11 +67,16 @@ public static class OnlineClockVerifier
             }
         }
 
-        if (samples.Count == 0)
+        // If system clock was jumped far past certificate NotAfter/NotBefore, retry HTTPS probes
+        // using a dedicated handler that tolerates ONLY X509ChainStatusFlags.NotTimeValid / NotTimeNested
+        // while still enforcing full CA trust and hostname verification (never falling back to plain HTTP).
+        if (samples.Count < 2)
         {
-            foreach (var url in HttpFallbackProbeUrls)
+            using var clockSkewClient = CreateClockSkewTolerantHttpsClient();
+            samples.Clear();
+            foreach (var url in DefaultTimeProbeUrls)
             {
-                if (await TryProbeUrlAsync(httpClient, url, cancellationToken) is { } dt)
+                if (await TryProbeUrlAsync(clockSkewClient, url, cancellationToken) is { } dt)
                 {
                     samples.Add(dt);
                 }
@@ -90,6 +84,52 @@ public static class OnlineClockVerifier
         }
 
         return EvaluateSamples(samples, localWallUtc);
+    }
+
+    private static HttpClient CreateClockSkewTolerantHttpsClient()
+    {
+        var handler = new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            ConnectTimeout = TimeSpan.FromSeconds(4),
+            SslOptions = new SslClientAuthenticationOptions
+            {
+                RemoteCertificateValidationCallback = static (_, certificate, chain, sslPolicyErrors) =>
+                {
+                    if (sslPolicyErrors == SslPolicyErrors.None)
+                    {
+                        return true;
+                    }
+
+                    if (sslPolicyErrors != SslPolicyErrors.RemoteCertificateChainErrors ||
+                        certificate is null ||
+                        chain is null)
+                    {
+                        return false;
+                    }
+
+                    foreach (var status in chain.ChainStatus)
+                    {
+                        if (status.Status == X509ChainStatusFlags.NoError)
+                        {
+                            continue;
+                        }
+
+                        if (status.Status is not (X509ChainStatusFlags.NotTimeValid or X509ChainStatusFlags.NotTimeNested))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                }
+            }
+        };
+
+        return new HttpClient(handler, disposeHandler: true)
+        {
+            Timeout = TimeSpan.FromSeconds(6)
+        };
     }
 
     private static async Task<DateTimeOffset?> TryProbeUrlAsync(

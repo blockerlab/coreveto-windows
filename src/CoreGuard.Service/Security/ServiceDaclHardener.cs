@@ -24,18 +24,21 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
     private const uint ScManagerConnect = 0x0001;
     private const uint ReadControl = 0x00020000;
     private const uint WriteDac = 0x00040000;
+    private const uint WriteOwner = 0x00080000;
     private const uint SddlRevision1 = 1;
     private static readonly string ServiceRegistryKeyPath = $@"SYSTEM\CurrentControlSet\Services\{CoreGuardConstants.ServiceName}";
 
     private bool? _lastHardenedState;
     private bool? _lastSafeBootState;
     private bool? _lastSafeBootHardened;
+    private bool? _lastInstallDirHardened;
 
     public void InvalidateCache()
     {
         _lastHardenedState = null;
         _lastSafeBootState = null;
         _lastSafeBootHardened = null;
+        _lastInstallDirHardened = null;
     }
 
     public void Reconcile(ShieldProtectionPolicy shields, bool isUninstallAuthorized)
@@ -43,15 +46,22 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
         var shouldHarden = shields.ServiceDaclHardeningEnabled && !isUninstallAuthorized;
         if (_lastHardenedState != shouldHarden)
         {
-            var scmOk = ApplyServiceDacl(shouldHarden
-                ? ServiceHardeningDefinitions.HardenedServiceSddl
-                : ServiceHardeningDefinitions.StandardServiceSddl);
-            ApplyRegistryKeyAcl(ServiceRegistryKeyPath, harden: shouldHarden);
+            var scmOk = ApplyServiceDacl(
+                shouldHarden ? ServiceHardeningDefinitions.HardenedServiceSddl : ServiceHardeningDefinitions.StandardServiceSddl,
+                hardenOwner: shouldHarden);
+            var regOk = ApplyRegistryKeyAcl(ServiceRegistryKeyPath, harden: shouldHarden);
 
-            if (scmOk)
+            if (scmOk && regOk)
             {
                 _lastHardenedState = shouldHarden;
             }
+        }
+
+        var shouldHardenInstallDir = shields.ServiceDaclHardeningEnabled && !isUninstallAuthorized;
+        if (_lastInstallDirHardened != shouldHardenInstallDir)
+        {
+            ApplyInstallDirectoryAcl(harden: shouldHardenInstallDir);
+            _lastInstallDirHardened = shouldHardenInstallDir;
         }
 
         var shouldRegisterSafeBoot =
@@ -69,7 +79,7 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
         }
     }
 
-    private unsafe bool ApplyServiceDacl(string sddl)
+    private unsafe bool ApplyServiceDacl(string sddl, bool hardenOwner)
     {
         try
         {
@@ -80,7 +90,13 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
                 return false;
             }
 
-            using var svc = PInvoke.OpenService(scm, CoreGuardConstants.ServiceName, ReadControl | WriteDac);
+            var svc = PInvoke.OpenService(scm, CoreGuardConstants.ServiceName, ReadControl | WriteDac | WriteOwner);
+            var includeOwner = !svc.IsInvalid;
+            if (svc.IsInvalid)
+            {
+                svc = PInvoke.OpenService(scm, CoreGuardConstants.ServiceName, ReadControl | WriteDac);
+            }
+
             if (svc.IsInvalid)
             {
                 logger.LogDebug("OpenService({Name}) failed (Win32={Err}).",
@@ -88,29 +104,38 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
                 return false;
             }
 
-            if (!PInvoke.ConvertStringSecurityDescriptorToSecurityDescriptor(sddl, SddlRevision1, out var sd))
+            using (svc)
             {
-                logger.LogWarning("ConvertStringSecurityDescriptorToSecurityDescriptor failed (Win32={Err}).",
-                    Marshal.GetLastWin32Error());
-                return false;
-            }
-
-            try
-            {
-                if (PInvoke.SetServiceObjectSecurity(svc, OBJECT_SECURITY_INFORMATION.DACL_SECURITY_INFORMATION, sd))
+                var effectiveSddl = includeOwner
+                    ? (hardenOwner ? "O:SY" : "O:BA") + sddl
+                    : sddl;
+                if (!PInvoke.ConvertStringSecurityDescriptorToSecurityDescriptor(effectiveSddl, SddlRevision1, out var sd))
                 {
-                    logger.LogInformation("Applied Service DACL policy to {Service}.", CoreGuardConstants.ServiceName);
-                    return true;
+                    logger.LogWarning("ConvertStringSecurityDescriptorToSecurityDescriptor failed (Win32={Err}).",
+                        Marshal.GetLastWin32Error());
+                    return false;
                 }
 
-                logger.LogWarning("SetServiceObjectSecurity failed (Win32={Err}).", Marshal.GetLastWin32Error());
-                return false;
-            }
-            finally
-            {
-                if (sd.Value is not null)
+                try
                 {
-                    PInvoke.LocalFree(new HLOCAL(sd.Value));
+                    var secInfo = includeOwner
+                        ? OBJECT_SECURITY_INFORMATION.DACL_SECURITY_INFORMATION | OBJECT_SECURITY_INFORMATION.OWNER_SECURITY_INFORMATION
+                        : OBJECT_SECURITY_INFORMATION.DACL_SECURITY_INFORMATION;
+                    if (PInvoke.SetServiceObjectSecurity(svc, secInfo, sd))
+                    {
+                        logger.LogInformation("Applied Service DACL policy to {Service}.", CoreGuardConstants.ServiceName);
+                        return true;
+                    }
+
+                    logger.LogWarning("SetServiceObjectSecurity failed (Win32={Err}).", Marshal.GetLastWin32Error());
+                    return false;
+                }
+                finally
+                {
+                    if (sd.Value is not null)
+                    {
+                        PInvoke.LocalFree(new HLOCAL(sd.Value));
+                    }
                 }
             }
         }
@@ -148,7 +173,7 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
                         key.SetValue(string.Empty, "Service", RegistryValueKind.String);
                     }
 
-                    ApplyRegistryKeyAcl(path, harden: hardenAcl);
+                    allOk &= ApplyRegistryKeyAcl(path, harden: hardenAcl);
                 }
                 else
                 {
@@ -171,17 +196,18 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
         return allOk;
     }
 
-    private void ApplyRegistryKeyAcl(string subKeyPath, bool harden)
+    private bool ApplyRegistryKeyAcl(string subKeyPath, bool harden)
     {
         try
         {
-            using var key = NativeRegistry.LocalMachine().OpenSubKey(
-                subKeyPath,
-                RegistryKeyPermissionCheck.ReadWriteSubTree,
-                RegistryRights.ReadPermissions | RegistryRights.ChangePermissions);
+            var lm = NativeRegistry.LocalMachine();
+            var rights = RegistryRights.ReadPermissions | RegistryRights.ChangePermissions | RegistryRights.TakeOwnership;
+            using var key = lm.OpenSubKey(subKeyPath, RegistryKeyPermissionCheck.ReadWriteSubTree, rights)
+                            ?? lm.OpenSubKey(subKeyPath, RegistryKeyPermissionCheck.ReadWriteSubTree,
+                                RegistryRights.ReadPermissions | RegistryRights.ChangePermissions);
             if (key is null)
             {
-                return;
+                return false;
             }
 
             var sec = key.GetAccessControl();
@@ -190,6 +216,7 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
 
             if (harden)
             {
+                try { sec.SetOwner(systemSid); } catch { /* Best-effort owner hardening */ }
                 sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
                 foreach (RegistryAccessRule existing in sec.GetAccessRules(true, false, typeof(SecurityIdentifier)))
                 {
@@ -221,14 +248,81 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
             }
 
             key.SetAccessControl(sec);
+            return true;
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException or PrivilegeNotHeldException)
         {
             logger.LogDebug(ex, "Skipping registry ACL update for HKLM\\{Path}.", subKeyPath);
+            return ex is PlatformNotSupportedException;
         }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Failed to update registry ACL for HKLM\\{Path}.", subKeyPath);
+            return false;
+        }
+    }
+
+    private void ApplyInstallDirectoryAcl(bool harden)
+    {
+        try
+        {
+            var baseDir = Path.GetFullPath(AppContext.BaseDirectory)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var installRoot = Directory.GetParent(baseDir)?.FullName;
+            if (string.IsNullOrWhiteSpace(installRoot) || !Directory.Exists(installRoot))
+            {
+                return;
+            }
+
+            // Only harden Program Files installs; dev bin\ folders belong to the user/IDE.
+            var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            var pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+            var underProgramFiles =
+                (!string.IsNullOrWhiteSpace(pf) && installRoot.StartsWith(pf, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrWhiteSpace(pf86) && installRoot.StartsWith(pf86, StringComparison.OrdinalIgnoreCase));
+            if (!underProgramFiles)
+            {
+                return;
+            }
+
+            var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            var usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+
+            foreach (var sub in new[] { installRoot, Path.Combine(installRoot, "Service"), Path.Combine(installRoot, "Agent"), Path.Combine(installRoot, "App") })
+            {
+                if (!Directory.Exists(sub)) continue;
+                var info = new DirectoryInfo(sub);
+                var acl = info.GetAccessControl();
+                if (harden)
+                {
+                    acl.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+                    foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+                    {
+                        acl.RemoveAccessRule(rule);
+                    }
+
+                    const InheritanceFlags inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+                    acl.SetAccessRule(new FileSystemAccessRule(systemSid, FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
+                    acl.SetAccessRule(new FileSystemAccessRule(adminsSid, FileSystemRights.ReadAndExecute, inherit, PropagationFlags.None, AccessControlType.Allow));
+                    acl.SetAccessRule(new FileSystemAccessRule(usersSid, FileSystemRights.ReadAndExecute, inherit, PropagationFlags.None, AccessControlType.Allow));
+                }
+                else
+                {
+                    if (!acl.AreAccessRulesProtected) continue;
+                    acl.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
+                    foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+                    {
+                        acl.RemoveAccessRule(rule);
+                    }
+                }
+
+                info.SetAccessControl(acl);
+            }
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException or IOException or PrivilegeNotHeldException)
+        {
+            logger.LogDebug(ex, "Skipping install directory ACL hardening.");
         }
     }
 }

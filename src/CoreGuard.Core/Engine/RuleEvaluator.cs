@@ -213,22 +213,56 @@ public static class RuleEvaluator
 
     public static bool MatchesUrlOrHostPattern(string normalizedUrl, string host, string rawPattern)
     {
-        var p = WebFilterPolicy.NormalizeWebPattern(rawPattern);
+        var p = CanonicalizeUrlPattern(WebFilterPolicy.NormalizeWebPattern(rawPattern));
         if (string.IsNullOrEmpty(p) || p == "*")
         {
             return false;
         }
 
+        var canonicalUrl = CanonicalizeUrlPattern(normalizedUrl);
+
         if (p.Contains('/'))
         {
             var pNoWww = p.StartsWith("www.", StringComparison.Ordinal) ? p[4..] : p;
-            var uNoWww = normalizedUrl.StartsWith("www.", StringComparison.Ordinal) ? normalizedUrl[4..] : normalizedUrl;
+            var uNoWww = canonicalUrl.StartsWith("www.", StringComparison.Ordinal) ? canonicalUrl[4..] : canonicalUrl;
             return uNoWww == pNoWww ||
                    uNoWww.StartsWith(pNoWww + "/", StringComparison.Ordinal) ||
-                   uNoWww.StartsWith(pNoWww + "?", StringComparison.Ordinal);
+                   uNoWww.StartsWith(pNoWww + "?", StringComparison.Ordinal) ||
+                   uNoWww.StartsWith(pNoWww + "#", StringComparison.Ordinal);
         }
 
         return host == p || host.EndsWith("." + p, StringComparison.Ordinal);
+    }
+
+    private static string CanonicalizeUrlPattern(string normalized)
+    {
+        if (string.IsNullOrEmpty(normalized))
+        {
+            return normalized;
+        }
+
+        if (Uri.TryCreate($"https://{normalized}", UriKind.Absolute, out var uri) && !string.IsNullOrWhiteSpace(uri.Host))
+        {
+            var path = uri.AbsolutePath;
+            try
+            {
+                path = Uri.UnescapeDataString(path);
+            }
+            catch (UriFormatException)
+            {
+            }
+
+            path = path.ToLowerInvariant();
+            var combined = $"{uri.Host.ToLowerInvariant()}{path}{uri.Query.ToLowerInvariant()}{uri.Fragment.ToLowerInvariant()}";
+            while (combined.Length > 1 && combined.EndsWith('/'))
+            {
+                combined = combined[..^1];
+            }
+
+            return combined;
+        }
+
+        return normalized;
     }
 
     private static string? FindMatchingDomain(string host, IReadOnlySet<string> domains)

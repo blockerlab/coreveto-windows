@@ -8,11 +8,11 @@ public static class ServiceHardeningDefinitions
     /// <summary>
     /// Hardened service DACL:
     /// - SY (LocalSystem): Full Control (CCDCLCSWRPWPDTLOCRSDRCWDWO)
-    /// - BA (Builtin Administrators): Query/Start/Enumerate only (CCLCSWRPLO) — NO STOP, DELETE, CHANGE_CONFIG, WRITE_DAC, WRITE_OWNER
+    /// - BA (Builtin Administrators): Query/Start/Enumerate/ReadControl only (CCLCSWRPLORC) — NO STOP, DELETE, CHANGE_CONFIG, WRITE_DAC, WRITE_OWNER
     /// - IU (Interactive Users): Query Status/Config only (CCLCSWLO)
     /// </summary>
     public const string HardenedServiceSddl =
-        "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCLCSWRPLO;;;BA)(A;;CCLCSWLO;;;IU)";
+        "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCLCSWRPLORC;;;BA)(A;;CCLCSWLO;;;IU)";
 
     /// <summary>
     /// Standard restorable service DACL applied when hardening is disabled or uninstall is authorized.

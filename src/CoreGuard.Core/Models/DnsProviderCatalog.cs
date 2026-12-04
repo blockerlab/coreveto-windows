@@ -1,3 +1,6 @@
+using System.Net;
+using System.Net.Sockets;
+
 namespace CoreGuard.Core.Models;
 
 public enum DnsProviderKind
@@ -142,9 +145,10 @@ public sealed record DnsProvider
 
         if (!Uri.TryCreate(ServerUrl, UriKind.Absolute, out var uri) ||
             !string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase) ||
-            string.IsNullOrWhiteSpace(uri.Host))
+            string.IsNullOrWhiteSpace(uri.Host) ||
+            (uri.Port != 443 && !uri.IsDefaultPort))
         {
-            error = "Custom DoH server URL must be a valid https:// URL with a host.";
+            error = "Custom DoH server URL must be a valid https:// URL on port 443 with a host.";
             return false;
         }
 
@@ -154,7 +158,66 @@ public sealed record DnsProvider
             return false;
         }
 
+        foreach (var rawAddr in ServerAddresses)
+        {
+            if (!IPAddress.TryParse(rawAddr.Trim(), out var ip) || !IsPublicUnicastIp(ip))
+            {
+                error = $"Custom DoH upstream IP '{rawAddr}' must be a valid public unicast IPv4 or IPv6 address.";
+                return false;
+            }
+        }
+
         error = null;
         return true;
+    }
+
+    private static bool IsPublicUnicastIp(IPAddress ip)
+    {
+        if (ip.Equals(IPAddress.Any) ||
+            ip.Equals(IPAddress.IPv6Any) ||
+            IPAddress.IsLoopback(ip) ||
+            ip.IsIPv6LinkLocal ||
+            ip.IsIPv6Multicast ||
+            ip.IsIPv6SiteLocal)
+        {
+            return false;
+        }
+
+        if (ip.IsIPv4MappedToIPv6)
+        {
+            return IsPublicUnicastIp(ip.MapToIPv4());
+        }
+
+        if (ip.AddressFamily == AddressFamily.InterNetwork)
+        {
+            var b = ip.GetAddressBytes();
+            if (b[0] is 0 or 10 or 127 ||
+                (b[0] == 100 && b[1] is >= 64 and <= 127) ||
+                (b[0] == 169 && b[1] == 254) ||
+                (b[0] == 172 && b[1] is >= 16 and <= 31) ||
+                (b[0] == 192 && b[1] == 168) ||
+                (b[0] == 192 && b[1] == 0 && b[2] is 0 or 2) ||
+                (b[0] == 198 && b[1] is 18 or 19) ||
+                b[0] >= 224)
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            var b = ip.GetAddressBytes();
+            // Reject ULA (fc00::/7) and unspecified/reserved
+            if ((b[0] & 0xFE) == 0xFC)
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        return false;
     }
 }

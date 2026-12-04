@@ -36,7 +36,8 @@ public sealed record EncryptedProfileRecoveryCard(
 /// </summary>
 public static class ProfileRecoveryCardCrypto
 {
-    public const int CurrentSchemaVersion = 1;
+    public const int LegacySchemaVersion = 1;
+    public const int CurrentSchemaVersion = 2;
     public const int DefaultIterations = 100_000;
     public const int MinIterations = 10_000;
     public const int MaxIterations = 2_000_000;
@@ -70,15 +71,23 @@ public static class ProfileRecoveryCardCrypto
         }
 
         var salt = RandomNumberGenerator.GetBytes(SaltLength);
-        var key = DeriveKey(salt, trimmed, iterations);
+        var key = DerivePbkdf2Key(salt, trimmed, iterations);
         var nonce = RandomNumberGenerator.GetBytes(NonceLength);
         var plaintext = JsonSerializer.SerializeToUtf8Bytes(payload, JsonOptions);
         var ciphertext = new byte[plaintext.Length];
         var tag = new byte[TagLength];
+        var saltB64 = Convert.ToBase64String(salt);
+        var aad = BuildAad(CurrentSchemaVersion, payload.CreatedAt, saltB64, iterations);
 
-        using (var aes = new AesGcm(key, TagLength))
+        try
         {
-            aes.Encrypt(nonce, plaintext, ciphertext, tag);
+            using var aes = new AesGcm(key, TagLength);
+            aes.Encrypt(nonce, plaintext, ciphertext, tag, aad);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(key);
+            CryptographicOperations.ZeroMemory(plaintext);
         }
 
         var combined = new byte[NonceLength + ciphertext.Length + TagLength];
@@ -89,7 +98,7 @@ public static class ProfileRecoveryCardCrypto
         return new EncryptedProfileRecoveryCard(
             SchemaVersion: CurrentSchemaVersion,
             CreatedAt: payload.CreatedAt,
-            SaltBase64: Convert.ToBase64String(salt),
+            SaltBase64: saltB64,
             Iterations: iterations,
             CiphertextBase64: Convert.ToBase64String(combined));
     }
@@ -106,7 +115,7 @@ public static class ProfileRecoveryCardCrypto
                 "Recovery passphrase cannot be empty.");
         }
 
-        if (card.SchemaVersion != CurrentSchemaVersion ||
+        if ((card.SchemaVersion != CurrentSchemaVersion && card.SchemaVersion != LegacySchemaVersion) ||
             card.Iterations is < MinIterations or > MaxIterations)
         {
             throw new ProfileRecoveryCardException(
@@ -135,17 +144,31 @@ public static class ProfileRecoveryCardCrypto
                 "Recovery card salt or ciphertext envelope is truncated.");
         }
 
-        var key = DeriveKey(salt, trimmed, card.Iterations);
+        var key = card.SchemaVersion >= CurrentSchemaVersion
+            ? DerivePbkdf2Key(salt, trimmed, card.Iterations)
+            : DeriveLegacyKey(salt, trimmed, card.Iterations);
         var nonce = combined.AsSpan(0, NonceLength);
         var ciphertextLen = combined.Length - NonceLength - TagLength;
         var ciphertext = combined.AsSpan(NonceLength, ciphertextLen);
         var tag = combined.AsSpan(NonceLength + ciphertextLen, TagLength);
         var plaintext = new byte[ciphertextLen];
+        var aad = card.SchemaVersion >= CurrentSchemaVersion
+            ? BuildAad(card.SchemaVersion, card.CreatedAt, card.SaltBase64, card.Iterations)
+            : [];
 
         try
         {
             using var aes = new AesGcm(key, TagLength);
-            aes.Decrypt(nonce, ciphertext, tag, plaintext);
+            aes.Decrypt(nonce, ciphertext, tag, plaintext, aad);
+            var payload = JsonSerializer.Deserialize<ProfileRecoveryCardPayload>(plaintext, JsonOptions);
+            if (payload is null)
+            {
+                throw new ProfileRecoveryCardException(
+                    ProfileRecoveryCardErrorKind.InvalidFormat,
+                    "Decrypted recovery card JSON payload was null.");
+            }
+
+            return payload;
         }
         catch (CryptographicException)
         {
@@ -153,19 +176,30 @@ public static class ProfileRecoveryCardCrypto
                 ProfileRecoveryCardErrorKind.DecryptionFailed,
                 "Invalid recovery passphrase or corrupted recovery card.");
         }
-
-        var payload = JsonSerializer.Deserialize<ProfileRecoveryCardPayload>(plaintext, JsonOptions);
-        if (payload is null)
+        finally
         {
-            throw new ProfileRecoveryCardException(
-                ProfileRecoveryCardErrorKind.InvalidFormat,
-                "Decrypted recovery card JSON payload was null.");
+            CryptographicOperations.ZeroMemory(key);
+            CryptographicOperations.ZeroMemory(plaintext);
         }
-
-        return payload;
     }
 
-    private static byte[] DeriveKey(byte[] salt, string trimmedPassphrase, int iterations)
+    private static byte[] BuildAad(int schemaVersion, DateTimeOffset createdAt, string saltBase64, int iterations) =>
+        Encoding.UTF8.GetBytes($"v{schemaVersion}|{createdAt.UtcTicks}|{saltBase64}|{iterations}");
+
+    private static byte[] DerivePbkdf2Key(byte[] salt, string trimmedPassphrase, int iterations)
+    {
+        var passBytes = Encoding.UTF8.GetBytes(trimmedPassphrase);
+        try
+        {
+            return Rfc2898DeriveBytes.Pbkdf2(passBytes, salt, iterations, HashAlgorithmName.SHA256, 32);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(passBytes);
+        }
+    }
+
+    private static byte[] DeriveLegacyKey(byte[] salt, string trimmedPassphrase, int iterations)
     {
         var passBytes = Encoding.UTF8.GetBytes(trimmedPassphrase);
         var initial = new byte[salt.Length + passBytes.Length];
@@ -182,6 +216,9 @@ public static class ProfileRecoveryCardCrypto
             digest = SHA256.HashData(buffer);
         }
 
+        CryptographicOperations.ZeroMemory(passBytes);
+        CryptographicOperations.ZeroMemory(initial);
+        CryptographicOperations.ZeroMemory(buffer);
         return digest;
     }
 }

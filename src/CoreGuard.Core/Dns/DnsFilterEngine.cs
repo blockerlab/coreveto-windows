@@ -35,7 +35,9 @@ public sealed class DnsFilterEngine
         "dns-unfiltered.adguard-dns.com",
         "cloudflare-dns.com",
         "dns.google",
-        "dns.quad9.net"
+        "dns.quad9.net",
+        "use-application-dns.net",
+        "_dns.resolver.arpa"
     ];
 
     private sealed record CompiledCustomOverride(
@@ -205,6 +207,15 @@ public sealed class DnsFilterEngine
         if (MatchesDomainSet(host, snap.BlockedDomains) is { } blockedRule)
         {
             return new DnsFilterDecision(DnsDecisionKind.BlockSinkhole, $"Blocked domain ({blockedRule})", blockedRule);
+        }
+
+        if (qtype is DnsRecordType.HTTPS or DnsRecordType.SVCB &&
+            snap.FirewallMode is FirewallMode.StrictAntiBypass or FirewallMode.AllowlistOnly)
+        {
+            return new DnsFilterDecision(
+                DnsDecisionKind.ReturnNodata,
+                $"Stripped HTTPS/SVCB DoH/ECH hints in {snap.FirewallMode} mode",
+                host);
         }
 
         return CheckSafeSearchOrForward(host, qtype, snap, "Permitted");

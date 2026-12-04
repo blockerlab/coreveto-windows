@@ -9,6 +9,7 @@
         ResizeMode="NoResize"
         Background="{StaticResource CoreGuardWindowBackground}"
         Foreground="{StaticResource CoreGuardTextPrimary}">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
     <Border Margin="18" Style="{StaticResource CoreGuardCardStyle}">
         <StackPanel>
             <TextBlock Text="Control Captured — Create Lock Rule"
@@ -31,13 +32,16 @@
             <TextBlock Text="Control / Page Label" FontWeight="SemiBold" Margin="0,0,0,4" />
             <ui:TextBox Text="{Binding PickerTargetNameInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,8" />
 
-            <TextBlock Text="{Binding PickerCapturedAutomationId, StringFormat='AutomationId: {0}'}"
-                       FontSize="11.5"
-                       Foreground="{StaticResource CoreGuardAccentBrush}"
-                       Margin="0,0,0,4" />
-            <CheckBox Content="Match using AutomationId instead of display label"
-                      IsChecked="{Binding PickerUseAutomationId}"
-                      Margin="0,0,0,10" />
+            <StackPanel Visibility="{Binding HasPickerAutomationId, Converter={StaticResource BoolToVis}}" Margin="0,0,0,6">
+                <TextBlock Text="{Binding PickerCapturedAutomationId, StringFormat='AutomationId: {0}'}"
+                           FontSize="11.5"
+                           Foreground="{StaticResource CoreGuardAccentBrush}"
+                           TextWrapping="Wrap"
+                           Margin="0,0,0,4" />
+                <CheckBox Content="Match using AutomationId instead of display label"
+                          IsChecked="{Binding PickerUseAutomationId}"
+                          Margin="0,0,0,4" />
+            </StackPanel>
 
             <TextBlock Text="Target App Process" FontWeight="SemiBold" Margin="0,0,0,4" />
             <ui:TextBox PlaceholderText="e.g. discord, slack"
@@ -74,4 +78,5 @@
             </StackPanel>
         </StackPanel>
     </Border>
+    </ScrollViewer>
 </Window>

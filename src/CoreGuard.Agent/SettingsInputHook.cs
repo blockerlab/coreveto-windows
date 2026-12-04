@@ -18,8 +18,11 @@ public sealed class SettingsInputHook : IDisposable
     private const uint WmLButtonDown = 0x0201;
     private const uint WmLButtonDblClk = 0x0203;
     private const uint WmRButtonDown = 0x0204;
+    private const uint WmMButtonDown = 0x0207;
     private const uint WmMouseWheel = 0x020A;
+    private const uint WmXButtonDown = 0x020B;
     private const uint WmKeyDown = 0x0100;
+    private const uint WmSysKeyDown = 0x0104;
     private const uint VkBack = 0x08;
     private const uint VkReturn = 0x0D;
     private const uint VkSpace = 0x20;
@@ -28,6 +31,7 @@ public sealed class SettingsInputHook : IDisposable
     private const uint VkRight = 0x27;
     private const uint VkDown = 0x28;
     private const uint VkDelete = 0x2E;
+    private const uint VkPacket = 0xE7;
 
     private readonly ComUiAutomationScanner _scanner;
     private readonly Func<PolicyConfiguration?> _policyProvider;
@@ -39,6 +43,7 @@ public sealed class SettingsInputHook : IDisposable
 
     private HHOOK _mouseHook;
     private HHOOK _keyboardHook;
+    private int _inHookCallback;
 
     public SettingsInputHook(
         ComUiAutomationScanner scanner,
@@ -67,23 +72,45 @@ public sealed class SettingsInputHook : IDisposable
 
     public void Reinstall()
     {
+        if (Volatile.Read(ref _inHookCallback) > 0)
+        {
+            return;
+        }
+
         Dispose();
         Install();
     }
 
     private unsafe LRESULT OnMouseEvent(int code, WPARAM wParam, LPARAM lParam)
     {
-        if (code >= 0 && (wParam.Value == WmLButtonDown || wParam.Value == WmLButtonDblClk || wParam.Value == WmRButtonDown || wParam.Value == WmMouseWheel))
+        Interlocked.Increment(ref _inHookCallback);
+        try
         {
-            var config = _policyProvider();
-            if (config is not null && config.Shields.ProtectSensitiveSettingsPanesWhenLocked)
+            if (code >= 0 && (wParam.Value == WmLButtonDown ||
+                              wParam.Value == WmLButtonDblClk ||
+                              wParam.Value == WmRButtonDown ||
+                              wParam.Value == WmMButtonDown ||
+                              wParam.Value == WmXButtonDown ||
+                              wParam.Value == WmMouseWheel))
             {
-                var hookStruct = *(MSLLHOOKSTRUCT*)lParam.Value;
-                if (ShouldSwallowAtPoint(hookStruct.pt.X, hookStruct.pt.Y, useForegroundWindow: false, config))
+                var config = _policyProvider();
+                if (config is not null && config.Shields.ProtectSensitiveSettingsPanesWhenLocked)
                 {
-                    return new LRESULT(1);
+                    var hookStruct = *(MSLLHOOKSTRUCT*)lParam.Value;
+                    if (ShouldSwallowAtPoint(hookStruct.pt.X, hookStruct.pt.Y, useForegroundWindow: false, config))
+                    {
+                        return new LRESULT(1);
+                    }
                 }
             }
+        }
+        catch
+        {
+            // Never throw across native WH_MOUSE_LL boundary (causes silent hook removal).
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _inHookCallback);
         }
 
         return PInvoke.CallNextHookEx(_mouseHook, code, wParam, lParam);
@@ -91,23 +118,35 @@ public sealed class SettingsInputHook : IDisposable
 
     private unsafe LRESULT OnKeyboardEvent(int code, WPARAM wParam, LPARAM lParam)
     {
-        if (code >= 0 && wParam.Value == WmKeyDown)
+        Interlocked.Increment(ref _inHookCallback);
+        try
         {
-            var kbStruct = *(KBDLLHOOKSTRUCT*)lParam.Value;
-            var isProtectedKey = kbStruct.vkCode is VkSpace or VkReturn or VkLeft or VkRight or VkUp or VkDown or VkBack or VkDelete ||
-                                 (kbStruct.vkCode is >= 0x30 and <= 0x5A) ||
-                                 (kbStruct.vkCode is >= 0x60 and <= 0x6F) ||
-                                 (kbStruct.vkCode is >= 0xBA and <= 0xDF);
-            if (isProtectedKey)
+            if (code >= 0 && (wParam.Value == WmKeyDown || wParam.Value == WmSysKeyDown))
             {
-                var config = _policyProvider();
-                if (config is not null &&
-                    config.Shields.ProtectSensitiveSettingsPanesWhenLocked &&
-                    ShouldSwallowAtPoint(0, 0, useForegroundWindow: true, config))
+                var kbStruct = *(KBDLLHOOKSTRUCT*)lParam.Value;
+                var isProtectedKey = kbStruct.vkCode is VkSpace or VkReturn or VkLeft or VkRight or VkUp or VkDown or VkBack or VkDelete or VkPacket ||
+                                     (kbStruct.vkCode is >= 0x30 and <= 0x5A) ||
+                                     (kbStruct.vkCode is >= 0x60 and <= 0x6F) ||
+                                     (kbStruct.vkCode is >= 0xBA and <= 0xDF);
+                if (isProtectedKey)
                 {
-                    return new LRESULT(1);
+                    var config = _policyProvider();
+                    if (config is not null &&
+                        config.Shields.ProtectSensitiveSettingsPanesWhenLocked &&
+                        ShouldSwallowAtPoint(0, 0, useForegroundWindow: true, config))
+                    {
+                        return new LRESULT(1);
+                    }
                 }
             }
+        }
+        catch
+        {
+            // Never throw across native WH_KEYBOARD_LL boundary.
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _inHookCallback);
         }
 
         return PInvoke.CallNextHookEx(_keyboardHook, code, wParam, lParam);
@@ -130,38 +169,85 @@ public sealed class SettingsInputHook : IDisposable
             return false;
         }
 
-        // For keyboard Space/Enter, inspect the focused UIA element (prevents Tab+Space bypass while mouse is elsewhere).
-        var element = useForegroundWindow
-            ? _scanner.InspectFocusedSettingsElement(processName, windowTitle)
-            : _scanner.InspectSettingsPoint(x, y, processName, windowTitle);
-        if (element is null)
-        {
-            return false;
-        }
-
-        var decision = SettingsGuardRules.EvaluateUiInteraction(
-            element,
+        // O(1) lock-free check against the background MTA scanner's hit-rect cache (zero synchronous COM UIA in hooks!).
+        var pageDecision = SettingsGuardRules.EvaluateUiInteraction(
+            new SettingsUiElementInfo(processName, windowTitle, null, null, null),
             config.Shields,
             isEnforcementActive: config.HasActiveRestrictions);
+        if (pageDecision.BlockInput)
+        {
+            if (pageDecision.CloseWindow && targetHwnd != 0)
+            {
+                _scanner.CloseWindow(targetHwnd);
+            }
 
-        if (!decision.BlockInput)
+            _onTamperBlocked(new BlockedEventRecord(
+                Guid.NewGuid(),
+                DateTimeOffset.Now,
+                BlockedEventKind.TamperAttempt,
+                windowTitle,
+                pageDecision.Reason ?? "Blocked restricted Settings window interaction."));
+            return true;
+        }
+
+        var cachedWindow = _scanner.GetCachedLockedWindow(targetHwnd);
+        if (cachedWindow is null)
         {
             return false;
         }
 
-        if (decision.CloseWindow && targetHwnd != 0)
+        if (cachedWindow.CloseEntireWindow)
         {
-            _scanner.CloseWindow(targetHwnd);
+            if (targetHwnd != 0)
+            {
+                _scanner.CloseWindow(targetHwnd);
+            }
+
+            _onTamperBlocked(new BlockedEventRecord(
+                Guid.NewGuid(),
+                DateTimeOffset.Now,
+                BlockedEventKind.TamperAttempt,
+                windowTitle,
+                cachedWindow.WindowCloseReason ?? "Blocked restricted Settings window."));
+            return true;
         }
 
-        _onTamperBlocked(new BlockedEventRecord(
-            Guid.NewGuid(),
-            DateTimeOffset.Now,
-            BlockedEventKind.TamperAttempt,
-            element.ElementName ?? element.WindowTitle,
-            decision.Reason ?? "Blocked restricted Settings interaction."));
+        if (useForegroundWindow)
+        {
+            if (cachedWindow.FocusedControlIsLocked)
+            {
+                _onTamperBlocked(new BlockedEventRecord(
+                    Guid.NewGuid(),
+                    DateTimeOffset.Now,
+                    BlockedEventKind.TamperAttempt,
+                    windowTitle,
+                    cachedWindow.FocusedLockReason ?? "Blocked restricted keyboard interaction."));
+                return true;
+            }
 
-        return true;
+            return false;
+        }
+
+        foreach (var hit in cachedWindow.HitBoxes)
+        {
+            if (hit.Contains(x, y))
+            {
+                if (hit.CloseWindow && targetHwnd != 0)
+                {
+                    _scanner.CloseWindow(targetHwnd);
+                }
+
+                _onTamperBlocked(new BlockedEventRecord(
+                    Guid.NewGuid(),
+                    DateTimeOffset.Now,
+                    BlockedEventKind.TamperAttempt,
+                    hit.Label,
+                    hit.Reason));
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public void Dispose()

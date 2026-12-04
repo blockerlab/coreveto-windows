@@ -23,6 +23,7 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
     private DateTimeOffset _lastFailureWarnUtc = DateTimeOffset.MinValue;
 
     public string EditionId { get; private set; } = string.Empty;
+    public bool LastEnforceSucceeded { get; private set; }
 
     public void InvalidateCache() => _lastAppliedXml = null;
 
@@ -38,10 +39,12 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
             using var key = NativeRegistry.LocalMachine().OpenSubKey(CurrentVersionKey, writable: false);
             var editionId = (key?.GetValue("EditionID") as string ?? string.Empty).Trim();
             EditionId = editionId;
-            // Local/GPO AppLocker enforcement requires Enterprise, Education, or IoTEnterprise (Pro ignores local GPO AppLocker).
+            // Local/GPO AppLocker enforcement requires Enterprise, Education, IoTEnterprise, or Windows Server SKUs
+            // (Windows 10/11 Home & Pro ignore local GPO AppLocker).
             _editionSupported = !string.IsNullOrEmpty(editionId) &&
                                 (editionId.Contains("Enterprise", StringComparison.OrdinalIgnoreCase) ||
-                                 editionId.Contains("Education", StringComparison.OrdinalIgnoreCase));
+                                 editionId.Contains("Education", StringComparison.OrdinalIgnoreCase) ||
+                                 editionId.StartsWith("Server", StringComparison.OrdinalIgnoreCase));
             return _editionSupported.Value;
         }
         catch (Exception)
@@ -55,6 +58,7 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
     {
         if (!IsEditionSupported())
         {
+            LastEnforceSucceeded = false;
             return;
         }
 
@@ -76,6 +80,8 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
             if (mergedXml is null)
             {
                 _lastAppliedXml = desiredXml;
+                LastEnforceSucceeded = effectiveConfig.Shields.AppLocker.IsEnabled &&
+                                       effectiveConfig.Shields.AppLocker.Mode == AppLockerEnforcementMode.Enforce;
                 return;
             }
 
@@ -88,10 +94,13 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
                 var (ok, _, stderr) = RunPowerShell($"Set-AppLockerPolicy -XmlPolicy '{policyFile}'");
                 if (!ok)
                 {
+                    LastEnforceSucceeded = false;
                     throw new InvalidOperationException($"Set-AppLockerPolicy failed: {stderr.Trim()}");
                 }
 
                 _lastAppliedXml = desiredXml;
+                LastEnforceSucceeded = effectiveConfig.Shields.AppLocker.IsEnabled &&
+                                       effectiveConfig.Shields.AppLocker.Mode == AppLockerEnforcementMode.Enforce;
                 logger.LogInformation("Reconciled Windows AppLocker policy (Mode={Mode}).",
                     effectiveConfig.Shields.AppLocker.Mode);
             }
@@ -105,10 +114,12 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
         }
         catch (Exception ex) when (ex is PlatformNotSupportedException or System.ComponentModel.Win32Exception)
         {
+            LastEnforceSucceeded = false;
             logger.LogDebug(ex, "AppLocker PowerShell tooling unavailable on non-Windows host.");
         }
         catch (Exception ex)
         {
+            LastEnforceSucceeded = false;
             var now = DateTimeOffset.UtcNow;
             if (now - _lastFailureWarnUtc >= FailureWarnInterval)
             {
@@ -172,9 +183,6 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
             return existingDoc.ToString();
         }
 
-        var hasExistingNonCoreGuardAllow = existingRoot.Descendants()
-            .Any(e => string.Equals((string?)e.Attribute("Action"), "Allow", StringComparison.OrdinalIgnoreCase));
-
         foreach (var inColl in incomingRoot.Elements("RuleCollection"))
         {
             var type = (string?)inColl.Attribute("Type");
@@ -188,17 +196,19 @@ public sealed class WindowsAppLockerManager(ILogger<WindowsAppLockerManager> log
             }
             else
             {
-                var existingMode = (string?)targetColl.Attribute("EnforcementMode");
+                var collHasNonCoreGuardAllow = targetColl.Elements()
+                    .Any(e => string.Equals((string?)e.Attribute("Action"), "Allow", StringComparison.OrdinalIgnoreCase));
+
                 if (!string.IsNullOrEmpty(mode) &&
-                    !string.Equals(existingMode, "EnforceRules", StringComparison.OrdinalIgnoreCase))
+                    (string.Equals(mode, "EnforceRules", StringComparison.OrdinalIgnoreCase) || !collHasNonCoreGuardAllow))
                 {
                     targetColl.SetAttributeValue("EnforcementMode", mode);
                 }
 
                 foreach (var rule in inColl.Elements())
                 {
-                    // Do not inject a blanket Allow * rule if enterprise allowlist rules already exist.
-                    if (hasExistingNonCoreGuardAllow &&
+                    // Do not inject a blanket Allow * rule if enterprise allowlist rules already exist in this RuleCollection.
+                    if (collHasNonCoreGuardAllow &&
                         ((string?)rule.Attribute("Name"))?.Contains("Blocklist Mode", StringComparison.OrdinalIgnoreCase) == true)
                     {
                         continue;

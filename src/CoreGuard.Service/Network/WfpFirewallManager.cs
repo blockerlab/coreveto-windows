@@ -34,12 +34,14 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
     private const byte IpProtoUdp = 17;
 
     // Weight tiers inside our 0xFFFF sublayer (higher wins):
-    // 15 = Loopback (127.0.0.0/8, ::1) & DHCP (67/68/547) permits (always pass)
+    // 16 = Explicit per-app outbound blocks (beats loopback/LAN/self-app permits)
+    // 15 = Loopback (127.0.0.0/8, ::1) & DHCP (67/68/547) permits
     // 14 = CoreGuard.Service.exe ALE_APP_ID & active upstream DoH TCP 443 permits
-    // 13 = External DNS / DoT / DoQ port blocks (53/853) — beats LAN permit so router/LAN DNS cannot bypass!
-    // 12 = Specific bypass blocks (UDP 443 QUIC, HaGeZi DoH bypass IPs)
+    // 13 = External DNS / DoT / DoQ port blocks (53/853/784) — beats LAN permit so router/LAN DNS cannot bypass!
+    // 12 = Specific bypass blocks (UDP 443 QUIC, mDNS 5353, LLMNR 5355, VPN ports, HaGeZi DoH bypass IPs)
     // 11 = Private RFC1918 & IPv6 link-local LAN permits (preserves SSH/local LAN without permitting LAN DNS)
-    // 10 = Internet Blackout catch-all outbound non-LAN TCP & UDP block
+    // 10 = Internet Blackout / Allowlist-Only catch-all outbound non-LAN block (all IP protocols)
+    private const byte WeightPerAppBlock = 16;
     private const byte WeightLoopbackAndDhcp = 15;
     private const byte WeightSelfAppPermit = 14;
     private const byte WeightDnsPortBlock = 13;
@@ -118,7 +120,7 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
         await _gate.WaitAsync(cancellationToken);
         try
         {
-            ApplyClearInternal();
+            ApplyClearInternal(removeSubLayerAndProvider: true);
             IsActive = false;
             _lastPlanFingerprint = null;
         }
@@ -132,14 +134,13 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
         }
     }
 
-    private unsafe void ApplyClearInternal()
+    private unsafe void ApplyClearInternal(bool removeSubLayerAndProvider = false)
     {
         FWPM_ENGINE_HANDLE engine = default;
         var openStatus = PInvoke.FwpmEngineOpen0(default(PCWSTR), RpcCAuthnWinnt, null, null, &engine);
         if (openStatus != ErrorSuccess)
         {
-            logger.LogWarning("FwpmEngineOpen0 failed during clear with 0x{Code:X8}.", openStatus);
-            return;
+            throw new InvalidOperationException($"FwpmEngineOpen0 failed during clear with 0x{openStatus:X8}.");
         }
 
         try
@@ -154,6 +155,15 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
             {
                 DeleteCoreGuardFiltersInLayer(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4);
                 DeleteCoreGuardFiltersInLayer(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6);
+
+                if (removeSubLayerAndProvider)
+                {
+                    var subKey = CoreGuardSubLayerKey;
+                    var provKey = CoreGuardProviderKey;
+                    PInvoke.FwpmSubLayerDeleteByKey0(engine, &subKey);
+                    PInvoke.FwpmProviderDeleteByKey0(engine, &provKey);
+                }
+
                 var commitRes = PInvoke.FwpmTransactionCommit0(engine);
                 if (commitRes != ErrorSuccess)
                 {
@@ -227,44 +237,48 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
                     IpProtoUdp, 547, FWP_ACTION_TYPE.FWP_ACTION_PERMIT, WeightLoopbackAndDhcp, bootTime: false);
 
                 // 2. Permit CoreGuard.Service.exe itself (ALE_APP_ID) AND explicit active upstream DoH IPs (TCP 443,
-                // scoped to CoreGuard.Service.exe when AppId is resolved) so DNS-proxy drivers like YogaDNS cannot ride our upstream permit.
+                // strictly scoped to CoreGuard.Service.exe — never install a wildcard global permit if selfAppIdBlob is null).
                 if (selfAppIdBlob is not null)
                 {
                     AddAppIdPermit(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, "CoreGuard Service Permit V4", selfAppIdBlob);
                     AddAppIdPermit(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, "CoreGuard Service Permit V6", selfAppIdBlob);
-                }
 
-                foreach (var upIp in plan.PermittedUpstreamDnsIps)
-                {
-                    if (upIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
-                    {
-                        AddRemoteIpv4PortRule(engine, upIp, 443, FWP_ACTION_TYPE.FWP_ACTION_PERMIT, WeightSelfAppPermit, $"CoreGuard Permit Upstream DoH V4 {upIp}", IpProtoTcp, selfAppIdBlob);
-                    }
-                    else if (upIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
-                    {
-                        AddRemoteIpv6PortRule(engine, upIp, 443, FWP_ACTION_TYPE.FWP_ACTION_PERMIT, WeightSelfAppPermit, $"CoreGuard Permit Upstream DoH V6 {upIp}", IpProtoTcp, selfAppIdBlob);
-                    }
-                }
-
-                // Prevent shared-host DoH path bypasses (e.g. doh.cleanbrowsing.org/doh/security-filter or /adult-filter,
-                // dns.nextdns.io/<other-profile>, freedns.controld.com/p0): only CoreGuard.Service.exe (Weight 14 ALE_APP_ID)
-                // may reach the active upstream DoH IP on TCP/UDP 443; every other process hits Weight 11 BLOCK.
-                if (plan.ScopeUpstreamDohToServiceOnly && selfAppIdBlob is not null)
-                {
                     foreach (var upIp in plan.PermittedUpstreamDnsIps)
                     {
                         if (upIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
                         {
-                            AddRemoteIpv4Block(engine, upIp, 443);
+                            AddRemoteIpv4PortRule(engine, upIp, 443, FWP_ACTION_TYPE.FWP_ACTION_PERMIT, WeightSelfAppPermit, $"CoreGuard Permit Upstream DoH V4 {upIp}", IpProtoTcp, selfAppIdBlob);
                         }
                         else if (upIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
                         {
-                            AddRemoteIpv6Block(engine, upIp, 443);
+                            AddRemoteIpv6PortRule(engine, upIp, 443, FWP_ACTION_TYPE.FWP_ACTION_PERMIT, WeightSelfAppPermit, $"CoreGuard Permit Upstream DoH V6 {upIp}", IpProtoTcp, selfAppIdBlob);
+                        }
+                    }
+
+                    // Prevent shared-host DoH path bypasses: only CoreGuard.Service.exe (Weight 14 ALE_APP_ID)
+                    // may reach the active upstream DoH IP on TCP/UDP 443; every other process hits Weight 12 BLOCK.
+                    if (plan.ScopeUpstreamDohToServiceOnly)
+                    {
+                        foreach (var upIp in plan.PermittedUpstreamDnsIps)
+                        {
+                            if (upIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                            {
+                                AddRemoteIpv4Block(engine, upIp, 443);
+                            }
+                            else if (upIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+                            {
+                                AddRemoteIpv6Block(engine, upIp, 443);
+                            }
                         }
                     }
                 }
+                else
+                {
+                    logger.LogError("Cannot resolve ALE_APP_ID for CoreGuard.Service.exe; failing closed without wildcard upstream DoH permit.");
+                }
 
-                // 3. Block external & router DNS (UDP/TCP 53, TCP/UDP 853) on IPv4 + IPv6 (paired PERSISTENT + BOOTTIME) at WeightDnsPortBlock (13).
+                // 3. Block external & router DNS (UDP/TCP 53, TCP/UDP 853, UDP 784 DoQ) + mDNS/LLMNR bypasses (5353/5355)
+                // on IPv4 + IPv6 (paired PERSISTENT + BOOTTIME).
                 if (plan.BlockExternalDnsPorts)
                 {
                     foreach (var bootTime in new[] { false, true })
@@ -274,11 +288,17 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
                         AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block DNS TCP 53 V4 ({tag})", IpProtoTcp, 53, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightDnsPortBlock, bootTime);
                         AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block DoT TCP 853 V4 ({tag})", IpProtoTcp, 853, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightDnsPortBlock, bootTime);
                         AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block DoQ UDP 853 V4 ({tag})", IpProtoUdp, 853, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightDnsPortBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block DoQ UDP 784 V4 ({tag})", IpProtoUdp, 784, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightDnsPortBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block mDNS UDP 5353 V4 ({tag})", IpProtoUdp, 5353, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block LLMNR UDP 5355 V4 ({tag})", IpProtoUdp, 5355, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
 
                         AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block DNS UDP 53 V6 ({tag})", IpProtoUdp, 53, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightDnsPortBlock, bootTime);
                         AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block DNS TCP 53 V6 ({tag})", IpProtoTcp, 53, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightDnsPortBlock, bootTime);
                         AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block DoT TCP 853 V6 ({tag})", IpProtoTcp, 853, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightDnsPortBlock, bootTime);
                         AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block DoQ UDP 853 V6 ({tag})", IpProtoUdp, 853, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightDnsPortBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block DoQ UDP 784 V6 ({tag})", IpProtoUdp, 784, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightDnsPortBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block mDNS UDP 5353 V6 ({tag})", IpProtoUdp, 5353, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block LLMNR UDP 5355 V6 ({tag})", IpProtoUdp, 5355, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
                     }
                 }
 
@@ -299,27 +319,37 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
                     }
                 }
 
-                // 4b. Optional VPN tunnel port blocks (OpenVPN 1194, WireGuard 51820, IKEv2/IPSec 500/4500, PPTP 1723).
+                // 4b. Optional VPN tunnel port & protocol blocks (OpenVPN UDP/TCP 1194, WireGuard 51820, IKEv2/IPSec 500/4500, L2TP 1701, PPTP 1723, GRE/ESP/AH 47/50/51).
                 if (plan.BlockVpnTunnelPorts)
                 {
                     foreach (var bootTime in new[] { false, true })
                     {
                         var tag = bootTime ? "Boot" : "Runtime";
                         AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block OpenVPN UDP 1194 V4 ({tag})", IpProtoUdp, 1194, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block OpenVPN TCP 1194 V4 ({tag})", IpProtoTcp, 1194, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
                         AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block WireGuard UDP 51820 V4 ({tag})", IpProtoUdp, 51820, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
                         AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block IKEv2 UDP 500 V4 ({tag})", IpProtoUdp, 500, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
                         AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block NAT-T UDP 4500 V4 ({tag})", IpProtoUdp, 4500, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block L2TP UDP 1701 V4 ({tag})", IpProtoUdp, 1701, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
                         AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block PPTP TCP 1723 V4 ({tag})", IpProtoTcp, 1723, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
+                        AddProtocolBlock(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block GRE Proto 47 V4 ({tag})", 47, WeightSpecificBlock, bootTime);
+                        AddProtocolBlock(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block ESP Proto 50 V4 ({tag})", 50, WeightSpecificBlock, bootTime);
+                        AddProtocolBlock(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"CoreGuard Block AH Proto 51 V4 ({tag})", 51, WeightSpecificBlock, bootTime);
 
                         AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block OpenVPN UDP 1194 V6 ({tag})", IpProtoUdp, 1194, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block OpenVPN TCP 1194 V6 ({tag})", IpProtoTcp, 1194, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
                         AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block WireGuard UDP 51820 V6 ({tag})", IpProtoUdp, 51820, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
                         AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block IKEv2 UDP 500 V6 ({tag})", IpProtoUdp, 500, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
                         AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block NAT-T UDP 4500 V6 ({tag})", IpProtoUdp, 4500, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
+                        AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block L2TP UDP 1701 V6 ({tag})", IpProtoUdp, 1701, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
                         AddPortFilter(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block PPTP TCP 1723 V6 ({tag})", IpProtoTcp, 1723, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime);
+                        AddProtocolBlock(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block GRE Proto 47 V6 ({tag})", 47, WeightSpecificBlock, bootTime);
+                        AddProtocolBlock(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block ESP Proto 50 V6 ({tag})", 50, WeightSpecificBlock, bootTime);
+                        AddProtocolBlock(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"CoreGuard Block AH Proto 51 V6 ({tag})", 51, WeightSpecificBlock, bootTime);
                     }
                 }
 
-                // 5. Per-app WFP outbound blocks at WeightSpecificBlock (12).
+                // 5. Per-app WFP outbound blocks at WeightPerAppBlock (16, beats loopback/LAN/self-app permits).
                 if (plan.BlockedAppExecutablePaths is { Count: > 0 })
                 {
                     foreach (var blockedExe in plan.BlockedAppExecutablePaths)
@@ -361,13 +391,11 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
                     }
                 }
 
-                // 7. Internet Blackout or Allowlist-Only catch-all: block remaining outbound non-LAN TCP & UDP at weight 10.
+                // 7. Internet Blackout or Allowlist-Only catch-all: block all remaining outbound traffic (all IP protocols) at weight 10.
                 if (plan.BlockAllOutboundWeb || plan.AllowlistOnlyWeb)
                 {
-                    AddProtocolBlock(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, "CoreGuard CatchAll Block TCP V4", IpProtoTcp, WeightCatchAllBlock);
-                    AddProtocolBlock(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, "CoreGuard CatchAll Block UDP V4", IpProtoUdp, WeightCatchAllBlock);
-                    AddProtocolBlock(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, "CoreGuard CatchAll Block TCP V6", IpProtoTcp, WeightCatchAllBlock);
-                    AddProtocolBlock(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, "CoreGuard CatchAll Block UDP V6", IpProtoUdp, WeightCatchAllBlock);
+                    AddFilterWithConditions(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4, "CoreGuard CatchAll Block V4", null, 0, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightCatchAllBlock, bootTime: false);
+                    AddFilterWithConditions(engine, PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6, "CoreGuard CatchAll Block V6", null, 0, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightCatchAllBlock, bootTime: false);
                 }
 
                 var commitStatus = PInvoke.FwpmTransactionCommit0(engine);
@@ -461,7 +489,12 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
             // Fallback: enumerate runtime/persistent and boot-time filters separately.
             var d1 = TryDeleteCoreGuardFiltersWithFlags(engine, layerKey, 0);
             var d2 = TryDeleteCoreGuardFiltersWithFlags(engine, layerKey, FwpFilterEnumFlagBoottimeOnly);
-            deleted = Math.Max(0, d1) + Math.Max(0, d2);
+            if (d1 < 0 || d2 < 0)
+            {
+                throw new InvalidOperationException($"Failed to enumerate CoreGuard WFP filters on layer {layerKey}.");
+            }
+
+            deleted = d1 + d2;
         }
 
         if (deleted > 0)
@@ -503,8 +536,7 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
                 var enumRes = PInvoke.FwpmFilterEnum0(engine, enumHandle, 128, &entries, &returned);
                 if (enumRes != ErrorSuccess)
                 {
-                    logger.LogWarning("FwpmFilterEnum0 failed with 0x{Code:X8} on layer {Layer}.", enumRes, layerKey);
-                    break;
+                    throw new InvalidOperationException($"FwpmFilterEnum0 failed with 0x{enumRes:X8} on layer {layerKey}.");
                 }
 
                 if (returned == 0 || entries is null)
@@ -526,7 +558,7 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
                             }
                             else
                             {
-                                logger.LogWarning("FwpmFilterDeleteById0({Id}) failed with 0x{Code:X8}.", f->filterId, delRes);
+                                throw new InvalidOperationException($"FwpmFilterDeleteById0({f->filterId}) failed with 0x{delRes:X8}.");
                             }
                         }
                     }
@@ -618,7 +650,7 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
             }
         };
 
-        AddFilterWithConditions(engine, layerKey, name, &cond, 1, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightSpecificBlock, bootTime: false);
+        AddFilterWithConditions(engine, layerKey, name, &cond, 1, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, WeightPerAppBlock, bootTime: false);
     }
 
     private static unsafe void AddPortFilter(
@@ -695,7 +727,7 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
             FWP_ACTION_TYPE.FWP_ACTION_PERMIT, weight, bootTime: false);
     }
 
-    private static unsafe void AddProtocolBlock(FWPM_ENGINE_HANDLE engine, Guid layerKey, string name, byte ipProtocol, byte weight)
+    private static unsafe void AddProtocolBlock(FWPM_ENGINE_HANDLE engine, Guid layerKey, string name, byte ipProtocol, byte weight, bool bootTime = false)
     {
         var cond = new FWPM_FILTER_CONDITION0
         {
@@ -708,7 +740,7 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
             }
         };
 
-        AddFilterWithConditions(engine, layerKey, name, &cond, 1, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, weight, bootTime: false);
+        AddFilterWithConditions(engine, layerKey, name, &cond, 1, FWP_ACTION_TYPE.FWP_ACTION_BLOCK, weight, bootTime);
     }
 
     private static unsafe void AddRemoteIpv4Block(FWPM_ENGINE_HANDLE engine, IPAddress ip, ushort remotePort) =>

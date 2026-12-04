@@ -21,6 +21,9 @@ public sealed partial class PendingChangeDisplayItem : ObservableObject
     public PendingChange Change { get; }
     public Guid Id => Change.Id;
     public string Summary => Change.Summary;
+    public PolicyChangeSeverity Severity => Change.Severity;
+    public bool IsCritical => Change.Severity == PolicyChangeSeverity.Critical;
+    public string TierBadgeText => IsCritical ? "CRITICAL DELAY" : "STANDARD DELAY";
     public DateTimeOffset ReadyAt => Change.ReadyAt;
 
     [ObservableProperty]
@@ -102,7 +105,16 @@ public sealed partial class PendingAppApprovalDisplayItem : ObservableObject
 public sealed partial class CategoryPackItem : ObservableObject
 {
     public BlocklistCategoryPack Pack { get; }
-    public string DisplayName => Pack.ToString();
+    public string DisplayName => Pack switch
+    {
+        BlocklistCategoryPack.SocialMedia => "Social Media",
+        BlocklistCategoryPack.VideoStreaming => "Video Streaming",
+        BlocklistCategoryPack.GamingAndChat => "Gaming & Chat",
+        BlocklistCategoryPack.VpnAndProxies => "VPN & Proxies",
+        BlocklistCategoryPack.UnmoderatedAiTools => "Unmoderated AI Tools",
+        BlocklistCategoryPack.AdultAndMixed => "Adult & Mixed Content",
+        _ => Pack.ToString()
+    };
 
     [ObservableProperty]
     private bool _isEnabled;
@@ -117,7 +129,11 @@ public sealed partial class CategoryPackItem : ObservableObject
 public sealed partial class MixedServiceItem : ObservableObject
 {
     public MixedService Service { get; }
-    public string DisplayName => Service.ToString();
+    public string DisplayName => Service switch
+    {
+        MixedService.XTwitter => "X / Twitter",
+        _ => Service.ToString()
+    };
     public IReadOnlyList<MixedServiceScope> Scopes { get; } = Enum.GetValues<MixedServiceScope>();
 
     [ObservableProperty]
@@ -195,6 +211,7 @@ public sealed partial class MainViewModel : ObservableObject
     private PolicyEngine _localPolicy = new();
     private bool _isHydratingSnapshot = true;
     private bool _suppressRefreshOverwrite;
+    private bool _preserveUnsavedOtherSections;
     private bool _syncingSettingsCheckboxes;
     private AppExecutableIdentity? _lastInspectedApp;
 
@@ -431,10 +448,61 @@ public sealed partial class MainViewModel : ObservableObject
 
     // Cooldown & Anti-Tampering (Tab 1)
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(StandardDelayPreviewText))]
+    [NotifyPropertyChangedFor(nameof(CriticalDelayPreviewText))]
     private string _standardDelayMinutesText = "15";
 
     [ObservableProperty]
-    private string _criticalDelayHoursText = "4";
+    [NotifyPropertyChangedFor(nameof(CriticalDelayPreviewText))]
+    private string _criticalDelayMinutesText = "240";
+
+    public string StandardDelayPreviewText =>
+        double.TryParse(StandardDelayMinutesText, NumberStyles.Float, CultureInfo.InvariantCulture, out var mins) && mins is >= 1 and <= 2880
+            ? $"= {FormatMinutesPreview(mins)}"
+            : "Enter 1–2880 minutes (up to 48 hours)";
+
+    public string CriticalDelayPreviewText
+    {
+        get
+        {
+            if (!double.TryParse(CriticalDelayMinutesText, NumberStyles.Float, CultureInfo.InvariantCulture, out var critMins) ||
+                critMins is < 1 or > 2880)
+            {
+                return "Enter 1–2880 minutes (up to 48 hours)";
+            }
+
+            var text = $"= {FormatMinutesPreview(critMins)}";
+            if (double.TryParse(StandardDelayMinutesText, NumberStyles.Float, CultureInfo.InvariantCulture, out var stdMins) &&
+                stdMins is >= 1 and <= 2880 &&
+                critMins < stdMins)
+            {
+                text += $" • Effective: {FormatMinutesPreview(stdMins)} (never shorter than Standard)";
+            }
+
+            return text;
+        }
+    }
+
+    private static string FormatMinutesPreview(double minutes)
+    {
+        var rounded = Math.Round(minutes, 2);
+        if (rounded < 60)
+        {
+            return $"{rounded:0.##} min";
+        }
+
+        var wholeMinutes = (int)Math.Round(rounded);
+        var hours = wholeMinutes / 60;
+        var remMins = wholeMinutes % 60;
+        if (remMins == 0)
+        {
+            if (hours == 24) return "24 hours (1 day)";
+            if (hours == 48) return "48 hours (2 days)";
+            return hours == 1 ? "1 hour" : $"{hours} hours";
+        }
+
+        return $"{hours}h {remMins}m";
+    }
 
     [ObservableProperty]
     private bool _permitDirectTightening = true;
@@ -616,7 +684,10 @@ public sealed partial class MainViewModel : ObservableObject
     private string _pickerTargetNameInput = "Set time automatically";
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasPickerAutomationId))]
     private string _pickerCapturedAutomationId = string.Empty;
+
+    public bool HasPickerAutomationId => !string.IsNullOrWhiteSpace(PickerCapturedAutomationId);
 
     [ObservableProperty]
     private bool _pickerUseAutomationId;
@@ -870,7 +941,7 @@ public sealed partial class MainViewModel : ObservableObject
     {
         if (value is not null)
         {
-            InspectAppExecutable(value.ExecutablePath);
+            _ = InspectAppExecutableAsync(value.ExecutablePath);
         }
     }
 
@@ -938,13 +1009,13 @@ public sealed partial class MainViewModel : ObservableObject
     private string _scheduleStartMinuteText = "0";
 
     [ObservableProperty]
-    private string _scheduleEndHourText = "7";
+    private string _scheduleEndHourText = "6";
 
     [ObservableProperty]
-    private string _scheduleEndMinuteText = "0";
+    private string _scheduleEndMinuteText = "30";
 
     [ObservableProperty]
-    private bool _scheduleInternetBlackout = true;
+    private bool _scheduleInternetBlackout;
 
     [ObservableProperty]
     private bool _scheduleFocusAppsAndWeb = true;
@@ -1291,10 +1362,30 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private void TestUrl()
+    private async Task TestUrlAsync(CancellationToken cancellationToken)
     {
-        // Evaluate strictly against the user's ACTUAL configured policy (no hardcoded overrides!).
-        var result = RuleEvaluator.EvaluateUrl(UrlTestInput, _localPolicy.Configuration, DateTimeOffset.Now);
+        var input = UrlTestInput.Trim();
+        if (string.IsNullOrWhiteSpace(input))
+        {
+            UrlTestResultSummary = "ALLOWED — Enter a URL or domain to test.";
+            return;
+        }
+
+        UrlEvaluationResult? result = null;
+        try
+        {
+            var resp = await SendSingleAsync(IpcCommandType.EvaluateUrlWithRemote, input, cancellationToken);
+            if (resp.Ok && !string.IsNullOrWhiteSpace(resp.PayloadJson))
+            {
+                result = JsonSerializer.Deserialize<UrlEvaluationResult>(resp.PayloadJson, PolicyEngineJson.Options);
+            }
+        }
+        catch
+        {
+            // Fall back to local policy evaluation if Service IPC is unavailable.
+        }
+
+        result ??= RuleEvaluator.EvaluateUrl(input, _localPolicy.Configuration, DateTimeOffset.Now);
         UrlTestResultSummary = result.IsBlocked
             ? $"BLOCKED — {result.Summary}"
             : $"ALLOWED — {result.Summary}";
@@ -1318,9 +1409,9 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         var removed = SelectedForcedExtension;
-        var current = SplitTokens(ForcedExtensionsInput);
+        var current = SplitRulesSmart(ForcedExtensionsInput);
         current.Remove(removed.NormalizedRule);
-        ForcedExtensionsInput = string.Join(", ", current.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        ForcedExtensionsInput = JoinRuleLines(current);
         RebuildForcedExtensionItems();
         SetFeedback($"Removed '{removed.DisplayLabel}' from Forced Extensions. Click Apply Browser Hardening to enforce.", "Info");
     }
@@ -1335,9 +1426,9 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         _extensionNameCache[resolved.NormalizedRule] = resolved.DisplayName;
-        var current = SplitTokens(ForcedExtensionsInput);
+        var current = SplitRulesSmart(ForcedExtensionsInput);
         current.Add(resolved.NormalizedRule);
-        ForcedExtensionsInput = string.Join(", ", current.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        ForcedExtensionsInput = JoinRuleLines(current);
         RebuildForcedExtensionItems();
 
         if (string.Equals(rawInput, ExtensionRuleInput, StringComparison.Ordinal))
@@ -1352,7 +1443,7 @@ public sealed partial class MainViewModel : ObservableObject
     private void RebuildForcedExtensionItems()
     {
         var selectedRule = SelectedForcedExtension?.NormalizedRule;
-        var items = SplitTokens(ForcedExtensionsInput)
+        var items = SplitRulesSmart(ForcedExtensionsInput)
             .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
             .Select(rule =>
             {
@@ -1660,7 +1751,7 @@ public sealed partial class MainViewModel : ObservableObject
                     DisableGuestAndProfileCreation = true,
                     DisableDeveloperTools = true,
                     BlockInternalBrowserEscapeRoutes = true,
-                    ForceBrowserDoH = !selection.EnableDns && curBh.ForceBrowserDoH,
+                    ForceBrowserDoH = curBh.ForceBrowserDoH,
                     LockSafeSearchUrlParameters = true,
                     ProtectForcedExtensionSettingsOnDisk = selection.EnableHostsAndImmutability || curBh.ProtectForcedExtensionSettingsOnDisk,
                     ForcedExtensions = curBh.ForcedExtensions
@@ -1754,7 +1845,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
     }
 
-    public void GenerateEncryptedRecoveryCard(string passphrase)
+    public async Task GenerateEncryptedRecoveryCardAsync(string passphrase)
     {
         if (string.IsNullOrWhiteSpace(passphrase) || passphrase.Length < 6)
         {
@@ -1764,14 +1855,18 @@ public sealed partial class MainViewModel : ObservableObject
 
         try
         {
-            var recoveryCode = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(12));
-            var payload = new ProfileRecoveryCardPayload(
-                CreatedAt: DateTimeOffset.UtcNow,
-                DnsRemovalPasscode: null,
-                BrowserRemovalPasscode: null,
-                EmergencyAdminRecoveryCode: recoveryCode);
-            var envelope = ProfileRecoveryCardCrypto.Encrypt(payload, passphrase);
-            RecoveryCardPayloadText = JsonSerializer.Serialize(envelope, PolicyEngineJson.Options);
+            var encoded = await Task.Run(() =>
+            {
+                var recoveryCode = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(12));
+                var payload = new ProfileRecoveryCardPayload(
+                    CreatedAt: DateTimeOffset.UtcNow,
+                    DnsRemovalPasscode: null,
+                    BrowserRemovalPasscode: null,
+                    EmergencyAdminRecoveryCode: recoveryCode);
+                var envelope = ProfileRecoveryCardCrypto.Encrypt(payload, passphrase);
+                return JsonSerializer.Serialize(envelope, PolicyEngineJson.Options);
+            });
+            RecoveryCardPayloadText = encoded;
             SetFeedback("Generated AES-256-GCM encrypted Profile Recovery Card (compatible with CoreGuard macOS).", "Success");
         }
         catch (Exception ex)
@@ -1780,28 +1875,31 @@ public sealed partial class MainViewModel : ObservableObject
         }
     }
 
-    public Task ImportEncryptedRecoveryCardAsync(string passphrase, CancellationToken cancellationToken)
+    public async Task ImportEncryptedRecoveryCardAsync(string passphrase, CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(RecoveryCardPayloadText) || string.IsNullOrWhiteSpace(passphrase))
+        var rawText = RecoveryCardPayloadText;
+        if (string.IsNullOrWhiteSpace(rawText) || string.IsNullOrWhiteSpace(passphrase))
         {
             SetFeedback("Provide both the encrypted Recovery Card JSON and its passphrase.", "Warning");
-            return Task.CompletedTask;
+            return;
         }
 
         try
         {
-            var envelope = JsonSerializer.Deserialize<EncryptedProfileRecoveryCard>(RecoveryCardPayloadText, PolicyEngineJson.Options)
-                ?? throw new System.IO.InvalidDataException("Invalid encrypted recovery card JSON.");
-            var decrypted = ProfileRecoveryCardCrypto.Decrypt(envelope, passphrase);
-            RecoveryCardPayloadText = JsonSerializer.Serialize(decrypted, PolicyEngineJson.Options);
+            var (decrypted, formattedJson) = await Task.Run(() =>
+            {
+                var envelope = JsonSerializer.Deserialize<EncryptedProfileRecoveryCard>(rawText, PolicyEngineJson.Options)
+                    ?? throw new System.IO.InvalidDataException("Invalid encrypted recovery card JSON.");
+                var dec = ProfileRecoveryCardCrypto.Decrypt(envelope, passphrase);
+                return (dec, JsonSerializer.Serialize(dec, PolicyEngineJson.Options));
+            }, cancellationToken);
+            RecoveryCardPayloadText = formattedJson;
             SetFeedback($"Decrypted Recovery Card created {decrypted.CreatedAt.ToLocalTime():g}.", "Success");
         }
         catch (Exception ex)
         {
             SetFeedback($"Recovery card decryption failed: {ex.Message}", "Error");
         }
-
-        return Task.CompletedTask;
     }
 
     [RelayCommand]
@@ -1830,7 +1928,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
     }
 
-    public void SaveCloudBackup(string passphrase)
+    public async Task SaveCloudBackupAsync(string passphrase)
     {
         if (SelectedCloudDrive is null)
         {
@@ -1838,12 +1936,13 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
+        var drive = SelectedCloudDrive;
         try
         {
             var backup = _localPolicy.ExportBackup(DateTimeOffset.UtcNow);
-            CloudBackupHelper.SaveEncryptedBackup(SelectedCloudDrive.BackupFilePath, backup, passphrase);
-            CloudBackupStatusText = $"Saved encrypted backup at {DateTimeOffset.Now:t} -> {SelectedCloudDrive.BackupFilePath}";
-            SetFeedback($"Saved AES-256-GCM encrypted backup to {SelectedCloudDrive.ProviderName}.", "Success");
+            await Task.Run(() => CloudBackupHelper.SaveEncryptedBackup(drive.BackupFilePath, backup, passphrase));
+            CloudBackupStatusText = $"Saved encrypted backup at {DateTimeOffset.Now:t} -> {drive.BackupFilePath}";
+            SetFeedback($"Saved AES-256-GCM encrypted backup to {drive.ProviderName}.", "Success");
         }
         catch (Exception ex)
         {
@@ -1859,13 +1958,25 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
+        var drive = SelectedCloudDrive;
         try
         {
-            var payload = CloudBackupHelper.LoadEncryptedBackup(SelectedCloudDrive.BackupFilePath, passphrase);
+            CoreGuardBackupPayload payload;
+            try
+            {
+                payload = await Task.Run(() => CloudBackupHelper.LoadEncryptedBackup(drive.BackupFilePath, passphrase, allowPlaintextFallback: false), cancellationToken);
+            }
+            catch (InvalidDataException) when (Confirm(
+                "Unencrypted Backup File",
+                "This backup file is plain JSON rather than an AES-256-GCM encrypted backup. Import it anyway?"))
+            {
+                payload = await Task.Run(() => CloudBackupHelper.LoadEncryptedBackup(drive.BackupFilePath, passphrase, allowPlaintextFallback: true), cancellationToken);
+            }
+
             var ok = await SendMutationAsync(IpcCommandType.ImportBackup, payload, cancellationToken);
             if (ok)
             {
-                CloudBackupStatusText = $"Restored encrypted backup from {SelectedCloudDrive.BackupFilePath}";
+                CloudBackupStatusText = $"Restored encrypted backup from {drive.BackupFilePath}";
             }
         }
         catch (Exception ex)
@@ -1882,17 +1993,17 @@ public sealed partial class MainViewModel : ObservableObject
     {
         if (!double.TryParse(StandardDelayMinutesText, NumberStyles.Float, CultureInfo.InvariantCulture, out var stdMins) ||
             stdMins is < 1 or > 2880 ||
-            !double.TryParse(CriticalDelayHoursText, NumberStyles.Float, CultureInfo.InvariantCulture, out var critHours) ||
-            critHours is < 1 or > 48)
+            !double.TryParse(CriticalDelayMinutesText, NumberStyles.Float, CultureInfo.InvariantCulture, out var critMins) ||
+            critMins is < 1 or > 2880)
         {
-            SetFeedback("Enter Standard Delay between 1 and 2880 minutes and Critical Floor between 1 and 48 hours.", "Warning");
+            SetFeedback("Enter Standard Delay and Critical Delay between 1 and 2880 minutes (up to 48 hours).", "Warning");
             return false;
         }
 
         var settings = new CooldownSettings
         {
             StandardDelay = TimeSpan.FromMinutes(stdMins),
-            CriticalMinimumDelay = TimeSpan.FromHours(critHours),
+            CriticalMinimumDelay = TimeSpan.FromMinutes(critMins),
             PermitDirectTightening = PermitDirectTightening
         };
         return await SendMutationAsync(IpcCommandType.SetCooldownSettings, settings, cancellationToken);
@@ -2054,7 +2165,7 @@ public sealed partial class MainViewModel : ObservableObject
         if (SelectedFirewallMode == FirewallMode.AllowlistOnly &&
             _localPolicy.Configuration.Dns.FirewallMode != FirewallMode.AllowlistOnly &&
             nextAllowedDomains.Count == 0 &&
-            !Confirm("Confirm Empty Allowlist-Only Mode", "Your Allowed Domains list is empty. Enabling AllowlistOnly will block all non-LAN outbound web traffic until allowed domains are approved. Continue?"))
+            !Confirm("Confirm Empty Allowlist-Only Mode", "Your Allowed Domains list is empty. Enabling Allowlist-Only Mode will block all non-LAN outbound web traffic until allowed domains are approved. Continue?"))
         {
             return false;
         }
@@ -2144,8 +2255,31 @@ public sealed partial class MainViewModel : ObservableObject
                 if (fwResp.Message.Contains("queued", StringComparison.OrdinalIgnoreCase)) anyQueued = true;
             }
 
+            if (_dirtySections.Contains("YouTubeMode") ||
+                SelectedYouTubeMode != _localPolicy.Configuration.BrowserHardening.YouTubeMode)
+            {
+                var (ytOk, ytError, ytQueued, ytMessages) = await ApplyYouTubeModeInternalAsync(cancellationToken);
+                if (!ytOk)
+                {
+                    SetFeedback(ytError ?? "Failed to update YouTube Restricted Mode.", "Error");
+                    return false;
+                }
+                if (ytQueued) anyQueued = true;
+                messages.AddRange(ytMessages);
+                _dirtySections.Remove("YouTubeMode");
+            }
+
             SetFeedback(string.Join(" | ", messages.Distinct()), anyQueued ? "Warning" : "Success");
-            await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+            _dirtySections.Remove("Dns");
+            _preserveUnsavedOtherSections = true;
+            try
+            {
+                await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+            }
+            finally
+            {
+                _preserveUnsavedOtherSections = false;
+            }
             return true;
         }
         catch (Exception ex)
@@ -2166,53 +2300,113 @@ public sealed partial class MainViewModel : ObservableObject
 
     private async Task<bool> ApplyWebFilterCoreAsync(CancellationToken cancellationToken)
     {
-        if (RemoteListsEnabled != _localPolicy.Configuration.RemoteLists.Enabled)
+        if (IsBusy) return false;
+
+        await _ipcGate.WaitAsync(cancellationToken);
+        IsBusy = true;
+        var messages = new List<string>();
+        var anyQueued = false;
+        try
         {
-            var curDns = _localPolicy.Configuration.Dns;
-            var ok = await SendMutationAsync(
-                IpcCommandType.SetDnsOptions,
-                new DnsOptionsDto(
-                    DisableSmartMultiHomedNameResolution: curDns.DisableSmartMultiHomedNameResolution,
-                    CaptivePortalBypassAllowed: curDns.CaptivePortalBypassAllowed,
-                    AutoBindInterfaceDns: curDns.AutoBindInterfaceDns,
-                    EnforceSafeSearchAtDns: curDns.EnforceSafeSearchAtDns,
-                    RemoteListsEnabled: RemoteListsEnabled,
-                    BlockQuicAndDohBypassIps: curDns.BlockQuicAndDohBypassIps,
-                    BlockVpnTunnelPorts: curDns.BlockVpnTunnelPorts),
-                cancellationToken);
-            if (!ok)
+            if (RemoteListsEnabled != _localPolicy.Configuration.RemoteLists.Enabled)
             {
+                var curDns = _localPolicy.Configuration.Dns;
+                var dnsResp = await SendSingleAsync(
+                    IpcCommandType.SetDnsOptions,
+                    new DnsOptionsDto(
+                        DisableSmartMultiHomedNameResolution: curDns.DisableSmartMultiHomedNameResolution,
+                        CaptivePortalBypassAllowed: curDns.CaptivePortalBypassAllowed,
+                        AutoBindInterfaceDns: curDns.AutoBindInterfaceDns,
+                        EnforceSafeSearchAtDns: curDns.EnforceSafeSearchAtDns,
+                        RemoteListsEnabled: RemoteListsEnabled,
+                        BlockQuicAndDohBypassIps: curDns.BlockQuicAndDohBypassIps,
+                        BlockVpnTunnelPorts: curDns.BlockVpnTunnelPorts),
+                    cancellationToken);
+                if (!dnsResp.Ok)
+                {
+                    SetFeedback(dnsResp.Message ?? "Failed to update Remote Lists toggle.", "Error");
+                    return false;
+                }
+
+                if (!string.IsNullOrWhiteSpace(dnsResp.Message))
+                {
+                    messages.Add(dnsResp.Message);
+                    if (dnsResp.Message.Contains("queued", StringComparison.OrdinalIgnoreCase) ||
+                        dnsResp.Message.Contains("cooldown", StringComparison.OrdinalIgnoreCase))
+                    {
+                        anyQueued = true;
+                    }
+                }
+            }
+
+            var enabledPacks = CategoryPackItems
+                .Where(i => i.IsEnabled)
+                .Select(i => i.Pack)
+                .ToHashSet();
+
+            var mixedBlocks = MixedServiceItems
+                .Where(i => i.Scope != MixedServiceScope.Off)
+                .Select(i => new MixedServiceBlock(i.Service, i.Scope))
+                .ToList();
+
+            var next = _localPolicy.Configuration.WebFilter with
+            {
+                BlockedDomains = SplitTokens(BlockedDomainsInput),
+                AllowedWebPatterns = SplitTokens(AllowedWebPatternsInput),
+                BlockedKeywords = SplitTokens(BlockedKeywordsInput),
+                IgnoredKeywords = SplitTokens(IgnoredKeywordsInput),
+                SafeSearchEnforced = SafeSearchEnforced,
+                HostsProtectionEnabled = HostsProtectionEnabled,
+                AutoTrustSafeWindowsApps = AutoTrustSafeWindowsApps,
+                ScanTypedTextFields = ScanTypedTextFields,
+                TrustedScannerAppIdentifiers = SplitRulesSmart(TrustedScannerAppsInput),
+                EnabledCategoryPacks = enabledPacks,
+                MixedServiceBlocks = mixedBlocks,
+                SearchEngineMode = SelectedSearchEngineMode,
+                KeywordScope = SelectedKeywordScope
+            };
+            var wfResp = await SendSingleAsync(IpcCommandType.SetWebFilter, next, cancellationToken);
+            if (!wfResp.Ok)
+            {
+                SetFeedback(wfResp.Message ?? "Failed to update Web Filter.", "Error");
                 return false;
             }
+
+            if (!string.IsNullOrWhiteSpace(wfResp.Message))
+            {
+                messages.Add(wfResp.Message);
+                if (wfResp.Message.Contains("queued", StringComparison.OrdinalIgnoreCase) ||
+                    wfResp.Message.Contains("cooldown", StringComparison.OrdinalIgnoreCase))
+                {
+                    anyQueued = true;
+                }
+            }
+
+            SetFeedback(string.Join(" | ", messages.Distinct()), anyQueued ? "Warning" : "Success");
+            _dirtySections.Remove("WebFilter");
+            _dirtySections.Remove("Dns");
+            _preserveUnsavedOtherSections = true;
+            try
+            {
+                await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+            }
+            finally
+            {
+                _preserveUnsavedOtherSections = false;
+            }
+
+            return true;
         }
-
-        var enabledPacks = CategoryPackItems
-            .Where(i => i.IsEnabled)
-            .Select(i => i.Pack)
-            .ToHashSet();
-
-        var mixedBlocks = MixedServiceItems
-            .Where(i => i.Scope != MixedServiceScope.Off)
-            .Select(i => new MixedServiceBlock(i.Service, i.Scope))
-            .ToList();
-
-        var next = _localPolicy.Configuration.WebFilter with
+        catch (Exception ex)
         {
-            BlockedDomains = SplitTokens(BlockedDomainsInput),
-            AllowedWebPatterns = SplitTokens(AllowedWebPatternsInput),
-            BlockedKeywords = SplitTokens(BlockedKeywordsInput),
-            IgnoredKeywords = SplitTokens(IgnoredKeywordsInput),
-            SafeSearchEnforced = SafeSearchEnforced,
-            HostsProtectionEnabled = HostsProtectionEnabled,
-            AutoTrustSafeWindowsApps = AutoTrustSafeWindowsApps,
-            ScanTypedTextFields = ScanTypedTextFields,
-            TrustedScannerAppIdentifiers = SplitTokens(TrustedScannerAppsInput),
-            EnabledCategoryPacks = enabledPacks,
-            MixedServiceBlocks = mixedBlocks,
-            SearchEngineMode = SelectedSearchEngineMode,
-            KeywordScope = SelectedKeywordScope
-        };
-        return await SendMutationAsync(IpcCommandType.SetWebFilter, next, cancellationToken);
+            SetFeedback($"IPC error: {ex.Message}", "Error");
+            return false;
+        }
+        finally
+        {
+            IsBusy = false;
+            _ipcGate.Release();
+        }
     }
 
     [RelayCommand]
@@ -2249,61 +2443,46 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private Task AddYouTubeStrictPresetAsync(CancellationToken cancellationToken) =>
-        AddPresetOverridesAsync(
-            [
-                new CustomDnsOverrideRule { DomainPattern = "youtube.com", Kind = DnsOverrideKind.Cname, Target = SafeSearchDnsCatalog.YouTubeStrictTarget, MirrorToHosts = false },
-                new CustomDnsOverrideRule { DomainPattern = "*.youtube.com", Kind = DnsOverrideKind.Cname, Target = SafeSearchDnsCatalog.YouTubeStrictTarget, MirrorToHosts = false }
-            ],
-            cancellationToken);
+    private Task ApplyYouTubeModeAsync(CancellationToken cancellationToken) =>
+        ApplyYouTubeModeCoreAsync(cancellationToken);
 
-    [RelayCommand]
-    private Task AddYouTubeModeratePresetAsync(CancellationToken cancellationToken) =>
-        AddPresetOverridesAsync(
-            [
-                new CustomDnsOverrideRule { DomainPattern = "youtube.com", Kind = DnsOverrideKind.Cname, Target = SafeSearchDnsCatalog.YouTubeModerateTarget, MirrorToHosts = false },
-                new CustomDnsOverrideRule { DomainPattern = "*.youtube.com", Kind = DnsOverrideKind.Cname, Target = SafeSearchDnsCatalog.YouTubeModerateTarget, MirrorToHosts = false }
-            ],
-            cancellationToken);
-
-    [RelayCommand]
-    private Task AddGoogleSafeSearchPresetAsync(CancellationToken cancellationToken) =>
-        AddPresetOverridesAsync(
-            [
-                new CustomDnsOverrideRule { DomainPattern = "www.google.com", Kind = DnsOverrideKind.Cname, Target = SafeSearchDnsCatalog.GoogleSafeSearchTarget, MirrorToHosts = false }
-            ],
-            cancellationToken);
-
-    [RelayCommand]
-    private async Task AddYouTubeUnrestrictedOverrideAsync(CancellationToken cancellationToken)
+    private async Task<bool> ApplyYouTubeModeCoreAsync(CancellationToken cancellationToken)
     {
-        var nextList = _localPolicy.Configuration.Dns.CustomOverrides
-            .Where(r => !string.Equals(r.DomainPattern, "youtube.com", StringComparison.OrdinalIgnoreCase) &&
-                        !string.Equals(r.DomainPattern, "*.youtube.com", StringComparison.OrdinalIgnoreCase))
-            .OrderBy(r => r.DomainPattern, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        SelectedYouTubeMode = YouTubeRestrictionMode.Unrestricted;
-        var nextBh = _localPolicy.Configuration.BrowserHardening with { YouTubeMode = YouTubeRestrictionMode.Unrestricted };
+        if (IsBusy) return false;
 
         await _ipcGate.WaitAsync(cancellationToken);
         IsBusy = true;
         try
         {
-            var r1 = await SendSingleAsync(IpcCommandType.SetDnsCustomOverrides, nextList, cancellationToken);
-            var r2 = await SendSingleAsync(IpcCommandType.SetBrowserHardening, nextBh, cancellationToken);
-            var msg = string.Join(" | ", new[] { r1.Message, r2.Message }.Where(s => !string.IsNullOrWhiteSpace(s)).Distinct());
-            var queued = msg.Contains("queued", StringComparison.OrdinalIgnoreCase) || msg.Contains("cooldown", StringComparison.OrdinalIgnoreCase);
-            SetFeedback(string.IsNullOrWhiteSpace(msg) ? "YouTube switched to Unrestricted." : msg,
-                (!r1.Ok || !r2.Ok) ? "Error" : (queued ? "Warning" : "Success"));
-            if (r1.Ok || r2.Ok)
+            var (ok, error, queued, messages) = await ApplyYouTubeModeInternalAsync(cancellationToken);
+            if (!ok)
+            {
+                SetFeedback(error ?? "Failed to update YouTube Restricted Mode.", "Error");
+                return false;
+            }
+
+            var msg = string.Join(" | ", messages.Distinct());
+            SetFeedback(
+                string.IsNullOrWhiteSpace(msg) ? $"YouTube Restricted Mode updated ({SelectedYouTubeMode})." : msg,
+                queued ? "Warning" : "Success");
+
+            _dirtySections.Remove("YouTubeMode");
+            _preserveUnsavedOtherSections = true;
+            try
             {
                 await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
             }
+            finally
+            {
+                _preserveUnsavedOtherSections = false;
+            }
+
+            return true;
         }
         catch (Exception ex)
         {
             SetFeedback($"IPC error: {ex.Message}", "Error");
+            return false;
         }
         finally
         {
@@ -2312,17 +2491,77 @@ public sealed partial class MainViewModel : ObservableObject
         }
     }
 
-    private Task AddPresetOverridesAsync(IReadOnlyList<CustomDnsOverrideRule> presets, CancellationToken cancellationToken)
+    private async Task<(bool Ok, string? Error, bool Queued, List<string> Messages)> ApplyYouTubeModeInternalAsync(
+        CancellationToken cancellationToken)
     {
-        var map = _localPolicy.Configuration.Dns.CustomOverrides
-            .ToDictionary(r => r.DomainPattern, StringComparer.OrdinalIgnoreCase);
-        foreach (var p in presets)
+        var messages = new List<string>();
+        var anyQueued = false;
+
+        var nextBh = _localPolicy.Configuration.BrowserHardening with { YouTubeMode = SelectedYouTubeMode };
+        var bhResp = await SendSingleAsync(IpcCommandType.SetBrowserHardening, nextBh, cancellationToken);
+        if (!bhResp.Ok)
         {
-            map[p.DomainPattern] = p;
+            return (false, bhResp.Message ?? "Failed to update YouTube Restricted Mode.", false, messages);
+        }
+        if (!string.IsNullOrWhiteSpace(bhResp.Message))
+        {
+            messages.Add(bhResp.Message);
+            if (bhResp.Message.Contains("queued", StringComparison.OrdinalIgnoreCase) ||
+                bhResp.Message.Contains("cooldown", StringComparison.OrdinalIgnoreCase))
+            {
+                anyQueued = true;
+            }
         }
 
-        var nextList = map.Values.OrderBy(r => r.DomainPattern, StringComparer.OrdinalIgnoreCase).ToList();
-        return SendMutationAsync(IpcCommandType.SetDnsCustomOverrides, nextList, cancellationToken);
+        // Clean up or upgrade legacy manual CustomOverrides entries for YouTube if present so older configs stay consistent.
+        var currentOverrides = _localPolicy.Configuration.Dns.CustomOverrides;
+        static bool IsLegacyYouTubePresetRule(CustomDnsOverrideRule r) =>
+            (string.Equals(r.DomainPattern, "youtube.com", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(r.DomainPattern, "*.youtube.com", StringComparison.OrdinalIgnoreCase)) &&
+            r.Kind == DnsOverrideKind.Cname &&
+            (string.Equals(r.Target, SafeSearchDnsCatalog.YouTubeStrictTarget, StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(r.Target, SafeSearchDnsCatalog.YouTubeModerateTarget, StringComparison.OrdinalIgnoreCase));
+
+        List<CustomDnsOverrideRule>? updatedOverrides = null;
+        if (SelectedYouTubeMode == YouTubeRestrictionMode.Unrestricted && currentOverrides.Any(IsLegacyYouTubePresetRule))
+        {
+            updatedOverrides = currentOverrides
+                .Where(r => !IsLegacyYouTubePresetRule(r))
+                .OrderBy(r => r.DomainPattern, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+        else if (SelectedYouTubeMode == YouTubeRestrictionMode.Strict &&
+                 currentOverrides.Any(r => IsLegacyYouTubePresetRule(r) &&
+                                           string.Equals(r.Target, SafeSearchDnsCatalog.YouTubeModerateTarget, StringComparison.OrdinalIgnoreCase)))
+        {
+            updatedOverrides = currentOverrides
+                .Select(r => IsLegacyYouTubePresetRule(r) &&
+                             string.Equals(r.Target, SafeSearchDnsCatalog.YouTubeModerateTarget, StringComparison.OrdinalIgnoreCase)
+                    ? r with { Target = SafeSearchDnsCatalog.YouTubeStrictTarget }
+                    : r)
+                .OrderBy(r => r.DomainPattern, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
+        if (updatedOverrides is not null)
+        {
+            var ovResp = await SendSingleAsync(IpcCommandType.SetDnsCustomOverrides, updatedOverrides, cancellationToken);
+            if (!ovResp.Ok)
+            {
+                return (false, ovResp.Message ?? "Failed to synchronize legacy YouTube DNS overrides.", anyQueued, messages);
+            }
+            if (!string.IsNullOrWhiteSpace(ovResp.Message))
+            {
+                messages.Add(ovResp.Message);
+                if (ovResp.Message.Contains("queued", StringComparison.OrdinalIgnoreCase) ||
+                    ovResp.Message.Contains("cooldown", StringComparison.OrdinalIgnoreCase))
+                {
+                    anyQueued = true;
+                }
+            }
+        }
+
+        return (true, null, anyQueued, messages);
     }
 
     [RelayCommand]
@@ -2381,7 +2620,7 @@ public sealed partial class MainViewModel : ObservableObject
 
     private Task<bool> ApplyBrowserHardeningCoreAsync(CancellationToken cancellationToken)
     {
-        var forced = SplitTokens(ForcedExtensionsInput);
+        var forced = SplitRulesSmart(ForcedExtensionsInput);
         var allowed = new HashSet<ManagedBrowserKind>();
         if (AllowChromeBrowser) allowed.Add(ManagedBrowserKind.Chrome);
         if (AllowEdgeBrowser) allowed.Add(ManagedBrowserKind.Edge);
@@ -2403,7 +2642,7 @@ public sealed partial class MainViewModel : ObservableObject
             ForceBrowserDoH = ForceBrowserDoH,
             BlockInstallerDownloads = BlockInstallerDownloads,
             LockSafeSearchUrlParameters = LockSafeSearchUrlParameters,
-            YouTubeMode = SelectedYouTubeMode,
+            YouTubeMode = _localPolicy.Configuration.BrowserHardening.YouTubeMode,
             AllowedManagedBrowsers = allowed,
             ForcedExtensions = forced
         };
@@ -2425,9 +2664,9 @@ public sealed partial class MainViewModel : ObservableObject
 
         var dto = new AppBlockerUpdateDto(
             NewAppGuard: SelectedNewAppGuard,
-            AlwaysBlockedAppIdentifiers: [.. SplitTokens(AlwaysBlockedAppsInput)],
-            BlockedAppIdentifiers: [.. SplitTokens(FocusBlockedAppsInput)],
-            ApprovedAppIdentifiers: [.. SplitTokens(ApprovedAppsInput)],
+            AlwaysBlockedAppIdentifiers: [.. SplitRulesSmart(AlwaysBlockedAppsInput)],
+            BlockedAppIdentifiers: [.. SplitRulesSmart(FocusBlockedAppsInput)],
+            ApprovedAppIdentifiers: [.. SplitRulesSmart(ApprovedAppsInput)],
             FocusModeEnabled: FocusModeEnabled,
             BlockUnsignedOrTamperedApps: BlockUnsignedOrTamperedApps);
         return SendMutationAsync(IpcCommandType.SetAppBlocker, dto, cancellationToken);
@@ -2478,6 +2717,7 @@ public sealed partial class MainViewModel : ObservableObject
 
     private async Task<bool> ApplyShieldsCoreCoreAsync(CancellationToken cancellationToken)
     {
+        if (IsBusy) return false;
         if (ServiceDaclHardeningEnabled &&
             !_localPolicy.Configuration.Shields.ServiceDaclHardeningEnabled &&
             !Confirm("Confirm CoreGuard Service Protection", "Locking CoreGuardService permissions stops even administrators from stopping CoreGuardService or altering its Windows service registry keys until unlocked after cooldown. Continue?"))
@@ -2485,45 +2725,93 @@ public sealed partial class MainViewModel : ObservableObject
             return false;
         }
 
-        var dto = new ShieldsCoreUpdateDto(
-            ServiceDaclHardeningEnabled: ServiceDaclHardeningEnabled,
-            SafeModeRegistrationEnabled: SafeModeRegistrationEnabled,
-            SystemTimeAndAuthProtectionEnabled: SystemTimeAndAuthProtectionEnabled,
-            BlockShellsAndAdminToolsWhenLocked: BlockShellsAndAdminToolsWhenLocked,
-            LockEnforcementFilesImmutable: LockEnforcementFilesImmutable,
-            BlockVpnAndProxyAppsWhenLocked: BlockVpnAndProxyAppsWhenLocked,
-            ProtectSensitiveSettingsPanesWhenLocked: ProtectSensitiveSettingsPanesWhenLocked,
-            BlockedSettingsItems: [.. SplitLines(BlockedSettingsItemsInput)],
-            BlockVirtualizationAndWslWhenLocked: BlockVirtualizationAndWslWhenLocked,
-            CliSelfProtectionLevel: SelectedCliSelfProtectionLevel,
-            BlockUsbBootAndDiskToolsWhenLocked: BlockUsbBootAndDiskToolsWhenLocked,
-            BlockRemovableUsbStorageWhenLocked: BlockRemovableUsbStorageWhenLocked,
-            ProtectRecoveryAndBootEntryWhenLocked: ProtectRecoveryAndBootEntryWhenLocked);
-        var ok = await SendMutationAsync(IpcCommandType.SetShieldsCore, dto, cancellationToken);
-        if (!ok)
+        await _ipcGate.WaitAsync(cancellationToken);
+        IsBusy = true;
+        var messages = new List<string>();
+        var anyQueued = false;
+        try
         {
+            var dto = new ShieldsCoreUpdateDto(
+                ServiceDaclHardeningEnabled: ServiceDaclHardeningEnabled,
+                SafeModeRegistrationEnabled: SafeModeRegistrationEnabled,
+                SystemTimeAndAuthProtectionEnabled: SystemTimeAndAuthProtectionEnabled,
+                BlockShellsAndAdminToolsWhenLocked: BlockShellsAndAdminToolsWhenLocked,
+                LockEnforcementFilesImmutable: LockEnforcementFilesImmutable,
+                BlockVpnAndProxyAppsWhenLocked: BlockVpnAndProxyAppsWhenLocked,
+                ProtectSensitiveSettingsPanesWhenLocked: ProtectSensitiveSettingsPanesWhenLocked,
+                BlockedSettingsItems: [.. SplitLines(BlockedSettingsItemsInput)],
+                BlockVirtualizationAndWslWhenLocked: BlockVirtualizationAndWslWhenLocked,
+                CliSelfProtectionLevel: SelectedCliSelfProtectionLevel,
+                BlockUsbBootAndDiskToolsWhenLocked: BlockUsbBootAndDiskToolsWhenLocked,
+                BlockRemovableUsbStorageWhenLocked: BlockRemovableUsbStorageWhenLocked,
+                ProtectRecoveryAndBootEntryWhenLocked: ProtectRecoveryAndBootEntryWhenLocked);
+            var shieldsResp = await SendSingleAsync(IpcCommandType.SetShieldsCore, dto, cancellationToken);
+            if (!shieldsResp.Ok)
+            {
+                SetFeedback(shieldsResp.Message ?? "Failed to update System Shields.", "Error");
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(shieldsResp.Message))
+            {
+                messages.Add(shieldsResp.Message);
+                if (shieldsResp.Message.Contains("queued", StringComparison.OrdinalIgnoreCase) ||
+                    shieldsResp.Message.Contains("cooldown", StringComparison.OrdinalIgnoreCase))
+                {
+                    anyQueued = true;
+                }
+            }
+
+            var desiredAllowedTools = SplitRulesSmart(ExemptShellTokensInput);
+            var curOsLocks = _localPolicy.Configuration.Shields.OsTamperLocks;
+            if (!desiredAllowedTools.SetEquals(curOsLocks.ExemptShellAndAdminTokens))
+            {
+                var osResp = await SendSingleAsync(
+                    IpcCommandType.SetOsTamperLocks,
+                    curOsLocks with { ExemptShellAndAdminTokens = desiredAllowedTools },
+                    cancellationToken);
+                if (!osResp.Ok)
+                {
+                    SetFeedback(osResp.Message ?? "Failed to update Allowed Developer Tools.", "Error");
+                    return false;
+                }
+
+                if (!string.IsNullOrWhiteSpace(osResp.Message))
+                {
+                    messages.Add(osResp.Message);
+                    if (osResp.Message.Contains("queued", StringComparison.OrdinalIgnoreCase) ||
+                        osResp.Message.Contains("cooldown", StringComparison.OrdinalIgnoreCase))
+                    {
+                        anyQueued = true;
+                    }
+                }
+            }
+
+            SetFeedback(string.Join(" | ", messages.Distinct()), anyQueued ? "Warning" : "Success");
+            _dirtySections.Remove("Shields");
+            _dirtySections.Remove("OsLocks");
+            _preserveUnsavedOtherSections = true;
+            try
+            {
+                await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+            }
+            finally
+            {
+                _preserveUnsavedOtherSections = false;
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            SetFeedback($"IPC error: {ex.Message}", "Error");
             return false;
         }
-
-        var shieldsFeedback = ActionFeedbackMessage;
-        var desiredAllowedTools = SplitTokens(ExemptShellTokensInput);
-        var curOsLocks = _localPolicy.Configuration.Shields.OsTamperLocks;
-        if (!desiredAllowedTools.SetEquals(curOsLocks.ExemptShellAndAdminTokens))
+        finally
         {
-            var osOk = await SendMutationAsync(
-                IpcCommandType.SetOsTamperLocks,
-                curOsLocks with { ExemptShellAndAdminTokens = desiredAllowedTools },
-                cancellationToken);
-            if (osOk &&
-                shieldsFeedback.Contains("immediately", StringComparison.OrdinalIgnoreCase) &&
-                ActionFeedbackMessage.Contains("queued", StringComparison.OrdinalIgnoreCase))
-            {
-                SetFeedback("System Shields tightening applied immediately; Allowed Developer Tools change queued behind cooldown.", "Warning");
-            }
-            return osOk;
+            IsBusy = false;
+            _ipcGate.Release();
         }
-
-        return true;
     }
 
     [RelayCommand]
@@ -2580,7 +2868,7 @@ public sealed partial class MainViewModel : ObservableObject
         {
             Enabled = DailyAllowanceEnabled,
             DailyBudgetMinutes = budget,
-            EligibleAppIdentifiers = SplitTokens(DailyAllowanceEligibleAppsInput)
+            EligibleAppIdentifiers = SplitRulesSmart(DailyAllowanceEligibleAppsInput)
         };
         return SendMutationAsync(IpcCommandType.SetDailyAllowance, cfg, cancellationToken);
     }
@@ -2682,8 +2970,8 @@ public sealed partial class MainViewModel : ObservableObject
             CommandPromptLock = SelectedCommandPromptLock,
             HideRunDialog = HideRunDialog,
             DisableControlPanelAndSettings = DisableControlPanelAndSettings,
-            ExemptShellAndAdminTokens = SplitTokens(ExemptShellTokensInput),
-            CustomBlockedProcessTokens = SplitTokens(CustomBlockedProcessTokensInput)
+            ExemptShellAndAdminTokens = SplitRulesSmart(ExemptShellTokensInput),
+            CustomBlockedProcessTokens = SplitRulesSmart(CustomBlockedProcessTokensInput)
         };
         return SendMutationAsync(IpcCommandType.SetOsTamperLocks, opts, cancellationToken);
     }
@@ -2707,8 +2995,8 @@ public sealed partial class MainViewModel : ObservableObject
             BlockUnmanagedBrowsers = AppLockerBlockUnmanagedBrowsers,
             BlockAlwaysBlockedApps = AppLockerBlockAlwaysBlockedApps,
             BlockShellsAndAdminTools = AppLockerBlockShells,
-            CustomDenyPaths = SplitTokens(AppLockerCustomDenyPathsInput),
-            CustomAllowPaths = SplitTokens(AppLockerCustomAllowPathsInput)
+            CustomDenyPaths = SplitLines(AppLockerCustomDenyPathsInput),
+            CustomAllowPaths = SplitLines(AppLockerCustomAllowPathsInput)
         };
         return SendMutationAsync(IpcCommandType.SetAppLockerOptions, opts, cancellationToken);
     }
@@ -2825,7 +3113,7 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private void VerifyReleasePackage()
+    private async Task VerifyReleasePackageAsync(CancellationToken cancellationToken)
     {
         try
         {
@@ -2837,18 +3125,29 @@ public sealed partial class MainViewModel : ObservableObject
                 return;
             }
 
-            var envBytes = File.ReadAllBytes(envPath);
+            var pkgPath = ReleasePackagePathInput.Trim();
             var keyB64 = string.IsNullOrWhiteSpace(ReleasePublicKeyInput)
                 ? CoreGuardConstants.ReleaseSigningPublicKeyBase64
                 : ReleasePublicKeyInput.Trim();
             var currentInstalled = typeof(MainViewModel).Assembly.GetName().Version is { } asmVer
                 ? $"{asmVer.Major}.{asmVer.Minor}.{asmVer.Build}"
                 : null;
-            var manifest = ReleaseSignatureVerifier.VerifyEnvelopeBytes(envBytes, keyB64, currentInstalled);
 
-            var pkgPath = ReleasePackagePathInput.Trim();
-            if (!string.IsNullOrWhiteSpace(pkgPath) && File.Exists(pkgPath))
+            var (summaryText, tone) = await Task.Run(() =>
             {
+                var envBytes = File.ReadAllBytes(envPath);
+                var manifest = ReleaseSignatureVerifier.VerifyEnvelopeBytes(envBytes, keyB64, currentInstalled);
+
+                if (string.IsNullOrWhiteSpace(pkgPath))
+                {
+                    return ($"Envelope VERIFIED OK: v{manifest.Version} (Build #{manifest.BuildNumber}, {manifest.GitlabProject}).", "Success");
+                }
+
+                if (!File.Exists(pkgPath))
+                {
+                    return ($"Verification FAILED: Selected release package file was not found ({pkgPath}).", "Error");
+                }
+
                 var pkgName = Path.GetFileName(pkgPath);
                 var actualHex = ReleaseSignatureVerifier.ComputeFileSha256Hex(pkgPath);
                 var matchedZipRuntime = manifest.ZipSha256ByRuntime?
@@ -2864,19 +3163,14 @@ public sealed partial class MainViewModel : ObservableObject
 
                 if (matchedRole is not null)
                 {
-                    ReleaseVerificationResultText = $"VERIFIED OK: Ed25519 + SHA-256 matched v{manifest.Version} ({matchedRole}).";
+                    return ($"VERIFIED OK: Ed25519 + SHA-256 matched v{manifest.Version} ({matchedRole}).", "Success");
                 }
-                else
-                {
-                    ReleaseVerificationResultText = $"Envelope OK (v{manifest.Version} #{manifest.BuildNumber}); '{pkgName}' SHA-256 ({actualHex[..16]}...) is not listed in App/Service/Agent/Installer/ZIP hashes.";
-                }
-            }
-            else
-            {
-                ReleaseVerificationResultText = $"Envelope VERIFIED OK: v{manifest.Version} (Build #{manifest.BuildNumber}, {manifest.GitlabProject}).";
-            }
 
-            SetFeedback(ReleaseVerificationResultText, "Success");
+                return ($"Verification FAILED: Envelope OK (v{manifest.Version} #{manifest.BuildNumber}), but '{pkgName}' SHA-256 ({actualHex[..16]}...) does NOT match any signed binary/installer/ZIP in manifest.", "Error");
+            }, cancellationToken);
+
+            ReleaseVerificationResultText = summaryText;
+            SetFeedback(summaryText, tone);
         }
         catch (Exception ex)
         {
@@ -3059,7 +3353,21 @@ public sealed partial class MainViewModel : ObservableObject
             SetFeedback(msg, tone);
             if (resp.Ok)
             {
-                await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+                var savedSection = GetDirtySectionForCommand(command);
+                if (savedSection is not null)
+                {
+                    _dirtySections.Remove(savedSection);
+                }
+
+                _preserveUnsavedOtherSections = true;
+                try
+                {
+                    await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+                }
+                finally
+                {
+                    _preserveUnsavedOtherSections = false;
+                }
             }
 
             return resp.Ok;
@@ -3076,9 +3384,72 @@ public sealed partial class MainViewModel : ObservableObject
         }
     }
 
+    private static string? GetDirtySectionForCommand(IpcCommandType command) => command switch
+    {
+        IpcCommandType.SetCooldownSettings => "Cooldown",
+        IpcCommandType.SetDemoteAdminWhileLocked => "AdminDemotion",
+        IpcCommandType.SetOsTamperLocks => "OsLocks",
+        IpcCommandType.SetAppLockerOptions => "AppLocker",
+        IpcCommandType.SetShieldsCore => "Shields",
+        IpcCommandType.SetDnsEnabled or IpcCommandType.SetFirewallMode or IpcCommandType.SetDnsProvider or
+        IpcCommandType.SetDnsOptions or IpcCommandType.SetDnsAllowedDomains or IpcCommandType.SetDnsCustomOverrides or
+        IpcCommandType.SetNetworkBlockedApps => "Dns",
+        IpcCommandType.SetWebFilter => "WebFilter",
+        IpcCommandType.SetBrowserHardening => "BrowserHardening",
+        IpcCommandType.SetBlockNotificationMode => "BlockNotifications",
+        IpcCommandType.SetAppBlocker => "AppBlocker",
+        IpcCommandType.SetDailySchedule => "DailySchedule",
+        IpcCommandType.SetDailyAllowance => "DailyAllowance",
+        _ => null
+    };
+
     private static HashSet<string> SplitTokens(string raw) =>
         raw.Split([',', ';', '\n', '\r'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    private static HashSet<string> SplitRulesSmart(string raw)
+    {
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rawLine in raw.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (string.IsNullOrWhiteSpace(rawLine))
+            {
+                continue;
+            }
+
+            var isStructuredRule =
+                rawLine.Contains('\\') ||
+                rawLine.Contains('/') ||
+                rawLine.Contains("://", StringComparison.Ordinal) ||
+                rawLine.StartsWith("signer:", StringComparison.OrdinalIgnoreCase) ||
+                rawLine.StartsWith("auto:", StringComparison.OrdinalIgnoreCase) ||
+                rawLine.StartsWith("path:", StringComparison.OrdinalIgnoreCase) ||
+                rawLine.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) ||
+                rawLine.StartsWith("thumbprint:", StringComparison.OrdinalIgnoreCase) ||
+                rawLine.StartsWith("firefox:", StringComparison.OrdinalIgnoreCase) ||
+                rawLine.StartsWith("chrome:", StringComparison.OrdinalIgnoreCase) ||
+                rawLine.StartsWith("edge:", StringComparison.OrdinalIgnoreCase);
+
+            if (isStructuredRule)
+            {
+                result.Add(rawLine);
+                continue;
+            }
+
+            foreach (var part in rawLine.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (!string.IsNullOrWhiteSpace(part))
+                {
+                    result.Add(part);
+                }
+            }
+        }
+
+        return result;
+    }
+
+    private static string JoinRuleLines(IEnumerable<string> values) =>
+        string.Join(Environment.NewLine, values.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
 
     private void ApplyPolicySnapshot(PolicyEngine snapshot, bool overwriteUserEdits)
     {
@@ -3275,133 +3646,182 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
-        StandardDelayMinutesText = ((int)Math.Round(snapshot.Cooldown.StandardDelay.TotalMinutes)).ToString(CultureInfo.InvariantCulture);
-        CriticalDelayHoursText = snapshot.Cooldown.CriticalMinimumDelay.TotalHours.ToString("0.#", CultureInfo.InvariantCulture);
-        PermitDirectTightening = snapshot.Cooldown.PermitDirectTightening;
+        bool ShouldHydrateSection(string section) =>
+            !_preserveUnsavedOtherSections || !_dirtySections.Contains(section);
 
-        DemoteAdminWhileLocked = shields.DemoteAdminWhileLocked;
-        ServiceDaclHardeningEnabled = shields.ServiceDaclHardeningEnabled;
-        SafeModeRegistrationEnabled = shields.SafeModeRegistrationEnabled;
-        SystemTimeAndAuthProtectionEnabled = shields.SystemTimeAndAuthProtectionEnabled;
-        BlockShellsAndAdminToolsWhenLocked = shields.BlockShellsAndAdminToolsWhenLocked;
-        LockEnforcementFilesImmutable = shields.LockEnforcementFilesImmutable;
-        BlockVpnAndProxyAppsWhenLocked = shields.BlockVpnAndProxyAppsWhenLocked;
-        ProtectSensitiveSettingsPanesWhenLocked = shields.ProtectSensitiveSettingsPanesWhenLocked;
-        BlockVirtualizationAndWslWhenLocked = shields.BlockVirtualizationAndWslWhenLocked;
-        BlockUsbBootAndDiskToolsWhenLocked = shields.BlockUsbBootAndDiskToolsWhenLocked;
-        BlockRemovableUsbStorageWhenLocked = shields.BlockRemovableUsbStorageWhenLocked;
-        ProtectRecoveryAndBootEntryWhenLocked = shields.ProtectRecoveryAndBootEntryWhenLocked;
-        SelectedCliSelfProtectionLevel = shields.CliSelfProtectionLevel;
-        BlockedSettingsItemsInput = string.Join(Environment.NewLine, shields.BlockedSettingsItems.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
-        SyncSettingsCheckboxesFromInput(BlockedSettingsItemsInput);
-
-        var osLocks = shields.OsTamperLocks;
-        DisableTaskManager = osLocks.DisableTaskManager;
-        DisableRegistryTools = osLocks.DisableRegistryTools;
-        SelectedCommandPromptLock = osLocks.CommandPromptLock;
-        HideRunDialog = osLocks.HideRunDialog;
-        DisableControlPanelAndSettings = osLocks.DisableControlPanelAndSettings;
-        ExemptShellTokensInput = string.Join(", ", osLocks.ExemptShellAndAdminTokens);
-        CustomBlockedProcessTokensInput = string.Join(", ", osLocks.CustomBlockedProcessTokens);
-
-        var appLocker = shields.AppLocker;
-        SelectedAppLockerMode = appLocker.Mode;
-        AppLockerBlockUnmanagedBrowsers = appLocker.BlockUnmanagedBrowsers;
-        AppLockerBlockAlwaysBlockedApps = appLocker.BlockAlwaysBlockedApps;
-        AppLockerBlockShells = appLocker.BlockShellsAndAdminTools;
-        AppLockerCustomDenyPathsInput = string.Join(", ", appLocker.CustomDenyPaths);
-        AppLockerCustomAllowPathsInput = string.Join(", ", appLocker.CustomAllowPaths);
-
-        var dns = snapshot.Configuration.Dns;
-        DnsEnforcementEnabled = dns.Enabled;
-        if (dns.Provider.Kind == DnsProviderKind.CustomDoH)
+        if (ShouldHydrateSection("Cooldown"))
         {
-            UseCustomDohProvider = true;
-            CustomDohNameInput = dns.Provider.DisplayName;
-            CustomDohUrlInput = dns.Provider.ServerUrl;
-            CustomDohIpsInput = string.Join(", ", dns.Provider.ServerAddresses);
+            StandardDelayMinutesText = Math.Round(snapshot.Cooldown.StandardDelay.TotalMinutes, 4).ToString("0.####", CultureInfo.InvariantCulture);
+            CriticalDelayMinutesText = Math.Round(snapshot.Cooldown.CriticalMinimumDelay.TotalMinutes, 4).ToString("0.####", CultureInfo.InvariantCulture);
+            PermitDirectTightening = snapshot.Cooldown.PermitDirectTightening;
+        }
+
+        if (ShouldHydrateSection("AdminDemotion"))
+        {
+            DemoteAdminWhileLocked = shields.DemoteAdminWhileLocked;
+        }
+
+        if (ShouldHydrateSection("Shields"))
+        {
+            ServiceDaclHardeningEnabled = shields.ServiceDaclHardeningEnabled;
+            SafeModeRegistrationEnabled = shields.SafeModeRegistrationEnabled;
+            SystemTimeAndAuthProtectionEnabled = shields.SystemTimeAndAuthProtectionEnabled;
+            BlockShellsAndAdminToolsWhenLocked = shields.BlockShellsAndAdminToolsWhenLocked;
+            LockEnforcementFilesImmutable = shields.LockEnforcementFilesImmutable;
+            BlockVpnAndProxyAppsWhenLocked = shields.BlockVpnAndProxyAppsWhenLocked;
+            ProtectSensitiveSettingsPanesWhenLocked = shields.ProtectSensitiveSettingsPanesWhenLocked;
+            BlockVirtualizationAndWslWhenLocked = shields.BlockVirtualizationAndWslWhenLocked;
+            BlockUsbBootAndDiskToolsWhenLocked = shields.BlockUsbBootAndDiskToolsWhenLocked;
+            BlockRemovableUsbStorageWhenLocked = shields.BlockRemovableUsbStorageWhenLocked;
+            ProtectRecoveryAndBootEntryWhenLocked = shields.ProtectRecoveryAndBootEntryWhenLocked;
+            SelectedCliSelfProtectionLevel = shields.CliSelfProtectionLevel;
+            BlockedSettingsItemsInput = string.Join(Environment.NewLine, shields.BlockedSettingsItems.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+            SyncSettingsCheckboxesFromInput(BlockedSettingsItemsInput);
+        }
+
+        if (ShouldHydrateSection("OsLocks"))
+        {
+            var osLocks = shields.OsTamperLocks;
+            DisableTaskManager = osLocks.DisableTaskManager;
+            DisableRegistryTools = osLocks.DisableRegistryTools;
+            SelectedCommandPromptLock = osLocks.CommandPromptLock;
+            HideRunDialog = osLocks.HideRunDialog;
+            DisableControlPanelAndSettings = osLocks.DisableControlPanelAndSettings;
+            ExemptShellTokensInput = JoinRuleLines(osLocks.ExemptShellAndAdminTokens);
+            CustomBlockedProcessTokensInput = JoinRuleLines(osLocks.CustomBlockedProcessTokens);
+        }
+
+        if (ShouldHydrateSection("AppLocker"))
+        {
+            var appLocker = shields.AppLocker;
+            SelectedAppLockerMode = appLocker.Mode;
+            AppLockerBlockUnmanagedBrowsers = appLocker.BlockUnmanagedBrowsers;
+            AppLockerBlockAlwaysBlockedApps = appLocker.BlockAlwaysBlockedApps;
+            AppLockerBlockShells = appLocker.BlockShellsAndAdminTools;
+            AppLockerCustomDenyPathsInput = JoinRuleLines(appLocker.CustomDenyPaths);
+            AppLockerCustomAllowPathsInput = JoinRuleLines(appLocker.CustomAllowPaths);
+        }
+
+        if (ShouldHydrateSection("Dns"))
+        {
+            var dns = snapshot.Configuration.Dns;
+            DnsEnforcementEnabled = dns.Enabled;
+            if (dns.Provider.Kind == DnsProviderKind.CustomDoH)
+            {
+                UseCustomDohProvider = true;
+                CustomDohNameInput = dns.Provider.DisplayName;
+                CustomDohUrlInput = dns.Provider.ServerUrl;
+                CustomDohIpsInput = string.Join(", ", dns.Provider.ServerAddresses);
+            }
+            else
+            {
+                UseCustomDohProvider = false;
+                SelectedDnsProvider = DnsPresets.FirstOrDefault(p => p.Kind == dns.Provider.Kind) ?? DnsProvider.CleanBrowsingFamily;
+            }
+            SelectedFirewallMode = dns.FirewallMode;
+            AutoBindInterfaceDns = dns.AutoBindInterfaceDns;
+            EnforceSafeSearchAtDns = dns.EnforceSafeSearchAtDns;
+            BlockQuicAndDohBypassIps = dns.BlockQuicAndDohBypassIps;
+            BlockVpnTunnelPorts = dns.BlockVpnTunnelPorts;
+            DisableSmhnr = dns.DisableSmartMultiHomedNameResolution;
+            CaptivePortalBypassAllowed = dns.CaptivePortalBypassAllowed;
+            RemoteListsEnabled = snapshot.Configuration.RemoteLists.Enabled;
+            DnsAllowedDomainsInput = string.Join(", ", dns.AllowedDomains.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        }
+
+        if (ShouldHydrateSection("WebFilter"))
+        {
+            var wf = snapshot.Configuration.WebFilter;
+            BlockedDomainsInput = string.Join(", ", wf.BlockedDomains.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+            AllowedWebPatternsInput = string.Join(", ", wf.AllowedWebPatterns.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+            BlockedKeywordsInput = string.Join(", ", wf.BlockedKeywords.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+            IgnoredKeywordsInput = string.Join(", ", wf.IgnoredKeywords.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+            SafeSearchEnforced = wf.SafeSearchEnforced;
+            HostsProtectionEnabled = wf.HostsProtectionEnabled;
+            AutoTrustSafeWindowsApps = wf.AutoTrustSafeWindowsApps;
+            ScanTypedTextFields = wf.ScanTypedTextFields;
+            TrustedScannerAppsInput = JoinRuleLines(wf.TrustedScannerAppIdentifiers);
+            SelectedSearchEngineMode = wf.SearchEngineMode;
+            SelectedKeywordScope = wf.KeywordScope;
+            RemoteListsEnabled = snapshot.Configuration.RemoteLists.Enabled;
+
+            foreach (var item in CategoryPackItems)
+            {
+                item.IsEnabled = wf.EnabledCategoryPacks.Contains(item.Pack);
+            }
+
+            var mixedLookup = wf.MixedServiceBlocks.ToDictionary(m => m.Service, m => m.Scope);
+            foreach (var item in MixedServiceItems)
+            {
+                item.Scope = mixedLookup.TryGetValue(item.Service, out var sc) ? sc : MixedServiceScope.Off;
+            }
+        }
+
+        if (ShouldHydrateSection("BrowserHardening"))
+        {
+            var bh = snapshot.Configuration.BrowserHardening;
+            ManagedBrowsersEnabled = bh.ManagedBrowsersEnabled;
+            DisableIncognito = bh.DisableIncognito;
+            DisableHistoryDeletion = bh.DisableHistoryDeletion;
+            DisableGuestAndProfileCreation = bh.DisableGuestAndProfileCreation;
+            DisableDeveloperTools = bh.DisableDeveloperTools;
+            BlockInternalEscapeRoutes = bh.BlockInternalBrowserEscapeRoutes;
+            BlockUnmanagedBrowsers = bh.BlockUnmanagedBrowsers;
+            BlockEmbeddedWebViewApps = bh.BlockEmbeddedWebViewApps;
+            ProtectForcedExtensionSettingsOnDisk = bh.ProtectForcedExtensionSettingsOnDisk;
+            TextOnlyNoImagesMode = bh.TextOnlyNoImagesMode;
+            ForceBrowserDoH = bh.ForceBrowserDoH;
+            BlockInstallerDownloads = bh.BlockInstallerDownloads;
+            LockSafeSearchUrlParameters = bh.LockSafeSearchUrlParameters;
+            AllowChromeBrowser = bh.AllowedManagedBrowsers.Contains(ManagedBrowserKind.Chrome);
+            AllowEdgeBrowser = bh.AllowedManagedBrowsers.Contains(ManagedBrowserKind.Edge);
+            AllowBraveBrowser = bh.AllowedManagedBrowsers.Contains(ManagedBrowserKind.Brave);
+            AllowFirefoxBrowser = bh.AllowedManagedBrowsers.Contains(ManagedBrowserKind.Firefox);
+            ForcedExtensionsInput = JoinRuleLines(bh.ForcedExtensions);
+            RebuildForcedExtensionItems();
+        }
+
+        if (ShouldHydrateSection("YouTubeMode"))
+        {
+            SelectedYouTubeMode = snapshot.Configuration.BrowserHardening.YouTubeMode;
+        }
+
+        if (ShouldHydrateSection("AppBlocker"))
+        {
+            SelectedNewAppGuard = ab.NewAppGuard;
+            BlockUnsignedOrTamperedApps = ab.BlockUnsignedOrTamperedApps;
+            FocusModeEnabled = ab.FocusModeEnabled;
+            AlwaysBlockedAppsInput = JoinRuleLines(ab.AlwaysBlockedAppIdentifiers);
+            FocusBlockedAppsInput = JoinRuleLines(ab.BlockedAppIdentifiers);
+            ApprovedAppsInput = JoinRuleLines(ab.ApprovedAppIdentifiers);
+        }
+
+        if (ShouldHydrateSection("DailySchedule"))
+        {
+            ScheduleEnabled = ab.DailySchedule.Enabled;
+            ScheduleStartHourText = ab.DailySchedule.StartHour.ToString(CultureInfo.InvariantCulture);
+            ScheduleStartMinuteText = ab.DailySchedule.StartMinute.ToString(CultureInfo.InvariantCulture);
+            ScheduleEndHourText = ab.DailySchedule.EndHour.ToString(CultureInfo.InvariantCulture);
+            ScheduleEndMinuteText = ab.DailySchedule.EndMinute.ToString(CultureInfo.InvariantCulture);
+            ScheduleInternetBlackout = ab.DailySchedule.EnforcesInternetBlackout;
+            ScheduleFocusAppsAndWeb = ab.DailySchedule.EnforcesFocusAppsAndWeb;
+        }
+
+        if (ShouldHydrateSection("DailyAllowance"))
+        {
+            DailyAllowanceEnabled = ab.DailyAllowance.Enabled;
+            DailyAllowanceBudgetMinutesText = ab.DailyAllowance.DailyBudgetMinutes.ToString(CultureInfo.InvariantCulture);
+            DailyAllowanceEligibleAppsInput = JoinRuleLines(ab.DailyAllowance.EligibleAppIdentifiers);
+        }
+
+        if (_preserveUnsavedOtherSections)
+        {
+            UpdateDirtyBanner();
         }
         else
         {
-            UseCustomDohProvider = false;
-            SelectedDnsProvider = DnsPresets.FirstOrDefault(p => p.Kind == dns.Provider.Kind) ?? DnsProvider.CleanBrowsingFamily;
+            ClearDirtyState();
         }
-        SelectedFirewallMode = dns.FirewallMode;
-        AutoBindInterfaceDns = dns.AutoBindInterfaceDns;
-        EnforceSafeSearchAtDns = dns.EnforceSafeSearchAtDns;
-        BlockQuicAndDohBypassIps = dns.BlockQuicAndDohBypassIps;
-        BlockVpnTunnelPorts = dns.BlockVpnTunnelPorts;
-        DisableSmhnr = dns.DisableSmartMultiHomedNameResolution;
-        CaptivePortalBypassAllowed = dns.CaptivePortalBypassAllowed;
-        RemoteListsEnabled = snapshot.Configuration.RemoteLists.Enabled;
-        DnsAllowedDomainsInput = string.Join(", ", dns.AllowedDomains.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
-
-        var wf = snapshot.Configuration.WebFilter;
-        BlockedDomainsInput = string.Join(", ", wf.BlockedDomains.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
-        AllowedWebPatternsInput = string.Join(", ", wf.AllowedWebPatterns.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
-        BlockedKeywordsInput = string.Join(", ", wf.BlockedKeywords.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
-        IgnoredKeywordsInput = string.Join(", ", wf.IgnoredKeywords.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
-        SafeSearchEnforced = wf.SafeSearchEnforced;
-        HostsProtectionEnabled = wf.HostsProtectionEnabled;
-        AutoTrustSafeWindowsApps = wf.AutoTrustSafeWindowsApps;
-        ScanTypedTextFields = wf.ScanTypedTextFields;
-        TrustedScannerAppsInput = string.Join(", ", wf.TrustedScannerAppIdentifiers.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
-        SelectedSearchEngineMode = wf.SearchEngineMode;
-        SelectedKeywordScope = wf.KeywordScope;
-
-        foreach (var item in CategoryPackItems)
-        {
-            item.IsEnabled = wf.EnabledCategoryPacks.Contains(item.Pack);
-        }
-
-        var mixedLookup = wf.MixedServiceBlocks.ToDictionary(m => m.Service, m => m.Scope);
-        foreach (var item in MixedServiceItems)
-        {
-            item.Scope = mixedLookup.TryGetValue(item.Service, out var sc) ? sc : MixedServiceScope.Off;
-        }
-
-        var bh = snapshot.Configuration.BrowserHardening;
-        ManagedBrowsersEnabled = bh.ManagedBrowsersEnabled;
-        DisableIncognito = bh.DisableIncognito;
-        DisableHistoryDeletion = bh.DisableHistoryDeletion;
-        DisableGuestAndProfileCreation = bh.DisableGuestAndProfileCreation;
-        DisableDeveloperTools = bh.DisableDeveloperTools;
-        BlockInternalEscapeRoutes = bh.BlockInternalBrowserEscapeRoutes;
-        BlockUnmanagedBrowsers = bh.BlockUnmanagedBrowsers;
-        BlockEmbeddedWebViewApps = bh.BlockEmbeddedWebViewApps;
-        ProtectForcedExtensionSettingsOnDisk = bh.ProtectForcedExtensionSettingsOnDisk;
-        TextOnlyNoImagesMode = bh.TextOnlyNoImagesMode;
-        ForceBrowserDoH = bh.ForceBrowserDoH;
-        BlockInstallerDownloads = bh.BlockInstallerDownloads;
-        LockSafeSearchUrlParameters = bh.LockSafeSearchUrlParameters;
-        SelectedYouTubeMode = bh.YouTubeMode;
-        AllowChromeBrowser = bh.AllowedManagedBrowsers.Contains(ManagedBrowserKind.Chrome);
-        AllowEdgeBrowser = bh.AllowedManagedBrowsers.Contains(ManagedBrowserKind.Edge);
-        AllowBraveBrowser = bh.AllowedManagedBrowsers.Contains(ManagedBrowserKind.Brave);
-        AllowFirefoxBrowser = bh.AllowedManagedBrowsers.Contains(ManagedBrowserKind.Firefox);
-        ForcedExtensionsInput = string.Join(", ", bh.ForcedExtensions.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
-        RebuildForcedExtensionItems();
-
-        SelectedNewAppGuard = ab.NewAppGuard;
-        BlockUnsignedOrTamperedApps = ab.BlockUnsignedOrTamperedApps;
-        FocusModeEnabled = ab.FocusModeEnabled;
-        AlwaysBlockedAppsInput = string.Join(", ", ab.AlwaysBlockedAppIdentifiers.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
-        FocusBlockedAppsInput = string.Join(", ", ab.BlockedAppIdentifiers.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
-        ApprovedAppsInput = string.Join(", ", ab.ApprovedAppIdentifiers.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
-
-        ScheduleEnabled = ab.DailySchedule.Enabled;
-        ScheduleStartHourText = ab.DailySchedule.StartHour.ToString();
-        ScheduleStartMinuteText = ab.DailySchedule.StartMinute.ToString();
-        ScheduleEndHourText = ab.DailySchedule.EndHour.ToString();
-        ScheduleEndMinuteText = ab.DailySchedule.EndMinute.ToString();
-        ScheduleInternetBlackout = ab.DailySchedule.EnforcesInternetBlackout;
-        ScheduleFocusAppsAndWeb = ab.DailySchedule.EnforcesFocusAppsAndWeb;
-
-        DailyAllowanceEnabled = ab.DailyAllowance.Enabled;
-        DailyAllowanceBudgetMinutesText = ab.DailyAllowance.DailyBudgetMinutes.ToString(CultureInfo.InvariantCulture);
-        DailyAllowanceEligibleAppsInput = string.Join(", ", ab.DailyAllowance.EligibleAppIdentifiers.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
-
-        ClearDirtyState();
     }
 
     protected override void OnPropertyChanged(PropertyChangedEventArgs e)
@@ -3421,10 +3841,11 @@ public sealed partial class MainViewModel : ObservableObject
 
     private static string? GetDirtySectionForProperty(string propertyName) => propertyName switch
     {
-        nameof(StandardDelayMinutesText) or nameof(CriticalDelayHoursText) or nameof(PermitDirectTightening) => "Cooldown",
+        nameof(StandardDelayMinutesText) or nameof(CriticalDelayMinutesText) or nameof(PermitDirectTightening) => "Cooldown",
         nameof(DemoteAdminWhileLocked) => "AdminDemotion",
         nameof(DisableTaskManager) or nameof(DisableRegistryTools) or nameof(SelectedCommandPromptLock) or
-        nameof(HideRunDialog) or nameof(DisableControlPanelAndSettings) or nameof(ExemptShellTokensInput) => "OsLocks",
+        nameof(HideRunDialog) or nameof(DisableControlPanelAndSettings) or nameof(ExemptShellTokensInput) or
+        nameof(CustomBlockedProcessTokensInput) => "OsLocks",
         nameof(SelectedAppLockerMode) or nameof(AppLockerBlockUnmanagedBrowsers) or nameof(AppLockerBlockAlwaysBlockedApps) or
         nameof(AppLockerBlockShells) or nameof(AppLockerCustomDenyPathsInput) or nameof(AppLockerCustomAllowPathsInput) => "AppLocker",
         nameof(ServiceDaclHardeningEnabled) or nameof(SafeModeRegistrationEnabled) or nameof(SystemTimeAndAuthProtectionEnabled) or
@@ -3448,9 +3869,10 @@ public sealed partial class MainViewModel : ObservableObject
         nameof(DisableGuestAndProfileCreation) or nameof(DisableDeveloperTools) or nameof(BlockInternalEscapeRoutes) or
         nameof(BlockUnmanagedBrowsers) or nameof(BlockEmbeddedWebViewApps) or nameof(ProtectForcedExtensionSettingsOnDisk) or
         nameof(BlockInstallerDownloads) or nameof(LockSafeSearchUrlParameters) or nameof(ForceBrowserDoH) or
-        nameof(TextOnlyNoImagesMode) or nameof(SelectedYouTubeMode) or nameof(ForcedExtensionsInput) or
+        nameof(TextOnlyNoImagesMode) or nameof(ForcedExtensionsInput) or
         nameof(AllowChromeBrowser) or nameof(AllowEdgeBrowser) or nameof(AllowBraveBrowser) or
         nameof(AllowFirefoxBrowser) => "BrowserHardening",
+        nameof(SelectedYouTubeMode) => "YouTubeMode",
         nameof(SelectedBlockNotificationMode) => "BlockNotifications",
         nameof(FocusModeEnabled) or nameof(BlockUnsignedOrTamperedApps) or nameof(SelectedNewAppGuard) or
         nameof(AlwaysBlockedAppsInput) or nameof(FocusBlockedAppsInput) or nameof(ApprovedAppsInput) => "AppBlocker",
@@ -3494,6 +3916,9 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         _suppressRefreshOverwrite = true;
+        var batchMessages = new List<string>();
+        var anyQueued = false;
+        var anyError = false;
         try
         {
             foreach (var section in sections)
@@ -3508,14 +3933,25 @@ public sealed partial class MainViewModel : ObservableObject
                     "Dns" => await ApplyDnsAndFirewallCoreAsync(cancellationToken),
                     "WebFilter" => await ApplyWebFilterCoreAsync(cancellationToken),
                     "BrowserHardening" => await ApplyBrowserHardeningCoreAsync(cancellationToken),
+                    "YouTubeMode" => await ApplyYouTubeModeCoreAsync(cancellationToken),
                     "BlockNotifications" => await ApplyBlockNotificationModeCoreAsync(cancellationToken),
                     "AppBlocker" => await ApplyAppBlockerCoreAsync(cancellationToken),
                     "DailySchedule" => await ApplyDailyScheduleCoreAsync(cancellationToken),
                     "DailyAllowance" => await ApplyDailyAllowanceCoreAsync(cancellationToken),
                     _ => true
                 };
-                if (ok)
+                if (!string.IsNullOrWhiteSpace(ActionFeedbackMessage))
                 {
+                    batchMessages.Add($"{section}: {ActionFeedbackMessage}");
+                }
+
+                if (!ok)
+                {
+                    anyError = true;
+                }
+                else
+                {
+                    if (FeedbackTone == "Warning") anyQueued = true;
                     _dirtySections.Remove(section);
                 }
             }
@@ -3529,6 +3965,13 @@ public sealed partial class MainViewModel : ObservableObject
         if (_dirtySections.Count == 0)
         {
             await RefreshStatusAsync(cancellationToken);
+        }
+
+        if (batchMessages.Count > 0)
+        {
+            SetFeedback(
+                string.Join(" | ", batchMessages.Distinct()),
+                anyError ? "Error" : (anyQueued ? "Warning" : "Success"));
         }
     }
 
@@ -3592,10 +4035,24 @@ public sealed partial class MainViewModel : ObservableObject
     private static bool MatchesSettingsTokenOrUri(string rawToken, string target)
     {
         var parsed = SettingsGuardRules.ParseRule(rawToken);
-        return parsed is not null &&
-               string.IsNullOrWhiteSpace(parsed.ProcessName) &&
-               parsed.Mode is SettingsControlLockMode.Block or SettingsControlLockMode.TrapClose &&
-               string.Equals(parsed.TargetTerm, target, StringComparison.OrdinalIgnoreCase);
+        if (parsed is null ||
+            !string.IsNullOrWhiteSpace(parsed.ProcessName) ||
+            parsed.Mode is not (SettingsControlLockMode.Block or SettingsControlLockMode.TrapClose))
+        {
+            return false;
+        }
+
+        var normalizedTerm = StripMsSettingsPrefix(parsed.TargetTerm);
+        var normalizedTarget = StripMsSettingsPrefix(target);
+        return string.Equals(normalizedTerm, normalizedTarget, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string StripMsSettingsPrefix(string value)
+    {
+        var t = value.Trim();
+        return t.StartsWith("ms-settings:", StringComparison.OrdinalIgnoreCase)
+            ? t["ms-settings:".Length..].Trim()
+            : t;
     }
 
     [RelayCommand]
@@ -3630,11 +4087,12 @@ public sealed partial class MainViewModel : ObservableObject
         }
     }
 
-    public void InspectAppExecutable(string executablePath)
+    public async Task InspectAppExecutableAsync(string executablePath)
     {
-        var info = AppIdentityInspector.InspectExecutable(executablePath);
-        _lastInspectedApp = info;
         PickedAppPathInput = executablePath;
+        PickedAppIdentitySummary = "Inspecting executable signature & SHA-256 hash...";
+        var info = await Task.Run(() => AppIdentityInspector.InspectExecutable(executablePath));
+        _lastInspectedApp = info;
         if (info is null)
         {
             PickedAppRuleToken = string.Empty;
@@ -3681,8 +4139,13 @@ public sealed partial class MainViewModel : ObservableObject
         token = PickedAppRuleToken.Trim();
         if (string.IsNullOrWhiteSpace(token) && !string.IsNullOrWhiteSpace(PickedAppPathInput))
         {
-            InspectAppExecutable(PickedAppPathInput);
-            token = PickedAppRuleToken.Trim();
+            var info = AppIdentityInspector.InspectExecutable(PickedAppPathInput);
+            if (info is not null)
+            {
+                _lastInspectedApp = info;
+                PickedAppRuleToken = AppIdentityInspector.BuildRuleToken(info, SelectedAppIdentityMode);
+                token = PickedAppRuleToken.Trim();
+            }
         }
 
         if (string.IsNullOrWhiteSpace(token))
@@ -3715,9 +4178,9 @@ public sealed partial class MainViewModel : ObservableObject
 
     private static string AppendTokenToInput(string existing, string token)
     {
-        var items = SplitTokens(existing);
+        var items = SplitRulesSmart(existing);
         items.Add(token);
-        return string.Join(", ", items.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        return JoinRuleLines(items);
     }
 
     private static void SyncCollection<T, TKey>(

@@ -51,7 +51,8 @@ public enum IpcCommandType
     SyncSystemClock,
     SyncTimeZone,
     GrantFolderUpdateWindow,
-    SetBlockNotificationMode
+    SetBlockNotificationMode,
+    EvaluateUrlWithRemote
 }
 
 public sealed record SubmitGenericChangeDto(

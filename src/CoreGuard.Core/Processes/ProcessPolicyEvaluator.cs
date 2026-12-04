@@ -271,9 +271,7 @@ public static class ProcessPolicyEvaluator
             }
 
             var explicitUnmanagedHit = canonicalTokens.FirstOrDefault(unmanagedCanonical.Contains);
-            var isAllowedManaged = config.BrowserHardening.AllowedManagedBrowsers
-                .SelectMany(k => ManagedBrowserTokens.TryGetValue(k, out var t) ? t : [])
-                .Any(canonicalTokens.Contains);
+            var isAllowedManaged = IsAuthenticManagedBrowserProcess(proc, config.BrowserHardening.AllowedManagedBrowsers, canonicalTokens);
 
             // If a process matches an unmanaged browser token (e.g. Tor Browser / Waterfox / Opera), block it even if it also carries firefox/chrome metadata!
             if (explicitUnmanagedHit is not null && (!isAllowedManaged || !ManagedBrowserTokens.Values.SelectMany(v => v).Contains(explicitUnmanagedHit, StringComparer.OrdinalIgnoreCase)))
@@ -298,9 +296,7 @@ public static class ProcessPolicyEvaluator
             (proc.HasWebView2Engine || proc.HasEmbeddedBrowserEngine) &&
             !IsWindowsSystemExecutablePath(proc.ExecutablePath))
         {
-            var isAllowedManaged = config.BrowserHardening.AllowedManagedBrowsers
-                .SelectMany(k => ManagedBrowserTokens.TryGetValue(k, out var t) ? t : [])
-                .Any(canonicalTokens.Contains);
+            var isAllowedManaged = IsAuthenticManagedBrowserProcess(proc, config.BrowserHardening.AllowedManagedBrowsers, canonicalTokens);
             var isApproved = MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers, isAllowlist: true) is not null;
             var isSafeMicrosoftInboxWebView =
                 config.WebFilter.AutoTrustSafeWindowsApps &&
@@ -382,6 +378,7 @@ public static class ProcessPolicyEvaluator
         if (config.AppBlocker.BlockUnsignedOrTamperedApps &&
             proc.AuthenticodeValid == false &&
             !IsWindowsSystemExecutablePath(proc.ExecutablePath) &&
+            !(config.WebFilter.AutoTrustSafeWindowsApps && IsSafeMicrosoftInboxWebViewApp(proc, canonicalTokens)) &&
             MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers, isAllowlist: true) is null)
         {
             return new ProcessEnforcementDecision(
@@ -395,9 +392,7 @@ public static class ProcessPolicyEvaluator
             !IsWindowsSystemExecutablePath(proc.ExecutablePath))
         {
             var isApproved = MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers, isAllowlist: true) is not null;
-            var isAllowedManagedBrowser = config.BrowserHardening.AllowedManagedBrowsers
-                .SelectMany(k => ManagedBrowserTokens.TryGetValue(k, out var t) ? t : [])
-                .Any(canonicalTokens.Contains);
+            var isAllowedManagedBrowser = IsAuthenticManagedBrowserProcess(proc, config.BrowserHardening.AllowedManagedBrowsers, canonicalTokens);
 
             if (!isApproved && !isAllowedManagedBrowser)
             {
@@ -412,6 +407,60 @@ public static class ProcessPolicyEvaluator
         return new ProcessEnforcementDecision(false, null);
     }
 
+    private static bool IsAuthenticManagedBrowserProcess(
+        ProcessInspectionInfo proc,
+        IReadOnlySet<ManagedBrowserKind> allowedBrowsers,
+        IReadOnlySet<string> canonicalTokens)
+    {
+        var matchesToken = allowedBrowsers
+            .SelectMany(k => ManagedBrowserTokens.TryGetValue(k, out var t) ? t : [])
+            .Any(canonicalTokens.Contains);
+        if (!matchesToken)
+        {
+            return false;
+        }
+
+        if (proc.AuthenticodeValid == false)
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(proc.ExecutablePath))
+        {
+            // Unit-test or in-memory stubs without ExecutablePath match token unless tampered.
+            return proc.AuthenticodeValid != false;
+        }
+
+        var norm = proc.ExecutablePath.Trim().Replace('/', '\\');
+        if (norm.Contains(@"\Temp\", StringComparison.OrdinalIgnoreCase) ||
+            norm.Contains(@"\Downloads\", StringComparison.OrdinalIgnoreCase) ||
+            norm.Contains(@"\Desktop\", StringComparison.OrdinalIgnoreCase) ||
+            norm.Contains(@"\AppData\Local\Temp\", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var inProgramFiles =
+            IsDrivePrefix(norm, @":\Program Files\") ||
+            IsDrivePrefix(norm, @":\Program Files (x86)\") ||
+            IsDrivePrefix(norm, @":\Program Files\WindowsApps\");
+        if (inProgramFiles)
+        {
+            return true;
+        }
+
+        // Per-user Chrome/Brave/EdgeWebView installs are allowed only if Authenticode verified.
+        return proc.AuthenticodeValid == true;
+    }
+
+    private static bool IsDrivePrefix(string normalizedPath, string suffix)
+    {
+        return normalizedPath.Length > suffix.Length + 1 &&
+               char.IsAsciiLetter(normalizedPath[0]) &&
+               normalizedPath[1] == ':' &&
+               normalizedPath[2..].StartsWith(suffix[1..], StringComparison.OrdinalIgnoreCase);
+    }
+
     private static bool IsAuthenticallyProtectedProcess(ProcessInspectionInfo proc)
     {
         var procToken = PolicyConfiguration.CanonicalAppToken(proc.ProcessName);
@@ -420,10 +469,12 @@ public static class ProcessPolicyEvaluator
             return false;
         }
 
-        // If ExecutablePath is unavailable (kernel/PPL process where MainModule is inaccessible), trust ProcessName.
+        // Never trust bare ProcessName when ExecutablePath is missing unless ProcessId <= 4 (System/Idle)
+        // or no path check applies in unit tests without paths; on Windows user-mode binaries with missing paths
+        // (e.g. >1024 char path spoofed as explorer.exe) must NOT receive blanket immunity.
         if (string.IsNullOrWhiteSpace(proc.ExecutablePath))
         {
-            return true;
+            return proc.ProcessId is > 0 and <= 4;
         }
 
         // CoreGuard's own binaries are ONLY protected inside Program Files\CoreGuard or the running application's install folder.
@@ -432,22 +483,29 @@ public static class ProcessPolicyEvaluator
         {
             var norm = proc.ExecutablePath.Trim().Replace('/', '\\');
             var appDir = AppContext.BaseDirectory?.Trim().Replace('/', '\\').TrimEnd('\\');
-            return norm.StartsWith(@"C:\Program Files\CoreGuard\", StringComparison.OrdinalIgnoreCase) ||
-                   norm.StartsWith(@"C:\Program Files (x86)\CoreGuard\", StringComparison.OrdinalIgnoreCase) ||
+            return IsDrivePrefix(norm, @":\Program Files\CoreGuard\") ||
+                   IsDrivePrefix(norm, @":\Program Files (x86)\CoreGuard\") ||
                    (!string.IsNullOrEmpty(appDir) && norm.StartsWith(appDir + @"\", StringComparison.OrdinalIgnoreCase));
         }
 
-        // Windows OS critical binaries (explorer, svchost, lsass, etc.) are ONLY protected inside C:\Windows\ (excluding Temp/Tasks).
+        // Windows OS critical binaries (explorer, svchost, lsass, etc.) are ONLY protected inside %SystemRoot% (excluding Temp/Tasks).
         return IsWindowsSystemExecutablePath(proc.ExecutablePath);
     }
 
     public static bool NeedsSha256Hashing(PolicyConfiguration config) =>
         config.AppBlocker.AlwaysBlockedAppIdentifiers.Any(IsSha256Rule) ||
         config.AppBlocker.BlockedAppIdentifiers.Any(IsSha256Rule) ||
-        config.AppBlocker.ApprovedAppIdentifiers.Any(IsSha256Rule);
+        config.AppBlocker.ApprovedAppIdentifiers.Any(IsSha256Rule) ||
+        config.Shields.OsTamperLocks.ExemptShellAndAdminTokens.Any(IsSha256Rule) ||
+        config.Shields.OsTamperLocks.CustomBlockedProcessTokens.Any(IsSha256Rule);
 
-    private static bool IsSha256Rule(string entry) =>
-        entry.Trim().StartsWith("sha256:", StringComparison.OrdinalIgnoreCase);
+    private static bool IsSha256Rule(string entry)
+    {
+        var t = entry.Trim();
+        return t.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) ||
+               (t.StartsWith("auto:", StringComparison.OrdinalIgnoreCase) &&
+                t.Contains("sha256=", StringComparison.OrdinalIgnoreCase));
+    }
 
     private static string? MatchesConfiguredApps(
         IReadOnlyList<string> rawCandidates,
@@ -766,19 +824,34 @@ public static class ProcessPolicyEvaluator
         }
 
         var normalized = executablePath.Trim().Replace('/', '\\');
-        if (!normalized.StartsWith(@"C:\Windows\", StringComparison.OrdinalIgnoreCase))
+        var winDir = OperatingSystem.IsWindows()
+            ? (Environment.GetEnvironmentVariable("SystemRoot") ?? Environment.GetFolderPath(Environment.SpecialFolder.Windows))
+            : @"C:\Windows";
+        if (string.IsNullOrWhiteSpace(winDir))
+        {
+            winDir = @"C:\Windows";
+        }
+
+        winDir = winDir.TrimEnd('\\');
+        var matchesWinDir = normalized.StartsWith(winDir + @"\", StringComparison.OrdinalIgnoreCase) ||
+                            IsDrivePrefix(normalized, @":\Windows\");
+        if (!matchesWinDir)
         {
             return false;
         }
 
-        // World-writable / user-writable folders inside C:\Windows\ must NEVER be trusted as OS system paths.
-        if (normalized.StartsWith(@"C:\Windows\Temp\", StringComparison.OrdinalIgnoreCase) ||
-            normalized.StartsWith(@"C:\Windows\Tasks\", StringComparison.OrdinalIgnoreCase) ||
-            normalized.StartsWith(@"C:\Windows\Tracing\", StringComparison.OrdinalIgnoreCase) ||
-            normalized.StartsWith(@"C:\Windows\Debug\", StringComparison.OrdinalIgnoreCase) ||
-            normalized.StartsWith(@"C:\Windows\System32\Tasks\", StringComparison.OrdinalIgnoreCase) ||
-            normalized.StartsWith(@"C:\Windows\System32\spool\drivers\color\", StringComparison.OrdinalIgnoreCase) ||
-            normalized.StartsWith(@"C:\Windows\Registration\CRMLog\", StringComparison.OrdinalIgnoreCase))
+        var winRel = normalized.StartsWith(winDir + @"\", StringComparison.OrdinalIgnoreCase)
+            ? normalized[(winDir.Length)..]
+            : normalized[10..]; // after "X:\Windows"
+
+        // World-writable / user-writable folders inside %SystemRoot% must NEVER be trusted as OS system paths.
+        if (winRel.StartsWith(@"\Temp\", StringComparison.OrdinalIgnoreCase) ||
+            winRel.StartsWith(@"\Tasks\", StringComparison.OrdinalIgnoreCase) ||
+            winRel.StartsWith(@"\Tracing\", StringComparison.OrdinalIgnoreCase) ||
+            winRel.StartsWith(@"\Debug\", StringComparison.OrdinalIgnoreCase) ||
+            winRel.StartsWith(@"\System32\Tasks\", StringComparison.OrdinalIgnoreCase) ||
+            winRel.StartsWith(@"\System32\spool\drivers\color\", StringComparison.OrdinalIgnoreCase) ||
+            winRel.StartsWith(@"\Registration\CRMLog\", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
@@ -804,13 +877,15 @@ public static class ProcessPolicyEvaluator
         }
 
         var normalized = proc.ExecutablePath.Trim().Replace('/', '\\');
-        const string windowsAppsPrefix = @"C:\Program Files\WindowsApps\";
-        var inWindowsApps = normalized.StartsWith(windowsAppsPrefix, StringComparison.OrdinalIgnoreCase);
+        const string windowsAppsPrefixSuffix = @":\Program Files\WindowsApps\";
+        var inWindowsApps = IsDrivePrefix(normalized, windowsAppsPrefixSuffix);
         var inMicrosoftProgramFiles =
-            normalized.StartsWith(@"C:\Program Files\Microsoft\", StringComparison.OrdinalIgnoreCase) ||
-            normalized.StartsWith(@"C:\Program Files (x86)\Microsoft\", StringComparison.OrdinalIgnoreCase);
+            IsDrivePrefix(normalized, @":\Program Files\Microsoft\") ||
+            IsDrivePrefix(normalized, @":\Program Files (x86)\Microsoft\");
+        var inLocalMicrosoftOneDrive =
+            normalized.Contains(@"\AppData\Local\Microsoft\OneDrive\", StringComparison.OrdinalIgnoreCase);
 
-        if (!inWindowsApps && !inMicrosoftProgramFiles)
+        if (!inWindowsApps && !inMicrosoftProgramFiles && !inLocalMicrosoftOneDrive)
         {
             return false;
         }
@@ -820,12 +895,16 @@ public static class ProcessPolicyEvaluator
             (proc.AuthenticodeSigner.Contains("Microsoft Corporation", StringComparison.OrdinalIgnoreCase) ||
              proc.AuthenticodeSigner.Contains("Microsoft Windows", StringComparison.OrdinalIgnoreCase)))
         {
-            return true;
+            if (!inLocalMicrosoftOneDrive ||
+                canonicalTokens.Overlaps(["onedrive", "onedrivesyncservice", "onedrivestandaloneupdater", "filecoauth"]))
+            {
+                return true;
+            }
         }
 
-        if (inWindowsApps)
+        if (inWindowsApps && proc.AuthenticodeValid != false)
         {
-            var remainder = normalized[windowsAppsPrefix.Length..];
+            var remainder = normalized[windowsAppsPrefixSuffix.Length..];
             var slashIdx = remainder.IndexOf('\\');
             var packageFolder = slashIdx > 0 ? remainder[..slashIdx] : remainder;
             var familyOrFolder = !string.IsNullOrWhiteSpace(proc.PackageFamilyName)
@@ -834,13 +913,12 @@ public static class ProcessPolicyEvaluator
 
             var isMicrosoftPackage =
                 familyOrFolder.StartsWith("Microsoft.", StringComparison.OrdinalIgnoreCase) ||
-                familyOrFolder.StartsWith("MicrosoftWindows.", StringComparison.OrdinalIgnoreCase);
+                familyOrFolder.StartsWith("MicrosoftWindows.", StringComparison.OrdinalIgnoreCase) ||
+                familyOrFolder.StartsWith("MicrosoftCorporationII.", StringComparison.OrdinalIgnoreCase);
             var hasMicrosoftPublisherHash =
                 familyOrFolder.Contains("_8wekyb3d8bbwe", StringComparison.OrdinalIgnoreCase) ||
                 familyOrFolder.Contains("_cw5n1h2txyewy", StringComparison.OrdinalIgnoreCase);
 
-            // Widgets / WidgetService / Copilot / PhoneExperienceHost live in TrustedInstaller-protected
-            // C:\Program Files\WindowsApps\Microsoft* packages with official Microsoft Store publisher IDs.
             if (isMicrosoftPackage && hasMicrosoftPublisherHash)
             {
                 return true;

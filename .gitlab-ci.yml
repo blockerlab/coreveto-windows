@@ -29,6 +29,7 @@ core_unit_tests:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
   script:
+    - dotnet build CoreGuard.sln -c Release -p:EnableWindowsTargeting=true --nologo
     - dotnet test tests/CoreGuard.Core.Tests/CoreGuard.Core.Tests.csproj -c Release --verbosity normal
 
 windows_full_build:
@@ -37,6 +38,9 @@ windows_full_build:
     - $COREGUARD_WINDOWS_RUNNER_TAG
   rules:
     - if: '$COREGUARD_ENABLE_WINDOWS_CI == "true"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: manual
+      allow_failure: true
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
       when: manual
       allow_failure: true
@@ -55,19 +59,22 @@ windows_release_package:
       allow_failure: true
   script:
     - |
+      if ([string]::IsNullOrWhiteSpace($env:COREGUARD_RELEASE_ED25519_KEY)) {
+        throw "COREGUARD_RELEASE_ED25519_KEY must be set for tagged release packaging."
+      }
       $ver = $env:CI_COMMIT_TAG -replace '^v',''
       $buildNum = if ($env:CI_PIPELINE_IID) { [int]$env:CI_PIPELINE_IID } else { 1 }
       $keyTmp = $null
       try {
-        if ($env:COREGUARD_RELEASE_ED25519_KEY) {
-          $keyTmp = [System.IO.Path]::GetTempFileName()
-          Set-Content -Path $keyTmp -Value $env:COREGUARD_RELEASE_ED25519_KEY -NoNewline
-          pwsh -File ./scripts/package-release.ps1 -Version $ver -BuildNumber $buildNum -KeyFile $keyTmp -RequireInstaller
-        } else {
-          pwsh -File ./scripts/package-release.ps1 -Version $ver -BuildNumber $buildNum -RequireInstaller
-        }
+        $keyTmp = [System.IO.Path]::GetTempFileName()
+        icacls $keyTmp /inheritance:r /grant:r "*S-1-5-18:(F)" "$($env:USERNAME):(F)" | Out-Null
+        [System.IO.File]::WriteAllText($keyTmp, $env:COREGUARD_RELEASE_ED25519_KEY.Trim(), [System.Text.UTF8Encoding]::new($false))
+        pwsh -File ./scripts/package-release.ps1 -Version $ver -BuildNumber $buildNum -Runtime @("win-x64","win-arm64","win-x86") -KeyFile $keyTmp -RequireInstaller
       } finally {
-        if ($keyTmp -and (Test-Path $keyTmp)) { Remove-Item -Force $keyTmp }
+        if ($keyTmp -and (Test-Path $keyTmp)) {
+          [System.IO.File]::WriteAllText($keyTmp, ("0" * 128))
+          Remove-Item -Force $keyTmp
+        }
       }
   artifacts:
     paths:
@@ -131,16 +138,17 @@ publish_windows_release:
           json.dump(manifest, fh, indent=2)
       PYEOF
 
-      HAS_SIG=0
-      if [[ -n "${COREGUARD_RELEASE_ED25519_KEY:-}" ]]; then
-        KEY_TMP="$(mktemp)"
-        trap 'rm -f "$KEY_TMP"' EXIT
-        printf '%s\n' "$COREGUARD_RELEASE_ED25519_KEY" > "$KEY_TMP"
-        chmod 600 "$KEY_TMP"
-        dotnet run --project tools/CoreGuard.ReleaseSigner/CoreGuard.ReleaseSigner.csproj -c Release -- \
-          --sign-manifest dist/ReleaseManifest.json --key-file "$KEY_TMP" --out dist/ReleaseSignature.json
-        HAS_SIG=1
+      if [[ -z "${COREGUARD_RELEASE_ED25519_KEY:-}" ]]; then
+        echo "ERROR: COREGUARD_RELEASE_ED25519_KEY is required for tagged release publishing." >&2
+        exit 1
       fi
+      KEY_TMP="$(mktemp)"
+      trap 'rm -f "$KEY_TMP"' EXIT
+      printf '%s\n' "$COREGUARD_RELEASE_ED25519_KEY" > "$KEY_TMP"
+      chmod 600 "$KEY_TMP"
+      dotnet run --project tools/CoreGuard.ReleaseSigner/CoreGuard.ReleaseSigner.csproj -c Release -- \
+        --sign-manifest dist/ReleaseManifest.json --key-file "$KEY_TMP" --out dist/ReleaseSignature.json
+      HAS_SIG=1
 
       (cd dist && sha256sum CoreGuard-Windows-*-"${VERSION}".zip ReleaseManifest.json $( [[ "$HAS_SIG" -eq 1 ]] && echo ReleaseSignature.json ) > SHA256SUMS.txt)
 

@@ -21,14 +21,14 @@ public static class RemoteBlocklistCatalog
     public static IReadOnlyList<RemoteBlocklistFeed> AllFeeds { get; } =
     [
         new("adult_domains", "adult_domains.txt", "Adult", "Primary adult domains"),
-        new("adult_high_priority_domains", "adult_high_priority_domains.txt", "Adult", "High-priority adult domains"),
+        new("adult_url_substrings", "adult_url_substrings.txt", "Adult", "Adult URL substring patterns"),
         new("adult_keywords", "adult_keywords.txt", "Adult", "Adult URL & content keywords"),
-        new("adult_subreddits", "adult_subreddits.txt", "Adult", "NSFW subreddit patterns"),
+        new("anon_viewer_url_substrings", "anon_viewer_url_substrings.txt", "Anonymous Viewers", "Anonymous viewer URL substrings"),
         new("proxy_domains", "proxy_domains.txt", "Proxy", "Web proxy & circumvention domains"),
-        new("proxy_high_priority_domains", "proxy_high_priority_domains.txt", "Proxy", "High-priority proxy & VPN domains"),
+        new("proxy_url_substrings", "proxy_url_substrings.txt", "Proxy", "Proxy & VPN URL substrings"),
         new("proxy_keywords", "proxy_keywords.txt", "Proxy", "Proxy & VPN keywords"),
         new("ai_nsfw_domains", "ai_nsfw_domains.txt", "AI NSFW", "Unmoderated NSFW AI domains"),
-        new("ai_nsfw_high_priority_domains", "ai_nsfw_high_priority_domains.txt", "AI NSFW", "High-priority NSFW AI domains"),
+        new("ai_nsfw_url_substrings", "ai_nsfw_url_substrings.txt", "AI NSFW", "NSFW AI URL substrings"),
         new("ai_nsfw_keywords", "ai_nsfw_keywords.txt", "AI NSFW", "NSFW AI keywords"),
         new("anon_viewer_domains", "anon_viewer_domains.txt", "Anonymous Viewers", "Anonymous social media viewer domains"),
         new("search_engines_domains", "search_engines_domains.txt", "Search Engines", "Unfiltered search engine domains"),

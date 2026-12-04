@@ -46,8 +46,8 @@ if "${GREP_SRC[@]}" -E "using (Microsoft\.Win32|System\.Windows|Windows\.Win32)"
   fail=1
 fi
 
-# 6. Check for accidental private keys
-if find . -maxdepth 4 \( -name "*.pfx" -o -name "*.key" -o -name "*.snk" -o -name "*.pem" \) -not -path "./.git/*" -not -path "*/bin/*" -not -path "*/obj/*" | grep -q .; then
+# 6. Check for accidental private keys anywhere in repository tree (excluding git/build outputs)
+if find . \( -name "*.pfx" -o -name "*.key" -o -name "*.snk" -o -name "*.pem" -o -name "*.p12" -o -name "*.jks" \) -not -path "./.git/*" -not -path "*/bin/*" -not -path "*/obj/*" | grep -q .; then
   echo "ERROR: Private key / signing material found in repository tree." >&2
   fail=1
 fi

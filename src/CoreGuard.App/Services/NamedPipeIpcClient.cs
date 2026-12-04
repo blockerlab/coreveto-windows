@@ -15,6 +15,7 @@ public sealed class NamedPipeIpcClient
 {
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan IoTimeout = TimeSpan.FromSeconds(8);
+    private static readonly TimeSpan LongIoTimeout = TimeSpan.FromSeconds(45);
 
     public async Task<ServiceStatusSnapshot?> GetStatusAsync(CancellationToken cancellationToken = default)
     {
@@ -58,10 +59,13 @@ public sealed class NamedPipeIpcClient
             {
                 return await SendOnceAsync(request, cancellationToken);
             }
-            catch (Exception ex) when (attempt == 0 && ex is TimeoutException or IOException && !cancellationToken.IsCancellationRequested)
+            catch (Exception ex) when (ex is TimeoutException or IOException && !cancellationToken.IsCancellationRequested)
             {
                 lastError = ex;
-                await Task.Delay(250, cancellationToken);
+                if (attempt == 0)
+                {
+                    await Task.Delay(250, cancellationToken);
+                }
             }
         }
 
@@ -78,8 +82,16 @@ public sealed class NamedPipeIpcClient
 
         await pipe.ConnectAsync((int)ConnectTimeout.TotalMilliseconds, cancellationToken);
 
+        var effectiveTimeout = request.Command is
+            IpcCommandType.ForceSyncRemoteLists or
+            IpcCommandType.TestDnsProvider or
+            IpcCommandType.SyncSystemClock or
+            IpcCommandType.SyncTimeZone
+            ? LongIoTimeout
+            : IoTimeout;
+
         using var ioCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        ioCts.CancelAfter(IoTimeout);
+        ioCts.CancelAfter(effectiveTimeout);
 
         try
         {

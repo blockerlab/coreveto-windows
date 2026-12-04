@@ -1,5 +1,6 @@
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text.Json;
 using CoreGuard.Core.Browsers;
 using CoreGuard.Core.Models;
 using CoreGuard.Service.Platform;
@@ -9,8 +10,9 @@ using Microsoft.Win32;
 namespace CoreGuard.Service.Browsers;
 
 /// <summary>
-/// Writes live HKLM enterprise policies for Chrome, Edge, and Brave, atomic distribution\policies.json
-/// for Mozilla Firefox, and disables Smart Multi-Homed Name Resolution (SMHNR) when DNS lock is active.
+/// Writes live HKLM enterprise policies for Chrome, Edge, Brave, and Mozilla Firefox
+/// (both native HKLM\SOFTWARE\Policies\Mozilla\Firefox and Program Files distribution\policies.json),
+/// hardens policy registry/disk ACLs, and disables Smart Multi-Homed Name Resolution (SMHNR) when DNS lock is active.
 /// Compares existing registry values before writing/deleting so TamperWatcherService never enters a self-heal loop.
 /// </summary>
 public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWriter> logger) : IBrowserPolicyWriter
@@ -18,6 +20,7 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
     private const string ChromePolicyPath = @"SOFTWARE\Policies\Google\Chrome";
     private const string EdgePolicyPath = @"SOFTWARE\Policies\Microsoft\Edge";
     private const string BravePolicyPath = @"SOFTWARE\Policies\BraveSoftware\Brave";
+    private const string FirefoxPolicyPath = @"SOFTWARE\Policies\Mozilla\Firefox";
     private const string DnsClientPolicyPath = @"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient";
 
     private static readonly string[] ManagedDwordNames =
@@ -31,7 +34,12 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
         "DefaultImagesSetting",
         "ForceGoogleSafeSearch",
         "ForceBingSafeSearch",
-        "ForceYouTubeRestrict"
+        "ForceYouTubeRestrict",
+        "BuiltInDnsClientEnabled",
+        "HubsSidebarEnabled",
+        "TorDisabled",
+        "BraveVPNDisabled",
+        "BraveAIChatEnabled"
     ];
 
     private static readonly string[] ManagedStringNames =
@@ -49,16 +57,19 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
 
     public async Task ApplyAsync(PolicyConfiguration config, CancellationToken cancellationToken)
     {
-        ApplyDnsClientHardening(config.Dns);
+        var lockRegistryAcls = config.Shields.LockEnforcementFilesImmutable ||
+                               config.BrowserHardening.ProtectForcedExtensionSettingsOnDisk;
 
-        ApplyChromiumPolicy(ChromePolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Chrome));
-        ApplyChromiumPolicy(EdgePolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Edge));
-        ApplyChromiumPolicy(BravePolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Brave));
+        ApplyDnsClientHardening(config.Dns, lockRegistryAcls);
 
-        await ApplyFirefoxPoliciesAsync(config, cancellationToken);
+        ApplyChromiumPolicy(ChromePolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Chrome), lockRegistryAcls);
+        ApplyChromiumPolicy(EdgePolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Edge), lockRegistryAcls);
+        ApplyChromiumPolicy(BravePolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Brave), lockRegistryAcls);
+
+        await ApplyFirefoxPoliciesAsync(config, lockRegistryAcls, cancellationToken);
     }
 
-    private void ApplyDnsClientHardening(DnsPolicy dns)
+    private void ApplyDnsClientHardening(DnsPolicy dns, bool lockRegistryAcl)
     {
         try
         {
@@ -69,15 +80,26 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
 
             if (shouldSet)
             {
-                if (currentVal == 1) return;
-                using var key = lm.CreateSubKey(DnsClientPolicyPath, writable: true);
-                key.SetValue("DisableSmartNameResolution", 1, RegistryValueKind.DWord);
+                if (currentVal != 1)
+                {
+                    using var key = lm.CreateSubKey(DnsClientPolicyPath, writable: true);
+                    key.SetValue("DisableSmartNameResolution", 1, RegistryValueKind.DWord);
+                }
+
+                ReconcileRegistryKeyAcl(DnsClientPolicyPath, lockReadOnlyForNonSystem: lockRegistryAcl);
             }
             else
             {
-                if (currentVal is null) return;
-                using var key = lm.OpenSubKey(DnsClientPolicyPath, writable: true);
-                key?.DeleteValue("DisableSmartNameResolution", throwOnMissingValue: false);
+                if (currentVal is not null)
+                {
+                    ReconcileRegistryKeyAcl(DnsClientPolicyPath, lockReadOnlyForNonSystem: false);
+                    using var key = lm.OpenSubKey(DnsClientPolicyPath, writable: true);
+                    key?.DeleteValue("DisableSmartNameResolution", throwOnMissingValue: false);
+                }
+                else if (!lockRegistryAcl)
+                {
+                    ReconcileRegistryKeyAcl(DnsClientPolicyPath, lockReadOnlyForNonSystem: false);
+                }
             }
         }
         catch (Exception ex)
@@ -86,7 +108,7 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
         }
     }
 
-    private void ApplyChromiumPolicy(string registrySubKeyPath, ChromiumPolicyPlan plan)
+    private void ApplyChromiumPolicy(string registrySubKeyPath, ChromiumPolicyPlan plan, bool lockRegistryAcl)
     {
         try
         {
@@ -139,6 +161,16 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
             WriteIndexedListIfChanged(baseKey, "ImagesAllowedForUrls", plan.ImagesAllowedForUrls);
             WriteIndexedListIfChanged(baseKey, "ExtensionInstallForcelist", plan.ExtensionInstallForcelist);
             WriteIndexedListIfChanged(baseKey, "ExtensionInstallBlocklist", plan.ExtensionInstallBlocklist);
+
+            var hasAnyPolicy = plan.DwordPolicies.Count > 0 ||
+                               plan.StringPolicies.Count > 0 ||
+                               !string.IsNullOrEmpty(plan.ExtensionSettingsJson) ||
+                               plan.UrlBlocklist.Count > 0 ||
+                               plan.UrlAllowlist.Count > 0 ||
+                               plan.ImagesAllowedForUrls.Count > 0 ||
+                               plan.ExtensionInstallForcelist.Count > 0 ||
+                               plan.ExtensionInstallBlocklist.Count > 0;
+            ReconcileRegistryKeyAcl(registrySubKeyPath, lockReadOnlyForNonSystem: lockRegistryAcl && hasAnyPolicy);
         }
         catch (Exception ex)
         {
@@ -148,50 +180,40 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
 
     private static void WriteIndexedListIfChanged(RegistryKey baseKey, string subKeyName, IReadOnlyList<string> values)
     {
-        using (var existing = baseKey.OpenSubKey(subKeyName, writable: false))
-        {
-            if (values.Count == 0)
-            {
-                if (existing is null)
-                {
-                    return;
-                }
-            }
-            else if (existing is not null && existing.ValueCount == values.Count)
-            {
-                var allMatch = true;
-                for (var i = 0; i < values.Count; i++)
-                {
-                    if (!string.Equals(existing.GetValue((i + 1).ToString()) as string, values[i], StringComparison.Ordinal))
-                    {
-                        allMatch = false;
-                        break;
-                    }
-                }
-
-                if (allMatch)
-                {
-                    return;
-                }
-            }
-        }
-
-        baseKey.DeleteSubKeyTree(subKeyName, throwOnMissingSubKey: false);
         if (values.Count == 0)
         {
+            if (baseKey.OpenSubKey(subKeyName, writable: false) is not null)
+            {
+                baseKey.DeleteSubKeyTree(subKeyName, throwOnMissingSubKey: false);
+            }
+
             return;
         }
 
         using var listKey = baseKey.CreateSubKey(subKeyName, writable: true);
         for (var i = 0; i < values.Count; i++)
         {
-            listKey.SetValue((i + 1).ToString(), values[i], RegistryValueKind.String);
+            var keyName = (i + 1).ToString();
+            if (!string.Equals(listKey.GetValue(keyName) as string, values[i], StringComparison.Ordinal))
+            {
+                listKey.SetValue(keyName, values[i], RegistryValueKind.String);
+            }
+        }
+
+        var desiredCount = values.Count;
+        foreach (var existingName in listKey.GetValueNames())
+        {
+            if (!int.TryParse(existingName, out var index) || index < 1 || index > desiredCount)
+            {
+                listKey.DeleteValue(existingName, throwOnMissingValue: false);
+            }
         }
     }
 
-    private async Task ApplyFirefoxPoliciesAsync(PolicyConfiguration config, CancellationToken cancellationToken)
+    private async Task ApplyFirefoxPoliciesAsync(PolicyConfiguration config, bool lockRegistryAcl, CancellationToken cancellationToken)
     {
         var json = BrowserPolicyPayloadBuilder.BuildFirefoxPoliciesJson(config);
+        var hasPolicies = ApplyFirefoxRegistryPolicies(json, lockRegistryAcl);
 
         foreach (var installDir in FirefoxInstallDirs)
         {
@@ -205,9 +227,20 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
 
             try
             {
+                if (!hasPolicies)
+                {
+                    if (File.Exists(policiesPath))
+                    {
+                        TryRestoreInheritedAcl(policiesPath);
+                        TryRestoreDirectoryAcl(distDir);
+                        File.Delete(policiesPath);
+                    }
+
+                    continue;
+                }
+
                 Directory.CreateDirectory(distDir);
-                var lockOnDisk = config.Shields.LockEnforcementFilesImmutable ||
-                                 config.BrowserHardening.ProtectForcedExtensionSettingsOnDisk;
+                var lockOnDisk = lockRegistryAcl;
 
                 var contentMatches = false;
                 if (File.Exists(policiesPath))
@@ -219,25 +252,255 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
                 var wroteFile = false;
                 if (!contentMatches)
                 {
+                    TryRestoreDirectoryAcl(distDir);
+                    if (File.Exists(policiesPath))
+                    {
+                        TryRestoreInheritedAcl(policiesPath);
+                    }
+
                     var tmp = policiesPath + ".tmp";
                     await File.WriteAllTextAsync(tmp, json, cancellationToken);
                     File.Move(tmp, policiesPath, overwrite: true);
                     wroteFile = true;
                 }
 
-                if (lockOnDisk && (wroteFile || !IsLockedReadOnlyForNonSystem(policiesPath)))
+                if (lockOnDisk)
                 {
-                    TryLockReadOnlyForNonSystem(policiesPath);
+                    if (wroteFile || !IsLockedReadOnlyForNonSystem(policiesPath))
+                    {
+                        TryLockReadOnlyForNonSystem(policiesPath);
+                    }
+
+                    TryLockDirectoryReadOnlyForNonSystem(distDir);
                 }
-                else if (!lockOnDisk && File.Exists(policiesPath) && IsLockedReadOnlyForNonSystem(policiesPath))
+                else
                 {
-                    TryRestoreInheritedAcl(policiesPath);
+                    if (File.Exists(policiesPath) && IsLockedReadOnlyForNonSystem(policiesPath))
+                    {
+                        TryRestoreInheritedAcl(policiesPath);
+                    }
+
+                    TryRestoreDirectoryAcl(distDir);
                 }
             }
             catch (Exception ex)
             {
                 logger.LogWarning(ex, "Failed to update Firefox policies.json at {Path}.", policiesPath);
             }
+        }
+    }
+
+    private bool ApplyFirefoxRegistryPolicies(string policiesJson, bool lockRegistryAcl)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(policiesJson);
+            if (!doc.RootElement.TryGetProperty("policies", out var policiesObj) ||
+                policiesObj.ValueKind != JsonValueKind.Object ||
+                !policiesObj.EnumerateObject().Any())
+            {
+                ReconcileRegistryKeyAcl(FirefoxPolicyPath, lockReadOnlyForNonSystem: false);
+                NativeRegistry.LocalMachine().DeleteSubKeyTree(FirefoxPolicyPath, throwOnMissingSubKey: false);
+                return false;
+            }
+
+            using var rootKey = NativeRegistry.LocalMachine().CreateSubKey(FirefoxPolicyPath, writable: true);
+            SyncJsonObjectToRegistry(rootKey, policiesObj, isTopLevelFirefoxPolicies: true);
+            ReconcileRegistryKeyAcl(FirefoxPolicyPath, lockReadOnlyForNonSystem: lockRegistryAcl);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Failed to apply Firefox HKLM registry policies at {Path}.", FirefoxPolicyPath);
+            return true;
+        }
+    }
+
+    private static void SyncJsonObjectToRegistry(RegistryKey key, JsonElement obj, bool isTopLevelFirefoxPolicies = false)
+    {
+        var desiredKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var prop in obj.EnumerateObject())
+        {
+            desiredKeys.Add(prop.Name);
+            switch (prop.Value.ValueKind)
+            {
+                case JsonValueKind.True:
+                case JsonValueKind.False:
+                    var dVal = prop.Value.GetBoolean() ? 1 : 0;
+                    if (key.GetValue(prop.Name) as int? != dVal)
+                    {
+                        key.SetValue(prop.Name, dVal, RegistryValueKind.DWord);
+                    }
+                    break;
+
+                case JsonValueKind.Number when prop.Value.TryGetInt32(out var intVal):
+                    if (key.GetValue(prop.Name) as int? != intVal)
+                    {
+                        key.SetValue(prop.Name, intVal, RegistryValueKind.DWord);
+                    }
+                    break;
+
+                case JsonValueKind.String:
+                    var sVal = prop.Value.GetString() ?? string.Empty;
+                    if (!string.Equals(key.GetValue(prop.Name) as string, sVal, StringComparison.Ordinal))
+                    {
+                        key.SetValue(prop.Name, sVal, RegistryValueKind.String);
+                    }
+                    break;
+
+                case JsonValueKind.Array:
+                    var items = prop.Value.EnumerateArray()
+                        .Select(e => e.ValueKind == JsonValueKind.String ? e.GetString() ?? string.Empty : e.GetRawText())
+                        .ToList();
+                    WriteIndexedListIfChanged(key, prop.Name, items);
+                    break;
+
+                case JsonValueKind.Object:
+                    // Mozilla ADMX stores ExtensionSettings and Preferences as JSON REG_SZ or typed subkeys:
+                    // Preferences subkey uses typed subkeys; ExtensionSettings expects a REG_SZ JSON blob.
+                    if (isTopLevelFirefoxPolicies && string.Equals(prop.Name, "ExtensionSettings", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var jsonBlob = prop.Value.GetRawText();
+                        if (!string.Equals(key.GetValue(prop.Name) as string, jsonBlob, StringComparison.Ordinal))
+                        {
+                            key.SetValue(prop.Name, jsonBlob, RegistryValueKind.String);
+                        }
+                        break;
+                    }
+
+                    using (var subKey = key.CreateSubKey(prop.Name, writable: true))
+                    {
+                        SyncJsonObjectToRegistry(subKey, prop.Value);
+                    }
+                    break;
+            }
+        }
+
+        foreach (var existingVal in key.GetValueNames())
+        {
+            if (!desiredKeys.Contains(existingVal))
+            {
+                key.DeleteValue(existingVal, throwOnMissingValue: false);
+            }
+        }
+
+        foreach (var existingSub in key.GetSubKeyNames())
+        {
+            if (!desiredKeys.Contains(existingSub))
+            {
+                key.DeleteSubKeyTree(existingSub, throwOnMissingSubKey: false);
+            }
+        }
+    }
+
+    private void ReconcileRegistryKeyAcl(string subKeyPath, bool lockReadOnlyForNonSystem)
+    {
+        try
+        {
+            using var key = NativeRegistry.LocalMachine().OpenSubKey(
+                subKeyPath,
+                RegistryKeyPermissionCheck.ReadWriteSubTree,
+                RegistryRights.ReadPermissions | RegistryRights.ChangePermissions);
+            if (key is null)
+            {
+                return;
+            }
+
+            var sec = key.GetAccessControl();
+            if (lockReadOnlyForNonSystem)
+            {
+                sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+                foreach (RegistryAccessRule r in sec.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+                {
+                    sec.RemoveAccessRule(r);
+                }
+
+                var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+                var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+                var usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+
+                sec.SetAccessRule(new RegistryAccessRule(
+                    systemSid, RegistryRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None, AccessControlType.Allow));
+                sec.SetAccessRule(new RegistryAccessRule(
+                    adminsSid, RegistryRights.ReadKey,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None, AccessControlType.Allow));
+                sec.SetAccessRule(new RegistryAccessRule(
+                    usersSid, RegistryRights.ReadKey,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None, AccessControlType.Allow));
+            }
+            else
+            {
+                if (!sec.AreAccessRulesProtected)
+                {
+                    return;
+                }
+
+                sec.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
+                foreach (RegistryAccessRule r in sec.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+                {
+                    sec.RemoveAccessRule(r);
+                }
+            }
+
+            key.SetAccessControl(sec);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException or System.Security.SecurityException)
+        {
+            logger.LogDebug(ex, "Could not update registry ACL on HKLM\\{Path}.", subKeyPath);
+        }
+    }
+
+    private void TryLockDirectoryReadOnlyForNonSystem(string dirPath)
+    {
+        try
+        {
+            var info = new DirectoryInfo(dirPath);
+            if (!info.Exists) return;
+            var acl = info.GetAccessControl();
+            acl.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+            {
+                acl.RemoveAccessRule(rule);
+            }
+
+            var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            var usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+            acl.SetAccessRule(new FileSystemAccessRule(systemSid, FileSystemRights.FullControl, AccessControlType.Allow));
+            acl.SetAccessRule(new FileSystemAccessRule(adminsSid, FileSystemRights.ReadAndExecute, AccessControlType.Allow));
+            acl.SetAccessRule(new FileSystemAccessRule(usersSid, FileSystemRights.ReadAndExecute, AccessControlType.Allow));
+            info.SetAccessControl(acl);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException or IOException or PrivilegeNotHeldException)
+        {
+            logger.LogDebug(ex, "Could not lock Firefox distribution directory ACL at {Path}.", dirPath);
+        }
+    }
+
+    private void TryRestoreDirectoryAcl(string dirPath)
+    {
+        try
+        {
+            var info = new DirectoryInfo(dirPath);
+            if (!info.Exists) return;
+            var acl = info.GetAccessControl();
+            if (!acl.AreAccessRulesProtected) return;
+            acl.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
+            foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+            {
+                acl.RemoveAccessRule(rule);
+            }
+
+            info.SetAccessControl(acl);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException or IOException or PrivilegeNotHeldException)
+        {
+            logger.LogDebug(ex, "Could not restore Firefox distribution directory ACL at {Path}.", dirPath);
         }
     }
 

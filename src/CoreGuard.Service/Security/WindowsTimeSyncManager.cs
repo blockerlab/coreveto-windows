@@ -47,6 +47,8 @@ public sealed class WindowsTimeSyncManager(
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool SetSystemTime(in SystemTime systemTime);
 
+    private string? _expectedWindowsTimeZoneId;
+
     public async Task<TimeSyncOutcome?> ReconcileIfDueAsync(
         bool protectionEnabled,
         bool isUninstallAuthorized,
@@ -54,8 +56,11 @@ public sealed class WindowsTimeSyncManager(
     {
         if (!protectionEnabled || isUninstallAuthorized)
         {
+            _expectedWindowsTimeZoneId = null;
             return null;
         }
+
+        ReconcileTimeZoneIntegrity();
 
         var drifted = HasW32TimeDrift();
         var now = DateTimeOffset.UtcNow;
@@ -190,6 +195,7 @@ public sealed class WindowsTimeSyncManager(
                 TimeZoneInfo.ClearCachedData();
                 if (ok)
                 {
+                    _expectedWindowsTimeZoneId = winTzId;
                     return new TimeSyncOutcome(
                         true,
                         false,
@@ -227,7 +233,7 @@ public sealed class WindowsTimeSyncManager(
         {
             ("https://ipwho.is/", "timezone"),
             ("https://worldtimeapi.org/api/ip", "timezone"),
-            ("http://ip-api.com/json/?fields=status,timezone", "timezone")
+            ("https://ipapi.co/json/", "timezone")
         };
 
         foreach (var (url, prop) in endpoints)
@@ -318,14 +324,18 @@ public sealed class WindowsTimeSyncManager(
                 using var paramsKey = w32Key.CreateSubKey("Parameters", writable: true);
                 if (paramsKey is not null)
                 {
-                    if (!string.Equals(paramsKey.GetValue("Type") as string, "NTP", StringComparison.OrdinalIgnoreCase))
+                    var currentType = paramsKey.GetValue("Type") as string;
+                    if (!IsDomainSyncType(currentType))
                     {
-                        paramsKey.SetValue("Type", "NTP", RegistryValueKind.String);
-                    }
+                        if (!string.Equals(currentType, "NTP", StringComparison.OrdinalIgnoreCase))
+                        {
+                            paramsKey.SetValue("Type", "NTP", RegistryValueKind.String);
+                        }
 
-                    if (string.IsNullOrWhiteSpace(paramsKey.GetValue("NtpServer") as string))
-                    {
-                        paramsKey.SetValue("NtpServer", NtpServers, RegistryValueKind.String);
+                        if (string.IsNullOrWhiteSpace(paramsKey.GetValue("NtpServer") as string))
+                        {
+                            paramsKey.SetValue("NtpServer", NtpServers, RegistryValueKind.String);
+                        }
                     }
                 }
             }
@@ -346,10 +356,57 @@ public sealed class WindowsTimeSyncManager(
         RunTool(Path.Combine(sysDir, "sc.exe"), "start w32time");
     }
 
+    private static bool IsDomainSyncType(string? w32TimeType) =>
+        string.Equals(w32TimeType, "NT5DS", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(w32TimeType, "AllSync", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsDomainJoinedTimeSync()
+    {
+        try
+        {
+            using var key = NativeRegistry.LocalMachine().OpenSubKey($@"{W32TimeRootKey}\Parameters", writable: false);
+            return IsDomainSyncType(key?.GetValue("Type") as string);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void ReconcileTimeZoneIntegrity()
+    {
+        try
+        {
+            TimeZoneInfo.ClearCachedData();
+            var currentId = TimeZoneInfo.Local.Id;
+            if (string.IsNullOrEmpty(_expectedWindowsTimeZoneId))
+            {
+                _expectedWindowsTimeZoneId = currentId;
+                return;
+            }
+
+            if (!string.Equals(currentId, _expectedWindowsTimeZoneId, StringComparison.OrdinalIgnoreCase))
+            {
+                logger.LogWarning("Detected timezone drift ({Current} != {Expected}) while time lock is active; restoring.",
+                    currentId, _expectedWindowsTimeZoneId);
+                RunTool(Path.Combine(Environment.SystemDirectory, "tzutil.exe"), $"/s \"{_expectedWindowsTimeZoneId}\"");
+                TimeZoneInfo.ClearCachedData();
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "Skipping timezone integrity check.");
+        }
+    }
+
     private bool TryW32TmResync()
     {
         var w32tm = Path.Combine(Environment.SystemDirectory, "w32tm.exe");
-        RunTool(w32tm, $"/config /manualpeerlist:\"{NtpServers}\" /syncfromflags:manual /reliable:yes /update");
+        if (!IsDomainJoinedTimeSync())
+        {
+            RunTool(w32tm, $"/config /manualpeerlist:\"{NtpServers}\" /syncfromflags:manual /reliable:yes /update");
+        }
+
         var (ok, _, _) = RunTool(w32tm, "/resync /force");
         return ok;
     }

@@ -20,12 +20,25 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
         @"SOFTWARE\Policies\Google\Chrome",
         @"SOFTWARE\Policies\Microsoft\Edge",
         @"SOFTWARE\Policies\BraveSoftware\Brave",
+        @"SOFTWARE\Policies\Mozilla\Firefox",
         @"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
         @"SOFTWARE\Policies\Microsoft\Windows\System",
+        @"SOFTWARE\Policies\Microsoft\Windows\SrpV2",
         @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer",
         @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+        $@"SYSTEM\CurrentControlSet\Services\{CoreGuardConstants.ServiceName}",
+        $@"SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal\{CoreGuardConstants.ServiceName}",
+        $@"SYSTEM\CurrentControlSet\Control\SafeBoot\Network\{CoreGuardConstants.ServiceName}",
+        @"SYSTEM\CurrentControlSet\Control\TimeZoneInformation",
         @"SYSTEM\CurrentControlSet\Services\W32Time\Parameters",
         @"SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders\NtpClient"
+    ];
+
+    private static readonly string[] WatchedUserHiveSuffixes =
+    [
+        @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+        @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer",
+        @"SOFTWARE\Policies\Microsoft\Windows\System"
     ];
 
     private readonly List<FileSystemWatcher> _fileWatchers = [];
@@ -33,6 +46,7 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
     private readonly SemaphoreSlim _signal = new(0, 1);
     private CancellationTokenSource? _internalCts;
     private long _lastSignalTickMs;
+    private int _pendingDeferredSignal;
 
     public Task<bool> WaitForTamperSignalAsync(TimeSpan timeout, CancellationToken cancellationToken) =>
         _signal.WaitAsync(timeout, cancellationToken);
@@ -51,8 +65,10 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
 
         foreach (var subKey in WatchedHklmKeys)
         {
-            _watcherTasks.Add(Task.Run(() => RunRegistryWatcherLoopAsync(subKey, ct), ct));
+            _watcherTasks.Add(Task.Run(() => RunRegistryWatcherLoopAsync(useUsersHive: false, subKey, ct), ct));
         }
+
+        _watcherTasks.Add(Task.Run(() => RunLoadedUserHivesWatcherLoopAsync(ct), ct));
     }
 
     private void TryWatchFile(string directory, string filter)
@@ -73,6 +89,11 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
             watcher.Changed += (_, _) => RaiseDebouncedSignal($"File modified: {filter}");
             watcher.Deleted += (_, _) => RaiseDebouncedSignal($"File deleted: {filter}");
             watcher.Renamed += (_, _) => RaiseDebouncedSignal($"File renamed: {filter}");
+            watcher.Error += (_, args) =>
+            {
+                logger.LogWarning(args.GetException(), "FileSystemWatcher error on {Dir}\\{Filter}; triggering self-heal.", directory, filter);
+                RaiseDebouncedSignal($"FileSystemWatcher overflow/error: {filter}");
+            };
 
             _fileWatchers.Add(watcher);
         }
@@ -82,13 +103,58 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
         }
     }
 
-    private async Task RunRegistryWatcherLoopAsync(string subKeyPath, CancellationToken ct)
+    private async Task RunLoadedUserHivesWatcherLoopAsync(CancellationToken ct)
     {
+        var activeKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                using var key = NativeRegistry.LocalMachine().OpenSubKey(subKeyPath, writable: false);
+                foreach (var name in NativeRegistry.Users().GetSubKeyNames())
+                {
+                    if (name.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!name.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) &&
+                        !name.StartsWith("S-1-12-1-", StringComparison.OrdinalIgnoreCase)) continue;
+
+                    foreach (var suffix in WatchedUserHiveSuffixes)
+                    {
+                        var path = $@"{name}\{suffix}";
+                        if (activeKeys.Add(path))
+                        {
+                            _watcherTasks.Add(Task.Run(() => RunRegistryWatcherLoopAsync(useUsersHive: true, path, ct), ct));
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch
+            {
+                // Ignore enumeration errors on non-Windows hosts or logoff transitions.
+            }
+
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+        }
+    }
+
+    private async Task RunRegistryWatcherLoopAsync(bool useUsersHive, string subKeyPath, CancellationToken ct)
+    {
+        var hiveLabel = useUsersHive ? "HKEY_USERS" : "HKLM";
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                var root = useUsersHive ? NativeRegistry.Users() : NativeRegistry.LocalMachine();
+                using var key = root.OpenSubKey(subKeyPath, writable: false);
                 if (key is null)
                 {
                     await Task.Delay(TimeSpan.FromSeconds(30), ct);
@@ -114,7 +180,7 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
                 }
 
                 await WaitHandleAsync(waitEvent, ct);
-                RaiseDebouncedSignal($"Registry modified: HKLM\\{subKeyPath}");
+                RaiseDebouncedSignal($"Registry modified: {hiveLabel}\\{subKeyPath}");
                 await Task.Delay(150, ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -127,7 +193,7 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
             }
             catch (Exception ex)
             {
-                logger.LogDebug(ex, "Registry tamper watcher loop error for {Path}.", subKeyPath);
+                logger.LogDebug(ex, "Registry tamper watcher loop error for {Hive}\\{Path}.", hiveLabel, subKeyPath);
                 await Task.Delay(TimeSpan.FromSeconds(10), ct);
             }
         }
@@ -139,10 +205,25 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
         var prev = Interlocked.Read(ref _lastSignalTickMs);
         if (nowMs - prev < 150)
         {
+            // Schedule a trailing flush once the debounce window expires so the tail event in a burst is never dropped.
+            if (Interlocked.CompareExchange(ref _pendingDeferredSignal, 1, 0) == 0)
+            {
+                _ = Task.Delay(160).ContinueWith(_ =>
+                {
+                    Interlocked.Exchange(ref _pendingDeferredSignal, 0);
+                    ReleaseSignal($"Deferred tail after burst ({reason})");
+                }, TaskScheduler.Default);
+            }
+
             return;
         }
 
-        Interlocked.Exchange(ref _lastSignalTickMs, nowMs);
+        ReleaseSignal(reason);
+    }
+
+    private void ReleaseSignal(string reason)
+    {
+        Interlocked.Exchange(ref _lastSignalTickMs, Environment.TickCount64);
         logger.LogDebug("TamperWatcher triggered immediate self-heal: {Reason}", reason);
 
         if (_signal.CurrentCount == 0)

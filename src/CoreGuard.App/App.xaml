@@ -12,7 +12,12 @@
 
             <conv:LocalDateTimeConverter x:Key="LocalDateTime" />
             <conv:ZeroCountToVisibilityConverter x:Key="ZeroCountToVis" />
+            <conv:EnumDisplayNameConverter x:Key="EnumDisplay" />
             <BooleanToVisibilityConverter x:Key="BoolToVis" />
+
+            <DataTemplate x:Key="EnumComboItemTemplate">
+                <TextBlock Text="{Binding Converter={StaticResource EnumDisplay}}" TextTrimming="CharacterEllipsis" />
+            </DataTemplate>
 
             <!-- Explicit solid dark Fluent surfaces & crisp contrast (never relies on VM Mica composition) -->
             <SolidColorBrush x:Key="CoreGuardWindowBackground" Color="#11141B" />
@@ -27,7 +32,7 @@
             <SolidColorBrush x:Key="CoreGuardWarningBrush" Color="#F5A623" />
             <SolidColorBrush x:Key="CoreGuardDangerBrush" Color="#E74C3C" />
 
-            <!-- Clean frameless TabControl template so classic WPF chrome never renders -->
+            <!-- Clean frameless TabControl template so classic WPF chrome never renders while preserving UIA / screen-reader tree -->
             <Style x:Key="FramelessTabControlStyle" TargetType="TabControl">
                 <Setter Property="Background" Value="Transparent" />
                 <Setter Property="BorderThickness" Value="0" />
@@ -35,7 +40,15 @@
                 <Setter Property="Template">
                     <Setter.Value>
                         <ControlTemplate TargetType="TabControl">
-                            <ContentPresenter ContentSource="SelectedContent" />
+                            <Grid>
+                                <TabPanel IsItemsHost="True"
+                                          Height="0"
+                                          Opacity="0"
+                                          IsHitTestVisible="False"
+                                          KeyboardNavigation.TabNavigation="None" />
+                                <ContentPresenter x:Name="PART_SelectedContentHost"
+                                                  ContentSource="SelectedContent" />
+                            </Grid>
                         </ControlTemplate>
                     </Setter.Value>
                 </Setter>
@@ -185,6 +198,20 @@
                 <Setter Property="Foreground" Value="{StaticResource CoreGuardWarningBrush}" />
                 <Setter Property="FontSize" Value="9.5" />
                 <Setter Property="FontWeight" Value="Bold" />
+            </Style>
+
+            <Style x:Key="CriticalDelayBadgeBorderStyle" TargetType="Border" BasedOn="{StaticResource CautionBadgeBorderStyle}">
+                <Setter Property="ToolTip" Value="Weakening or disabling settings in this section waits for your Critical Delay cooldown (and is always at least Standard Delay)." />
+            </Style>
+            <Style x:Key="CriticalDelayBadgeTextStyle" TargetType="TextBlock" BasedOn="{StaticResource CautionBadgeTextStyle}">
+                <Setter Property="Text" Value="CRITICAL DELAY" />
+            </Style>
+
+            <Style x:Key="StandardDelayBadgeBorderStyle" TargetType="Border" BasedOn="{StaticResource AdvancedBadgeBorderStyle}">
+                <Setter Property="ToolTip" Value="Weakening or removing rules in this section waits for your Standard Delay cooldown." />
+            </Style>
+            <Style x:Key="StandardDelayBadgeTextStyle" TargetType="TextBlock" BasedOn="{StaticResource AdvancedBadgeTextStyle}">
+                <Setter Property="Text" Value="STANDARD DELAY" />
             </Style>
 
             <Style x:Key="CoreGuardInfoButtonStyle" TargetType="Button">

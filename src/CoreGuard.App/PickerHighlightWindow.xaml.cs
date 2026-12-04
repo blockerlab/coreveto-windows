@@ -76,9 +76,12 @@ public partial class PickerHighlightWindow : Window
         var widthDip = Math.Max(20, screenPixelsRect.Width * scaleX);
         var heightDip = Math.Max(20, screenPixelsRect.Height * scaleY);
 
+        HighlightBorder.Width = widthDip;
+        HighlightBorder.Height = heightDip;
+
         Left = leftDip;
         Top = topDip - CaptionBandHeight;
-        Width = widthDip;
+        Width = Math.Max(widthDip, 460);
         Height = heightDip + CaptionBandHeight;
         CaptionTextBlock.Text = caption;
 

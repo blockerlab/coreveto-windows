@@ -1,7 +1,10 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text;
 using System.Text.Json;
 using CoreGuard.Core;
 using CoreGuard.Core.Engine;
@@ -13,6 +16,7 @@ using CoreGuard.Service.Security;
 using CoreGuard.Service.Storage;
 using CoreGuard.Service.Workers;
 using Microsoft.Extensions.Logging;
+using Microsoft.Win32.SafeHandles;
 using Windows.Win32;
 using Windows.Win32.System.Threading;
 
@@ -41,9 +45,33 @@ public sealed class NamedPipeIpcServer(
     private enum ClientRole { App, Agent }
 
     private const int MaxServerInstances = 16;
-    private static readonly TimeSpan IdleReadTimeout = TimeSpan.FromSeconds(120);
+    private const int MaxConcurrentConnectionsPerPid = 6;
+    private const int MaxRemoteKeywordsFramePayloadBytes = 3_400_000;
+    private const uint TokenDuplicate = 0x0002;
+    private const uint TokenQuery = 0x0008;
+    private const int ErrorInsufficientBuffer = 122;
+    private static readonly TimeSpan IdleReadTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan WriteTimeout = TimeSpan.FromSeconds(15);
     private static readonly string[] RejectedPathFragments = [@"\temp\", @"\downloads\", @"\appdata\local\temp\"];
+    private readonly ConcurrentDictionary<uint, int> _activeConnectionsByPid = new();
+    private int _firstInstanceCreated;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool ProcessIdToSessionId(uint dwProcessId, out uint pSessionId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetProcessTimes(
+        nint hProcess,
+        out long lpCreationTime,
+        out long lpExitTime,
+        out long lpKernelTime,
+        out long lpUserTime);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(
+        nint processHandle,
+        uint desiredAccess,
+        out SafeAccessTokenHandle tokenHandle);
 
     public async Task RunAsync(CancellationToken cancellationToken)
     {
@@ -55,7 +83,8 @@ public sealed class NamedPipeIpcServer(
             NamedPipeServerStream? pipe = null;
             try
             {
-                pipe = CreateHardenedPipeStream();
+                var isFirst = Interlocked.CompareExchange(ref _firstInstanceCreated, 1, 0) == 0;
+                pipe = CreateHardenedPipeStream(isFirst);
                 await pipe.WaitForConnectionAsync(cancellationToken);
 
                 var connectedPipe = pipe;
@@ -83,7 +112,7 @@ public sealed class NamedPipeIpcServer(
         }
     }
 
-    private static NamedPipeServerStream CreateHardenedPipeStream()
+    private static NamedPipeServerStream CreateHardenedPipeStream(bool isFirstInstance)
     {
         var pipeSecurity = new PipeSecurity();
         var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
@@ -99,12 +128,13 @@ public sealed class NamedPipeIpcServer(
             PipeAccessRights.ReadWrite,
             AccessControlType.Allow));
 
+        var options = PipeOptions.Asynchronous | (isFirstInstance ? PipeOptions.FirstPipeInstance : PipeOptions.None);
         return NamedPipeServerStreamAcl.Create(
             CoreGuardConstants.IpcPipeName,
             PipeDirection.InOut,
             MaxServerInstances,
             PipeTransmissionMode.Byte,
-            PipeOptions.Asynchronous,
+            options,
             inBufferSize: 64 * 1024,
             outBufferSize: 64 * 1024,
             pipeSecurity);
@@ -112,17 +142,29 @@ public sealed class NamedPipeIpcServer(
 
     private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationToken cancellationToken)
     {
+        uint trackedPid = 0;
+        var pidSlotAcquired = false;
         await using (pipe)
         {
-            if (!TryAuthorizeClient(pipe, out var clientProcessId, out var role, out var rejectReason))
-            {
-                logger.LogWarning("Rejected unauthorized IPC connection (PID={Pid}): {Reason}", clientProcessId, rejectReason);
-                return;
-            }
-
-            var frameReader = new IpcFrameReader(pipe);
             try
             {
+                if (!TryAuthorizeClient(pipe, out var clientProcessId, out var clientSessionId, out var role, out var rejectReason))
+                {
+                    logger.LogWarning("Rejected unauthorized IPC connection (PID={Pid}): {Reason}", clientProcessId, rejectReason);
+                    return;
+                }
+
+                if (!TryAcquirePidSlot(clientProcessId))
+                {
+                    logger.LogWarning("Rejected IPC connection (PID={Pid}): exceeded max concurrent connection cap ({Cap}).",
+                        clientProcessId, MaxConcurrentConnectionsPerPid);
+                    return;
+                }
+
+                trackedPid = clientProcessId;
+                pidSlotAcquired = true;
+
+                var frameReader = new IpcFrameReader(pipe);
                 while (pipe.IsConnected && !cancellationToken.IsCancellationRequested)
                 {
                     using var readCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -133,7 +175,7 @@ public sealed class NamedPipeIpcServer(
                         break;
                     }
 
-                    var response = await DispatchAsync(request, role, cancellationToken);
+                    var response = await DispatchAsync(request, role, clientSessionId, cancellationToken);
 
                     using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                     writeCts.CancelAfter(WriteTimeout);
@@ -142,18 +184,73 @@ public sealed class NamedPipeIpcServer(
             }
             catch (Exception ex) when (ex is IOException or OperationCanceledException or EndOfStreamException)
             {
-                logger.LogDebug(ex, "IPC client disconnected (PID={Pid}).", clientProcessId);
+                logger.LogDebug(ex, "IPC client disconnected (PID={Pid}).", trackedPid);
             }
             catch (Exception ex)
             {
-                logger.LogError(ex, "Unhandled error handling IPC request from PID={Pid}.", clientProcessId);
+                logger.LogError(ex, "Unhandled error handling IPC request from PID={Pid}.", trackedPid);
+            }
+            finally
+            {
+                if (pidSlotAcquired)
+                {
+                    ReleasePidSlot(trackedPid);
+                }
             }
         }
     }
 
-    private bool TryAuthorizeClient(NamedPipeServerStream pipe, out uint clientPid, out ClientRole role, out string? rejectReason)
+    private bool TryAcquirePidSlot(uint pid)
+    {
+        while (true)
+        {
+            var current = _activeConnectionsByPid.GetOrAdd(pid, 0);
+            if (current >= MaxConcurrentConnectionsPerPid)
+            {
+                return false;
+            }
+
+            if (current == 0)
+            {
+                if (_activeConnectionsByPid.TryUpdate(pid, 1, 0))
+                {
+                    return true;
+                }
+            }
+            else if (_activeConnectionsByPid.TryUpdate(pid, current + 1, current))
+            {
+                return true;
+            }
+        }
+    }
+
+    private void ReleasePidSlot(uint pid)
+    {
+        while (_activeConnectionsByPid.TryGetValue(pid, out var current))
+        {
+            if (current <= 1)
+            {
+                if (_activeConnectionsByPid.TryRemove(new KeyValuePair<uint, int>(pid, current)))
+                {
+                    return;
+                }
+            }
+            else if (_activeConnectionsByPid.TryUpdate(pid, current - 1, current))
+            {
+                return;
+            }
+        }
+    }
+
+    private bool TryAuthorizeClient(
+        NamedPipeServerStream pipe,
+        out uint clientPid,
+        out uint clientSessionId,
+        out ClientRole role,
+        out string? rejectReason)
     {
         clientPid = 0;
+        clientSessionId = 0;
         role = ClientRole.App;
         rejectReason = null;
 
@@ -165,11 +262,41 @@ public sealed class NamedPipeIpcServer(
 
         try
         {
-            var exePath = TryQueryProcessImagePath(clientPid);
+            using var procHandle = PInvoke.OpenProcess_SafeHandle(
+                PROCESS_ACCESS_RIGHTS.PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                clientPid);
+            if (procHandle.IsInvalid)
+            {
+                rejectReason = "OpenProcess failed for client PID.";
+                return false;
+            }
+
+            if (!GetProcessTimes(procHandle.DangerousGetHandle(), out _, out _, out _, out _))
+            {
+                rejectReason = "Client process handle validation failed.";
+                return false;
+            }
+
+            if (!ProcessIdToSessionId(clientPid, out clientSessionId))
+            {
+                rejectReason = "ProcessIdToSessionId failed for client PID.";
+                return false;
+            }
+
+            var exePath = TryQueryProcessImagePath(procHandle);
             if (string.IsNullOrWhiteSpace(exePath))
             {
-                using var proc = Process.GetProcessById((int)clientPid);
-                exePath = proc.MainModule?.FileName;
+                try
+                {
+                    using var proc = Process.GetProcessById((int)clientPid);
+                    exePath = proc.MainModule?.FileName;
+                }
+                catch (Exception ex)
+                {
+                    rejectReason = $"Fallback MainModule inspection failed ({ex.GetType().Name}): {ex.Message}";
+                    return false;
+                }
             }
 
             if (string.IsNullOrWhiteSpace(exePath))
@@ -219,28 +346,104 @@ public sealed class NamedPipeIpcServer(
                 return false;
             }
 
+            if (!OpenProcessToken(procHandle.DangerousGetHandle(), TokenQuery | TokenDuplicate, out var tokenHandle) || tokenHandle.IsInvalid)
+            {
+                rejectReason = $"Unable to inspect client process token (Win32={Marshal.GetLastWin32Error()}).";
+                return false;
+            }
+
+            using (tokenHandle)
+            using (var identity = new WindowsIdentity(tokenHandle.DangerousGetHandle()))
+            {
+                var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+                var isSystem = identity.User?.Equals(systemSid) == true;
+                var isAdmin = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+                var installedInProgramFiles = IsInstalledUnderProgramFiles(normalizedExe);
+
+                if (role == ClientRole.App && !isSystem && !isAdmin && !(clientSessionId != 0 && installedInProgramFiles))
+                {
+                    rejectReason = $"Client token is not privileged or in an interactive Program Files session (Session={clientSessionId}).";
+                    return false;
+                }
+
+                if (role == ClientRole.Agent && clientSessionId == 0 && !isSystem)
+                {
+                    rejectReason = "Agent client connected from Session 0 without LocalSystem identity.";
+                    return false;
+                }
+            }
+
+            var serviceExePath = Environment.ProcessPath;
+            if (!string.IsNullOrWhiteSpace(serviceExePath) && authenticodeVerifier.VerifyFile(serviceExePath).IsValidSignature)
+            {
+                var clientAuth = authenticodeVerifier.VerifyFile(normalizedExe);
+                if (!clientAuth.IsValidSignature)
+                {
+                    rejectReason = $"Signed service requires valid Authenticode signature on IPC client ({normalizedExe}).";
+                    return false;
+                }
+            }
+
             return true;
         }
         catch (Exception ex)
         {
-            rejectReason = $"Failed to inspect client process {clientPid}: {ex.Message}";
+            rejectReason = $"Failed to inspect client process {clientPid} ({ex.GetType().Name}): {ex.Message}";
             return false;
         }
     }
 
-    private static string? TryQueryProcessImagePath(uint pid)
+    private static bool IsInstalledUnderProgramFiles(string normalizedPath)
     {
-        using var handle = PInvoke.OpenProcess_SafeHandle(PROCESS_ACCESS_RIGHTS.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
-        if (handle.IsInvalid)
+        var roots = new[]
         {
-            return null;
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)
+        };
+
+        foreach (var root in roots)
+        {
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                continue;
+            }
+
+            var prefix = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+            if (normalizedPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
         }
 
-        Span<char> buffer = stackalloc char[1024];
-        uint size = (uint)buffer.Length;
-        if (PInvoke.QueryFullProcessImageName(handle, PROCESS_NAME_FORMAT.PROCESS_NAME_WIN32, buffer, ref size) && size > 0)
+        return false;
+    }
+
+    private static string? TryQueryProcessImagePath(SafeFileHandle handle)
+    {
+        var capacity = 1024;
+        while (capacity <= 32768)
         {
-            return new string(buffer[..(int)size]);
+            var rented = System.Buffers.ArrayPool<char>.Shared.Rent(capacity);
+            try
+            {
+                uint size = (uint)rented.Length;
+                if (PInvoke.QueryFullProcessImageName(handle, PROCESS_NAME_FORMAT.PROCESS_NAME_WIN32, rented, ref size) && size > 0)
+                {
+                    return new string(rented, 0, (int)size);
+                }
+
+                if (Marshal.GetLastWin32Error() != ErrorInsufficientBuffer)
+                {
+                    return null;
+                }
+
+                capacity *= 2;
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<char>.Shared.Return(rented);
+            }
         }
 
         return null;
@@ -271,7 +474,7 @@ public sealed class NamedPipeIpcServer(
         }
     }
 
-    private async Task<IpcResponse> DispatchAsync(IpcRequest request, ClientRole role, CancellationToken cancellationToken)
+    private async Task<IpcResponse> DispatchAsync(IpcRequest request, ClientRole role, uint clientSessionId, CancellationToken cancellationToken)
     {
         if (role == ClientRole.Agent && !IsAllowedForAgent(request.Command))
         {
@@ -303,7 +506,7 @@ public sealed class NamedPipeIpcServer(
                         LastRemoteSyncUtc: remoteSnap.LastSyncedUtc,
                         EtwProcessMonitorActive: etwProcessMonitor.IsActive,
                         AppLockerSupported: appLockerSupported,
-                        AppLockerActive: appLockerSupported && engine.Configuration.Shields.AppLocker.IsEnabled,
+                        AppLockerActive: appLockerSupported && engine.Configuration.Shields.AppLocker.IsEnabled && appLockerManager.LastEnforceSucceeded,
                         HostsFileLockedImmutable: hostsFileManager.IsHostsLockedImmutable,
                         WindowsEdition: appLockerManager.EditionId,
                         CustomDnsOverrideCount: engine.Configuration.Dns.CustomOverrides.Count,
@@ -327,14 +530,35 @@ public sealed class NamedPipeIpcServer(
                             return PolicyEngineJson.SerializeState(copy);
                         }
 
-                        return PolicyEngineJson.SerializeState(engine);
+                        var redactedDigest = engine.PasscodeDigest is null
+                            ? null
+                            : new PasscodeDigest("REDACTED", "REDACTED")
+                            {
+                                Version = engine.PasscodeDigest.Version,
+                                Iterations = engine.PasscodeDigest.Iterations
+                            };
+                        var appCopy = new PolicyEngine
+                        {
+                            Configuration = engine.Configuration,
+                            Cooldown = engine.Cooldown,
+                            PasscodeDigest = redactedDigest,
+                            PendingChanges = engine.PendingChanges,
+                            UninstallAuthorizedAt = engine.UninstallAuthorizedAt,
+                            DemotedAdminUserSids = engine.DemotedAdminUserSids,
+                            ClockAnchor = engine.ClockAnchor,
+                            Stats = engine.Stats,
+                            AuditLog = engine.AuditLog,
+                            FailedPasscodeAttempts = engine.FailedPasscodeAttempts,
+                            PasscodeLockoutUntil = engine.PasscodeLockoutUntil
+                        };
+                        return PolicyEngineJson.SerializeState(appCopy);
                     }, cancellationToken);
                     return new IpcResponse(request.RequestId, Ok: true, PayloadJson: json);
                 }
 
                 case IpcCommandType.AgentHeartbeat:
                 {
-                    stateStore.RecordAgentHeartbeat(now);
+                    stateStore.RecordAgentHeartbeat(clientSessionId, now);
                     return new IpcResponse(request.RequestId, Ok: true, Message: "Heartbeat recorded.");
                 }
 
@@ -342,12 +566,30 @@ public sealed class NamedPipeIpcServer(
                 {
                     var remoteEnabled = await stateStore.ReadAsync(e => e.Configuration.RemoteLists.Enabled, cancellationToken);
                     var keywords = remoteEnabled
-                        ? remoteSyncManager.CurrentSnapshot.RuleBundle.Keywords.ToArray()
+                        ? SerializeCappedKeywords(remoteSyncManager.CurrentSnapshot.RuleBundle.Keywords)
                         : [];
                     return new IpcResponse(
                         request.RequestId,
                         Ok: true,
                         PayloadJson: JsonSerializer.Serialize(keywords, PolicyEngineJson.Options));
+                }
+
+                case IpcCommandType.EvaluateUrlWithRemote:
+                {
+                    var url = DeserializePayload<string>(request.PayloadJson);
+                    var eval = await stateStore.ReadAsync(
+                        e => RuleEvaluator.EvaluateUrl(
+                            url,
+                            e.Configuration,
+                            DateTimeOffset.Now,
+                            remoteSyncManager.CurrentSnapshot.RuleBundle,
+                            enforceActiveBrowserGuard: true),
+                        cancellationToken);
+                    return new IpcResponse(
+                        request.RequestId,
+                        Ok: true,
+                        Message: eval.Summary,
+                        PayloadJson: JsonSerializer.Serialize(eval, PolicyEngineJson.Options));
                 }
 
                 case IpcCommandType.GetHardwareSecurityAudit:
@@ -363,6 +605,16 @@ public sealed class NamedPipeIpcServer(
                 case IpcCommandType.TestDnsProvider:
                 {
                     var provider = DeserializePayload<DnsProvider>(request.PayloadJson);
+                    if (!provider.TryValidate(out var validationError))
+                    {
+                        var rejectedDto = new DnsProviderProbeDto(provider.DisplayName, false, 0, validationError ?? "Invalid DNS provider.");
+                        return new IpcResponse(
+                            request.RequestId,
+                            Ok: false,
+                            Message: rejectedDto.Message,
+                            PayloadJson: JsonSerializer.Serialize(rejectedDto, PolicyEngineJson.Options));
+                    }
+
                     var probe = await dohBootstrapResolver.ProbeProviderAsync(provider, cancellationToken);
                     var dto = new DnsProviderProbeDto(probe.ProviderName, probe.Reachable, probe.LatencyMs, probe.Message);
                     return new IpcResponse(
@@ -500,7 +752,11 @@ public sealed class NamedPipeIpcServer(
                 case IpcCommandType.StartAllowanceBreak:
                 {
                     var minutes = DeserializePayload<int>(request.PayloadJson);
-                    var res = await stateStore.MutateAsync(e => e.StartAllowanceBreak(minutes, DateTimeOffset.Now), cancellationToken);
+                    var res = await stateStore.MutateAsync(e =>
+                    {
+                        DefendClockBeforeAction(e, now);
+                        return e.StartAllowanceBreak(minutes, DateTimeOffset.Now);
+                    }, cancellationToken);
                     if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC StartAllowanceBreak");
                     return BuildChangeResponse(request.RequestId, res);
                 }
@@ -526,8 +782,11 @@ public sealed class NamedPipeIpcServer(
                 case IpcCommandType.SetPasscode:
                 {
                     var dto = DeserializePayload<SetPasscodeDto>(request.PayloadJson);
-                    var res = await stateStore.MutateAsync(
-                        e => e.SetPasscode(dto.NewPasscode, dto.CurrentPasscode, now), cancellationToken);
+                    var res = await stateStore.MutateAsync(e =>
+                    {
+                        DefendClockBeforeAction(e, now);
+                        return e.SetPasscode(dto.NewPasscode, dto.CurrentPasscode, now);
+                    }, cancellationToken);
                     return BuildChangeResponse(request.RequestId, res);
                 }
 
@@ -536,7 +795,11 @@ public sealed class NamedPipeIpcServer(
                     var currentPasscode = string.IsNullOrWhiteSpace(request.PayloadJson)
                         ? null
                         : JsonSerializer.Deserialize<string?>(request.PayloadJson, PolicyEngineJson.Options);
-                    var res = await stateStore.MutateAsync(e => e.ClearPasscode(currentPasscode, now), cancellationToken);
+                    var res = await stateStore.MutateAsync(e =>
+                    {
+                        DefendClockBeforeAction(e, now);
+                        return e.ClearPasscode(currentPasscode, now);
+                    }, cancellationToken);
                     return BuildChangeResponse(request.RequestId, res);
                 }
 
@@ -702,11 +965,10 @@ public sealed class NamedPipeIpcServer(
                 case IpcCommandType.ReportBlockedEvent:
                 {
                     var record = DeserializePayload<BlockedEventRecord>(request.PayloadJson);
-                    await stateStore.MutateAsync(engine =>
-                    {
-                        engine.Stats.Record(record);
-                        return true;
-                    }, cancellationToken);
+                    var target = record.Target.Length > 256 ? record.Target[..256] : record.Target;
+                    var reason = record.Reason.Length > 512 ? record.Reason[..512] : record.Reason;
+                    var sanitized = record with { Target = target, Reason = reason };
+                    await stateStore.RecordBlockedEventAsync(sanitized, cancellationToken);
                     return new IpcResponse(request.RequestId, Ok: true, Message: "Event recorded.");
                 }
 
@@ -797,10 +1059,45 @@ public sealed class NamedPipeIpcServer(
                     return new IpcResponse(request.RequestId, Ok: false, Message: $"Unsupported command: {request.Command}");
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or JsonException)
         {
+            logger.LogWarning(ex, "Rejected invalid IPC command {Command}.", request.Command);
             return new IpcResponse(request.RequestId, Ok: false, Message: ex.Message);
         }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Unexpected error executing IPC command {Command}.", request.Command);
+            return new IpcResponse(request.RequestId, Ok: false, Message: "Service failed to process request.");
+        }
+    }
+
+    private static string[] SerializeCappedKeywords(IReadOnlySet<string> keywords)
+    {
+        if (keywords.Count == 0)
+        {
+            return [];
+        }
+
+        var list = new List<string>(Math.Min(keywords.Count, 128_000));
+        var estimatedBytes = 2; // []
+        foreach (var kw in keywords)
+        {
+            if (string.IsNullOrWhiteSpace(kw))
+            {
+                continue;
+            }
+
+            var byteCost = Encoding.UTF8.GetByteCount(kw) + 4; // quotes, comma, escaping slack
+            if (estimatedBytes + byteCost > MaxRemoteKeywordsFramePayloadBytes)
+            {
+                break;
+            }
+
+            list.Add(kw);
+            estimatedBytes += byteCost;
+        }
+
+        return [.. list];
     }
 
     private static IpcResponse BuildChangeResponse(Guid requestId, ChangeSubmissionResult res) =>

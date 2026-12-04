@@ -90,12 +90,19 @@ Check "SafeSearch CNAME rewrite on www.google.com via 127.0.0.1:53 (when DNS ena
     ($res | Where-Object { $_.NameHost -match "forcesafesearch\.google\.com" }).Count -gt 0
 }
 
-Check "Active network adapter IPv4 DNS bound to 127.0.0.1 (when DNS enabled)" {
+Check "All active non-loopback network adapter IPv4 DNS bound to 127.0.0.1 (when DNS enabled)" {
     if (-not $dnsListening -and -not $ExpectEnforcementActive) { return "SKIP" }
-    $dnsServers = Get-DnsClientServerAddress -AddressFamily IPv4 |
-        Where-Object { $_.InterfaceAlias -notmatch "Loopback" -and $_.ServerAddresses.Count -gt 0 } |
-        Select-Object -ExpandProperty ServerAddresses
-    $dnsServers -contains "127.0.0.1"
+    $activeIfaces = Get-NetAdapter | Where-Object {
+        $_.Status -eq "Up" -and $_.Name -notmatch "Loopback|Teredo|6to4|ISATAP" -and $_.InterfaceDescription -notmatch "Loopback|Teredo|6to4|ISATAP"
+    }
+    if (-not $activeIfaces -or $activeIfaces.Count -eq 0) { return $false }
+    foreach ($iface in $activeIfaces) {
+        $entry = Get-DnsClientServerAddress -InterfaceIndex $iface.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+        if (-not $entry -or -not ($entry.ServerAddresses -contains "127.0.0.1")) {
+            return $false
+        }
+    }
+    return $true
 }
 
 Check "SMHNR disabled (DisableSmartNameResolution = 1) (when DNS enabled)" {
@@ -103,12 +110,20 @@ Check "SMHNR disabled (DisableSmartNameResolution = 1) (when DNS enabled)" {
     (Get-ItemPropertyValue -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient" -Name "DisableSmartNameResolution" -ErrorAction Stop) -eq 1
 }
 
-Check "WFP CoreGuard Provider/Filters installed (when DNS/WFP enabled)" {
+Check "WFP CoreGuard Block Filters active in wfpdiag XML (when DNS/WFP enabled)" {
     if (-not $dnsListening -and -not $ExpectEnforcementActive) { return "SKIP" }
     $tmp = Join-Path $env:TEMP "coreguard-wfp-filters.xml"
     netsh wfp show filters file="$tmp" | Out-Null
-    $found = (Test-Path $tmp) -and (Select-String -Path $tmp -Pattern "CoreGuard" -Quiet)
-    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    $found = $false
+    if (Test-Path $tmp) {
+        [xml]$doc = Get-Content -Path $tmp -Raw
+        $blockFilters = @($doc.wfpdiag.filters.item | Where-Object {
+            ($_.displayData.name -match "CoreGuard" -or $_.displayData.description -match "CoreGuard") -and
+            $_.action.type -eq "FWP_ACTION_BLOCK"
+        })
+        $found = $blockFilters.Count -gt 0
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    }
     $found
 }
 
@@ -118,9 +133,15 @@ Check "Chromium HKLM Policy keys present (Chrome / Edge / Brave)" {
     (Test-Path "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave")
 }
 
-Check "Service DACL SDDL inspected non-destructively (never stops CoreGuardService)" {
+Check "Service DACL SDDL hardened cleanly without admin stop/write/delete rights (never stops service)" {
     $sddl = (sc.exe sdshow CoreGuardService 2>&1) -join " "
-    $sddl -match "D:\("
+    if ($sddl -notmatch "D:\(") { return $false }
+    if ($ExpectEnforcementActive) {
+        if ($sddl -notmatch "\(A;;CCLCSWRPLORC;;;BA\)") { return $false }
+        $baMatch = [regex]::Match($sddl, "\(A;;([^;]*);;;BA\)")
+        if ($baMatch.Success -and $baMatch.Groups[1].Value -match "WP|SD|WD|WO") { return $false }
+    }
+    return $true
 }
 
 Write-Host ""

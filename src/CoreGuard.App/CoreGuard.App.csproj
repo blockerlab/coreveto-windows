@@ -8,6 +8,10 @@
     <AssemblyName>CoreGuard.App</AssemblyName>
     <SupportedOSPlatformVersion>7.0</SupportedOSPlatformVersion>
     <ApplicationIcon>Assets\CoreGuard.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <StartupHookSupport>false</StartupHookSupport>
+    <!-- WPF does not execute WinForms' ApplicationConfiguration.Initialize(), so app.manifest is required for early PerMonitorV2 DPI awareness -->
+    <NoWarn>$(NoWarn);WFO0003</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>

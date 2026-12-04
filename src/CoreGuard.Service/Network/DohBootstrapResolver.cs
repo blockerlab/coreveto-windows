@@ -109,7 +109,7 @@ public sealed class DohBootstrapResolver
                         try
                         {
                             using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                            attemptCts.CancelAfter(TimeSpan.FromSeconds(2));
+                            attemptCts.CancelAfter(TimeSpan.FromMilliseconds(750));
                             await socket.ConnectAsync(new IPEndPoint(ip, context.DnsEndPoint.Port), attemptCts.Token);
                             _preferredIpByHost[context.DnsEndPoint.Host] = ip;
                             return new NetworkStream(socket, ownsSocket: true);

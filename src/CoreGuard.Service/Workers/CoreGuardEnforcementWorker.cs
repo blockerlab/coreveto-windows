@@ -1,14 +1,20 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using CoreGuard.Core;
 using CoreGuard.Core.Models;
 using CoreGuard.Core.Security;
 using CoreGuard.Service.Browsers;
 using CoreGuard.Service.Ipc;
 using CoreGuard.Service.Network;
+using CoreGuard.Service.Platform;
 using CoreGuard.Service.Processes;
 using CoreGuard.Service.Security;
 using CoreGuard.Service.Storage;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Win32;
 using Windows.Win32;
 
 namespace CoreGuard.Service.Workers;
@@ -56,8 +62,14 @@ public sealed class CoreGuardEnforcementWorker(
         logger.LogInformation("CoreGuard.Service starting in Session 0.");
 
         await stateStore.InitializeAsync(stoppingToken);
+        _pendingOnlineClockVerification = stateStore.PendingOnlineClockVerification;
         localDnsServer.OnAllowlistIpsChanged = () => tamperWatcher.RequestImmediateReconcile("Allowlist IP resolved");
         localDnsServer.OnQueryBlocked = (domain, reason) => RecordDnsBlockSafely(domain, reason);
+
+        // Start LocalDnsServer and bind loopback interfaces BEFORE any HTTP/DoH/remote-sync calls run
+        // so strict WFP port-53 blocks never cause boot-time DNS deadlocks.
+        await EnsureLocalDnsStartedEarlyAsync(stoppingToken);
+
         tamperWatcher.Start(stoppingToken);
         etwProcessMonitor.Start(stoppingToken);
 
@@ -75,24 +87,21 @@ public sealed class CoreGuardEnforcementWorker(
             logger.LogInformation("CoreGuard.Service shutting down cleanly.");
         }
 
+        await RunIsolatedAsync("StateStore(FlushStatsOnShutdown)",
+            () => stateStore.FlushPendingStatsAsync(CancellationToken.None),
+            CancellationToken.None);
+
         try
         {
             var (config, isUninstallAuthorized) = await stateStore.ReadAsync(
                 e => (e.Configuration, e.IsUninstallAuthorized),
                 CancellationToken.None);
 
+            PublishUninstallAuthorizedMarker(isUninstallAuthorized);
+
             if (isUninstallAuthorized)
             {
-                // Restore interface DNS & remove WFP filters before stopping LocalDnsServer during authorized uninstall.
-                RunIsolated("WindowsInterfaceDnsManager(ShutdownUninstall)", () =>
-                    interfaceDnsManager.Reconcile(
-                        config.Dns,
-                        captivePortalGraceActive: false,
-                        isUninstallAuthorized: true,
-                        ipv4DnsActive: false,
-                        ipv6DnsActive: false));
-                await wfpFirewallManager.ClearAllFiltersAsync(CancellationToken.None);
-                stateStore.WfpActive = false;
+                await PerformFullAuthorizedUninstallCleanupAsync(config);
             }
             // Note: on normal service stop/restart while protections are active and NOT uninstall-authorized,
             // persistent/boot-time WFP and interface DNS bindings intentionally remain fail-closed until SCM/watchdog restarts the service.
@@ -104,6 +113,155 @@ public sealed class CoreGuardEnforcementWorker(
 
         await localDnsServer.StopAsync(CancellationToken.None);
         await ipcTask;
+    }
+
+    private async Task EnsureLocalDnsStartedEarlyAsync(CancellationToken stoppingToken)
+    {
+        try
+        {
+            var (config, isUninstallAuthorized) = await stateStore.ReadAsync(
+                e => (e.Configuration, e.IsUninstallAuthorized),
+                stoppingToken);
+
+            PublishUninstallAuthorizedMarker(isUninstallAuthorized);
+            if (!config.Dns.Enabled || isUninstallAuthorized)
+            {
+                return;
+            }
+
+            if (!localDnsServer.IsRunning)
+            {
+                await localDnsServer.StartAsync(config, remoteSyncManager.CurrentSnapshot.RuleBundle.Domains, stoppingToken);
+            }
+
+            localDnsServer.ApplyPolicy(config, remoteSyncManager.CurrentSnapshot.RuleBundle.Domains, captivePortalGraceActive: false);
+            stateStore.LocalDnsActive = localDnsServer.IsRunning;
+
+            var ipv4Running = localDnsServer is LocalDnsServer concreteDns ? concreteDns.IsIpv4Running : localDnsServer.IsRunning;
+            var ipv6Running = localDnsServer is LocalDnsServer concreteDns6 ? concreteDns6.IsIpv6Running : localDnsServer.IsRunning;
+            RunIsolated("WindowsInterfaceDnsManager(Startup)", () =>
+                interfaceDnsManager.Reconcile(
+                    config.Dns,
+                    captivePortalGraceActive: false,
+                    isUninstallAuthorized: false,
+                    ipv4DnsActive: ipv4Running,
+                    ipv6DnsActive: ipv6Running));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogDebug(ex, "Early LocalDnsServer startup failed; reconcile loop will retry.");
+        }
+    }
+
+    private async Task PerformFullAuthorizedUninstallCleanupAsync(PolicyConfiguration config)
+    {
+        logger.LogInformation("Authorized uninstall active: restoring all OS/network/service permissions cleanly.");
+        var emptyConfig = new PolicyConfiguration();
+
+        RunIsolated("ServiceDaclHardener(Uninstall)", () =>
+            serviceDaclHardener.Reconcile(emptyConfig.Shields, isUninstallAuthorized: true));
+        RunIsolated("DeleteWatchdogTask(Uninstall)", DeleteWatchdogScheduledTask);
+        RunIsolated("WindowsOsPolicyHardener(Uninstall)", () =>
+        {
+            osPolicyHardener.Reconcile(emptyConfig.Shields.OsTamperLocks, isUninstallAuthorized: true);
+            osPolicyHardener.ReconcileHardwareAntiBypass(emptyConfig.Shields, shieldsLocked: false, isUninstallAuthorized: true);
+        });
+        RunIsolated("WindowsAppLockerManager(Uninstall)", () =>
+            appLockerManager.Reconcile(config, isUninstallAuthorized: true));
+        await RunIsolatedAsync("WindowsAdminDemotionManager(Uninstall)",
+            () => adminDemotionManager.ReconcileAsync(DateTimeOffset.UtcNow, CancellationToken.None),
+            CancellationToken.None);
+        RunIsolated("NtfsResourceProtector(Uninstall)", () =>
+            ntfsResourceProtector.Reconcile(config.ResourceProtection, DateTimeOffset.UtcNow, isUninstallAuthorized: true));
+        RunIsolated("WindowsSettingsVisibilityWriter(Uninstall)", () =>
+            settingsVisibilityWriter.Reconcile(emptyConfig));
+        await RunIsolatedAsync("WindowsBrowserPolicyWriter(Uninstall)",
+            () => browserPolicyWriter.ApplyAsync(emptyConfig, CancellationToken.None),
+            CancellationToken.None);
+        await RunIsolatedAsync("WindowsHostsFileManager(Uninstall)",
+            () => hostsFileManager.ReconcileAsync(
+                config.WebFilter,
+                remoteDomains: null,
+                CancellationToken.None,
+                localDnsActive: false,
+                highPriorityRemoteDomains: null,
+                customOverrides: null,
+                lockImmutable: false,
+                isUninstallAuthorized: true),
+            CancellationToken.None);
+        RunIsolated("WindowsInterfaceDnsManager(ShutdownUninstall)", () =>
+            interfaceDnsManager.Reconcile(
+                config.Dns,
+                captivePortalGraceActive: false,
+                isUninstallAuthorized: true,
+                ipv4DnsActive: false,
+                ipv6DnsActive: false));
+        await RunIsolatedAsync("WfpFirewallManager(ShutdownUninstall)", async () =>
+        {
+            await wfpFirewallManager.ClearAllFiltersAsync(CancellationToken.None);
+            stateStore.WfpActive = false;
+        }, CancellationToken.None);
+        RunIsolated("UnlockProgramData(Uninstall)", stateStore.UnlockDataDirectoryForUninstall);
+    }
+
+    private void DeleteWatchdogScheduledTask()
+    {
+        try
+        {
+            var schtasks = Path.Combine(Environment.SystemDirectory, "schtasks.exe");
+            using var proc = Process.Start(new ProcessStartInfo
+            {
+                FileName = schtasks,
+                Arguments = "/Delete /TN CoreGuardWatchdog /F",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            });
+            proc?.WaitForExit(5000);
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "Could not delete CoreGuardWatchdog scheduled task during uninstall.");
+        }
+    }
+
+    private void PublishUninstallAuthorizedMarker(bool isUninstallAuthorized)
+    {
+        try
+        {
+            using var key = NativeRegistry.LocalMachine().CreateSubKey(@"SOFTWARE\CoreGuard", writable: true);
+            if (key is null) return;
+
+            var desired = isUninstallAuthorized ? 1 : 0;
+            if (key.GetValue("UninstallAuthorized") is not int current || current != desired)
+            {
+                key.SetValue("UninstallAuthorized", desired, RegistryValueKind.DWord);
+            }
+
+            var sec = key.GetAccessControl();
+            sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            foreach (RegistryAccessRule existing in sec.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+            {
+                sec.RemoveAccessRule(existing);
+            }
+
+            var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            var adminSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            var usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+            sec.SetAccessRule(new RegistryAccessRule(systemSid, RegistryRights.FullControl, AccessControlType.Allow));
+            sec.SetAccessRule(new RegistryAccessRule(adminSid, RegistryRights.ReadKey, AccessControlType.Allow));
+            sec.SetAccessRule(new RegistryAccessRule(usersSid, RegistryRights.ReadKey, AccessControlType.Allow));
+            key.SetAccessControl(sec);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            // Non-Windows or non-SYSTEM test host.
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "Could not update HKLM\\SOFTWARE\\CoreGuard\\UninstallAuthorized.");
+        }
     }
 
     private async Task RunProcessLoopAsync(CancellationToken stoppingToken)
@@ -235,13 +393,9 @@ public sealed class CoreGuardEnforcementWorker(
                     Guid.NewGuid(),
                     DateTimeOffset.Now,
                     BlockedEventKind.DnsBlocked,
-                    domain.Trim(),
-                    string.IsNullOrWhiteSpace(reason) ? "Blocked by CoreGuard local DNS filter" : reason);
-                await stateStore.MutateAsync(engine =>
-                {
-                    engine.Stats.Record(record);
-                    return true;
-                }, CancellationToken.None);
+                    domain.Length > 256 ? domain[..256] : domain.Trim(),
+                    string.IsNullOrWhiteSpace(reason) ? "Blocked by CoreGuard local DNS filter" : (reason.Length > 512 ? reason[..512] : reason));
+                await stateStore.RecordBlockedEventAsync(record, CancellationToken.None);
             }
             catch (Exception ex)
             {
@@ -348,10 +502,30 @@ public sealed class CoreGuardEnforcementWorker(
             }
 
             _pendingOnlineClockVerification = true;
-            stateStore.PendingOnlineClockVerification = true;
+            await stateStore.SetPendingOnlineClockVerificationAsync(true, cancellationToken);
         }
 
-        // Hybrid cross-reboot & VM-sleep clock-tamper verification via multi-source HTTPS/HTTP Date headers.
+        // Start/update LocalDnsServer BEFORE OnlineClockVerifier, CaptivePortalDetector, and RemoteBlocklistSyncManager
+        // so outbound DNS queries inside those HTTPS probes never deadlock against WFP port-53 blocks.
+        if (!isUninstallAuthorized)
+        {
+            await RunIsolatedAsync("LocalDnsServer(Early)", async () =>
+            {
+                var snap = remoteSyncManager.CurrentSnapshot;
+                if (config.Dns.Enabled)
+                {
+                    if (!localDnsServer.IsRunning)
+                    {
+                        await localDnsServer.StartAsync(config, snap.RuleBundle.Domains, cancellationToken);
+                    }
+
+                    localDnsServer.ApplyPolicy(config, snap.RuleBundle.Domains, captivePortalGraceActive: false, snap.LastSyncedUtc);
+                    stateStore.LocalDnsActive = localDnsServer.IsRunning;
+                }
+            }, cancellationToken);
+        }
+
+        // Hybrid cross-reboot & VM-sleep clock-tamper verification via multi-source HTTPS Date headers.
         // Runs immediately on anomaly and retries every 20s if offline until consensus confirms or rolls back tentative shifts.
         if (_pendingOnlineClockVerification && now - _lastOnlineClockCheckUtc > TimeSpan.FromSeconds(20))
         {
@@ -362,7 +536,7 @@ public sealed class CoreGuardEnforcementWorker(
                 if (onlineResult.ConsensusUtc is { } realUtc)
                 {
                     _pendingOnlineClockVerification = false;
-                    stateStore.PendingOnlineClockVerification = false;
+                    await stateStore.SetPendingOnlineClockVerificationAsync(false, cancellationToken);
                     var tickNow = checked((long)PInvoke.GetTickCount64());
                     var tamperConfirmed = await stateStore.MutateAsync(engine =>
                     {
@@ -439,6 +613,7 @@ public sealed class CoreGuardEnforcementWorker(
         }, cancellationToken);
 
         // Milestone 5 anti-tamper & safety reconciliation (each isolated so one failure never skips another).
+        PublishUninstallAuthorizedMarker(isUninstallAuthorized);
         var shieldsLocked = config.AppBlocker.IsLocked(localNow) || config.Shields.ServiceDaclHardeningEnabled;
         RunIsolated("ServiceDaclHardener", () => serviceDaclHardener.Reconcile(config.Shields, isUninstallAuthorized));
         RunIsolated("WindowsOsPolicyHardener", () =>
@@ -608,6 +783,10 @@ public sealed class CoreGuardEnforcementWorker(
                                 (config.RemoteLists.Enabled && remoteSnapshot.RuleBundle.Keywords.Count > 0);
             agentWatchdog.EnsureAgentRunningIfNeeded(now, agentRequired);
         });
+
+        await RunIsolatedAsync("StateStore(FlushStats)",
+            () => stateStore.FlushPendingStatsAsync(cancellationToken),
+            cancellationToken);
     }
 
     private void RunIsolated(string component, Action action)

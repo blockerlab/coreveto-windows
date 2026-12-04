@@ -46,7 +46,8 @@ public static class AdminDemotionPlanner
         bool isUninstallAuthorized,
         IReadOnlyCollection<string> currentAdminMemberSids,
         IReadOnlyCollection<string> trackedDemotedSids,
-        DateTimeOffset nowUtc)
+        DateTimeOffset nowUtc,
+        bool builtInAdministratorEnabled = true)
     {
         var tempWindowActive = config.Shields.TemporaryAdminWindowUntil is { } until && nowUtc < until;
         var shouldDemote = config.Shields.DemoteAdminWhileLocked &&
@@ -71,11 +72,30 @@ public static class AdminDemotionPlanner
             return new AdminDemotionPlan([], toRestore, KillElevatedShells: false, reason);
         }
 
-        var toDemote = currentAdminMemberSids
+        var eligible = currentAdminMemberSids
             .Where(IsEligibleUserAdminSid)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
             .ToList();
+
+        // Never demote the last remaining active administrator if the built-in RID-500 Administrator account
+        // is disabled, unless at least one non-eligible/built-in active admin remains enabled.
+        if (!builtInAdministratorEnabled && eligible.Count > 0 && eligible.Count == currentAdminMemberSids.Count(IsEligibleUserAdminSid))
+        {
+            var hasNonEligibleAdmin = currentAdminMemberSids.Any(s =>
+                !IsEligibleUserAdminSid(s) &&
+                !s.EndsWith("-500", StringComparison.Ordinal));
+            if (!hasNonEligibleAdmin)
+            {
+                return new AdminDemotionPlan(
+                    [],
+                    [],
+                    KillElevatedShells: false,
+                    "Skipped admin demotion: built-in RID-500 Administrator is disabled and demoting all user admins would leave zero enabled administrators.");
+            }
+        }
+
+        var toDemote = eligible;
 
         return new AdminDemotionPlan(
             SidsToDemote: toDemote,

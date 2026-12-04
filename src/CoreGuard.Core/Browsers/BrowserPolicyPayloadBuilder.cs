@@ -24,14 +24,21 @@ public static class BrowserPolicyPayloadBuilder
     [
         "chrome://extensions",
         "chrome://flags",
+        "chrome://policy",
         "chrome://settings/security",
+        "chrome://settings/reset",
         "chrome://net-internals",
         "edge://extensions",
         "edge://flags",
+        "edge://policy",
         "edge://settings/privacy",
+        "edge://settings/reset",
         "brave://extensions",
         "brave://flags",
-        "brave://settings/security"
+        "brave://policy",
+        "brave://tor",
+        "brave://settings/security",
+        "brave://settings/reset"
     ];
 
     private static readonly string[] InstallerBlockPatterns =
@@ -60,6 +67,7 @@ public static class BrowserPolicyPayloadBuilder
             if (config.Dns.Enabled)
             {
                 strings["DnsOverHttpsMode"] = "off";
+                dwords["BuiltInDnsClientEnabled"] = 0;
             }
 
             return new ChromiumPolicyPlan(dwords, strings, [], [], [], [], [], null);
@@ -114,11 +122,26 @@ public static class BrowserPolicyPayloadBuilder
         if (config.Dns.Enabled)
         {
             strings["DnsOverHttpsMode"] = "off";
+            dwords["BuiltInDnsClientEnabled"] = 0;
         }
         else if (bh.ForceBrowserDoH && !string.IsNullOrWhiteSpace(config.Dns.Provider.ServerUrl))
         {
             strings["DnsOverHttpsMode"] = "secure";
             strings["DnsOverHttpsTemplates"] = config.Dns.Provider.ServerUrl;
+        }
+
+        if (browserKind == ManagedBrowserKind.Brave)
+        {
+            if (config.Dns.BlockVpnTunnelPorts || config.Shields.BlockVpnAndProxyAppsWhenLocked || bh.BlockInternalBrowserEscapeRoutes)
+            {
+                dwords["TorDisabled"] = 1;
+                dwords["BraveVPNDisabled"] = 1;
+                dwords["BraveAIChatEnabled"] = 0;
+            }
+        }
+        else if (browserKind == ManagedBrowserKind.Edge && bh.BlockInternalBrowserEscapeRoutes)
+        {
+            dwords["HubsSidebarEnabled"] = 0;
         }
 
         // Build prioritized URLBlocklist strictly capped at 1,000 entries (Chromium hard ceiling).
@@ -180,7 +203,7 @@ public static class BrowserPolicyPayloadBuilder
                 .Concat(wf.AllowedWebPatterns)
                 .Select(WebFilterPolicy.ExtractHost)
                 .Where(h => !string.IsNullOrEmpty(h))
-                .Select(h => $"https://*.{h}")
+                .SelectMany(h => new[] { $"https://[*.]{h}", $"http://[*.]{h}" })
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
                 .Take(CoreGuardConstants.ChromiumMaxUrlBlocklistEntries)
@@ -263,7 +286,8 @@ public static class BrowserPolicyPayloadBuilder
             }
             else if (parsed.ExtensionId is { } extId &&
                      parsed.UpdateUrl is { } updateUrl &&
-                     (parsed.Store is ExtensionStoreKind.ChromeWebStore or ExtensionStoreKind.EdgeAddons))
+                     ((parsed.Store == ExtensionStoreKind.ChromeWebStore && browserKind != ManagedBrowserKind.Edge) ||
+                      (parsed.Store == ExtensionStoreKind.EdgeAddons && browserKind == ManagedBrowserKind.Edge)))
             {
                 AddForcedChromiumExt(extId, updateUrl);
             }
@@ -296,6 +320,21 @@ public static class BrowserPolicyPayloadBuilder
         var wf = config.WebFilter;
         var policies = new Dictionary<string, object>(StringComparer.Ordinal);
 
+        // Enforce DNSOverHTTPS regardless of ManagedBrowsersEnabled so Firefox cannot bypass Loopback DNS.
+        if (config.Dns.Enabled)
+        {
+            policies["DNSOverHTTPS"] = new { Enabled = false, Locked = true };
+        }
+        else if (bh.ManagedBrowsersEnabled && bh.ForceBrowserDoH && !string.IsNullOrWhiteSpace(config.Dns.Provider.ServerUrl))
+        {
+            policies["DNSOverHTTPS"] = new
+            {
+                Enabled = true,
+                ProviderURL = config.Dns.Provider.ServerUrl,
+                Locked = true
+            };
+        }
+
         if (bh.ManagedBrowsersEnabled)
         {
             if (bh.DisableIncognito)
@@ -318,20 +357,6 @@ public static class BrowserPolicyPayloadBuilder
             if (bh.DisableHistoryDeletion)
             {
                 policies["DisableForgetButton"] = true;
-            }
-
-            if (config.Dns.Enabled)
-            {
-                policies["DNSOverHTTPS"] = new { Enabled = false, Locked = true };
-            }
-            else if (bh.ForceBrowserDoH && !string.IsNullOrWhiteSpace(config.Dns.Provider.ServerUrl))
-            {
-                policies["DNSOverHTTPS"] = new
-                {
-                    Enabled = true,
-                    ProviderURL = config.Dns.Provider.ServerUrl,
-                    Locked = true
-                };
             }
 
             var blockPatterns = new List<string>();

@@ -45,8 +45,9 @@ internal static class Program
                 var keyId = TryGetArg(args, "--key-id", out var customKeyId)
                     ? customKeyId
                     : CoreGuardConstants.ReleaseSigningKeyId;
+                var allowUnpinnedKey = args.Any(a => string.Equals(a, "--allow-unpinned-key", StringComparison.Ordinal));
 
-                return HandleSignManifest(manifestPath, keyFile, outPath, keyId);
+                return HandleSignManifest(manifestPath, keyFile, outPath, keyId, allowUnpinnedKey);
             }
 
             if (TryGetArg(args, "--verify", out var sigPath))
@@ -81,7 +82,35 @@ internal static class Program
         else
         {
             privBytes = RandomNumberGenerator.GetBytes(32);
-            File.WriteAllText(full, Convert.ToBase64String(privBytes) + "\n");
+            var encoded = Convert.ToBase64String(privBytes) + "\n";
+            if (!OperatingSystem.IsWindows())
+            {
+                using var fs = new FileStream(full, new FileStreamOptions
+                {
+                    Mode = FileMode.CreateNew,
+                    Access = FileAccess.Write,
+                    Share = FileShare.None,
+                    UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+                });
+                fs.Write(System.Text.Encoding.UTF8.GetBytes(encoded));
+            }
+            else
+            {
+                File.WriteAllText(full, encoded);
+                var fi = new FileInfo(full);
+                var acl = new System.Security.AccessControl.FileSecurity();
+                acl.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+                var user = System.Security.Principal.WindowsIdentity.GetCurrent().User;
+                if (user is not null)
+                {
+                    acl.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                        user,
+                        System.Security.AccessControl.FileSystemRights.FullControl,
+                        System.Security.AccessControl.AccessControlType.Allow));
+                }
+
+                fi.SetAccessControl(acl);
+            }
         }
 
         var pubBytes = new Ed25519PrivateKeyParameters(privBytes, 0).GeneratePublicKey().GetEncoded();
@@ -90,7 +119,7 @@ internal static class Program
         return 0;
     }
 
-    private static int HandleSignManifest(string manifestPath, string keyFilePath, string outPath, string keyId)
+    private static int HandleSignManifest(string manifestPath, string keyFilePath, string outPath, string keyId, bool allowUnpinnedKey)
     {
         var privBytes = Convert.FromBase64String(File.ReadAllText(keyFilePath).Trim());
         if (privBytes.Length != 32)
@@ -98,21 +127,22 @@ internal static class Program
             throw new InvalidOperationException("Ed25519 private key file must decode to exactly 32 raw bytes.");
         }
 
-        var manifestJson = File.ReadAllText(manifestPath);
-        var manifest = JsonSerializer.Deserialize<ReleaseManifest>(manifestJson, new JsonSerializerOptions
+        var manifestBytes = File.ReadAllBytes(manifestPath);
+        _ = JsonSerializer.Deserialize<ReleaseManifest>(manifestBytes, new JsonSerializerOptions
         {
             PropertyNameCaseInsensitive = true
         }) ?? throw new InvalidOperationException("Failed to deserialize ReleaseManifest.json.");
 
-        var envelope = ReleaseSignatureVerifier.SignManifestForTesting(manifest, privBytes, keyId);
+        var envelope = ReleaseSignatureVerifier.SignManifestBytes(manifestBytes, privBytes, keyId);
         var envelopeJson = JsonSerializer.Serialize(envelope, JsonOptions);
         File.WriteAllText(outPath, envelopeJson + "\n");
 
-        // Self-verify against derived public key immediately before exiting.
-        var pubBytes = new Ed25519PrivateKeyParameters(privBytes, 0).GeneratePublicKey().GetEncoded();
+        // Self-verify against the pinned official release key by default so mismatched keys fail CI immediately.
+        var derivedPub = Convert.ToBase64String(new Ed25519PrivateKeyParameters(privBytes, 0).GeneratePublicKey().GetEncoded());
+        var verifyKey = allowUnpinnedKey ? derivedPub : CoreGuardConstants.ReleaseSigningPublicKeyBase64;
         var verified = ReleaseSignatureVerifier.VerifyEnvelopeBytes(
             System.Text.Encoding.UTF8.GetBytes(envelopeJson),
-            Convert.ToBase64String(pubBytes));
+            verifyKey);
 
         Console.WriteLine($"Signed ReleaseSignature.json for v{verified.Version} (build {verified.BuildNumber}) -> {outPath}");
         return 0;

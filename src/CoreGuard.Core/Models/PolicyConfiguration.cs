@@ -171,7 +171,8 @@ public sealed record OsTamperLockOptions
         DisableRegistryTools ||
         CommandPromptLock != CommandPromptLockMode.Off ||
         HideRunDialog ||
-        DisableControlPanelAndSettings;
+        DisableControlPanelAndSettings ||
+        CustomBlockedProcessTokens.Count > 0;
 
     public bool Equals(OsTamperLockOptions? other)
     {
@@ -213,6 +214,29 @@ public sealed record DnsPolicy
         BlockVpnTunnelPorts ||
         CustomOverrides.Count > 0 ||
         NetworkBlockedAppPaths.Count > 0;
+
+    public bool Equals(DnsPolicy? other)
+    {
+        if (other is null) return false;
+        if (ReferenceEquals(this, other)) return true;
+        return Enabled == other.Enabled &&
+               Equals(Provider, other.Provider) &&
+               AutoBindInterfaceDns == other.AutoBindInterfaceDns &&
+               WfpPortBlockEnabled == other.WfpPortBlockEnabled &&
+               CaptivePortalBypassAllowed == other.CaptivePortalBypassAllowed &&
+               FirewallMode == other.FirewallMode &&
+               BlockQuicAndDohBypassIps == other.BlockQuicAndDohBypassIps &&
+               BlockVpnTunnelPorts == other.BlockVpnTunnelPorts &&
+               DisableSmartMultiHomedNameResolution == other.DisableSmartMultiHomedNameResolution &&
+               EnforceSafeSearchAtDns == other.EnforceSafeSearchAtDns &&
+               AllowedDomains.SetEquals(other.AllowedDomains) &&
+               CustomOverrides.SequenceEqual(other.CustomOverrides) &&
+               NetworkBlockedAppPaths.SetEquals(other.NetworkBlockedAppPaths);
+    }
+
+    public override int GetHashCode() => HashCode.Combine(
+        Enabled, Provider, AutoBindInterfaceDns, WfpPortBlockEnabled,
+        FirewallMode, BlockQuicAndDohBypassIps, BlockVpnTunnelPorts, EnforceSafeSearchAtDns);
 }
 
 public sealed record WebFilterPolicy
@@ -241,13 +265,18 @@ public sealed record WebFilterPolicy
         HostsProtectionEnabled ||
         EnabledCategoryPacks.Count > 0 ||
         SearchEngineMode != SearchEngineEnforcementMode.Unrestricted ||
-        MixedServiceBlocks.Any(b => b.BlocksWeb);
+        MixedServiceBlocks.Any(b => b.Scope != MixedServiceScope.Off);
 
     public HashSet<string> EffectiveBlockedDomains()
     {
         var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var d in BlockedDomains)
         {
+            if (string.IsNullOrWhiteSpace(d))
+            {
+                continue;
+            }
+
             var cleaned = d.Trim().ToLowerInvariant();
             if (!string.IsNullOrEmpty(cleaned))
             {
@@ -384,12 +413,23 @@ public sealed record WebFilterPolicy
         if (webFilter.AutoTrustSafeWindowsApps && !string.IsNullOrWhiteSpace(executablePath))
         {
             var norm = executablePath.Trim().Replace('/', '\\');
-            var isTemp = norm.StartsWith(@"C:\Windows\Temp\", StringComparison.OrdinalIgnoreCase) ||
-                         norm.StartsWith(@"C:\Windows\Tasks\", StringComparison.OrdinalIgnoreCase);
+            var winRoot = OperatingSystem.IsWindows()
+                ? (Environment.GetEnvironmentVariable("SystemRoot") ?? Environment.GetFolderPath(Environment.SpecialFolder.Windows))
+                : @"C:\Windows";
+            if (string.IsNullOrWhiteSpace(winRoot))
+            {
+                winRoot = @"C:\Windows";
+            }
+
+            winRoot = winRoot.TrimEnd('\\');
+            var isTemp = norm.StartsWith($@"{winRoot}\Temp\", StringComparison.OrdinalIgnoreCase) ||
+                         norm.StartsWith($@"{winRoot}\Tasks\", StringComparison.OrdinalIgnoreCase) ||
+                         norm.StartsWith($@"{winRoot}\Tracing\", StringComparison.OrdinalIgnoreCase) ||
+                         norm.StartsWith($@"{winRoot}\Debug\", StringComparison.OrdinalIgnoreCase);
             var isSafeWin = !isTemp &&
-                (norm.StartsWith(@"C:\Windows\System32\", StringComparison.OrdinalIgnoreCase) ||
-                 norm.StartsWith(@"C:\Windows\SystemApps\", StringComparison.OrdinalIgnoreCase) ||
-                 string.Equals(norm, @"C:\Windows\explorer.exe", StringComparison.OrdinalIgnoreCase));
+                (norm.StartsWith($@"{winRoot}\System32\", StringComparison.OrdinalIgnoreCase) ||
+                 norm.StartsWith($@"{winRoot}\SystemApps\", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(norm, $@"{winRoot}\explorer.exe", StringComparison.OrdinalIgnoreCase));
             var isBrowserToken = token is "chrome" or "msedge" or "brave" or "firefox" or "opera" or "vivaldi" or "iexplore";
             if (isSafeWin && !isBrowserToken)
             {
@@ -597,6 +637,26 @@ public sealed record AppBlockerPolicy
         FocusModeEnabled || AlwaysBlockedAppIdentifiers.Count > 0 || BlockedAppIdentifiers.Count > 0 ||
         LockedUntil is not null || DailySchedule.Enabled || NewAppGuard != NewAppGuardMode.Off ||
         BlockUnsignedOrTamperedApps;
+
+    public bool Equals(AppBlockerPolicy? other)
+    {
+        if (other is null) return false;
+        if (ReferenceEquals(this, other)) return true;
+        return FocusModeEnabled == other.FocusModeEnabled &&
+               AlwaysBlockedAppIdentifiers.SetEquals(other.AlwaysBlockedAppIdentifiers) &&
+               BlockedAppIdentifiers.SetEquals(other.BlockedAppIdentifiers) &&
+               LockedUntil == other.LockedUntil &&
+               Equals(DailySchedule, other.DailySchedule) &&
+               NewAppGuard == other.NewAppGuard &&
+               BlockUnsignedOrTamperedApps == other.BlockUnsignedOrTamperedApps &&
+               ApprovedAppIdentifiers.SetEquals(other.ApprovedAppIdentifiers) &&
+               PendingNewAppApprovals.SequenceEqual(other.PendingNewAppApprovals) &&
+               Equals(DailyAllowance, other.DailyAllowance) &&
+               Equals(ActiveAllowanceLease, other.ActiveAllowanceLease);
+    }
+
+    public override int GetHashCode() => HashCode.Combine(
+        FocusModeEnabled, LockedUntil, DailySchedule, NewAppGuard, BlockUnsignedOrTamperedApps, DailyAllowance);
 }
 
 public sealed record ShieldProtectionPolicy
@@ -662,6 +722,38 @@ public sealed record ShieldProtectionPolicy
 
         return CooldownSettings.Clamp(SettingsRuleCustomDelays.Values.Max());
     }
+
+    public bool Equals(ShieldProtectionPolicy? other)
+    {
+        if (other is null) return false;
+        if (ReferenceEquals(this, other)) return true;
+        return ServiceDaclHardeningEnabled == other.ServiceDaclHardeningEnabled &&
+               SafeModeRegistrationEnabled == other.SafeModeRegistrationEnabled &&
+               SystemTimeAndAuthProtectionEnabled == other.SystemTimeAndAuthProtectionEnabled &&
+               CliSelfProtectionLevel == other.CliSelfProtectionLevel &&
+               BlockShellsAndAdminToolsWhenLocked == other.BlockShellsAndAdminToolsWhenLocked &&
+               LockEnforcementFilesImmutable == other.LockEnforcementFilesImmutable &&
+               BlockVpnAndProxyAppsWhenLocked == other.BlockVpnAndProxyAppsWhenLocked &&
+               ProtectSensitiveSettingsPanesWhenLocked == other.ProtectSensitiveSettingsPanesWhenLocked &&
+               DemoteAdminWhileLocked == other.DemoteAdminWhileLocked &&
+               BlockVirtualizationAndWslWhenLocked == other.BlockVirtualizationAndWslWhenLocked &&
+               BlockUsbBootAndDiskToolsWhenLocked == other.BlockUsbBootAndDiskToolsWhenLocked &&
+               BlockRemovableUsbStorageWhenLocked == other.BlockRemovableUsbStorageWhenLocked &&
+               ProtectRecoveryAndBootEntryWhenLocked == other.ProtectRecoveryAndBootEntryWhenLocked &&
+               Equals(OsTamperLocks, other.OsTamperLocks) &&
+               Equals(AppLocker, other.AppLocker) &&
+               AdminPrivilegeCustomDelay == other.AdminPrivilegeCustomDelay &&
+               TemporaryAdminWindowUntil == other.TemporaryAdminWindowUntil &&
+               BlockedSettingsItems.SetEquals(other.BlockedSettingsItems) &&
+               SettingsRuleCustomDelays.Count == other.SettingsRuleCustomDelays.Count &&
+               SettingsRuleCustomDelays.All(kv =>
+                   other.SettingsRuleCustomDelays.TryGetValue(kv.Key, out var ov) && kv.Value == ov);
+    }
+
+    public override int GetHashCode() => HashCode.Combine(
+        ServiceDaclHardeningEnabled, SafeModeRegistrationEnabled, SystemTimeAndAuthProtectionEnabled,
+        CliSelfProtectionLevel, BlockShellsAndAdminToolsWhenLocked, LockEnforcementFilesImmutable,
+        ProtectSensitiveSettingsPanesWhenLocked, DemoteAdminWhileLocked);
 }
 
 public sealed record ProtectedAppEntry
@@ -703,39 +795,93 @@ public sealed record ResourceProtectionPolicy
 
     public bool HasActiveRestrictions => ProtectedApps.Count > 0 || ProtectedFolders.Count > 0;
 
+    public bool Equals(ResourceProtectionPolicy? other)
+    {
+        if (other is null) return false;
+        if (ReferenceEquals(this, other)) return true;
+        return ProtectedApps.SequenceEqual(other.ProtectedApps) &&
+               ProtectedFolders.SequenceEqual(other.ProtectedFolders);
+    }
+
+    public override int GetHashCode() => HashCode.Combine(ProtectedApps.Count, ProtectedFolders.Count);
+
     /// <summary>
     /// Rejects critical Windows OS roots, bare drive roots, and bare user profile roots (C:\Users\&lt;name&gt;)
     /// so locking NTFS ACLs can never brick Windows boot or user login.
     /// </summary>
     public static bool IsSafeProtectableFolderPath(string rawPath)
     {
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            return false;
+        }
+
         var trimmed = rawPath.Trim().Replace('/', '\\');
-        if (trimmed.Length < 4 || trimmed[1] != ':' || trimmed[2] != '\\')
+        if (trimmed.StartsWith(@"\\", StringComparison.Ordinal) ||
+            trimmed.Length < 4 ||
+            !char.IsAsciiLetter(trimmed[0]) ||
+            trimmed[1] != ':' ||
+            trimmed[2] != '\\')
         {
             return false;
         }
 
-        var normalized = trimmed.TrimEnd('\\');
-        if (normalized.Length == 2) // e.g. "C:"
+        var rawSegments = trimmed.Split('\\', StringSplitOptions.RemoveEmptyEntries);
+        if (rawSegments.Any(s => s is "." or ".."))
         {
             return false;
         }
 
-        if (ForbiddenWindowsRoots.Contains(normalized) || ForbiddenWindowsRoots.Contains(normalized + @"\"))
+        string canonical;
+        try
+        {
+            canonical = OperatingSystem.IsWindows()
+                ? Path.GetFullPath(trimmed).TrimEnd('\\')
+                : trimmed.TrimEnd('\\');
+        }
+        catch (Exception)
         {
             return false;
         }
 
-        if (normalized.StartsWith(@"C:\Windows\", StringComparison.OrdinalIgnoreCase) ||
-            normalized.StartsWith(@"C:\Program Files\CoreGuard", StringComparison.OrdinalIgnoreCase) ||
-            normalized.StartsWith(@"C:\Program Files (x86)\CoreGuard", StringComparison.OrdinalIgnoreCase) ||
-            normalized.StartsWith(@"C:\ProgramData\CoreGuard", StringComparison.OrdinalIgnoreCase))
+        if (canonical.Length <= 2 ||
+            canonical.StartsWith(@"\\", StringComparison.Ordinal))
         {
             return false;
         }
 
-        // Reject bare C:\Users\<username>
-        var segments = normalized.Split('\\', StringSplitOptions.RemoveEmptyEntries);
+        var driveSuffix = canonical[1..]; // e.g. ":\Windows\System32"
+        if (driveSuffix.Equals(@":\Windows", StringComparison.OrdinalIgnoreCase) ||
+            driveSuffix.StartsWith(@":\Windows\", StringComparison.OrdinalIgnoreCase) ||
+            driveSuffix.Equals(@":\Program Files", StringComparison.OrdinalIgnoreCase) ||
+            driveSuffix.Equals(@":\Program Files (x86)", StringComparison.OrdinalIgnoreCase) ||
+            driveSuffix.Equals(@":\ProgramData", StringComparison.OrdinalIgnoreCase) ||
+            driveSuffix.Equals(@":\Users", StringComparison.OrdinalIgnoreCase) ||
+            driveSuffix.StartsWith(@":\Program Files\CoreGuard", StringComparison.OrdinalIgnoreCase) ||
+            driveSuffix.StartsWith(@":\Program Files (x86)\CoreGuard", StringComparison.OrdinalIgnoreCase) ||
+            driveSuffix.StartsWith(@":\ProgramData\CoreGuard", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            var winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows).TrimEnd('\\');
+            var pfDir = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles).TrimEnd('\\');
+            var pf86Dir = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86).TrimEnd('\\');
+            var progDataDir = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData).TrimEnd('\\');
+
+            if ((!string.IsNullOrEmpty(winDir) && (canonical.Equals(winDir, StringComparison.OrdinalIgnoreCase) || canonical.StartsWith(winDir + @"\", StringComparison.OrdinalIgnoreCase))) ||
+                (!string.IsNullOrEmpty(pfDir) && (canonical.Equals(pfDir, StringComparison.OrdinalIgnoreCase) || canonical.StartsWith(pfDir + @"\CoreGuard", StringComparison.OrdinalIgnoreCase))) ||
+                (!string.IsNullOrEmpty(pf86Dir) && (canonical.Equals(pf86Dir, StringComparison.OrdinalIgnoreCase) || canonical.StartsWith(pf86Dir + @"\CoreGuard", StringComparison.OrdinalIgnoreCase))) ||
+                (!string.IsNullOrEmpty(progDataDir) && (canonical.Equals(progDataDir, StringComparison.OrdinalIgnoreCase) || canonical.StartsWith(progDataDir + @"\CoreGuard", StringComparison.OrdinalIgnoreCase))))
+            {
+                return false;
+            }
+        }
+
+        // Reject bare <Drive>:\Users\<username>
+        var segments = canonical.Split('\\', StringSplitOptions.RemoveEmptyEntries);
         if (segments.Length == 3 &&
             string.Equals(segments[1], "Users", StringComparison.OrdinalIgnoreCase))
         {

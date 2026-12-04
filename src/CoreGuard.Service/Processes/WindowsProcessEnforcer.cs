@@ -33,6 +33,8 @@ public sealed class WindowsProcessEnforcer(
     private static readonly ConcurrentDictionary<(string Path, DateTime LastWriteUtc), CachedVersionInfo> VersionInfoCache = new();
     private static readonly ConcurrentDictionary<(string Path, DateTime LastWriteUtc, long Length), string> Sha256Cache = new();
     private const long MaxHashableFileBytes = 250L * 1024 * 1024;
+    private const int ErrorInsufficientBuffer = 122;
+    private const int MaxCommandLineReadBytes = 32_768;
 
     public static void RegisterServiceOwnedPid(int pid) => ServiceOwnedChildPids[pid] = 1;
     public static void UnregisterServiceOwnedPid(int pid) => ServiceOwnedChildPids.TryRemove(pid, out _);
@@ -68,7 +70,9 @@ public sealed class WindowsProcessEnforcer(
         {
             using (proc)
             {
-                if (proc.Id == currentPid || proc.Id <= 4 || ServiceOwnedChildPids.ContainsKey(proc.Id))
+                if (proc.Id == currentPid || proc.Id <= 4 ||
+                    ServiceOwnedChildPids.ContainsKey(proc.Id) ||
+                    IsServiceChildProcess(proc.Id, currentPid))
                 {
                     continue;
                 }
@@ -95,7 +99,8 @@ public sealed class WindowsProcessEnforcer(
     {
         var events = new List<BlockedEventRecord>();
         pendingNewAppCandidates = [];
-        if (pid <= 4 || pid == Environment.ProcessId || ServiceOwnedChildPids.ContainsKey(pid))
+        var currentPid = Environment.ProcessId;
+        if (pid <= 4 || pid == currentPid || ServiceOwnedChildPids.ContainsKey(pid) || IsServiceChildProcess(pid, currentPid))
         {
             return events;
         }
@@ -196,18 +201,51 @@ public sealed class WindowsProcessEnforcer(
         string? sha256Hash = null;
         string? commandLine = null;
 
+        var isWow64 = Environment.Is64BitOperatingSystem && !Environment.Is64BitProcess;
         try
         {
-            var isWow64 = Environment.Is64BitOperatingSystem && !Environment.Is64BitProcess;
-            exePath = TryQueryProcessImagePath(proc.Id) ?? (isWow64 ? null : proc.MainModule?.FileName);
+            exePath = TryQueryProcessImagePath(proc.Id);
+        }
+        catch (Exception)
+        {
+            // Protected or exiting process.
+        }
 
-            if (ShouldInspectCommandLine(name, config))
+        if (string.IsNullOrEmpty(exePath) && !isWow64)
+        {
+            try
             {
-                commandLine = TryReadProcessCommandLine(proc.Id);
+                exePath = proc.MainModule?.FileName;
             }
-            if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+            catch (Exception)
             {
-                var lastWrite = File.GetLastWriteTimeUtc(exePath);
+                // Protected/exiting process where MainModule is inaccessible.
+            }
+        }
+
+        var ioPath = ToLongFileIoPath(exePath);
+        DateTime lastWrite = default;
+        var fileExists = false;
+        if (!string.IsNullOrEmpty(ioPath))
+        {
+            try
+            {
+                fileExists = File.Exists(ioPath);
+                if (fileExists)
+                {
+                    lastWrite = File.GetLastWriteTimeUtc(ioPath);
+                }
+            }
+            catch (Exception)
+            {
+                fileExists = false;
+            }
+        }
+
+        if (fileExists && exePath is not null && ioPath is not null)
+        {
+            try
+            {
                 var cacheKey = (exePath, lastWrite);
                 if (!VersionInfoCache.TryGetValue(cacheKey, out var cached))
                 {
@@ -216,7 +254,7 @@ public sealed class WindowsProcessEnforcer(
                         VersionInfoCache.Clear();
                     }
 
-                    var vi = FileVersionInfo.GetVersionInfo(exePath);
+                    var vi = FileVersionInfo.GetVersionInfo(ioPath);
                     cached = new CachedVersionInfo(vi.FileDescription, vi.ProductName, vi.OriginalFilename, vi.CompanyName);
                     VersionInfoCache[cacheKey] = cached;
                 }
@@ -225,44 +263,78 @@ public sealed class WindowsProcessEnforcer(
                 productName = cached.ProductName;
                 origFile = cached.OriginalFilename;
                 company = cached.CompanyName;
-
-                var isNonTempWindows = IsNonTempWindowsBinary(exePath);
-                if (!isNonTempWindows)
-                {
-                    if (config.BrowserHardening.BlockEmbeddedWebViewApps ||
-                        (config.BrowserHardening.BlockUnmanagedBrowsers && config.BrowserHardening.AutoDetectHeuristicBrowsers))
-                    {
-                        var artifacts = artifactInspector.InspectRuntimeArtifacts(proc, exePath);
-                        packageFamilyName = artifacts.PackageFamilyName;
-                        hasBrowserEngine = artifacts.HasEmbeddedBrowserEngine;
-                        hasWebView2 = artifacts.HasWebView2Engine;
-                    }
-
-                    var needsSignatureCheck =
-                        config.AppBlocker.BlockUnsignedOrTamperedApps ||
-                        NeedsSignatureRule(config) ||
-                        (config.BrowserHardening.BlockEmbeddedWebViewApps &&
-                         config.WebFilter.AutoTrustSafeWindowsApps &&
-                         (hasWebView2 || hasBrowserEngine) &&
-                         IsWindowsInboxStoreOrProgramFilesMicrosoft(exePath));
-                    if (needsSignatureCheck)
-                    {
-                        var sig = authenticodeVerifier.VerifyFile(exePath);
-                        authenticodeValid = sig.IsValidSignature;
-                        authenticodeSigner = sig.SignerSubject;
-                        authenticodeThumbprint = sig.ThumbprintSha1;
-                    }
-
-                    if (ProcessPolicyEvaluator.NeedsSha256Hashing(config))
-                    {
-                        sha256Hash = TryComputeCachedSha256(exePath, lastWrite);
-                    }
-                }
+            }
+            catch (Exception)
+            {
+                // Ignore version info read errors.
             }
         }
-        catch (Exception)
+
+        var isNonTempWindows = !string.IsNullOrEmpty(exePath) && IsNonTempWindowsBinary(exePath);
+
+        if (ShouldInspectCommandLine(name, origFile, isNonTempWindows, config))
         {
-            // Protected/exiting process where MainModule is inaccessible — fall back to ProcessName.
+            try
+            {
+                commandLine = TryReadProcessCommandLine(proc.Id);
+            }
+            catch (Exception)
+            {
+                // Protected/exiting process where PEB memory cannot be read.
+            }
+        }
+
+        if (fileExists && exePath is not null && ioPath is not null && !isNonTempWindows)
+        {
+            if (config.BrowserHardening.BlockEmbeddedWebViewApps ||
+                (config.BrowserHardening.BlockUnmanagedBrowsers && config.BrowserHardening.AutoDetectHeuristicBrowsers))
+            {
+                try
+                {
+                    var artifacts = artifactInspector.InspectRuntimeArtifacts(proc, exePath);
+                    packageFamilyName = artifacts.PackageFamilyName;
+                    hasBrowserEngine = artifacts.HasEmbeddedBrowserEngine;
+                    hasWebView2 = artifacts.HasWebView2Engine;
+                }
+                catch (Exception)
+                {
+                    // Ignore artifact inspection errors.
+                }
+            }
+
+            var needsSignatureCheck =
+                config.AppBlocker.BlockUnsignedOrTamperedApps ||
+                NeedsSignatureRule(config) ||
+                (config.BrowserHardening.BlockEmbeddedWebViewApps &&
+                 config.WebFilter.AutoTrustSafeWindowsApps &&
+                 (hasWebView2 || hasBrowserEngine) &&
+                 IsWindowsInboxStoreOrProgramFilesMicrosoft(exePath));
+            if (needsSignatureCheck)
+            {
+                try
+                {
+                    var sig = authenticodeVerifier.VerifyFile(exePath);
+                    authenticodeValid = sig.IsValidSignature;
+                    authenticodeSigner = sig.SignerSubject;
+                    authenticodeThumbprint = sig.ThumbprintSha1;
+                }
+                catch (Exception)
+                {
+                    // Ignore signature check errors.
+                }
+            }
+
+            if (ProcessPolicyEvaluator.NeedsSha256Hashing(config))
+            {
+                try
+                {
+                    sha256Hash = TryComputeCachedSha256(ioPath, exePath, lastWrite);
+                }
+                catch (Exception)
+                {
+                    // Ignore hashing errors.
+                }
+            }
         }
 
         return new ProcessInspectionInfo(
@@ -295,11 +367,11 @@ public sealed class WindowsProcessEnforcer(
                HasSigPrefix(config.AppBlocker.ApprovedAppIdentifiers);
     }
 
-    private static string? TryComputeCachedSha256(string exePath, DateTime lastWriteUtc)
+    private static string? TryComputeCachedSha256(string ioPath, string exePath, DateTime lastWriteUtc)
     {
         try
         {
-            var length = new FileInfo(exePath).Length;
+            var length = new FileInfo(ioPath).Length;
             if (length <= 0 || length > MaxHashableFileBytes)
             {
                 return null;
@@ -311,7 +383,7 @@ public sealed class WindowsProcessEnforcer(
                 return cached;
             }
 
-            using var stream = new FileStream(exePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var stream = new FileStream(ioPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var hash = SHA256.HashData(stream);
             var hex = Convert.ToHexStringLower(hash);
             if (Sha256Cache.Count > 2048)
@@ -328,29 +400,62 @@ public sealed class WindowsProcessEnforcer(
         }
     }
 
+    private static string? ToLongFileIoPath(string? exePath)
+    {
+        if (string.IsNullOrWhiteSpace(exePath))
+        {
+            return null;
+        }
+
+        if (exePath.Length < 255 || exePath.StartsWith(@"\\?\", StringComparison.Ordinal))
+        {
+            return exePath;
+        }
+
+        return @"\\?\" + exePath;
+    }
+
+    private static string GetNormalizedWindowsRoot()
+    {
+        var winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        if (string.IsNullOrWhiteSpace(winDir))
+        {
+            winDir = @"C:\Windows";
+        }
+
+        return winDir.Trim().Replace('/', '\\').TrimEnd('\\') + '\\';
+    }
+
     private static bool IsNonTempWindowsBinary(string exePath)
     {
         var norm = exePath.Trim().Replace('/', '\\');
-        if (!norm.StartsWith(@"C:\Windows\", StringComparison.OrdinalIgnoreCase))
+        var winRoot = GetNormalizedWindowsRoot();
+        if (!norm.StartsWith(winRoot, StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
 
-        return !norm.StartsWith(@"C:\Windows\Temp\", StringComparison.OrdinalIgnoreCase) &&
-               !norm.StartsWith(@"C:\Windows\Tasks\", StringComparison.OrdinalIgnoreCase) &&
-               !norm.StartsWith(@"C:\Windows\Tracing\", StringComparison.OrdinalIgnoreCase) &&
-               !norm.StartsWith(@"C:\Windows\Debug\", StringComparison.OrdinalIgnoreCase) &&
-               !norm.StartsWith(@"C:\Windows\System32\Tasks\", StringComparison.OrdinalIgnoreCase) &&
-               !norm.StartsWith(@"C:\Windows\System32\spool\drivers\color\", StringComparison.OrdinalIgnoreCase) &&
-               !norm.StartsWith(@"C:\Windows\Registration\CRMLog\", StringComparison.OrdinalIgnoreCase);
+        var rel = norm[winRoot.Length..];
+        return !rel.StartsWith(@"Temp\", StringComparison.OrdinalIgnoreCase) &&
+               !rel.StartsWith(@"Tasks\", StringComparison.OrdinalIgnoreCase) &&
+               !rel.StartsWith(@"Tracing\", StringComparison.OrdinalIgnoreCase) &&
+               !rel.StartsWith(@"Debug\", StringComparison.OrdinalIgnoreCase) &&
+               !rel.StartsWith(@"System32\Tasks\", StringComparison.OrdinalIgnoreCase) &&
+               !rel.StartsWith(@"System32\spool\drivers\color\", StringComparison.OrdinalIgnoreCase) &&
+               !rel.StartsWith(@"Registration\CRMLog\", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsWindowsInboxStoreOrProgramFilesMicrosoft(string exePath)
     {
         var norm = exePath.Trim().Replace('/', '\\');
-        return norm.StartsWith(@"C:\Program Files\WindowsApps\", StringComparison.OrdinalIgnoreCase) ||
-               norm.StartsWith(@"C:\Program Files\Microsoft\", StringComparison.OrdinalIgnoreCase) ||
-               norm.StartsWith(@"C:\Program Files (x86)\Microsoft\", StringComparison.OrdinalIgnoreCase);
+        var pf = (Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles) is { Length: > 0 } p ? p : @"C:\Program Files")
+            .Trim().Replace('/', '\\').TrimEnd('\\') + '\\';
+        var pf86 = (Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86) is { Length: > 0 } p86 ? p86 : @"C:\Program Files (x86)")
+            .Trim().Replace('/', '\\').TrimEnd('\\') + '\\';
+
+        return norm.StartsWith(pf + @"WindowsApps\", StringComparison.OrdinalIgnoreCase) ||
+               norm.StartsWith(pf + @"Microsoft\", StringComparison.OrdinalIgnoreCase) ||
+               norm.StartsWith(pf86 + @"Microsoft\", StringComparison.OrdinalIgnoreCase);
     }
 
     private static readonly HashSet<string> CommandLineInspectTargets = new(StringComparer.OrdinalIgnoreCase)
@@ -358,13 +463,65 @@ public sealed class WindowsProcessEnforcer(
         "cmd", "powershell", "pwsh", "wt", "windowsterminal", "shutdown",
         "bcdedit", "reagentc", "w32tm", "tzutil", "reg", "sc", "net", "net1",
         "takeown", "icacls", "netsh", "control", "rundll32", "powershell_ise",
-        "wmic", "fltmc", "pnputil"
+        "wmic", "fltmc", "pnputil",
+        "cscript", "wscript", "mshta", "python", "python3", "py", "node", "ruby", "bash", "wsl"
     };
 
-    private static bool ShouldInspectCommandLine(string processName, PolicyConfiguration config) =>
-        config.HasActiveRestrictions &&
-        (config.Shields.CliSelfProtectionLevel == CliSelfProtectionLevel.Strict ||
-         CommandLineInspectTargets.Contains(processName));
+    private static bool ShouldInspectCommandLine(
+        string processName,
+        string? originalFilename,
+        bool isNonTempWindows,
+        PolicyConfiguration config)
+    {
+        if (!config.HasActiveRestrictions)
+        {
+            return false;
+        }
+
+        if (!isNonTempWindows ||
+            config.Shields.CliSelfProtectionLevel != CliSelfProtectionLevel.Balanced ||
+            CommandLineInspectTargets.Contains(processName))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(originalFilename))
+        {
+            var origStem = Path.GetFileNameWithoutExtension(originalFilename.Trim());
+            if (!string.IsNullOrEmpty(origStem) && CommandLineInspectTargets.Contains(origStem))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsServiceChildProcess(int pid, int servicePid)
+    {
+        try
+        {
+            using var handle = PInvoke.OpenProcess_SafeHandle(
+                PROCESS_ACCESS_RIGHTS.PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                (uint)pid);
+            if (handle is null || handle.IsInvalid)
+            {
+                return false;
+            }
+
+            if (NtQueryInformationProcess(handle.DangerousGetHandle(), 0, out var pbi, Marshal.SizeOf<ProcessBasicInfo>(), out _) == 0)
+            {
+                return pbi.InheritedFromUniqueProcessId == (nuint)(uint)servicePid;
+            }
+        }
+        catch
+        {
+            // Ignore errors querying parent PID.
+        }
+
+        return false;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct ProcessBasicInfo
@@ -454,7 +611,7 @@ public sealed class WindowsProcessEnforcer(
                 return null;
             }
 
-            var readBytes = Math.Min((int)length, 2048);
+            var readBytes = Math.Min((int)length, MaxCommandLineReadBytes);
             var cmdBytes = new byte[readBytes];
             if (!ReadProcessMemory(handle.DangerousGetHandle(), bufferPtr, cmdBytes, readBytes, out _))
             {
@@ -483,11 +640,29 @@ public sealed class WindowsProcessEnforcer(
                 return null;
             }
 
-            Span<char> buffer = stackalloc char[1024];
-            uint length = (uint)buffer.Length;
-            if (PInvoke.QueryFullProcessImageName(handle, 0, buffer, ref length) && length > 0)
+            var capacity = 1024;
+            while (capacity <= 32768)
             {
-                return new string(buffer[..(int)length]);
+                var rented = System.Buffers.ArrayPool<char>.Shared.Rent(capacity);
+                try
+                {
+                    uint length = (uint)rented.Length;
+                    if (PInvoke.QueryFullProcessImageName(handle, 0, rented, ref length) && length > 0)
+                    {
+                        return new string(rented, 0, (int)length);
+                    }
+
+                    if (Marshal.GetLastWin32Error() != ErrorInsufficientBuffer)
+                    {
+                        return null;
+                    }
+
+                    capacity *= 2;
+                }
+                finally
+                {
+                    System.Buffers.ArrayPool<char>.Shared.Return(rented);
+                }
             }
         }
         catch

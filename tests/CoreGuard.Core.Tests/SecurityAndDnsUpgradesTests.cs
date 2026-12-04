@@ -760,9 +760,10 @@ public sealed class SecurityAndDnsUpgradesTests
         Assert.False(lockedRes.AppliedImmediately);
         Assert.Contains("Too many failed passcode attempts", lockedRes.Message, StringComparison.OrdinalIgnoreCase);
 
-        // Online clock fallback probes include HTTP endpoints when TLS breaks under jumped clock.
-        Assert.NotEmpty(OnlineClockVerifier.HttpFallbackProbeUrls);
-        Assert.Contains(OnlineClockVerifier.HttpFallbackProbeUrls, u => u.StartsWith("http://", StringComparison.OrdinalIgnoreCase));
+        // Online clock probes must use HTTPS endpoints only (never plaintext HTTP) and require >= 2 sample quorum.
+        Assert.NotEmpty(OnlineClockVerifier.DefaultTimeProbeUrls);
+        Assert.All(OnlineClockVerifier.DefaultTimeProbeUrls, u => Assert.StartsWith("https://", u, StringComparison.OrdinalIgnoreCase));
+        Assert.False(OnlineClockVerifier.EvaluateSamples([t0], t0).Verified);
 
         // Enterprise AppLocker includes Exe + Script + Msi and skips invalid deny hashes.
         var xml = AppLockerPolicyBuilder.BuildXml(

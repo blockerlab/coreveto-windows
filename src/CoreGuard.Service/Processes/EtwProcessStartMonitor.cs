@@ -27,10 +27,11 @@ public sealed class EtwProcessStartMonitor : IDisposable
 
     private static readonly Guid MicrosoftWindowsKernelProcessProvider = new("22FB2CD6-0E7B-422B-A0C7-2FAD1FD0E716");
 
+    private static readonly ulong InvalidTraceHandleValue = Environment.Is64BitProcess ? ulong.MaxValue : uint.MaxValue;
     private static EtwProcessStartMonitor? s_activeInstance;
 
     private readonly ILogger<EtwProcessStartMonitor> _logger;
-    private readonly Channel<int> _newPidChannel = Channel.CreateBounded<int>(new BoundedChannelOptions(512)
+    private readonly Channel<int> _newPidChannel = Channel.CreateBounded<int>(new BoundedChannelOptions(4096)
     {
         FullMode = BoundedChannelFullMode.DropOldest,
         SingleReader = true,
@@ -38,7 +39,7 @@ public sealed class EtwProcessStartMonitor : IDisposable
     });
 
     private ulong _sessionHandle;
-    private PROCESSTRACE_HANDLE _traceHandle = new(ulong.MaxValue);
+    private PROCESSTRACE_HANDLE _traceHandle = new(InvalidTraceHandleValue);
     private Thread? _consumerThread;
     private int _isActive;
     private int _disposed;
@@ -73,6 +74,8 @@ public sealed class EtwProcessStartMonitor : IDisposable
                     if (startErr == WIN32_ERROR.ERROR_ALREADY_EXISTS)
                     {
                         PInvoke.ControlTrace(0, new PCWSTR(pSessionName), props, EVENT_TRACE_CONTROL.EVENT_TRACE_CONTROL_STOP);
+                        NativeMemory.Free(props);
+                        props = AllocTraceProperties(SessionName);
                         startErr = PInvoke.StartTrace(&sessionHandle, new PCWSTR(pSessionName), props);
                     }
 
@@ -139,7 +142,7 @@ public sealed class EtwProcessStartMonitor : IDisposable
             logfile.Anonymous2.EventRecordCallback = &OnEventRecord;
 
             _traceHandle = PInvoke.OpenTrace(ref logfile);
-            if (_traceHandle.Value == ulong.MaxValue)
+            if (_traceHandle.Value == InvalidTraceHandleValue)
             {
                 _logger.LogWarning("ETW OpenTrace failed ({Error}).", Marshal.GetLastWin32Error());
                 Volatile.Write(ref _isActive, 0);
@@ -237,7 +240,7 @@ public sealed class EtwProcessStartMonitor : IDisposable
 
     private void CloseTraceHandle()
     {
-        if (_traceHandle.Value != ulong.MaxValue)
+        if (_traceHandle.Value != InvalidTraceHandleValue)
         {
             try
             {
@@ -248,7 +251,7 @@ public sealed class EtwProcessStartMonitor : IDisposable
                 // Ignore close errors during teardown.
             }
 
-            _traceHandle = new PROCESSTRACE_HANDLE(ulong.MaxValue);
+            _traceHandle = new PROCESSTRACE_HANDLE(InvalidTraceHandleValue);
         }
     }
 

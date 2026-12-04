@@ -62,7 +62,7 @@ public sealed class ProcessArtifactInspector
         {
             var ttlMs = cached.Artifacts.HasEmbeddedBrowserEngine || cached.Artifacts.HasWebView2Engine
                 ? 120_000
-                : 15_000;
+                : 1_500;
             if (nowMs - cached.CapturedTickMs < ttlMs)
             {
                 return cached.Artifacts;
@@ -116,23 +116,46 @@ public sealed class ProcessArtifactInspector
                 // Only attempt module enumeration when VM_READ was granted.
                 if (fallbackHandle is null)
                 {
-                    Span<nint> modules = stackalloc nint[256];
-                    fixed (nint* pMods = modules)
+                    var initialCap = 256;
+                    var stackModules = new nint[initialCap];
+                    nint[]? heapModules = null;
+                    var activeModules = stackModules;
+                    fixed (nint* pModsInitial = activeModules)
                     {
                         if (K32EnumProcessModulesEx(
                             rawHandle,
-                            (nint)pMods,
-                            (uint)(modules.Length * nint.Size),
+                            (nint)pModsInitial,
+                            (uint)(activeModules.Length * nint.Size),
                             out var bytesNeeded,
                             ListModulesAll))
                         {
-                            var count = Math.Min(modules.Length, (int)(bytesNeeded / (uint)nint.Size));
+                            var neededCount = (int)(bytesNeeded / (uint)nint.Size);
+                            if (neededCount > activeModules.Length)
+                            {
+                                var targetCount = Math.Min(neededCount, 4096);
+                                heapModules = new nint[targetCount];
+                                fixed (nint* pModsExpanded = heapModules)
+                                {
+                                    if (K32EnumProcessModulesEx(
+                                        rawHandle,
+                                        (nint)pModsExpanded,
+                                        (uint)(heapModules.Length * nint.Size),
+                                        out var expandedNeeded,
+                                        ListModulesAll))
+                                    {
+                                        activeModules = heapModules;
+                                        bytesNeeded = expandedNeeded;
+                                    }
+                                }
+                            }
+
+                            var count = Math.Min(activeModules.Length, (int)(bytesNeeded / (uint)nint.Size));
                             Span<char> nameBuf = stackalloc char[260];
                             for (var i = 0; i < count; i++)
                             {
                                 fixed (char* pName = nameBuf)
                                 {
-                                    var len = K32GetModuleBaseNameW(rawHandle, modules[i], pName, (uint)nameBuf.Length);
+                                    var len = K32GetModuleBaseNameW(rawHandle, activeModules[i], pName, (uint)nameBuf.Length);
                                     if (len > 0)
                                     {
                                         var modName = new string(nameBuf[..(int)len]);

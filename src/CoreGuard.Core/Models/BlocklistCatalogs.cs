@@ -225,6 +225,75 @@ public sealed record DailyScheduleWindow
 
     public static int ToCoreGuardWeekday(DayOfWeek dayOfWeek) => (int)dayOfWeek + 1;
 
+    /// <summary>
+    /// Returns true if this schedule is active on every (weekday, minute-of-day) covered by <paramref name="other"/>.
+    /// Used to verify strict window expansion without triggering false cooldowns.
+    /// </summary>
+    public bool CoversAllMinutesOf(DailyScheduleWindow other)
+    {
+        var mine = Normalized();
+        var theirs = other.Normalized();
+        if (!theirs.Enabled)
+        {
+            return true;
+        }
+
+        if (!mine.Enabled)
+        {
+            return false;
+        }
+
+        var myStart = (mine.StartHour * 60) + mine.StartMinute;
+        var myEnd = (mine.EndHour * 60) + mine.EndMinute;
+        var theirStart = (theirs.StartHour * 60) + theirs.StartMinute;
+        var theirEnd = (theirs.EndHour * 60) + theirs.EndMinute;
+
+        for (var weekday = 1; weekday <= 7; weekday++)
+        {
+            var prevDay = weekday == 1 ? 7 : weekday - 1;
+            for (var minute = 0; minute < 1440; minute++)
+            {
+                var theirActive = IsMinuteActive(theirs.ActiveWeekdays, theirStart, theirEnd, weekday, prevDay, minute);
+                if (!theirActive)
+                {
+                    continue;
+                }
+
+                if (!IsMinuteActive(mine.ActiveWeekdays, myStart, myEnd, weekday, prevDay, minute))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsMinuteActive(HashSet<int> weekdays, int start, int end, int weekday, int yesterday, int minute)
+    {
+        if (start == end)
+        {
+            return weekdays.Contains(weekday);
+        }
+
+        if (start < end)
+        {
+            return weekdays.Contains(weekday) && minute >= start && minute < end;
+        }
+
+        if (minute >= start)
+        {
+            return weekdays.Contains(weekday);
+        }
+
+        if (minute < end)
+        {
+            return weekdays.Contains(yesterday);
+        }
+
+        return false;
+    }
+
     public bool Equals(DailyScheduleWindow? other)
     {
         if (other is null)

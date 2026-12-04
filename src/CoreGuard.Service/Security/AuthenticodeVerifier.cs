@@ -18,6 +18,7 @@ public sealed class AuthenticodeVerifier
     private const uint WtdUiNone = 2;
     private const uint WtdRevokeNone = 0;
     private const uint WtdChoiceFile = 1;
+    private const uint WtdChoiceCatalog = 2;
     private const uint WtdStateActionVerify = 1;
     private const uint WtdStateActionClose = 2;
     private const uint WtdCacheOnlyUrlRetrieval = 0x00001000;
@@ -99,13 +100,11 @@ public sealed class AuthenticodeVerifier
             var status = WinVerifyTrust(new nint(-1), ref actionGuid, ref data);
             verifiedStateOpen = data.hWVTStateData != nint.Zero;
 
-            if (status != 0)
+            if (status == 0)
             {
-                return new AuthenticodeCheckResult(false, null, null);
+                var (subject, thumbprint) = ExtractLeafSignerInfo(data.hWVTStateData);
+                return new AuthenticodeCheckResult(true, subject, thumbprint);
             }
-
-            var (subject, thumbprint) = ExtractLeafSignerInfo(data.hWVTStateData);
-            return new AuthenticodeCheckResult(true, subject, thumbprint);
         }
         catch (Exception)
         {
@@ -135,6 +134,129 @@ public sealed class AuthenticodeVerifier
                 }
 
                 Marshal.FreeCoTaskMem(fileInfoPtr);
+            }
+        }
+
+        // Fall back to Windows Security Catalog verification (e.g., catalog-signed inbox Windows & Store/MSIX binaries).
+        return VerifyViaSecurityCatalog(fullPath);
+    }
+
+    private static AuthenticodeCheckResult VerifyViaSecurityCatalog(string fullPath)
+    {
+        var hCatAdmin = nint.Zero;
+        var hCatInfo = nint.Zero;
+        var catInfoPtr = nint.Zero;
+        var memberTagPtr = nint.Zero;
+        var catFilePtr = nint.Zero;
+        var hashPtr = nint.Zero;
+        var data = new WINTRUST_DATA();
+        var actionGuid = WintrustActionGenericVerifyV2;
+        var verifiedStateOpen = false;
+
+        try
+        {
+            if (!CryptCATAdminAcquireContext(out hCatAdmin, nint.Zero, 0) || hCatAdmin == nint.Zero)
+            {
+                return new AuthenticodeCheckResult(false, null, null);
+            }
+
+            using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            uint hashSize = 0;
+            CryptCATAdminCalcHashFromFileHandle(fs.SafeFileHandle.DangerousGetHandle(), ref hashSize, null, 0);
+            if (hashSize is 0 or > 128)
+            {
+                return new AuthenticodeCheckResult(false, null, null);
+            }
+
+            var hashBytes = new byte[hashSize];
+            if (!CryptCATAdminCalcHashFromFileHandle(fs.SafeFileHandle.DangerousGetHandle(), ref hashSize, hashBytes, 0))
+            {
+                return new AuthenticodeCheckResult(false, null, null);
+            }
+
+            hCatInfo = CryptCATAdminEnumCatalogFromHash(hCatAdmin, hashBytes, hashSize, 0, nint.Zero);
+            if (hCatInfo == nint.Zero)
+            {
+                return new AuthenticodeCheckResult(false, null, null);
+            }
+
+            var catalogProps = new CATALOG_INFO { cbStruct = (uint)Marshal.SizeOf<CATALOG_INFO>() };
+            if (!CryptCATCatalogInfoFromContext(hCatInfo, ref catalogProps, 0) ||
+                string.IsNullOrWhiteSpace(catalogProps.wszCatalogFile))
+            {
+                return new AuthenticodeCheckResult(false, null, null);
+            }
+
+            var memberTag = Convert.ToHexString(hashBytes);
+            memberTagPtr = Marshal.StringToCoTaskMemUni(memberTag);
+            catFilePtr = Marshal.StringToCoTaskMemUni(catalogProps.wszCatalogFile);
+            hashPtr = Marshal.AllocCoTaskMem((int)hashSize);
+            Marshal.Copy(hashBytes, 0, hashPtr, (int)hashSize);
+
+            var wci = new WINTRUST_CATALOG_INFO
+            {
+                cbStruct = (uint)Marshal.SizeOf<WINTRUST_CATALOG_INFO>(),
+                dwCatalogVersion = 0,
+                pcwszCatalogFilePath = catFilePtr,
+                pcwszMemberTag = memberTagPtr,
+                pcwszMemberFilePath = nint.Zero,
+                hMemberFile = fs.SafeFileHandle.DangerousGetHandle(),
+                pbCalculatedFileHash = hashPtr,
+                cbCalculatedFileHash = hashSize
+            };
+
+            catInfoPtr = Marshal.AllocCoTaskMem(Marshal.SizeOf<WINTRUST_CATALOG_INFO>());
+            Marshal.StructureToPtr(wci, catInfoPtr, fDeleteOld: false);
+
+            data.cbStruct = (uint)Marshal.SizeOf<WINTRUST_DATA>();
+            data.dwUIChoice = WtdUiNone;
+            data.fdwRevocationChecks = WtdRevokeNone;
+            data.dwUnionChoice = WtdChoiceCatalog;
+            data.pFile = catInfoPtr;
+            data.dwStateAction = WtdStateActionVerify;
+            data.dwProvFlags = WtdRevocationCheckNone | WtdCacheOnlyUrlRetrieval;
+
+            var status = WinVerifyTrust(new nint(-1), ref actionGuid, ref data);
+            verifiedStateOpen = data.hWVTStateData != nint.Zero;
+            if (status != 0)
+            {
+                return new AuthenticodeCheckResult(false, null, null);
+            }
+
+            var (subject, thumbprint) = ExtractLeafSignerInfo(data.hWVTStateData);
+            return new AuthenticodeCheckResult(true, subject, thumbprint);
+        }
+        catch (Exception)
+        {
+            return new AuthenticodeCheckResult(false, null, null);
+        }
+        finally
+        {
+            if (verifiedStateOpen)
+            {
+                try
+                {
+                    data.dwStateAction = WtdStateActionClose;
+                    WinVerifyTrust(new nint(-1), ref actionGuid, ref data);
+                }
+                catch
+                {
+                    // Best-effort cleanup of WVT state handle.
+                }
+            }
+
+            if (catInfoPtr != nint.Zero) Marshal.FreeCoTaskMem(catInfoPtr);
+            if (memberTagPtr != nint.Zero) Marshal.FreeCoTaskMem(memberTagPtr);
+            if (catFilePtr != nint.Zero) Marshal.FreeCoTaskMem(catFilePtr);
+            if (hashPtr != nint.Zero) Marshal.FreeCoTaskMem(hashPtr);
+            if (hCatAdmin != nint.Zero && hCatInfo != nint.Zero)
+            {
+                try { CryptCATAdminReleaseCatalogContext(hCatAdmin, hCatInfo, 0); } catch { /* ignore */ }
+            }
+
+            if (hCatAdmin != nint.Zero)
+            {
+                try { CryptCATAdminReleaseContext(hCatAdmin, 0); } catch { /* ignore */ }
             }
         }
     }
@@ -204,6 +326,65 @@ public sealed class AuthenticodeVerifier
 
     [DllImport("wintrust.dll", ExactSpelling = true)]
     private static extern nint WTHelperGetProvCertFromChain(nint pSgnr, uint idxCert);
+
+    [DllImport("wintrust.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CryptCATAdminAcquireContext(out nint phCatAdmin, nint pgSubsystem, uint dwFlags);
+
+    [DllImport("wintrust.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CryptCATAdminReleaseContext(nint hCatAdmin, uint dwFlags);
+
+    [DllImport("wintrust.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CryptCATAdminCalcHashFromFileHandle(
+        nint hFile,
+        ref uint pcbHash,
+        [Out] byte[]? pbHash,
+        uint dwFlags);
+
+    [DllImport("wintrust.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern nint CryptCATAdminEnumCatalogFromHash(
+        nint hCatAdmin,
+        [In] byte[] pbHash,
+        uint cbHash,
+        uint dwFlags,
+        nint phPrevCatInfo);
+
+    [DllImport("wintrust.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CryptCATAdminReleaseCatalogContext(
+        nint hCatAdmin,
+        nint hCatInfo,
+        uint dwFlags);
+
+    [DllImport("wintrust.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CryptCATCatalogInfoFromContext(
+        nint hCatInfo,
+        ref CATALOG_INFO psCatInfo,
+        uint dwFlags);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct CATALOG_INFO
+    {
+        public uint cbStruct;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string wszCatalogFile;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WINTRUST_CATALOG_INFO
+    {
+        public uint cbStruct;
+        public uint dwCatalogVersion;
+        public nint pcwszCatalogFilePath;
+        public nint pcwszMemberTag;
+        public nint pcwszMemberFilePath;
+        public nint hMemberFile;
+        public nint pbCalculatedFileHash;
+        public uint cbCalculatedFileHash;
+    }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct WINTRUST_FILE_INFO

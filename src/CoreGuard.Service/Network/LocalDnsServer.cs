@@ -27,6 +27,8 @@ public sealed class LocalDnsServer : ILocalDnsServer
     private const int MaxResponseCacheEntries = 4096;
     private const int MaxConcurrentUdpQueries = 64;
     private const int MaxConcurrentTcpClients = 64;
+    private const int MaxUpstreamDohResponseBytes = 65_535;
+    private const int SioUdpConnReset = unchecked((int)0x9800000C);
 
     private readonly HttpClient _httpClient;
     private readonly DohBootstrapResolver? _bootstrapResolver;
@@ -111,7 +113,7 @@ public sealed class LocalDnsServer : ILocalDnsServer
 
         try
         {
-            _udpV4 = new UdpClient(new IPEndPoint(IPAddress.Loopback, ListenPort));
+            _udpV4 = BindHardenedUdpSocket(IPAddress.Loopback, ListenPort);
             tasks.Add(RunUdpLoopAsync(_udpV4, "127.0.0.1", token));
         }
         catch (Exception ex)
@@ -125,7 +127,7 @@ public sealed class LocalDnsServer : ILocalDnsServer
         {
             try
             {
-                _tcpV4 = new TcpListener(IPAddress.Loopback, ListenPort);
+                _tcpV4 = new TcpListener(IPAddress.Loopback, ListenPort) { ExclusiveAddressUse = true };
                 _tcpV4.Start();
                 tasks.Add(RunTcpLoopAsync(_tcpV4, "127.0.0.1", token));
             }
@@ -147,7 +149,7 @@ public sealed class LocalDnsServer : ILocalDnsServer
         {
             try
             {
-                _udpV6 = new UdpClient(new IPEndPoint(IPAddress.IPv6Loopback, ListenPort));
+                _udpV6 = BindHardenedUdpSocket(IPAddress.IPv6Loopback, ListenPort);
                 tasks.Add(RunUdpLoopAsync(_udpV6, "[::1]", token));
             }
             catch (Exception ex)
@@ -161,7 +163,7 @@ public sealed class LocalDnsServer : ILocalDnsServer
             {
                 try
                 {
-                    _tcpV6 = new TcpListener(IPAddress.IPv6Loopback, ListenPort);
+                    _tcpV6 = new TcpListener(IPAddress.IPv6Loopback, ListenPort) { ExclusiveAddressUse = true };
                     _tcpV6.Start();
                     tasks.Add(RunTcpLoopAsync(_tcpV6, "[::1]", token));
                 }
@@ -178,6 +180,11 @@ public sealed class LocalDnsServer : ILocalDnsServer
                 _tcpV6 = null;
                 _logger.LogWarning("Skipping IPv6 TCP loopback DNS because UDP [::1]:{Port} did not bind.", ListenPort);
             }
+        }
+
+        if (_tcpV4 is null && _udpV4 is not null)
+        {
+            _logger.LogError("IPv4 UDP DNS bound without TCP fallback on 127.0.0.1:{Port}.", ListenPort);
         }
 
         if (tasks.Count == 0)
@@ -513,12 +520,26 @@ public sealed class LocalDnsServer : ILocalDnsServer
             default:
             {
                 var raw = await ForwardWithCacheAsync(query, ct);
-                if (_allowlistOnlyActive && raw.Length >= 12)
+                if (raw.Length >= 12)
                 {
-                    var addrs = DnsWireCodec.ExtractResponseAddresses(raw);
-                    if (addrs.Count > 0)
+                    var cnameTargets = DnsWireCodec.ExtractCnameTargets(raw);
+                    foreach (var cname in cnameTargets)
                     {
-                        RecordAllowlistResolvedIps(addrs);
+                        var cnameDecision = _filterEngine.Evaluate(cname, query.Question.Type);
+                        if (cnameDecision.Kind == DnsDecisionKind.BlockSinkhole)
+                        {
+                            OnQueryBlocked?.Invoke(cname, $"CNAME target blocked ({cnameDecision.Reason})");
+                            return DnsWireCodec.BuildBlockedResponse(query, useNxDomain: true);
+                        }
+                    }
+
+                    if (_allowlistOnlyActive)
+                    {
+                        var addrs = DnsWireCodec.ExtractResponseAddresses(raw);
+                        if (addrs.Count > 0)
+                        {
+                            RecordAllowlistResolvedIps(addrs);
+                        }
                     }
                 }
 
@@ -726,7 +747,32 @@ public sealed class LocalDnsServer : ILocalDnsServer
                 return DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.ServerFailure);
             }
 
-            var bytes = await resp.Content.ReadAsByteArrayAsync(timeoutCts.Token);
+            if (resp.Content.Headers.ContentLength is > MaxUpstreamDohResponseBytes)
+            {
+                Volatile.Write(ref _upstreamHealthy, 0);
+                _logger.LogWarning("Rejected oversized DoH response ({Len} bytes) for {QName}.",
+                    resp.Content.Headers.ContentLength, query.Question.Name);
+                return DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.ServerFailure);
+            }
+
+            await using var bodyStream = await resp.Content.ReadAsStreamAsync(timeoutCts.Token);
+            using var ms = new MemoryStream(capacity: 512);
+            var chunk = new byte[4096];
+            int n;
+            while ((n = await bodyStream.ReadAsync(chunk, timeoutCts.Token)) > 0)
+            {
+                if (ms.Length + n > MaxUpstreamDohResponseBytes)
+                {
+                    Volatile.Write(ref _upstreamHealthy, 0);
+                    _logger.LogWarning("Aborted oversized DoH stream (>{Limit} bytes) for {QName}.",
+                        MaxUpstreamDohResponseBytes, query.Question.Name);
+                    return DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.ServerFailure);
+                }
+
+                ms.Write(chunk, 0, n);
+            }
+
+            var bytes = ms.ToArray();
             if (bytes.Length >= 12)
             {
                 Interlocked.Exchange(ref _lastUpstreamLatencyMs, sw.ElapsedMilliseconds);
@@ -747,6 +793,31 @@ public sealed class LocalDnsServer : ILocalDnsServer
             Volatile.Write(ref _upstreamHealthy, 0);
             _logger.LogDebug(ex, "DoH upstream forward failed for {QName}.", query.Question.Name);
             return DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.ServerFailure);
+        }
+    }
+
+    private static UdpClient BindHardenedUdpSocket(IPAddress bindAddress, int port)
+    {
+        var udp = new UdpClient(bindAddress.AddressFamily);
+        try
+        {
+            udp.Client.ExclusiveAddressUse = true;
+            try
+            {
+                udp.Client.IOControl(SioUdpConnReset, [0, 0, 0, 0], null);
+            }
+            catch (Exception ex) when (ex is PlatformNotSupportedException or SocketException)
+            {
+                // Ignore SIO_UDP_CONNRESET on non-Windows dev hosts.
+            }
+
+            udp.Client.Bind(new IPEndPoint(bindAddress, port));
+            return udp;
+        }
+        catch
+        {
+            udp.Dispose();
+            throw;
         }
     }
 

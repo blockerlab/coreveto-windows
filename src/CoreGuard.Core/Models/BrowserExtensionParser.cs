@@ -102,12 +102,14 @@ public static class BrowserExtensionParser
         {
             var left = trimmed[..semicolonIdx].Trim().ToLowerInvariant();
             var right = trimmed[(semicolonIdx + 1)..].Trim();
-            if (IsValidChromiumExtensionId(left) && !string.IsNullOrEmpty(right))
+            if (IsValidChromiumExtensionId(left) &&
+                Uri.TryCreate(right, UriKind.Absolute, out var updateUri) &&
+                string.Equals(updateUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
             {
-                var rightLower = right.ToLowerInvariant();
-                var store = rightLower.Contains("edge.microsoft.com", StringComparison.Ordinal)
+                var rightHost = updateUri.Host.ToLowerInvariant();
+                var store = rightHost is "edge.microsoft.com" or "microsoftedge.microsoft.com"
                     ? ExtensionStoreKind.EdgeAddons
-                    : rightLower.Contains("clients2.google.com", StringComparison.Ordinal)
+                    : rightHost is "clients2.google.com"
                         ? ExtensionStoreKind.ChromeWebStore
                         : ExtensionStoreKind.Custom;
 
@@ -191,7 +193,9 @@ public static class BrowserExtensionParser
             var semi = body.IndexOf(';');
             var slug = semi > 0 ? body[..semi].Trim() : body.Trim();
             var url = semi > 0 ? body[(semi + 1)..].Trim() : $"https://addons.mozilla.org/firefox/downloads/latest/{slug}/latest.xpi";
-            if (!string.IsNullOrEmpty(slug))
+            if (!string.IsNullOrEmpty(slug) &&
+                Uri.TryCreate(url, UriKind.Absolute, out var fxUri) &&
+                string.Equals(fxUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
             {
                 return new ParsedBrowserExtension(
                     NormalizedRule: $"firefox:{slug};{url}",

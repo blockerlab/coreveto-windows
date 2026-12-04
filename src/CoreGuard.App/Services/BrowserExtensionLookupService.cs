@@ -1,3 +1,4 @@
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text.Json;
@@ -116,14 +117,19 @@ public static partial class BrowserExtensionLookupService
         {
             var slugOrId = parsed.ExtensionId!;
             var apiUrl = $"https://addons.mozilla.org/api/v5/addons/addon/{Uri.EscapeDataString(slugOrId)}/";
-            using var resp = await Http.GetAsync(apiUrl, cancellationToken).ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode)
+            using var resp = await Http.GetAsync(apiUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode || resp.Content.Headers.ContentLength is > 1_048_576)
             {
                 return null;
             }
 
-            await using var stream = await resp.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
+            var jsonBytes = await ReadBoundedBytesAsync(resp.Content, 1_048_576, cancellationToken).ConfigureAwait(false);
+            if (jsonBytes is null)
+            {
+                return null;
+            }
+
+            using var doc = JsonDocument.Parse(jsonBytes);
             var root = doc.RootElement;
 
             var guid = root.TryGetProperty("guid", out var guidEl) ? guidEl.GetString() : null;
@@ -167,8 +173,13 @@ public static partial class BrowserExtensionLookupService
                 xpiUrl = urlEl.GetString();
             }
 
-            var finalUrl = !string.IsNullOrWhiteSpace(xpiUrl)
-                ? xpiUrl.Trim()
+            var candidateXpi = xpiUrl?.Trim();
+            var validHttpsXpi = !string.IsNullOrWhiteSpace(candidateXpi) &&
+                                Uri.TryCreate(candidateXpi, UriKind.Absolute, out var xpiUri) &&
+                                string.Equals(xpiUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+
+            var finalUrl = validHttpsXpi
+                ? candidateXpi!
                 : (!string.IsNullOrWhiteSpace(parsed.UpdateUrl)
                     ? parsed.UpdateUrl
                     : $"https://addons.mozilla.org/firefox/downloads/latest/{Uri.EscapeDataString(slugOrId)}/latest.xpi");
@@ -179,6 +190,10 @@ public static partial class BrowserExtensionLookupService
                 StoreLabel: "Firefox Add-ons",
                 TargetBrowsers: targets,
                 ResolvedOnline: true);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch
         {
@@ -237,13 +252,19 @@ public static partial class BrowserExtensionLookupService
     {
         try
         {
-            using var resp = await Http.GetAsync(url, cancellationToken).ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode)
+            using var resp = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode || resp.Content.Headers.ContentLength is > 1_048_576)
             {
                 return null;
             }
 
-            var html = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            var bytes = await ReadBoundedBytesAsync(resp.Content, 1_048_576, cancellationToken).ConfigureAwait(false);
+            if (bytes is null)
+            {
+                return null;
+            }
+
+            var html = System.Text.Encoding.UTF8.GetString(bytes);
             var match = HtmlTitleRegex().Match(html);
             if (!match.Success)
             {
@@ -252,10 +273,33 @@ public static partial class BrowserExtensionLookupService
 
             return WebUtility.HtmlDecode(match.Groups[1].Value).Trim();
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch
         {
             return null;
         }
+    }
+
+    private static async Task<byte[]?> ReadBoundedBytesAsync(HttpContent content, int maxBytes, CancellationToken ct)
+    {
+        await using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var ms = new MemoryStream(capacity: 4096);
+        var buf = new byte[8192];
+        int n;
+        while ((n = await stream.ReadAsync(buf, ct).ConfigureAwait(false)) > 0)
+        {
+            if (ms.Length + n > maxBytes)
+            {
+                return null;
+            }
+
+            ms.Write(buf, 0, n);
+        }
+
+        return ms.ToArray();
     }
 
     private static string? CleanStoreTitle(string? title, bool isEdge)

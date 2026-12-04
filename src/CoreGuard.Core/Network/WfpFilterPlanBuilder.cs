@@ -30,11 +30,11 @@ public static class WfpFilterPlanBuilder
     // (automatically exempted if chosen as the active CoreGuard DNS provider).
     private static readonly string[] DefaultUnfilteredDohIps =
     [
-        "1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001",
+        "1.1.1.1", "1.0.0.1", "1.1.1.2", "1.0.0.2", "2606:4700:4700::1111", "2606:4700:4700::1001", "2606:4700:4700::1112", "2606:4700:4700::1002",
         "8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844",
-        "9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9",
-        "94.140.14.14", "94.140.15.15", "2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff",
-        "208.67.222.222", "208.67.220.220",
+        "9.9.9.9", "149.112.112.112", "9.9.9.10", "149.112.112.10", "2620:fe::fe", "2620:fe::9", "2620:fe::10",
+        "94.140.14.14", "94.140.15.15", "94.140.14.140", "94.140.14.141", "2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff",
+        "208.67.222.222", "208.67.220.220", "2620:119:35::35", "2620:119:53::53",
         "45.90.28.0", "45.90.30.0", "2a07:a8c0::", "2a07:a8c1::",
         "185.228.168.9", "185.228.169.9", "185.228.168.10", "185.228.169.10",
         "185.228.168.168", "185.228.169.168",
@@ -42,7 +42,7 @@ public static class WfpFilterPlanBuilder
         "2a0d:2a00:1::1", "2a0d:2a00:2::1",
         "2a0d:2a00:1::2", "2a0d:2a00:2::2",
         "76.76.2.0", "76.76.10.0", "76.76.2.1", "76.76.10.1",
-        "76.76.2.2", "76.76.10.2", "76.76.2.3", "76.76.10.3"
+        "76.76.2.2", "76.76.10.2", "76.76.2.3", "76.76.10.3", "76.76.2.11", "76.76.10.11"
     ];
 
     public static WfpFilterPlan Build(
@@ -59,7 +59,8 @@ public static class WfpFilterPlanBuilder
             .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        if (captivePortalGraceActive)
+        var blackout = dnsPolicy.FirewallMode == FirewallMode.InternetBlackout || scheduleBlackoutActive;
+        if (captivePortalGraceActive && !blackout)
         {
             return new WfpFilterPlan(
                 EnforcementActive: blockedAppPaths.Count > 0,
@@ -74,7 +75,6 @@ public static class WfpFilterPlanBuilder
                 BlockedAppExecutablePaths: blockedAppPaths);
         }
 
-        var blackout = dnsPolicy.FirewallMode == FirewallMode.InternetBlackout || scheduleBlackoutActive;
         var allowlistOnly = !blackout && dnsPolicy.FirewallMode == FirewallMode.AllowlistOnly;
         var blockVpnPorts = dnsPolicy.BlockVpnTunnelPorts || blackout;
         var enforcementActive = dnsPolicy.Enabled || dnsPolicy.WfpPortBlockEnabled || dnsPolicy.BlockVpnTunnelPorts || blackout || allowlistOnly || blockedAppPaths.Count > 0;

@@ -17,6 +17,7 @@ public sealed class WindowsSettingsVisibilityWriter(ILogger<WindowsSettingsVisib
     private const string ValueName = "SettingsPageVisibility";
     private string? _lastAppliedValue;
     private bool _hasAppliedOnce;
+    private HashSet<string> _lastCoreGuardPages = new(StringComparer.OrdinalIgnoreCase);
 
     public void InvalidateCache()
     {
@@ -26,8 +27,10 @@ public sealed class WindowsSettingsVisibilityWriter(ILogger<WindowsSettingsVisib
 
     public void Reconcile(PolicyConfiguration config)
     {
-        var desired = SettingsGuardRules.BuildSettingsPageVisibilityValue(config);
-        if (_hasAppliedOnce && string.Equals(desired, _lastAppliedValue, StringComparison.Ordinal))
+        var rawDesired = SettingsGuardRules.BuildSettingsPageVisibilityValue(config);
+        var coreGuardPages = ParseHideTokens(rawDesired);
+        var cacheKey = string.Join(';', coreGuardPages.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        if (_hasAppliedOnce && string.Equals(cacheKey, _lastAppliedValue, StringComparison.Ordinal))
         {
             return;
         }
@@ -38,7 +41,28 @@ public sealed class WindowsSettingsVisibilityWriter(ILogger<WindowsSettingsVisib
             using var existingKey = lm.OpenSubKey(ExplorerPoliciesPath, writable: false);
             var current = existingKey?.GetValue(ValueName) as string;
 
-            if (string.IsNullOrEmpty(desired))
+            // Preserve any existing third-party/GPO hidden settings pages when merging CoreGuard's pages.
+            string? effectiveValue;
+            if (!string.IsNullOrWhiteSpace(current) &&
+                current.StartsWith("showonly:", StringComparison.OrdinalIgnoreCase))
+            {
+                // Do not clobber an enterprise showonly: policy unless CoreGuard needs nothing hidden.
+                effectiveValue = current;
+            }
+            else
+            {
+                var nonCoreGuard = ParseHideTokens(current)
+                    .Where(t => !_lastCoreGuardPages.Contains(t) && !coreGuardPages.Contains(t))
+                    .ToList();
+                var merged = nonCoreGuard
+                    .Concat(coreGuardPages)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(t => t, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                effectiveValue = merged.Count == 0 ? null : $"hide:{string.Join(';', merged)}";
+            }
+
+            if (string.IsNullOrEmpty(effectiveValue))
             {
                 if (current is not null)
                 {
@@ -47,14 +71,15 @@ public sealed class WindowsSettingsVisibilityWriter(ILogger<WindowsSettingsVisib
                     logger.LogInformation("Cleared Windows SettingsPageVisibility.");
                 }
             }
-            else if (!string.Equals(current, desired, StringComparison.Ordinal))
+            else if (!string.Equals(current, effectiveValue, StringComparison.Ordinal))
             {
                 using var key = lm.CreateSubKey(ExplorerPoliciesPath, writable: true);
-                key.SetValue(ValueName, desired, RegistryValueKind.String);
-                logger.LogInformation("Updated Windows SettingsPageVisibility: {Value}.", desired);
+                key.SetValue(ValueName, effectiveValue, RegistryValueKind.String);
+                logger.LogInformation("Updated Windows SettingsPageVisibility: {Value}.", effectiveValue);
             }
 
-            _lastAppliedValue = desired;
+            _lastCoreGuardPages = coreGuardPages;
+            _lastAppliedValue = cacheKey;
             _hasAppliedOnce = true;
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException)
@@ -65,5 +90,27 @@ public sealed class WindowsSettingsVisibilityWriter(ILogger<WindowsSettingsVisib
         {
             logger.LogWarning(ex, "Failed to update HKLM\\{Path}\\{Value}.", ExplorerPoliciesPath, ValueName);
         }
+    }
+
+    private static HashSet<string> ParseHideTokens(string? rawValue)
+    {
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(rawValue))
+        {
+            return result;
+        }
+
+        var trimmed = rawValue.Trim();
+        if (!trimmed.StartsWith("hide:", StringComparison.OrdinalIgnoreCase))
+        {
+            return result;
+        }
+
+        foreach (var part in trimmed["hide:".Length..].Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            result.Add(part);
+        }
+
+        return result;
     }
 }
