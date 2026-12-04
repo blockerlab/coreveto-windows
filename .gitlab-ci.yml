@@ -2,6 +2,7 @@ stages:
   - audit
   - test
   - build
+  - package
   - release
 
 variables:
@@ -83,8 +84,73 @@ windows_release_package:
       - dist/ReleaseSignature.json
       - dist/SHA256SUMS.txt
 
+build_windows_packages:
+  stage: build
+  image: mcr.microsoft.com/dotnet/sdk:10.0
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/'
+  parallel:
+    matrix:
+      - RID: ["win-x64", "win-arm64", "win-x86"]
+  script:
+    - |
+      set -euo pipefail
+      apt-get update
+      apt-get install -y --no-install-recommends zip
+      rm -rf /var/lib/apt/lists/*
+
+      VERSION="${CI_COMMIT_TAG#v}"
+      OUT_DIR="dist/publish/${RID}"
+      rm -rf "${OUT_DIR}" "dist/CoreGuard-Windows-${RID}-${VERSION}.zip"
+      mkdir -p "${OUT_DIR}/Service" "${OUT_DIR}/Agent" "${OUT_DIR}/App"
+
+      dotnet publish src/CoreGuard.Service/CoreGuard.Service.csproj -c Release -r "${RID}" --self-contained true -p:Version="${VERSION}" -p:DebugType=none -p:DebugSymbols=false -o "${OUT_DIR}/Service"
+      dotnet publish src/CoreGuard.Agent/CoreGuard.Agent.csproj -c Release -r "${RID}" --self-contained true -p:Version="${VERSION}" -p:DebugType=none -p:DebugSymbols=false -o "${OUT_DIR}/Agent"
+      dotnet publish src/CoreGuard.App/CoreGuard.App.csproj -c Release -r "${RID}" --self-contained true -p:Version="${VERSION}" -p:DebugType=none -p:DebugSymbols=false -o "${OUT_DIR}/App"
+
+      cp scripts/install-local-vm.ps1 "${OUT_DIR}/install-local-vm.ps1"
+      cp scripts/Install-CoreGuard.cmd "${OUT_DIR}/Install-CoreGuard.cmd"
+      cp LICENSE "${OUT_DIR}/LICENSE"
+      (cd "${OUT_DIR}" && zip -qr "../../CoreGuard-Windows-${RID}-${VERSION}.zip" .)
+      chmod -R a+rX dist/publish
+  artifacts:
+    expire_in: 1 day
+    paths:
+      - dist/publish/
+      - dist/CoreGuard-Windows-*.zip
+
+build_windows_installers:
+  stage: package
+  needs:
+    - build_windows_packages
+  image:
+    name: amake/innosetup:innosetup6-bookworm
+    entrypoint: [""]
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/'
+  script:
+    - |
+      set -eu
+      VERSION="${CI_COMMIT_TAG#v}"
+      mkdir -p dist installer/Output
+      for RID in win-x64 win-arm64 win-x86; do
+        echo "Building Inno Setup 6 installer for ${RID} (${VERSION})..."
+        iscc "/DMyAppVersion=${VERSION}" "/DMyAppRid=${RID}" installer/CoreGuard.iss
+        mv "installer/Output/CoreGuard-Windows-${RID}-Setup-${VERSION}.exe" "dist/CoreGuard-Windows-${RID}-Setup-${VERSION}.exe"
+      done
+      ls -lh dist/CoreGuard-Windows-*-Setup-*.exe
+  artifacts:
+    expire_in: 7 days
+    paths:
+      - dist/CoreGuard-Windows-*-Setup-*.exe
+
 publish_windows_release:
   stage: release
+  needs:
+    - source_security_audit
+    - core_unit_tests
+    - build_windows_packages
+    - build_windows_installers
   image: mcr.microsoft.com/dotnet/sdk:10.0
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/'
@@ -92,28 +158,15 @@ publish_windows_release:
     - |
       set -euo pipefail
       apt-get update
-      apt-get install -y --no-install-recommends curl zip python3
+      apt-get install -y --no-install-recommends curl python3
       rm -rf /var/lib/apt/lists/*
 
       VERSION="${CI_COMMIT_TAG#v}"
       BUILD_NUM="${CI_PIPELINE_IID:-1}"
-      rm -rf dist
-      mkdir -p dist/publish
-
-      for RID in win-x64 win-arm64 win-x86; do
-        OUT_DIR="dist/publish/${RID}"
-        mkdir -p "${OUT_DIR}/Service" "${OUT_DIR}/Agent" "${OUT_DIR}/App"
-        dotnet publish src/CoreGuard.Service/CoreGuard.Service.csproj -c Release -r "${RID}" --self-contained true -p:Version="${VERSION}" -p:DebugType=none -p:DebugSymbols=false -o "${OUT_DIR}/Service"
-        dotnet publish src/CoreGuard.Agent/CoreGuard.Agent.csproj -c Release -r "${RID}" --self-contained true -p:Version="${VERSION}" -p:DebugType=none -p:DebugSymbols=false -o "${OUT_DIR}/Agent"
-        dotnet publish src/CoreGuard.App/CoreGuard.App.csproj -c Release -r "${RID}" --self-contained true -p:Version="${VERSION}" -p:DebugType=none -p:DebugSymbols=false -o "${OUT_DIR}/App"
-        cp scripts/install-local-vm.ps1 "${OUT_DIR}/install-local-vm.ps1"
-        cp scripts/Install-CoreGuard.cmd "${OUT_DIR}/Install-CoreGuard.cmd"
-        cp LICENSE "${OUT_DIR}/LICENSE"
-        (cd "${OUT_DIR}" && zip -qr "../../CoreGuard-Windows-${RID}-${VERSION}.zip" .)
-      done
+      ls -lh dist/CoreGuard-Windows-*-Setup-"${VERSION}".exe dist/CoreGuard-Windows-*-"${VERSION}".zip
 
       python3 - "${VERSION}" "${BUILD_NUM}" << 'PYEOF'
-      import datetime, hashlib, json, os, sys
+      import datetime, hashlib, json, sys
       version, build_num = sys.argv[1], int(sys.argv[2])
       def sha256_file(path):
           h = hashlib.sha256()
@@ -124,6 +177,7 @@ publish_windows_release:
 
       rids = ["win-x64", "win-arm64", "win-x86"]
       zip_hashes = {rid: sha256_file(f"dist/CoreGuard-Windows-{rid}-{version}.zip") for rid in rids}
+      installer_hashes = {rid: sha256_file(f"dist/CoreGuard-Windows-{rid}-Setup-{version}.exe") for rid in rids}
       manifest = {
           "version": version,
           "buildNumber": build_num,
@@ -132,7 +186,10 @@ publish_windows_release:
           "agentBinarySha256": sha256_file("dist/publish/win-x64/Agent/CoreGuard.Agent.exe"),
           "publishedAtIso8601": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
           "gitlabProject": "blockerlab/coreguard-windows",
+          "installerSha256": installer_hashes["win-x64"],
+          "installerSha256ByRuntime": installer_hashes,
           "zipSha256ByRuntime": zip_hashes,
+          "keyId": "blockerguy-release-2026-v1",
       }
       with open("dist/ReleaseManifest.json", "w", encoding="utf-8") as fh:
           json.dump(manifest, fh, indent=2)
@@ -150,10 +207,19 @@ publish_windows_release:
         --sign-manifest dist/ReleaseManifest.json --key-file "$KEY_TMP" --out dist/ReleaseSignature.json
       HAS_SIG=1
 
-      (cd dist && sha256sum CoreGuard-Windows-*-"${VERSION}".zip ReleaseManifest.json $( [[ "$HAS_SIG" -eq 1 ]] && echo ReleaseSignature.json ) > SHA256SUMS.txt)
+      (cd dist && sha256sum \
+        CoreGuard-Windows-*-Setup-"${VERSION}".exe \
+        CoreGuard-Windows-win-x64-"${VERSION}".zip \
+        CoreGuard-Windows-win-arm64-"${VERSION}".zip \
+        CoreGuard-Windows-win-x86-"${VERSION}".zip \
+        ReleaseManifest.json \
+        $( [[ "$HAS_SIG" -eq 1 ]] && echo ReleaseSignature.json ) > SHA256SUMS.txt)
 
       PKG_BASE="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/coreguard-windows/${VERSION}"
       FILES=(
+        "CoreGuard-Windows-win-x64-Setup-${VERSION}.exe"
+        "CoreGuard-Windows-win-arm64-Setup-${VERSION}.exe"
+        "CoreGuard-Windows-win-x86-Setup-${VERSION}.exe"
         "CoreGuard-Windows-win-x64-${VERSION}.zip"
         "CoreGuard-Windows-win-arm64-${VERSION}.zip"
         "CoreGuard-Windows-win-x86-${VERSION}.zip"
@@ -176,12 +242,17 @@ publish_windows_release:
           sums = fh.read().strip()
       desc = (
           f"CoreGuard for Windows {tag}\n\n"
-          "### How to Install\n"
-          "1. Download the archive for your PC architecture (`win-x64`, `win-arm64`, or `win-x86`).\n"
-          "2. Extract the ZIP and double-click **`Install-CoreGuard.cmd`** (or run `install-local-vm.ps1` as Administrator).\n\n"
+          "### Recommended: GUI Installer (.exe)\n"
+          "1. Download `CoreGuard-Windows-win-x64-Setup-" + version + ".exe` (standard 64-bit PCs) or `win-arm64` (Snapdragon/ARM64 PCs; `win-x86` is for 32-bit Windows 10).\n"
+          "2. Run the setup `.exe` as Administrator to install `CoreGuardService`, the watchdog task, and Start Menu shortcuts.\n\n"
+          "### Alternative: Portable ZIP Archive\n"
+          "Extract the ZIP for your architecture and double-click **`Install-CoreGuard.cmd`** (or run `install-local-vm.ps1` as Administrator).\n\n"
           f"### SHA-256 Checksums\n```text\n{sums}\n```"
       )
       links = [
+          {"name": f"CoreGuard-Windows-win-x64-Setup-{version}.exe", "url": f"{base}/CoreGuard-Windows-win-x64-Setup-{version}.exe", "direct_asset_path": f"/CoreGuard-Windows-win-x64-Setup-{version}.exe", "link_type": "package"},
+          {"name": f"CoreGuard-Windows-win-arm64-Setup-{version}.exe", "url": f"{base}/CoreGuard-Windows-win-arm64-Setup-{version}.exe", "direct_asset_path": f"/CoreGuard-Windows-win-arm64-Setup-{version}.exe", "link_type": "package"},
+          {"name": f"CoreGuard-Windows-win-x86-Setup-{version}.exe", "url": f"{base}/CoreGuard-Windows-win-x86-Setup-{version}.exe", "direct_asset_path": f"/CoreGuard-Windows-win-x86-Setup-{version}.exe", "link_type": "package"},
           {"name": f"CoreGuard-Windows-win-x64-{version}.zip", "url": f"{base}/CoreGuard-Windows-win-x64-{version}.zip", "direct_asset_path": f"/CoreGuard-Windows-win-x64-{version}.zip", "link_type": "package"},
           {"name": f"CoreGuard-Windows-win-arm64-{version}.zip", "url": f"{base}/CoreGuard-Windows-win-arm64-{version}.zip", "direct_asset_path": f"/CoreGuard-Windows-win-arm64-{version}.zip", "link_type": "package"},
           {"name": f"CoreGuard-Windows-win-x86-{version}.zip", "url": f"{base}/CoreGuard-Windows-win-x86-{version}.zip", "direct_asset_path": f"/CoreGuard-Windows-win-x86-{version}.zip", "link_type": "package"},
@@ -205,6 +276,6 @@ publish_windows_release:
       rm -f "$PAYLOAD_JSON"
   artifacts:
     paths:
-      - dist/*.zip
-      - dist/*.json
+      - dist/ReleaseManifest.json
+      - dist/ReleaseSignature.json
       - dist/SHA256SUMS.txt

@@ -3152,10 +3152,13 @@ public sealed partial class MainViewModel : ObservableObject
                 var actualHex = ReleaseSignatureVerifier.ComputeFileSha256Hex(pkgPath);
                 var matchedZipRuntime = manifest.ZipSha256ByRuntime?
                     .FirstOrDefault(kv => string.Equals(kv.Value, actualHex, StringComparison.OrdinalIgnoreCase)).Key;
+                var matchedInstallerRuntime = manifest.InstallerSha256ByRuntime?
+                    .FirstOrDefault(kv => string.Equals(kv.Value, actualHex, StringComparison.OrdinalIgnoreCase)).Key;
                 string? matchedRole =
                     string.Equals(actualHex, manifest.AppBinarySha256, StringComparison.OrdinalIgnoreCase) ? "CoreGuard.App" :
                     string.Equals(actualHex, manifest.ServiceBinarySha256, StringComparison.OrdinalIgnoreCase) ? "CoreGuard.Service" :
                     string.Equals(actualHex, manifest.AgentBinarySha256, StringComparison.OrdinalIgnoreCase) ? "CoreGuard.Agent" :
+                    !string.IsNullOrWhiteSpace(matchedInstallerRuntime) ? $"CoreGuard Setup Installer ({matchedInstallerRuntime})" :
                     !string.IsNullOrWhiteSpace(manifest.InstallerSha256) &&
                     string.Equals(actualHex, manifest.InstallerSha256, StringComparison.OrdinalIgnoreCase) ? "CoreGuard Setup Installer" :
                     !string.IsNullOrWhiteSpace(matchedZipRuntime) ? $"CoreGuard Portable Package ({matchedZipRuntime})" :

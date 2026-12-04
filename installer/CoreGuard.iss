@@ -1,11 +1,11 @@
 ; CoreGuard for Windows — Production Inno Setup 6 Installer Script
 ; Compiles on Windows with Inno Setup 6:
-;   ISCC.exe /DMyAppVersion=1.0.2 /DMyAppRid=win-x64 installer\CoreGuard.iss
-;   ISCC.exe /DMyAppVersion=1.0.2 /DMyAppRid=win-arm64 installer\CoreGuard.iss
-;   ISCC.exe /DMyAppVersion=1.0.2 /DMyAppRid=win-x86 installer\CoreGuard.iss
+;   ISCC.exe /DMyAppVersion=1.0.3 /DMyAppRid=win-x64 installer\CoreGuard.iss
+;   ISCC.exe /DMyAppVersion=1.0.3 /DMyAppRid=win-arm64 installer\CoreGuard.iss
+;   ISCC.exe /DMyAppVersion=1.0.3 /DMyAppRid=win-x86 installer\CoreGuard.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.2"
+  #define MyAppVersion "1.0.3"
 #endif
 
 #ifndef MyAppRid
@@ -48,7 +48,7 @@ OutputDir=Output
 OutputBaseFilename=CoreGuard-Windows-{#MyAppRid}-Setup-{#MyAppVersion}
 SetupIconFile=..\src\CoreGuard.App\Assets\CoreGuard.ico
 UninstallDisplayIcon={app}\App\{#MyAppExeName}
-Compression=lzma2/ultra64
+Compression=lzma2/normal
 SolidCompression=yes
 WizardStyle=modern
 DisableProgramGroupPage=yes
@@ -72,7 +72,7 @@ Filename: "{sys}\sc.exe"; Parameters: "failure {#MyServiceName} reset= 86400 act
 Filename: "{sys}\sc.exe"; Parameters: "start {#MyServiceName}"; Flags: runhidden waituntilterminated
 
 ; Register SYSTEM recovery watchdog Scheduled Task ensuring CoreGuardService stays running every 5 minutes
-Filename: "{sys}\schtasks.exe"; Parameters: "/Create /F /RU SYSTEM /SC MINUTE /MO 5 /TN ""{#MyWatchdogTaskName}"" /TR ""{sys}\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command if ((Get-Service {#MyServiceName} -ErrorAction SilentlyContinue).Status -ne 'Running') {{ Start-Service {#MyServiceName} }}"""; Flags: runhidden waituntilterminated
+Filename: "{sys}\schtasks.exe"; Parameters: "/Create /F /RU SYSTEM /SC MINUTE /MO 5 /TN ""{#MyWatchdogTaskName}"" /TR ""{sys}\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command if ((Get-Service {#MyServiceName} -ErrorAction SilentlyContinue).Status -ne 'Running') {{ Start-Service {#MyServiceName} }"""; Flags: runhidden waituntilterminated
 
 Filename: "{app}\App\{#MyAppExeName}"; Description: "Launch CoreGuard"; Flags: nowait postinstall skipifsilent
 

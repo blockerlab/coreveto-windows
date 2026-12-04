@@ -845,6 +845,49 @@ public sealed class AuditFixRegressionTests
         Assert.True(ProcessPolicyEvaluator.Evaluate(unsignedImpostor, config, T0).ShouldTerminate);
     }
 
+    [Fact]
+    public void ReleaseSignatureVerifier_PreservesInstallerSha256ByRuntime_AcrossSignAndVerify()
+    {
+        var key = new byte[32];
+        System.Security.Cryptography.RandomNumberGenerator.Fill(key);
+        var pub = new Org.BouncyCastle.Crypto.Parameters.Ed25519PrivateKeyParameters(key, 0).GeneratePublicKey().GetEncoded();
+        var pubB64 = Convert.ToBase64String(pub);
+
+        var manifest = new CoreGuard.Core.Security.ReleaseManifest(
+            Version: "1.0.3",
+            BuildNumber: 27,
+            AppBinarySha256: new string('a', 64),
+            ServiceBinarySha256: new string('b', 64),
+            AgentBinarySha256: new string('c', 64),
+            PublishedAtIso8601: "2026-12-04T10:00:00Z",
+            GitlabProject: CoreGuard.Core.Security.ReleaseSignatureVerifier.OfficialGitlabProject,
+            InstallerSha256: new string('d', 64),
+            ZipSha256ByRuntime: new Dictionary<string, string>
+            {
+                ["win-x64"] = new string('e', 64),
+                ["win-arm64"] = new string('f', 64),
+                ["win-x86"] = new string('0', 64)
+            },
+            KeyId: CoreGuard.Core.CoreGuardConstants.ReleaseSigningKeyId,
+            InstallerSha256ByRuntime: new Dictionary<string, string>
+            {
+                ["win-x64"] = new string('d', 64),
+                ["win-arm64"] = new string('1', 64),
+                ["win-x86"] = new string('2', 64)
+            });
+
+        var envelope = CoreGuard.Core.Security.ReleaseSignatureVerifier.SignManifestForTesting(manifest, key);
+        var envelopeBytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(envelope);
+        var verified = CoreGuard.Core.Security.ReleaseSignatureVerifier.VerifyEnvelopeBytes(envelopeBytes, pubB64, "1.0.2");
+
+        Assert.Equal("1.0.3", verified.Version);
+        Assert.Equal(new string('d', 64), verified.InstallerSha256);
+        Assert.NotNull(verified.InstallerSha256ByRuntime);
+        Assert.Equal(new string('d', 64), verified.InstallerSha256ByRuntime!["win-x64"]);
+        Assert.Equal(new string('1', 64), verified.InstallerSha256ByRuntime!["win-arm64"]);
+        Assert.Equal(new string('2', 64), verified.InstallerSha256ByRuntime!["win-x86"]);
+    }
+
     private sealed class NonSeekableReadStream(Stream inner) : Stream
     {
         public override bool CanRead => true;

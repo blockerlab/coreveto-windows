@@ -150,7 +150,8 @@ public sealed record ReleaseManifest(
     string GitlabProject,
     string? InstallerSha256 = null,
     IReadOnlyDictionary<string, string>? ZipSha256ByRuntime = null,
-    string? KeyId = null);
+    string? KeyId = null,
+    IReadOnlyDictionary<string, string>? InstallerSha256ByRuntime = null);
 
 public sealed record SignedReleaseEnvelope(
     string KeyId,
