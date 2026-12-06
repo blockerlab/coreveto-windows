@@ -18,6 +18,8 @@ public sealed class NamedPipeIpcClient
     private static readonly TimeSpan LongIoTimeout = TimeSpan.FromSeconds(45);
     private static readonly TimeSpan UpdateIoTimeout = TimeSpan.FromMinutes(5);
 
+    public string? LastErrorMessage { get; private set; }
+
     public async Task<UpdateStatusDto?> CheckForUpdatesAsync(CancellationToken cancellationToken = default)
     {
         var resp = await SendAsync(new IpcRequest(Guid.NewGuid(), IpcCommandType.CheckForUpdates), cancellationToken);
@@ -46,6 +48,7 @@ public sealed class NamedPipeIpcClient
     public async Task<ServiceStatusSnapshot?> GetStatusAsync(CancellationToken cancellationToken = default)
     {
         var resp = await SendAsync(new IpcRequest(Guid.NewGuid(), IpcCommandType.GetStatus), cancellationToken);
+        LastErrorMessage = resp.Ok ? null : resp.Message;
         if (!resp.Ok || string.IsNullOrWhiteSpace(resp.PayloadJson))
         {
             return null;

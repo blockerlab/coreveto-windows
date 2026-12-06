@@ -324,40 +324,130 @@ public static class StagedUpdateApplier
             return 0;
         }
 
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            try
+            {
+                using var sc = new ServiceController(CoreGuardConstants.ServiceName);
+                ServiceControllerStatus status;
+                try
+                {
+                    status = sc.Status;
+                }
+                catch (InvalidOperationException) when (attempt == 0)
+                {
+                    if (TryRegisterSelfService())
+                    {
+                        continue;
+                    }
+
+                    return 1;
+                }
+
+                switch (status)
+                {
+                    case ServiceControllerStatus.Running:
+                        return 0;
+
+                    case ServiceControllerStatus.StartPending:
+                        sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(25));
+                        if (sc.Status == ServiceControllerStatus.Running)
+                        {
+                            return 0;
+                        }
+                        break;
+
+                    case ServiceControllerStatus.Paused:
+                    case ServiceControllerStatus.PausePending:
+                        if (status == ServiceControllerStatus.PausePending)
+                        {
+                            sc.WaitForStatus(ServiceControllerStatus.Paused, TimeSpan.FromSeconds(10));
+                        }
+                        sc.Continue();
+                        sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(25));
+                        if (sc.Status == ServiceControllerStatus.Running)
+                        {
+                            return 0;
+                        }
+                        break;
+
+                    case ServiceControllerStatus.StopPending:
+                        sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(15));
+                        sc.Start();
+                        sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(25));
+                        if (sc.Status == ServiceControllerStatus.Running)
+                        {
+                            return 0;
+                        }
+                        break;
+
+                    default:
+                        sc.Start();
+                        sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(25));
+                        if (sc.Status == ServiceControllerStatus.Running)
+                        {
+                            return 0;
+                        }
+                        break;
+                }
+            }
+            catch (Exception ex) when (ex is System.ServiceProcess.TimeoutException or InvalidOperationException)
+            {
+                // Retry once after transient SCM / cold-start delay.
+            }
+            catch
+            {
+                return 1;
+            }
+
+            if (attempt == 0)
+            {
+                Thread.Sleep(1000);
+            }
+        }
+
+        return 1;
+    }
+
+    private static bool TryRegisterSelfService()
+    {
+        var exePath = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(exePath) ||
+            !File.Exists(exePath) ||
+            !string.Equals(Path.GetFileName(exePath), "CoreGuard.Service.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var scPath = Path.Combine(Environment.SystemDirectory, "sc.exe");
+        var createExit = RunScCommand(
+            scPath,
+            $"create {CoreGuardConstants.ServiceName} binPath= \"\\\"{exePath}\\\"\" start= auto DisplayName= \"CoreGuard Protection Service\"");
+        RunScCommand(
+            scPath,
+            $"failure {CoreGuardConstants.ServiceName} reset= 86400 actions= restart/1000/restart/1000/restart/5000");
+        return createExit == 0;
+    }
+
+    private static int RunScCommand(string scPath, string arguments)
+    {
         try
         {
-            using var sc = new ServiceController(CoreGuardConstants.ServiceName);
-            switch (sc.Status)
+            using var proc = Process.Start(new ProcessStartInfo
             {
-                case ServiceControllerStatus.Running:
-                case ServiceControllerStatus.StartPending:
-                    return 0;
-
-                case ServiceControllerStatus.Paused:
-                case ServiceControllerStatus.PausePending:
-                    if (sc.Status == ServiceControllerStatus.PausePending)
-                    {
-                        sc.WaitForStatus(ServiceControllerStatus.Paused, TimeSpan.FromSeconds(10));
-                    }
-                    sc.Continue();
-                    sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(15));
-                    return sc.Status == ServiceControllerStatus.Running ? 0 : 1;
-
-                case ServiceControllerStatus.StopPending:
-                    sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(15));
-                    sc.Start();
-                    sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(15));
-                    return sc.Status == ServiceControllerStatus.Running ? 0 : 1;
-
-                default:
-                    sc.Start();
-                    sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(15));
-                    return sc.Status == ServiceControllerStatus.Running ? 0 : 1;
-            }
+                FileName = scPath,
+                Arguments = arguments,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            });
+            proc?.WaitForExit(10000);
+            return proc?.ExitCode ?? -1;
         }
         catch
         {
-            return 1;
+            return -1;
         }
     }
 

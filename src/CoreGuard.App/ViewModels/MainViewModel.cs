@@ -1,7 +1,9 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -378,8 +380,10 @@ public sealed partial class MainViewModel : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanSubmitActions))]
+    [NotifyPropertyChangedFor(nameof(IsServiceOffline))]
     private bool _isServiceConnected;
 
+    public bool IsServiceOffline => !IsServiceConnected;
     public bool CanSubmitActions => IsServiceConnected && !IsBusy;
 
     [ObservableProperty]
@@ -1190,7 +1194,20 @@ public sealed partial class MainViewModel : ObservableObject
             var status = await _ipcClient.GetStatusAsync(cancellationToken);
             if (status is null)
             {
-                MarkOffline("CoreGuard.Service returned an empty status payload.");
+                var svcState = QueryCoreGuardServiceState();
+                var err = _ipcClient.LastErrorMessage;
+                var offlineReason = svcState switch
+                {
+                    "NotInstalled" => "CoreGuardService is not installed — run the CoreGuard Setup installer.",
+                    "Stopped" => "CoreGuardService is Stopped — click 'Start Service' on the left sidebar to start it.",
+                    "StartPending" => "CoreGuardService is starting — retrying automatically...",
+                    "Stopping" or "Paused" => $"CoreGuardService is {svcState} — click 'Start Service' to resume it.",
+                    "Running" => $"CoreGuardService is running, but IPC failed ({err ?? "connection rejected"}). Make sure CoreGuard.App.exe is running from the installed Program Files folder.",
+                    _ => string.IsNullOrWhiteSpace(err)
+                        ? "CoreGuardService is offline — click 'Start Service' on the left sidebar."
+                        : $"CoreGuardService offline ({err}). Click 'Start Service' to start or repair the service."
+                };
+                MarkOffline(offlineReason);
                 return;
             }
 
@@ -4528,5 +4545,164 @@ public sealed partial class MainViewModel : ObservableObject
         {
             target.Add(item);
         }
+    }
+
+    [RelayCommand]
+    private async Task StartServiceAsync(CancellationToken cancellationToken)
+    {
+        if (IsServiceConnected)
+        {
+            await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+            return;
+        }
+
+        IsBusy = true;
+        try
+        {
+            var serviceExe = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "Service", "CoreGuard.Service.exe"));
+            var useServiceBinary = File.Exists(serviceExe);
+            SetFeedback("Requesting administrator permission to start CoreGuardService...", "Info");
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = useServiceBinary ? serviceExe : Path.Combine(Environment.SystemDirectory, "sc.exe"),
+                Arguments = useServiceBinary ? "--ensure-running" : $"start {CoreGuardConstants.ServiceName}",
+                UseShellExecute = true,
+                Verb = "runas",
+                WindowStyle = ProcessWindowStyle.Hidden
+            };
+
+            using var proc = Process.Start(psi);
+            if (proc is not null)
+            {
+                using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                waitCts.CancelAfter(TimeSpan.FromSeconds(35));
+                try
+                {
+                    await proc.WaitForExitAsync(waitCts.Token);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    // Continue to IPC polling even if the wait window elapsed.
+                }
+            }
+
+            for (var i = 0; i < 5; i++)
+            {
+                await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+                if (IsServiceConnected)
+                {
+                    SetFeedback("CoreGuardService started and connected.", "Success");
+                    return;
+                }
+
+                await Task.Delay(1000, cancellationToken);
+            }
+
+            var svcState = QueryCoreGuardServiceState();
+            SetFeedback(
+                $"CoreGuardService did not come online yet (State: {svcState}). Check Windows Event Viewer (Application/System) for CoreGuard.Service details.",
+                "Warning");
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            SetFeedback("Administrator prompt was cancelled. Click 'Start Service' and approve UAC to start CoreGuardService.", "Warning");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            SetFeedback($"Failed to start CoreGuardService: {ex.Message}", "Error");
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    private static string QueryCoreGuardServiceState()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return "Unknown";
+        }
+
+        const uint scManagerConnect = 0x0001;
+        const uint serviceQueryStatus = 0x0004;
+        const int errAccessDenied = 5;
+        const int errServiceDoesNotExist = 1060;
+
+        var scm = OpenSCManagerW(0, 0, scManagerConnect);
+        if (scm == 0)
+        {
+            return "Unknown";
+        }
+
+        try
+        {
+            var svc = OpenServiceW(scm, CoreGuardConstants.ServiceName, serviceQueryStatus);
+            if (svc == 0)
+            {
+                var err = Marshal.GetLastWin32Error();
+                return err switch
+                {
+                    errServiceDoesNotExist => "NotInstalled",
+                    errAccessDenied => "AccessDenied",
+                    _ => "Unknown"
+                };
+            }
+
+            try
+            {
+                if (!QueryServiceStatus(svc, out var status))
+                {
+                    return "Unknown";
+                }
+
+                return status.dwCurrentState switch
+                {
+                    1 => "Stopped",
+                    2 => "StartPending",
+                    3 => "StopPending",
+                    4 => "Running",
+                    5 => "StartPending",
+                    6 => "Stopping",
+                    7 => "Paused",
+                    _ => "Unknown"
+                };
+            }
+            finally
+            {
+                CloseServiceHandle(svc);
+            }
+        }
+        finally
+        {
+            CloseServiceHandle(scm);
+        }
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern nint OpenSCManagerW(nint lpMachineName, nint lpDatabaseName, uint dwDesiredAccess);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern nint OpenServiceW(nint hSCManager, string lpServiceName, uint dwDesiredAccess);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryServiceStatus(nint hService, out NativeServiceStatus lpServiceStatus);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseServiceHandle(nint hSCObject);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeServiceStatus
+    {
+        public uint dwServiceType;
+        public uint dwCurrentState;
+        public uint dwControlsAccepted;
+        public uint dwWin32ExitCode;
+        public uint dwServiceSpecificExitCode;
+        public uint dwCheckPoint;
+        public uint dwWaitHint;
     }
 }

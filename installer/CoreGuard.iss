@@ -65,11 +65,12 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\App\{#MyAppExeName}"; Icon
 
 [Run]
 ; Install/update CoreGuard LocalSystem service with automatic crash recovery (1s / 1s / 5s)
-Filename: "{sys}\sc.exe"; Parameters: "create {#MyServiceName} binPath= ""{app}\Service\CoreGuard.Service.exe"" start= auto DisplayName= ""CoreGuard Protection Service"""; Flags: runhidden waituntilterminated
-Filename: "{sys}\sc.exe"; Parameters: "config {#MyServiceName} binPath= ""{app}\Service\CoreGuard.Service.exe"" start= auto"; Flags: runhidden waituntilterminated
+Filename: "{sys}\sc.exe"; Parameters: "create {#MyServiceName} binPath= ""\""{app}\Service\CoreGuard.Service.exe\"""" start= auto DisplayName= ""CoreGuard Protection Service"""; Flags: runhidden waituntilterminated
+Filename: "{sys}\sc.exe"; Parameters: "config {#MyServiceName} binPath= ""\""{app}\Service\CoreGuard.Service.exe\"""" start= auto"; Flags: runhidden waituntilterminated
 Filename: "{sys}\sc.exe"; Parameters: "description {#MyServiceName} ""CoreGuard kernel-level WFP firewall, DNS, browser policy, and cooldown enforcement service."""; Flags: runhidden waituntilterminated
 Filename: "{sys}\sc.exe"; Parameters: "failure {#MyServiceName} reset= 86400 actions= restart/1000/restart/1000/restart/5000"; Flags: runhidden waituntilterminated
 Filename: "{sys}\sc.exe"; Parameters: "start {#MyServiceName}"; Flags: runhidden waituntilterminated
+Filename: "{app}\Service\CoreGuard.Service.exe"; Parameters: "--ensure-running"; Flags: runhidden waituntilterminated
 
 ; Register SYSTEM recovery watchdog Scheduled Task ensuring CoreGuardService stays running every 5 minutes
 Filename: "{sys}\schtasks.exe"; Parameters: "/Create /F /RU SYSTEM /SC MINUTE /MO 5 /TN ""{#MyWatchdogTaskName}"" /TR ""\""{app}\Service\CoreGuard.Service.exe\"" --ensure-running"""; Flags: runhidden waituntilterminated

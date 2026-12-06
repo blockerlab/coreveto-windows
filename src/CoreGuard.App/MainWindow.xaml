@@ -58,6 +58,12 @@
                                    Appearance="Secondary"
                                    Command="{Binding RefreshStatusCommand}"
                                    HorizontalAlignment="Stretch" />
+                        <ui:Button Content="Start Service"
+                                   Appearance="Primary"
+                                   Command="{Binding StartServiceCommand}"
+                                   Visibility="{Binding IsServiceOffline, Converter={StaticResource BoolToVis}}"
+                                   HorizontalAlignment="Stretch"
+                                   Margin="0,6,0,0" />
                     </StackPanel>
                 </Border>
 
