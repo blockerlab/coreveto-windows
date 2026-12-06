@@ -135,4 +135,27 @@ public sealed class BrowserAndHostsTests
         Assert.Equal(IpcCommandType.AgentHeartbeat, read2.Command);
         Assert.Null(eof);
     }
+
+    [Fact]
+    public void HostsFileFormatter_ZeroWriteAntiBypass_DetectsUserBypassAndProtectsMicrosoftDomains()
+    {
+        var cleanHosts = "# Normal comment\n127.0.0.1 localhost\n";
+        Assert.Empty(HostsFileFormatter.FindBypassedHostnames(cleanHosts, h => h == "blocked.example"));
+
+        var sinkholeOnly = "0.0.0.0 blocked.example\n:: blocked.example\n";
+        Assert.Empty(HostsFileFormatter.FindBypassedHostnames(sinkholeOnly, h => h == "blocked.example"));
+
+        var bypassHosts = "127.0.0.1 localhost\n104.18.2.3 blocked.example # bypass\n";
+        var bypassed = HostsFileFormatter.FindBypassedHostnames(bypassHosts, h => h == "blocked.example");
+        Assert.Equal(["blocked.example"], bypassed.ToArray());
+
+        var merged = HostsFileFormatter.MergeHostsContent(
+            string.Empty,
+            ["microsoft.com", "update.microsoft.com", "windowsupdate.com", "msftconnecttest.com", "blocked.example"],
+            enabled: true);
+        Assert.DoesNotContain("microsoft.com", merged);
+        Assert.DoesNotContain("windowsupdate.com", merged);
+        Assert.DoesNotContain("msftconnecttest.com", merged);
+        Assert.Contains("0.0.0.0 blocked.example", merged);
+    }
 }

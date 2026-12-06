@@ -57,6 +57,8 @@ public sealed class SettingsInputHook : IDisposable
         _keyboardProc = OnKeyboardEvent;
     }
 
+    public bool IsInstalled => !_mouseHook.IsNull && !_keyboardHook.IsNull;
+
     public unsafe void Install()
     {
         var hMod = PInvoke.GetModuleHandle(default(PCWSTR));
@@ -68,6 +70,27 @@ public sealed class SettingsInputHook : IDisposable
             Console.Error.WriteLine(msg);
             Debug.WriteLine(msg);
         }
+    }
+
+    public void EnsureInstalled()
+    {
+        if (IsInstalled || Volatile.Read(ref _inHookCallback) > 0)
+        {
+            return;
+        }
+
+        Dispose();
+        Install();
+    }
+
+    public void SafeDispose()
+    {
+        if (Volatile.Read(ref _inHookCallback) > 0)
+        {
+            return;
+        }
+
+        Dispose();
     }
 
     public void Reinstall()

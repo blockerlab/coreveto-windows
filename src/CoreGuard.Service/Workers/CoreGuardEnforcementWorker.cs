@@ -46,6 +46,7 @@ public sealed class CoreGuardEnforcementWorker(
     WindowsTimeSyncManager timeSyncManager,
     TamperWatcherService tamperWatcher,
     EtwProcessStartMonitor etwProcessMonitor,
+    VerifiedUpdateManager verifiedUpdateManager,
     HttpClient httpClient,
     ILogger<CoreGuardEnforcementWorker> logger) : BackgroundService
 {
@@ -62,6 +63,7 @@ public sealed class CoreGuardEnforcementWorker(
         logger.LogInformation("CoreGuard.Service starting in Session 0.");
 
         await stateStore.InitializeAsync(stoppingToken);
+        verifiedUpdateManager.CleanupStaleStaging();
         _pendingOnlineClockVerification = stateStore.PendingOnlineClockVerification;
         localDnsServer.OnAllowlistIpsChanged = () => tamperWatcher.RequestImmediateReconcile("Allowlist IP resolved");
         localDnsServer.OnQueryBlocked = (domain, reason) => RecordDnsBlockSafely(domain, reason);
@@ -206,23 +208,26 @@ public sealed class CoreGuardEnforcementWorker(
 
     private void DeleteWatchdogScheduledTask()
     {
-        try
+        foreach (var taskName in new[] { "CoreGuardServiceWatchdog", "CoreGuardWatchdog" })
         {
-            var schtasks = Path.Combine(Environment.SystemDirectory, "schtasks.exe");
-            using var proc = Process.Start(new ProcessStartInfo
+            try
             {
-                FileName = schtasks,
-                Arguments = "/Delete /TN CoreGuardWatchdog /F",
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true
-            });
-            proc?.WaitForExit(5000);
-        }
-        catch (Exception ex)
-        {
-            logger.LogDebug(ex, "Could not delete CoreGuardWatchdog scheduled task during uninstall.");
+                var schtasks = Path.Combine(Environment.SystemDirectory, "schtasks.exe");
+                using var proc = Process.Start(new ProcessStartInfo
+                {
+                    FileName = schtasks,
+                    Arguments = $"/Delete /TN {taskName} /F",
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                });
+                proc?.WaitForExit(5000);
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(ex, "Could not delete {TaskName} scheduled task during uninstall.", taskName);
+            }
         }
     }
 
@@ -710,6 +715,11 @@ public sealed class CoreGuardEnforcementWorker(
         {
             remoteSnapshot = await remoteSyncManager.SyncIfDueAsync(
                 config.RemoteLists, forceRefresh: false, cancellationToken);
+        }, cancellationToken);
+
+        await RunIsolatedAsync("VerifiedUpdateManager", async () =>
+        {
+            await verifiedUpdateManager.CheckIfDueAsync(config, cancellationToken);
         }, cancellationToken);
 
         // Start/update LocalDnsServer BEFORE binding network interfaces to 127.0.0.1 / ::1

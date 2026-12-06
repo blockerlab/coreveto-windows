@@ -40,6 +40,7 @@ public sealed class NamedPipeIpcServer(
     WindowsHostsFileManager hostsFileManager,
     HardwareSecurityAuditor hardwareSecurityAuditor,
     WindowsTimeSyncManager timeSyncManager,
+    VerifiedUpdateManager verifiedUpdateManager,
     ILogger<NamedPipeIpcServer> logger)
 {
     private enum ClientRole { App, Agent }
@@ -491,6 +492,7 @@ public sealed class NamedPipeIpcServer(
                     var concreteDns = localDnsServer as LocalDnsServer;
                     var remoteSnap = remoteSyncManager.CurrentSnapshot;
                     var appLockerSupported = appLockerManager.IsEditionSupported();
+                    var updateStatus = verifiedUpdateManager.CurrentStatus;
                     var status = await stateStore.ReadAsync(engine => new ServiceStatusSnapshot(
                         Version: typeof(NamedPipeIpcServer).Assembly.GetName().Version?.ToString(3) ?? "0.1.0",
                         ServiceHealthy: true,
@@ -511,7 +513,12 @@ public sealed class NamedPipeIpcServer(
                         WindowsEdition: appLockerManager.EditionId,
                         CustomDnsOverrideCount: engine.Configuration.Dns.CustomOverrides.Count,
                         NetworkBlockedAppCount: engine.Configuration.Dns.NetworkBlockedAppPaths.Count,
-                        RemoteKeywordCount: engine.Configuration.RemoteLists.Enabled ? remoteSnap.RuleBundle.Keywords.Count : 0), cancellationToken);
+                        RemoteKeywordCount: engine.Configuration.RemoteLists.Enabled ? remoteSnap.RuleBundle.Keywords.Count : 0,
+                        UpdateAvailable: updateStatus.UpdateAvailable,
+                        AvailableUpdateVersion: updateStatus.LatestVersion,
+                        LastUpdateCheckUtc: updateStatus.LastCheckedUtc,
+                        UpdateState: updateStatus.State,
+                        UpdateStatusMessage: updateStatus.StatusMessage), cancellationToken);
 
                     return new IpcResponse(
                         request.RequestId,
@@ -1053,6 +1060,34 @@ public sealed class NamedPipeIpcServer(
                         request.RequestId,
                         Ok: dismissed,
                         Message: dismissed ? "Pending app entry dismissed." : "Pending app entry not found.");
+                }
+
+                case IpcCommandType.CheckForUpdates:
+                {
+                    var cfg = await stateStore.ReadAsync(e => e.Configuration, cancellationToken);
+                    var update = await verifiedUpdateManager.CheckForUpdatesAsync(cfg, cancellationToken);
+                    return new IpcResponse(
+                        request.RequestId,
+                        Ok: update.State != "Error" && update.State != "BlockedByPolicy",
+                        Message: update.StatusMessage,
+                        PayloadJson: JsonSerializer.Serialize(update, PolicyEngineJson.Options));
+                }
+
+                case IpcCommandType.InstallVerifiedUpdate:
+                {
+                    var cfg = await stateStore.ReadAsync(e => e.Configuration, cancellationToken);
+                    var (ok, message) = await verifiedUpdateManager.InstallOnlineUpdateAsync(cfg, cancellationToken);
+                    return new IpcResponse(request.RequestId, Ok: ok, Message: message);
+                }
+
+                case IpcCommandType.InstallOfflineVerifiedUpdate:
+                {
+                    var dto = DeserializePayload<InstallOfflineUpdateDto>(request.PayloadJson);
+                    var (ok, message) = await verifiedUpdateManager.InstallOfflineUpdateAsync(
+                        dto.SignatureEnvelopePath,
+                        dto.ZipPackagePath,
+                        cancellationToken);
+                    return new IpcResponse(request.RequestId, Ok: ok, Message: message);
                 }
 
                 default:

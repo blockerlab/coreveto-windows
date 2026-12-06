@@ -140,6 +140,11 @@ public readonly record struct SemanticVersion(int Major, int Minor, int Patch, s
         : $"{Major}.{Minor}.{Patch}-{PreRelease}";
 }
 
+public sealed record RuntimeBinaryDigests(
+    string AppBinarySha256,
+    string ServiceBinarySha256,
+    string AgentBinarySha256);
+
 public sealed record ReleaseManifest(
     string Version,
     int BuildNumber,
@@ -151,7 +156,8 @@ public sealed record ReleaseManifest(
     string? InstallerSha256 = null,
     IReadOnlyDictionary<string, string>? ZipSha256ByRuntime = null,
     string? KeyId = null,
-    IReadOnlyDictionary<string, string>? InstallerSha256ByRuntime = null);
+    IReadOnlyDictionary<string, string>? InstallerSha256ByRuntime = null,
+    IReadOnlyDictionary<string, RuntimeBinaryDigests>? BinariesByRuntime = null);
 
 public sealed record SignedReleaseEnvelope(
     string KeyId,
@@ -319,6 +325,35 @@ public static class ReleaseSignatureVerifier
                     ReleaseVerificationErrorKind.DowngradeRejected,
                     $"Refused downgrade from {currentVersion} to {incomingVersion}.");
             }
+        }
+
+        return manifest;
+    }
+
+    /// <summary>
+    /// Verifies a signed release envelope and enforces a strictly newer version than
+    /// <paramref name="currentInstalledVersion"/> so in-app upgrades can never reinstall or downgrade.
+    /// </summary>
+    public static ReleaseManifest VerifyUpgradeEnvelopeBytes(
+        ReadOnlySpan<byte> envelopeUtf8Json,
+        string currentInstalledVersion,
+        string publicKeyBase64 = CoreGuardConstants.ReleaseSigningPublicKeyBase64)
+    {
+        if (string.IsNullOrWhiteSpace(currentInstalledVersion) ||
+            !SemanticVersion.TryParse(currentInstalledVersion, out var currentVersion))
+        {
+            throw new ReleaseVerificationException(
+                ReleaseVerificationErrorKind.MalformedEnvelope,
+                "Current installed version string is invalid.");
+        }
+
+        var manifest = VerifyEnvelopeBytes(envelopeUtf8Json, publicKeyBase64, currentInstalledVersion);
+        if (!SemanticVersion.TryParse(manifest.Version, out var incomingVersion) ||
+            incomingVersion <= currentVersion)
+        {
+            throw new ReleaseVerificationException(
+                ReleaseVerificationErrorKind.DowngradeRejected,
+                $"Release v{manifest.Version} is not newer than installed v{currentVersion}.");
         }
 
         return manifest;

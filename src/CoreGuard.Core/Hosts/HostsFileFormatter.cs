@@ -13,6 +13,88 @@ public static class HostsFileFormatter
     public const string BeginMarker = "# BEGIN COREGUARD HOSTS";
     public const string EndMarker = "# END COREGUARD HOSTS";
 
+    private static readonly HashSet<string> ProtectedSystemHosts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "microsoft.com",
+        "windowsupdate.com",
+        "windows.com",
+        "msftconnecttest.com",
+        "msftncsi.com",
+        "microsoftonline.com",
+        "live.com",
+        "msedge.net",
+        "digicert.com"
+    };
+
+    public static bool IsProtectedSystemHost(string host)
+    {
+        if (string.IsNullOrWhiteSpace(host))
+        {
+            return false;
+        }
+
+        var normalized = host.Trim().TrimEnd('.');
+        foreach (var protectedHost in ProtectedSystemHosts)
+        {
+            if (string.Equals(normalized, protectedHost, StringComparison.OrdinalIgnoreCase) ||
+                normalized.EndsWith("." + protectedHost, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static HashSet<string> FindBypassedHostnames(string existingContent, Func<string, bool> isDomainBlocked)
+    {
+        var bypassed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(existingContent))
+        {
+            return bypassed;
+        }
+
+        var preservedLines = StripCoreGuardBlock(existingContent);
+        foreach (var rawLine in preservedLines)
+        {
+            var line = rawLine;
+            var hashIdx = line.IndexOf('#');
+            if (hashIdx >= 0)
+            {
+                line = line[..hashIdx];
+            }
+
+            line = line.Trim();
+            if (string.IsNullOrEmpty(line))
+            {
+                continue;
+            }
+
+            var parts = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 2)
+            {
+                continue;
+            }
+
+            var ip = parts[0];
+            if (ip is "0.0.0.0" or "::" or "::0" or "0:0:0:0:0:0:0:0")
+            {
+                continue;
+            }
+
+            for (var i = 1; i < parts.Length; i++)
+            {
+                var host = parts[i].Trim().TrimEnd('.').ToLowerInvariant();
+                if (IsValidHostsDomain(host) && !IsProtectedSystemHost(host) && isDomainBlocked(host))
+                {
+                    bypassed.Add(host);
+                }
+            }
+        }
+
+        return bypassed;
+    }
+
     public static string MergeHostsContent(
         string existingContent,
         IEnumerable<string> domainsToBlock,
@@ -65,7 +147,7 @@ public static class HostsFileFormatter
         var normalizedBlocks = enabled
             ? domainsToBlock
                 .Select(d => d.Trim().TrimEnd('.').ToLowerInvariant())
-                .Where(d => IsValidHostsDomain(d) && !overriddenHosts.Contains(d))
+                .Where(d => IsValidHostsDomain(d) && !IsProtectedSystemHost(d) && !overriddenHosts.Contains(d))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .OrderBy(d => d, StringComparer.OrdinalIgnoreCase)
                 .ToList()

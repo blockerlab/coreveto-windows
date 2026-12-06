@@ -105,4 +105,35 @@ public sealed class KeywordMatcherTests
             ignoredKeywords: ["alphabet"]);
         Assert.Equal("bet", scrubBoundary.FindMatch(["alphabet soup bet"]));
     }
+
+    [Fact]
+    public void FuzzyFallback_BlocksSingleEditFalsePositives_LikeFreeVideosAndFreeNodes_WhileCatchingTranspositions()
+    {
+        var matcher = new CompiledKeywordMatcher(["xvideos free", "free nudes", "bang video", "porn videos", "live cams"]);
+
+        Assert.Null(matcher.FindMatch(["Google Videos - Watch Free Videos Online - Microsoft Edge"]));
+        Assert.Null(matcher.FindMatch(["free videos - Google Search - Microsoft Edge"]));
+        Assert.Null(matcher.FindMatch(["How to watch videos for free on Google Sites"]));
+        Assert.Null(matcher.FindMatch(["Kubernetes free nodes allocation guide - Microsoft Edge"]));
+        Assert.Null(matcher.FindMatch(["Band video tutorial on YouTube - Microsoft Edge"]));
+        Assert.Null(matcher.FindMatch(["Bank video verification login - Microsoft Edge"]));
+        Assert.Null(matcher.FindMatch(["Port videos shipping logistics - Microsoft Edge"]));
+        Assert.Null(matcher.FindMatch(["Live cars auction today - Microsoft Edge"]));
+        Assert.Null(matcher.FindMatch(["Live cats shelter stream - Microsoft Edge"]));
+
+        Assert.Equal("xvideos free", matcher.FindMatch(["xvideos free - Microsoft Edge"]));
+        Assert.Equal("xvideos free", matcher.FindMatch(["free xvideos"]));
+        Assert.Equal("xvideos free", matcher.FindMatch(["watch xvdieos free"]));
+    }
+
+    [Fact]
+    public void PlusDecoding_AppliesToUrlsAndQueries_WithoutManglingPlainTitles()
+    {
+        var matcher = new CompiledKeywordMatcher(
+            blockedKeywords: ["c", "adult video"],
+            ignoredKeywords: ["c++"]);
+
+        Assert.Null(matcher.FindMatch(["Learn C++ programming guide"]));
+        Assert.Equal("adult video", matcher.FindMatch(["?q=adult+video"]));
+    }
 }

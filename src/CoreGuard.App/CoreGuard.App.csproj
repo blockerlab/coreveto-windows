@@ -6,6 +6,8 @@
     <UseWindowsForms>true</UseWindowsForms>
     <RootNamespace>CoreGuard.App</RootNamespace>
     <AssemblyName>CoreGuard.App</AssemblyName>
+    <AssemblyTitle>CoreGuard for Windows Control Panel</AssemblyTitle>
+    <Description>CoreGuard for Windows desktop control panel and status dashboard.</Description>
     <SupportedOSPlatformVersion>7.0</SupportedOSPlatformVersion>
     <ApplicationIcon>Assets\CoreGuard.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>

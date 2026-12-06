@@ -16,6 +16,32 @@ public sealed class NamedPipeIpcClient
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan IoTimeout = TimeSpan.FromSeconds(8);
     private static readonly TimeSpan LongIoTimeout = TimeSpan.FromSeconds(45);
+    private static readonly TimeSpan UpdateIoTimeout = TimeSpan.FromMinutes(5);
+
+    public async Task<UpdateStatusDto?> CheckForUpdatesAsync(CancellationToken cancellationToken = default)
+    {
+        var resp = await SendAsync(new IpcRequest(Guid.NewGuid(), IpcCommandType.CheckForUpdates), cancellationToken);
+        if (string.IsNullOrWhiteSpace(resp.PayloadJson))
+        {
+            return null;
+        }
+
+        return JsonSerializer.Deserialize<UpdateStatusDto>(resp.PayloadJson, PolicyEngineJson.Options);
+    }
+
+    public Task<IpcResponse> InstallVerifiedUpdateAsync(CancellationToken cancellationToken = default) =>
+        SendAsync(new IpcRequest(Guid.NewGuid(), IpcCommandType.InstallVerifiedUpdate), cancellationToken);
+
+    public Task<IpcResponse> InstallOfflineVerifiedUpdateAsync(
+        string signatureEnvelopePath,
+        string zipPackagePath,
+        CancellationToken cancellationToken = default)
+    {
+        var payload = JsonSerializer.Serialize(
+            new InstallOfflineUpdateDto(signatureEnvelopePath, zipPackagePath),
+            PolicyEngineJson.Options);
+        return SendAsync(new IpcRequest(Guid.NewGuid(), IpcCommandType.InstallOfflineVerifiedUpdate, payload), cancellationToken);
+    }
 
     public async Task<ServiceStatusSnapshot?> GetStatusAsync(CancellationToken cancellationToken = default)
     {
@@ -82,13 +108,14 @@ public sealed class NamedPipeIpcClient
 
         await pipe.ConnectAsync((int)ConnectTimeout.TotalMilliseconds, cancellationToken);
 
-        var effectiveTimeout = request.Command is
-            IpcCommandType.ForceSyncRemoteLists or
-            IpcCommandType.TestDnsProvider or
-            IpcCommandType.SyncSystemClock or
-            IpcCommandType.SyncTimeZone
-            ? LongIoTimeout
-            : IoTimeout;
+        var effectiveTimeout = request.Command switch
+        {
+            IpcCommandType.InstallVerifiedUpdate or IpcCommandType.InstallOfflineVerifiedUpdate => UpdateIoTimeout,
+            IpcCommandType.ForceSyncRemoteLists or IpcCommandType.TestDnsProvider or
+            IpcCommandType.SyncSystemClock or IpcCommandType.SyncTimeZone or
+            IpcCommandType.CheckForUpdates => LongIoTimeout,
+            _ => IoTimeout
+        };
 
         using var ioCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         ioCts.CancelAfter(effectiveTimeout);
@@ -107,7 +134,7 @@ public sealed class NamedPipeIpcClient
             return new IpcResponse(
                 request.RequestId,
                 Ok: false,
-                Message: $"IPC request '{request.Command}' timed out after {(int)IoTimeout.TotalSeconds}s.");
+                Message: $"IPC request '{request.Command}' timed out after {(int)effectiveTimeout.TotalSeconds}s.");
         }
     }
 }

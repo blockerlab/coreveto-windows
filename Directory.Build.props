@@ -10,8 +10,9 @@
     <Authors>CoreGuard Contributors</Authors>
     <Company>BlockerLab</Company>
     <Product>CoreGuard for Windows</Product>
+    <Copyright>Copyright (c) 2026 BlockerLab and CoreGuard Contributors</Copyright>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <RepositoryUrl>https://gitlab.com/blockerlab/coreguard-windows</RepositoryUrl>
-    <Version>1.0.3</Version>
+    <Version>1.0.4</Version>
   </PropertyGroup>
 </Project>

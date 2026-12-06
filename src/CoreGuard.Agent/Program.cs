@@ -19,9 +19,7 @@ namespace CoreGuard.Agent;
 /// </summary>
 internal static class Program
 {
-    private static readonly HashSet<string> BrowserProcessNames = new(
-        ["chrome", "msedge", "brave", "firefox", "opera", "vivaldi", "arc", "zen", "waterfox", "librewolf"],
-        StringComparer.OrdinalIgnoreCase);
+    private const uint WmSyncInputHook = 0x8000 + 1; // WM_APP + 1
 
     private static volatile PolicyConfiguration? _activePolicy;
     private static volatile CompiledKeywordMatcher? _keywordMatcher;
@@ -70,17 +68,8 @@ internal static class Program
             () => _activePolicy,
             evt => eventChannel.Writer.TryWrite(evt));
 
-        try
-        {
-            inputHook.Install();
-        }
-        catch (Exception)
-        {
-            // Non-Windows or restricted desktop environment.
-        }
-
         _ = Task.Run(() => DrainBlockedEventsAsync(eventChannel.Reader, ipc, cts.Token), cts.Token);
-        _ = Task.Run(() => RunIpcSyncLoopAsync(ipc, cts.Token), cts.Token);
+        _ = Task.Run(() => RunIpcSyncLoopAsync(ipc, hookThreadId, cts.Token), cts.Token);
 
         // Dedicated MTA scanner thread isolates COM UIA RCWs from both the STA hook pump and async IPC heartbeats.
         var scannerThread = new Thread(() => RunScannerLoop(eventChannel.Writer, scanner, cts.Token))
@@ -99,11 +88,39 @@ internal static class Program
         {
             while (!cts.IsCancellationRequested && PInvoke.GetMessage(out MSG msg, default, 0, 0).Value > 0)
             {
+                if (msg.hwnd.IsNull && msg.message == WmSyncInputHook)
+                {
+                    try
+                    {
+                        if (_activePolicy?.Shields.ProtectSensitiveSettingsPanesWhenLocked == true)
+                        {
+                            inputHook.EnsureInstalled();
+                        }
+                        else
+                        {
+                            inputHook.SafeDispose();
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        // Non-Windows or restricted desktop environment.
+                    }
+
+                    continue;
+                }
+
                 if (msg.hwnd.IsNull && msg.message == PInvoke.WM_TIMER)
                 {
                     try
                     {
-                        inputHook.Reinstall();
+                        if (_activePolicy?.Shields.ProtectSensitiveSettingsPanesWhenLocked == true)
+                        {
+                            inputHook.Reinstall();
+                        }
+                        else
+                        {
+                            inputHook.SafeDispose();
+                        }
                     }
                     catch (Exception)
                     {
@@ -194,12 +211,13 @@ internal static class Program
         }
     }
 
-    private static async Task RunIpcSyncLoopAsync(AgentIpcClient ipc, CancellationToken ct)
+    private static async Task RunIpcSyncLoopAsync(AgentIpcClient ipc, uint hookThreadId, CancellationToken ct)
     {
         var isConnected = false;
         string? lastWebFilterJson = null;
         var lastRemoteKeywordsFingerprint = string.Empty;
         string[] cachedRemoteKeywords = [];
+        bool? lastWantInputHook = null;
 
         while (!ct.IsCancellationRequested)
         {
@@ -212,6 +230,19 @@ internal static class Program
                     if (snapshot is not null)
                     {
                         _activePolicy = snapshot.Configuration;
+                        var wantHook = snapshot.Configuration.Shields.ProtectSensitiveSettingsPanesWhenLocked;
+                        if (wantHook != lastWantInputHook)
+                        {
+                            lastWantInputHook = wantHook;
+                            try
+                            {
+                                PInvoke.PostThreadMessage(hookThreadId, WmSyncInputHook, default, default);
+                            }
+                            catch
+                            {
+                                // Ignore during teardown.
+                            }
+                        }
                         var remoteKeywords = snapshot.Configuration.RemoteLists.Enabled
                             ? await ipc.FetchRemoteKeywordsAsync(ct)
                             : [];
@@ -316,7 +347,7 @@ internal static class Program
                         !PolicyConfiguration.IsProtectedFromBlocking(fg.ProcessName) &&
                         !WebFilterPolicy.IsTrustedScannerProcess(fg.ProcessName, fg.ExecutablePath, policy.WebFilter))
                     {
-                        var isBrowser = BrowserProcessNames.Contains(fg.ProcessName);
+                        var isBrowser = ComUiAutomationScanner.BrowserProcessNames.Contains(fg.ProcessName);
                         if (policy.WebFilter.KeywordScope != KeywordBlockingScope.BrowsersOnly || isBrowser)
                         {
                             var textList = new List<string>(3) { fg.WindowTitle };

@@ -52,7 +52,10 @@ public enum IpcCommandType
     SyncTimeZone,
     GrantFolderUpdateWindow,
     SetBlockNotificationMode,
-    EvaluateUrlWithRemote
+    EvaluateUrlWithRemote,
+    CheckForUpdates,
+    InstallVerifiedUpdate,
+    InstallOfflineVerifiedUpdate
 }
 
 public sealed record SubmitGenericChangeDto(
@@ -140,6 +143,21 @@ public sealed record IpcResponse(
     string? Message = null,
     string? PayloadJson = null);
 
+public sealed record InstallOfflineUpdateDto(string SignatureEnvelopePath, string ZipPackagePath);
+
+public sealed record UpdateStatusDto(
+    string CurrentVersion,
+    string RuntimeIdentifier,
+    bool UpdateAvailable,
+    string? LatestVersion = null,
+    int? LatestBuildNumber = null,
+    string? ReleaseUrl = null,
+    DateTimeOffset? LastCheckedUtc = null,
+    DateTimeOffset? PublishedAtUtc = null,
+    bool IsBusy = false,
+    string State = "Idle",
+    string? StatusMessage = null);
+
 public sealed record ServiceStatusSnapshot(
     string Version,
     bool ServiceHealthy,
@@ -160,4 +178,9 @@ public sealed record ServiceStatusSnapshot(
     string WindowsEdition = "",
     int CustomDnsOverrideCount = 0,
     int NetworkBlockedAppCount = 0,
-    int RemoteKeywordCount = 0);
+    int RemoteKeywordCount = 0,
+    bool UpdateAvailable = false,
+    string? AvailableUpdateVersion = null,
+    DateTimeOffset? LastUpdateCheckUtc = null,
+    string? UpdateState = null,
+    string? UpdateStatusMessage = null);

@@ -4,8 +4,11 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <RootNamespace>CoreGuard.Agent</RootNamespace>
     <AssemblyName>CoreGuard.Agent</AssemblyName>
+    <AssemblyTitle>CoreGuard for Windows Session Agent</AssemblyTitle>
+    <Description>CoreGuard for Windows user-session window and policy enforcement agent.</Description>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <SupportedOSPlatformVersion>7.0</SupportedOSPlatformVersion>
+    <ApplicationIcon>..\CoreGuard.App\Assets\CoreGuard.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
 

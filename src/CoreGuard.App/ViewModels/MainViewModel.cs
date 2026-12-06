@@ -1085,6 +1085,24 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty]
     private string _releaseVerificationResultText = "Select a ReleaseSignature.json envelope (and optional package file) to verify Ed25519 signature & SHA-256.";
 
+    [ObservableProperty]
+    private bool _isUpdateAvailable;
+
+    [ObservableProperty]
+    private string _availableUpdateVersion = string.Empty;
+
+    [ObservableProperty]
+    private string _updateStatusText = "Checks GitLab Releases every 6 hours automatically (never installs without your approval).";
+
+    [ObservableProperty]
+    private string _updateBannerTitle = string.Empty;
+
+    [ObservableProperty]
+    private string _updateBannerSubtitle = string.Empty;
+
+    [ObservableProperty]
+    private bool _canInstallUpdate;
+
     // Audit Log Filters (Tab 11)
     [ObservableProperty]
     private string _auditSearchText = string.Empty;
@@ -1224,6 +1242,14 @@ public sealed partial class MainViewModel : ObservableObject
 
             ServiceStatusSummary =
                 $"CoreGuard v{status.Version} | DNS: {DnsStatusText} | WFP: {WfpStatusText} | ETW: {(status.EtwProcessMonitorActive ? "On" : "Poll")} | Pending: {status.PendingChangeCount}";
+
+            ApplyUpdateStatusSnapshot(
+                status.Version,
+                status.UpdateAvailable,
+                status.AvailableUpdateVersion,
+                status.LastUpdateCheckUtc,
+                status.UpdateState,
+                status.UpdateStatusMessage);
         }
         catch (Exception ex)
         {
@@ -3179,6 +3205,169 @@ public sealed partial class MainViewModel : ObservableObject
         {
             ReleaseVerificationResultText = $"Verification FAILED: {ex.Message}";
             SetFeedback(ReleaseVerificationResultText, "Error");
+        }
+    }
+
+    private void ApplyUpdateStatusSnapshot(
+        string currentVersion,
+        bool updateAvailable,
+        string? latestVersion,
+        DateTimeOffset? lastCheckedUtc,
+        string? state,
+        string? statusMessage)
+    {
+        IsUpdateAvailable = updateAvailable && !string.IsNullOrWhiteSpace(latestVersion);
+        AvailableUpdateVersion = latestVersion ?? string.Empty;
+        CanInstallUpdate = IsUpdateAvailable && !string.Equals(state, "Installing", StringComparison.OrdinalIgnoreCase);
+
+        if (IsUpdateAvailable)
+        {
+            UpdateBannerTitle = $"Update Available: CoreGuard v{latestVersion} (Ed25519 Verified)";
+            UpdateBannerSubtitle = $"You are running v{currentVersion}. Installing applies v{latestVersion} via CoreGuardService while keeping anti-tamper protections active.";
+        }
+        else
+        {
+            UpdateBannerTitle = string.Empty;
+            UpdateBannerSubtitle = string.Empty;
+        }
+
+        if (!string.IsNullOrWhiteSpace(statusMessage))
+        {
+            var checkedSuffix = lastCheckedUtc is { } checkedAt
+                ? $" (Last checked: {checkedAt.ToLocalTime():g})"
+                : string.Empty;
+            UpdateStatusText = statusMessage.Contains("Last checked:", StringComparison.OrdinalIgnoreCase)
+                ? statusMessage
+                : statusMessage + checkedSuffix;
+        }
+    }
+
+    [RelayCommand]
+    private async Task CheckForUpdatesAsync(CancellationToken cancellationToken)
+    {
+        if (IsBusy) return;
+
+        await _ipcGate.WaitAsync(cancellationToken);
+        IsBusy = true;
+        try
+        {
+            UpdateStatusText = "Checking GitLab Releases and verifying Ed25519 signature...";
+            var status = await _ipcClient.CheckForUpdatesAsync(cancellationToken);
+            if (status is null)
+            {
+                SetFeedback("Failed to check for updates (CoreGuardService did not return an update payload).", "Error");
+                return;
+            }
+
+            ApplyUpdateStatusSnapshot(
+                status.CurrentVersion,
+                status.UpdateAvailable,
+                status.LatestVersion,
+                status.LastCheckedUtc,
+                status.State,
+                status.StatusMessage);
+
+            var tone = status.State == "Error" ? "Error"
+                : status.State == "BlockedByPolicy" ? "Warning"
+                : "Success";
+            SetFeedback(status.StatusMessage ?? "Update check completed.", tone);
+        }
+        catch (Exception ex)
+        {
+            SetFeedback($"Update check error: {ex.Message}", "Error");
+        }
+        finally
+        {
+            IsBusy = false;
+            _ipcGate.Release();
+        }
+    }
+
+    [RelayCommand]
+    private async Task InstallVerifiedUpdateAsync(CancellationToken cancellationToken)
+    {
+        if (IsBusy) return;
+        var targetLabel = string.IsNullOrWhiteSpace(AvailableUpdateVersion)
+            ? "the latest verified release"
+            : $"CoreGuard v{AvailableUpdateVersion}";
+        if (!Confirm(
+                "Install Verified CoreGuard Update",
+                $"Download, Ed25519-verify, and install {targetLabel}?\n\nCoreGuard.Service and CoreGuard.App will restart briefly (~5 seconds). Anti-tamper locks remain enabled the entire time."))
+        {
+            return;
+        }
+
+        await _ipcGate.WaitAsync(cancellationToken);
+        IsBusy = true;
+        CanInstallUpdate = false;
+        try
+        {
+            UpdateStatusText = $"Downloading and verifying {targetLabel}...";
+            var resp = await _ipcClient.InstallVerifiedUpdateAsync(cancellationToken);
+            if (!resp.Ok)
+            {
+                SetFeedback(resp.Message ?? "Verified update failed.", "Error");
+                await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+                return;
+            }
+
+            SetFeedback(resp.Message ?? "Verified update staged; CoreGuardService is restarting...", "Success");
+            UpdateStatusText = resp.Message ?? "Verified update staged; restarting CoreGuardService...";
+        }
+        catch (Exception ex)
+        {
+            SetFeedback($"Verified update error: {ex.Message}", "Error");
+        }
+        finally
+        {
+            IsBusy = false;
+            _ipcGate.Release();
+        }
+    }
+
+    [RelayCommand]
+    private async Task InstallOfflineVerifiedUpdateAsync(CancellationToken cancellationToken)
+    {
+        if (IsBusy) return;
+        var envPath = ReleaseEnvelopePathInput.Trim();
+        var pkgPath = ReleasePackagePathInput.Trim();
+        if (string.IsNullOrWhiteSpace(envPath) || !File.Exists(envPath) ||
+            string.IsNullOrWhiteSpace(pkgPath) || !File.Exists(pkgPath))
+        {
+            SetFeedback("Select both an existing ReleaseSignature.json and a CoreGuard .zip package above.", "Warning");
+            return;
+        }
+
+        if (!pkgPath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+        {
+            SetFeedback("Offline zero-unlock installer expects a signed portable .zip package (not Setup.exe).", "Warning");
+            return;
+        }
+
+        if (!Confirm(
+                "Install Offline Verified Update",
+                $"Verify and apply '{Path.GetFileName(pkgPath)}' using CoreGuard's pinned Ed25519 release key?\n\nCoreGuard.Service and CoreGuard.App will restart briefly while anti-tamper protections stay active."))
+        {
+            return;
+        }
+
+        await _ipcGate.WaitAsync(cancellationToken);
+        IsBusy = true;
+        try
+        {
+            var resp = await _ipcClient.InstallOfflineVerifiedUpdateAsync(envPath, pkgPath, cancellationToken);
+            SetFeedback(
+                resp.Message ?? (resp.Ok ? "Verified offline update staged." : "Offline update failed."),
+                resp.Ok ? "Success" : "Error");
+        }
+        catch (Exception ex)
+        {
+            SetFeedback($"Offline update error: {ex.Message}", "Error");
+        }
+        finally
+        {
+            IsBusy = false;
+            _ipcGate.Release();
         }
     }
 

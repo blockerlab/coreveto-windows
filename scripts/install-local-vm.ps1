@@ -176,9 +176,8 @@ while ((Get-Date) -lt $startDeadline) {
     Start-Sleep -Milliseconds 500
 }
 
-$watchdogPs = "if ((Get-Service '$ServiceName' -ErrorAction SilentlyContinue).Status -ne 'Running') { & '$env:SystemRoot\System32\sc.exe' start '$ServiceName' | Out-Null }"
-$watchdogAction = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -Command `"$watchdogPs`""
-$watchdogTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
+$watchdogAction = New-ScheduledTaskAction -Execute "$InstallRoot\Service\CoreGuard.Service.exe" -Argument "--ensure-running"
+$watchdogTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Minutes 5)
 $watchdogPrincipal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
 $watchdogSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
 Register-ScheduledTask -TaskName $WatchdogTask -Action $watchdogAction -Trigger $watchdogTrigger -Principal $watchdogPrincipal -Settings $watchdogSettings -Force | Out-Null

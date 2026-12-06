@@ -46,16 +46,10 @@ public sealed partial class WindowsHostsFileManager(ILogger<WindowsHostsFileMana
 
             var explicitDomains = webFilter.EffectiveHostBlockedDomains();
             var cap = localDnsActive ? MaxHostsDomainsWhenLocalDnsActive : MaxHostsDomainsFallback;
-            var combined = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> hostsTargets;
+            bool hostsBlockEnabled;
 
-            foreach (var d in explicitDomains)
-            {
-                if (combined.Count >= cap) break;
-                combined.Add(d);
-            }
-
-            // When LocalDnsServer is NOT running, fold high-priority remote domains up to a safe Dnscache cap.
-            if (!localDnsActive && webFilter.HostsProtectionEnabled && combined.Count < cap)
+            if (localDnsActive && webFilter.HostsProtectionEnabled && !isUninstallAuthorized)
             {
                 var exceptionHosts = webFilter.AllowedWebPatterns
                     .Select(WebFilterPolicy.ExtractHost)
@@ -63,24 +57,79 @@ public sealed partial class WindowsHostsFileManager(ILogger<WindowsHostsFileMana
                     .Select(h => h!)
                     .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-                var source = (highPriorityRemoteDomains is { Count: > 0 } ? highPriorityRemoteDomains : remoteDomains);
-                if (source is not null)
+                bool IsHostBlocked(string host)
                 {
-                    foreach (var d in source)
+                    if (WebFilterPolicy.IsHostSparedByExceptions(host, exceptionHosts))
                     {
-                        if (combined.Count >= cap) break;
-                        if (!WebFilterPolicy.IsHostSparedByExceptions(d, exceptionHosts))
+                        return false;
+                    }
+
+                    var current = host;
+                    while (!string.IsNullOrEmpty(current))
+                    {
+                        if (explicitDomains.Contains(current) ||
+                            (highPriorityRemoteDomains is not null && highPriorityRemoteDomains.Contains(current)) ||
+                            (remoteDomains is not null && remoteDomains.Contains(current)))
                         {
-                            combined.Add(d);
+                            return true;
+                        }
+
+                        var dot = current.IndexOf('.');
+                        if (dot < 0 || dot + 1 >= current.Length)
+                        {
+                            break;
+                        }
+
+                        current = current[(dot + 1)..];
+                    }
+
+                    return false;
+                }
+
+                // When LocalDnsServer handles blocking cleanly, avoid modifying hosts content unless
+                // pre-existing bypass entries outside the CoreGuard block need to be neutralized.
+                hostsTargets = HostsFileFormatter.FindBypassedHostnames(existing, IsHostBlocked);
+                hostsBlockEnabled = hostsTargets.Count > 0;
+            }
+            else
+            {
+                hostsTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var d in explicitDomains)
+                {
+                    if (hostsTargets.Count >= cap) break;
+                    hostsTargets.Add(d);
+                }
+
+                // When LocalDnsServer is NOT running, fold high-priority remote domains up to a safe Dnscache cap.
+                if (!localDnsActive && webFilter.HostsProtectionEnabled && !isUninstallAuthorized && hostsTargets.Count < cap)
+                {
+                    var exceptionHosts = webFilter.AllowedWebPatterns
+                        .Select(WebFilterPolicy.ExtractHost)
+                        .Where(h => !string.IsNullOrEmpty(h))
+                        .Select(h => h!)
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+                    var source = (highPriorityRemoteDomains is { Count: > 0 } ? highPriorityRemoteDomains : remoteDomains);
+                    if (source is not null)
+                    {
+                        foreach (var d in source)
+                        {
+                            if (hostsTargets.Count >= cap) break;
+                            if (!WebFilterPolicy.IsHostSparedByExceptions(d, exceptionHosts))
+                            {
+                                hostsTargets.Add(d);
+                            }
                         }
                     }
                 }
+
+                hostsBlockEnabled = webFilter.HostsProtectionEnabled && !isUninstallAuthorized;
             }
 
             var updated = HostsFileFormatter.MergeHostsContent(
                 existing,
-                combined,
-                enabled: webFilter.HostsProtectionEnabled && !isUninstallAuthorized,
+                hostsTargets,
+                enabled: hostsBlockEnabled,
                 staticIpOverrides: isUninstallAuthorized ? null : customOverrides);
 
             var shouldLockAcl = lockImmutable && !isUninstallAuthorized;
@@ -111,7 +160,7 @@ public sealed partial class WindowsHostsFileManager(ILogger<WindowsHostsFileMana
 
                 TryFlushDnsCache();
                 logger.LogInformation("Updated hosts file ({Count} blocked domains, {Overrides} static overrides).",
-                    webFilter.HostsProtectionEnabled && !isUninstallAuthorized ? combined.Count : 0,
+                    hostsBlockEnabled ? hostsTargets.Count : 0,
                     isUninstallAuthorized ? 0 : (customOverrides?.Count(o => o.Kind == DnsOverrideKind.StaticIp && o.MirrorToHosts) ?? 0));
             }
 

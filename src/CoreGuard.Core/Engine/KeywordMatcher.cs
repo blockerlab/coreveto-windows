@@ -38,7 +38,7 @@ public sealed class CompiledKeywordMatcher
         var seenBlocked = new HashSet<string>(StringComparer.Ordinal);
         foreach (var raw in blockedKeywords)
         {
-            var cleaned = raw.Trim().ToLowerInvariant();
+            var cleaned = NormalizeUnicodeAndConfusables(raw).Trim().ToLowerInvariant();
             if (string.IsNullOrEmpty(cleaned) || !seenBlocked.Add(cleaned))
             {
                 continue;
@@ -363,9 +363,9 @@ public sealed class CompiledKeywordMatcher
                     }
                 }
                 else if (fuzzyUsed < maxFuzzyTokens &&
-                         target.Length >= 4 &&
-                         cand.Length >= 4 &&
-                         IsOptimalStringAlignmentDistanceAtMostOne(target, cand))
+                         target.Length >= 6 &&
+                         cand.Length == target.Length &&
+                         IsSingleAdjacentTransposition(cand, target))
                 {
                     if (Dfs(phraseIdx + 1, nextMin, nextMax, fuzzyUsed + 1, exactCount))
                     {
@@ -527,10 +527,14 @@ public sealed class CompiledKeywordMatcher
     {
         var cleaned = NormalizeUnicodeAndConfusables(StripInvisibleCharacters(raw));
         var variants = new List<string>(3) { cleaned };
+        var isUrlOrQuery =
+            cleaned.Contains("://", StringComparison.Ordinal) ||
+            cleaned.Contains('?') ||
+            (cleaned.Contains('=') && cleaned.Contains('&'));
         var current = cleaned;
-        for (var pass = 0; pass < 3 && (current.Contains('+') || current.Contains('%')); pass++)
+        for (var pass = 0; pass < 3 && (current.Contains('%') || (isUrlOrQuery && current.Contains('+'))); pass++)
         {
-            var plusDecoded = current.Replace('+', ' ');
+            var plusDecoded = isUrlOrQuery ? current.Replace('+', ' ') : current;
             string decoded;
             try
             {

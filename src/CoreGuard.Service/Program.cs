@@ -9,6 +9,16 @@ using CoreGuard.Service.Workers;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
+if (args.Length > 0 && string.Equals(args[0], "--apply-staged-update", StringComparison.Ordinal))
+{
+    return StagedUpdateApplier.Run(args);
+}
+
+if (args.Length > 0 && string.Equals(args[0], "--ensure-running", StringComparison.Ordinal))
+{
+    return StagedUpdateApplier.EnsureServiceRunning();
+}
+
 var builder = Host.CreateApplicationBuilder(args);
 
 builder.Services.AddWindowsService(options =>
@@ -49,8 +59,10 @@ builder.Services.AddSingleton<IAdminDemotionManager>(sp => sp.GetRequiredService
 builder.Services.AddSingleton<HardwareSecurityAuditor>();
 builder.Services.AddSingleton<WindowsTimeSyncManager>();
 builder.Services.AddSingleton<NtfsResourceProtector>();
+builder.Services.AddSingleton<VerifiedUpdateManager>();
 builder.Services.AddSingleton<TamperWatcherService>();
 builder.Services.AddHostedService<CoreGuardEnforcementWorker>();
 
 var host = builder.Build();
 await host.RunAsync();
+return 0;

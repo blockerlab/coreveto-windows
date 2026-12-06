@@ -272,6 +272,14 @@ public sealed class RemoteBlocklistSyncManager(
                 return false;
             }
 
+            var mediaType = resp.Content.Headers.ContentType?.MediaType;
+            if (string.Equals(mediaType, "text/html", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(mediaType, "application/xhtml+xml", StringComparison.OrdinalIgnoreCase))
+            {
+                logger.LogWarning("Rejected HTML response (captive portal / error page) for feed {Uri} (Content-Type: {MediaType}).", uri, mediaType);
+                return false;
+            }
+
             if (resp.Content.Headers.ContentLength is > MaxFeedBytes)
             {
                 logger.LogWarning("Skipping oversized feed {Uri} ({Bytes} bytes).", uri, resp.Content.Headers.ContentLength);
@@ -283,12 +291,30 @@ public sealed class RemoteBlocklistSyncManager(
             {
                 var buffer = new byte[16384];
                 var totalRead = 0L;
+                var checkedPrefix = false;
                 while (true)
                 {
                     var read = await remoteStream.ReadAsync(buffer, cancellationToken);
                     if (read == 0)
                     {
                         break;
+                    }
+
+                    if (!checkedPrefix)
+                    {
+                        checkedPrefix = true;
+                        var sample = System.Text.Encoding.UTF8.GetString(buffer, 0, Math.Min(read, 512)).TrimStart('\uFEFF', ' ', '\t', '\r', '\n');
+                        if (sample.StartsWith("<!doctype", StringComparison.OrdinalIgnoreCase) ||
+                            sample.StartsWith("<html", StringComparison.OrdinalIgnoreCase) ||
+                            sample.StartsWith("<head", StringComparison.OrdinalIgnoreCase) ||
+                            sample.StartsWith("<body", StringComparison.OrdinalIgnoreCase) ||
+                            sample.StartsWith("<script", StringComparison.OrdinalIgnoreCase))
+                        {
+                            logger.LogWarning("Rejected HTML payload (captive portal / error page) while streaming feed {Uri}.", uri);
+                            outStream.Close();
+                            try { File.Delete(tmp); } catch { /* ignore */ }
+                            return false;
+                        }
                     }
 
                     totalRead += read;
@@ -366,6 +392,12 @@ public sealed class RemoteBlocklistSyncManager(
 
                 if (feed.Id.EndsWith("_keywords", StringComparison.Ordinal))
                 {
+                    var hashIdx = line.IndexOf('#');
+                    if (hashIdx >= 0)
+                    {
+                        line = line[..hashIdx].Trim();
+                    }
+
                     if (!RemoteKeywordFilter.ShouldExcludeRemoteKeyword(line))
                     {
                         keywords.Add(line.ToLowerInvariant());

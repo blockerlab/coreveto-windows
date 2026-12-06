@@ -888,6 +888,160 @@ public sealed class AuditFixRegressionTests
         Assert.Equal(new string('2', 64), verified.InstallerSha256ByRuntime!["win-x86"]);
     }
 
+    [Fact]
+    public void UpdatePackageValidator_EnforcesStrictUpgrade_GitLabUrls_ZipSlip_AndBinaryHashes()
+    {
+        var key = new byte[32];
+        System.Security.Cryptography.RandomNumberGenerator.Fill(key);
+        var pub = new Org.BouncyCastle.Crypto.Parameters.Ed25519PrivateKeyParameters(key, 0).GeneratePublicKey().GetEncoded();
+        var pubB64 = Convert.ToBase64String(pub);
+
+        // 1. VerifyUpgradeEnvelopeBytes enforces strictly newer version (rejects same and downgrade).
+        var m103 = new CoreGuard.Core.Security.ReleaseManifest(
+            Version: "1.0.3",
+            BuildNumber: 28,
+            AppBinarySha256: new string('a', 64),
+            ServiceBinarySha256: new string('b', 64),
+            AgentBinarySha256: new string('c', 64),
+            PublishedAtIso8601: "2026-12-04T09:39:37Z",
+            GitlabProject: CoreGuard.Core.Security.ReleaseSignatureVerifier.OfficialGitlabProject);
+        var env103 = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+            CoreGuard.Core.Security.ReleaseSignatureVerifier.SignManifestForTesting(m103, key));
+
+        Assert.Equal("1.0.3", CoreGuard.Core.Security.ReleaseSignatureVerifier.VerifyUpgradeEnvelopeBytes(env103, "1.0.2", pubB64).Version);
+        var sameEx = Assert.Throws<CoreGuard.Core.Security.ReleaseVerificationException>(() =>
+            CoreGuard.Core.Security.ReleaseSignatureVerifier.VerifyUpgradeEnvelopeBytes(env103, "1.0.3", pubB64));
+        Assert.Equal(CoreGuard.Core.Security.ReleaseVerificationErrorKind.DowngradeRejected, sameEx.Kind);
+        var downEx = Assert.Throws<CoreGuard.Core.Security.ReleaseVerificationException>(() =>
+            CoreGuard.Core.Security.ReleaseSignatureVerifier.VerifyUpgradeEnvelopeBytes(env103, "1.0.4", pubB64));
+        Assert.Equal(CoreGuard.Core.Security.ReleaseVerificationErrorKind.DowngradeRejected, downEx.Kind);
+
+        // 2. GitLab URL & release asset parser checks.
+        Assert.True(CoreGuard.Core.Security.UpdatePackageValidator.TryValidateGitLabAssetUrl(
+            "https://gitlab.com/blockerlab/coreguard-windows/-/releases/v1.0.3/downloads/ReleaseSignature.json", out _));
+        Assert.True(CoreGuard.Core.Security.UpdatePackageValidator.TryValidateGitLabAssetUrl(
+            "https://gitlab.com/api/v4/projects/89501258/packages/generic/coreguard-windows/1.0.3/CoreGuard-Windows-win-arm64-1.0.3.zip", out _));
+        Assert.False(CoreGuard.Core.Security.UpdatePackageValidator.TryValidateGitLabAssetUrl(
+            "http://gitlab.com/blockerlab/coreguard-windows/-/releases/v1.0.3/downloads/ReleaseSignature.json", out _));
+        Assert.False(CoreGuard.Core.Security.UpdatePackageValidator.TryValidateGitLabAssetUrl(
+            "https://evil.example/blockerlab/coreguard-windows/evil.zip", out _));
+        Assert.False(CoreGuard.Core.Security.UpdatePackageValidator.TryValidateGitLabAssetUrl(
+            "https://gitlab.com/otheruser/evil-repo/-/releases/v1.0.3/downloads/evil.zip", out _));
+
+        const string releaseJson = """
+            {
+              "tag_name": "v1.0.3",
+              "released_at": "2026-12-04T09:41:16.970Z",
+              "_links": { "self": "https://gitlab.com/blockerlab/coreguard-windows/-/releases/v1.0.3" },
+              "assets": {
+                "links": [
+                  { "name": "ReleaseSignature.json", "direct_asset_url": "https://gitlab.com/blockerlab/coreguard-windows/-/releases/v1.0.3/downloads/ReleaseSignature.json" },
+                  { "name": "CoreGuard-Windows-win-arm64-1.0.3.zip", "direct_asset_url": "https://gitlab.com/blockerlab/coreguard-windows/-/releases/v1.0.3/downloads/CoreGuard-Windows-win-arm64-1.0.3.zip" }
+                ]
+              }
+            }
+            """;
+        Assert.True(CoreGuard.Core.Security.UpdatePackageValidator.TryParseGitLabLatestReleaseAssets(
+            releaseJson, "win-arm64", out var parsedSelection, out var parseErr));
+        Assert.Null(parseErr);
+        Assert.Equal("1.0.3", parsedSelection!.Version);
+
+        // 3. ExtractVerifiedZipSafely checks SHA-256, ZipSlip, unexpected roots, BinariesByRuntime, and valid extraction.
+        var tempRoot = Path.Combine(Path.GetTempPath(), "cg-upd-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            static string ShaHex(byte[] bytes) => Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
+            static string WriteZip(string path, params (string EntryName, byte[] Data)[] entries)
+            {
+                using (var archive = System.IO.Compression.ZipFile.Open(path, System.IO.Compression.ZipArchiveMode.Create))
+                {
+                    foreach (var (name, data) in entries)
+                    {
+                        var e = archive.CreateEntry(name);
+                        using var s = e.Open();
+                        s.Write(data, 0, data.Length);
+                    }
+                }
+                return CoreGuard.Core.Security.ReleaseSignatureVerifier.ComputeFileSha256Hex(path);
+            }
+
+            var appBytes = System.Text.Encoding.UTF8.GetBytes("APP_BIN");
+            var svcBytes = System.Text.Encoding.UTF8.GetBytes("SVC_BIN");
+            var agtBytes = System.Text.Encoding.UTF8.GetBytes("AGT_BIN");
+
+            var validZipPath = Path.Combine(tempRoot, "valid.zip");
+            var validZipHash = WriteZip(validZipPath,
+                ("Service/CoreGuard.Service.exe", svcBytes),
+                ("Agent/CoreGuard.Agent.exe", agtBytes),
+                ("App/CoreGuard.App.exe", appBytes),
+                ("LICENSE", System.Text.Encoding.UTF8.GetBytes("Apache-2.0")),
+                ("Install-CoreGuard.cmd", System.Text.Encoding.UTF8.GetBytes("@echo off")),
+                ("install-local-vm.ps1", System.Text.Encoding.UTF8.GetBytes("# helper")));
+
+            var validManifest = m103 with
+            {
+                ZipSha256ByRuntime = new Dictionary<string, string> { ["win-arm64"] = validZipHash },
+                BinariesByRuntime = new Dictionary<string, CoreGuard.Core.Security.RuntimeBinaryDigests>
+                {
+                    ["win-arm64"] = new(ShaHex(appBytes), ShaHex(svcBytes), ShaHex(agtBytes))
+                }
+            };
+
+            var extractOkDir = Path.Combine(tempRoot, "out-ok");
+            CoreGuard.Core.Security.UpdatePackageValidator.ExtractVerifiedZipSafely(validZipPath, extractOkDir, validManifest, "win-arm64");
+            Assert.True(File.Exists(Path.Combine(extractOkDir, "Service", "CoreGuard.Service.exe")));
+            Assert.True(File.Exists(Path.Combine(extractOkDir, "App", "CoreGuard.App.exe")));
+            Assert.False(File.Exists(Path.Combine(extractOkDir, "Install-CoreGuard.cmd")));
+            Assert.False(File.Exists(Path.Combine(extractOkDir, "install-local-vm.ps1")));
+
+            // Reject mismatched ZIP hash
+            var badZipManifest = validManifest with
+            {
+                ZipSha256ByRuntime = new Dictionary<string, string> { ["win-arm64"] = new string('9', 64) }
+            };
+            Assert.Throws<CoreGuard.Core.Security.ReleaseVerificationException>(() =>
+                CoreGuard.Core.Security.UpdatePackageValidator.ExtractVerifiedZipSafely(validZipPath, Path.Combine(tempRoot, "out-badsha"), badZipManifest, "win-arm64"));
+
+            // Reject ZipSlip traversal even if ZIP SHA matches manifest
+            var zipSlipPath = Path.Combine(tempRoot, "slip.zip");
+            var slipHash = WriteZip(zipSlipPath,
+                ("Service/CoreGuard.Service.exe", svcBytes),
+                ("Agent/CoreGuard.Agent.exe", agtBytes),
+                ("App/CoreGuard.App.exe", appBytes),
+                ("App/../../evil.dll", appBytes));
+            var slipManifest = validManifest with { ZipSha256ByRuntime = new Dictionary<string, string> { ["win-arm64"] = slipHash } };
+            Assert.Throws<CoreGuard.Core.Security.ReleaseVerificationException>(() =>
+                CoreGuard.Core.Security.UpdatePackageValidator.ExtractVerifiedZipSafely(zipSlipPath, Path.Combine(tempRoot, "out-slip"), slipManifest, "win-arm64"));
+
+            // Reject unexpected root executable
+            var extraRootPath = Path.Combine(tempRoot, "extra.zip");
+            var extraHash = WriteZip(extraRootPath,
+                ("Service/CoreGuard.Service.exe", svcBytes),
+                ("Agent/CoreGuard.Agent.exe", agtBytes),
+                ("App/CoreGuard.App.exe", appBytes),
+                ("Install-Evil.exe", appBytes));
+            var extraManifest = validManifest with { ZipSha256ByRuntime = new Dictionary<string, string> { ["win-arm64"] = extraHash } };
+            Assert.Throws<CoreGuard.Core.Security.ReleaseVerificationException>(() =>
+                CoreGuard.Core.Security.UpdatePackageValidator.ExtractVerifiedZipSafely(extraRootPath, Path.Combine(tempRoot, "out-extra"), extraManifest, "win-arm64"));
+
+            // Reject mismatched per-runtime binary digest inside valid ZIP
+            var badBinManifest = validManifest with
+            {
+                BinariesByRuntime = new Dictionary<string, CoreGuard.Core.Security.RuntimeBinaryDigests>
+                {
+                    ["win-arm64"] = new(new string('f', 64), ShaHex(svcBytes), ShaHex(agtBytes))
+                }
+            };
+            Assert.Throws<CoreGuard.Core.Security.ReleaseVerificationException>(() =>
+                CoreGuard.Core.Security.UpdatePackageValidator.ExtractVerifiedZipSafely(validZipPath, Path.Combine(tempRoot, "out-badbin"), badBinManifest, "win-arm64"));
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
     private sealed class NonSeekableReadStream(Stream inner) : Stream
     {
         public override bool CanRead => true;

@@ -211,6 +211,29 @@
                             <TextBlock Text="Dashboard" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,4" />
                             <TextBlock Text="{Binding ServiceStatusSummary}" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" Margin="0,0,0,18" />
 
+                            <Border Style="{StaticResource CoreGuardCardStyle}"
+                                    Visibility="{Binding IsUpdateAvailable, Converter={StaticResource BoolToVis}}"
+                                    BorderBrush="{StaticResource CoreGuardSuccessBrush}"
+                                    Margin="0,0,0,14">
+                                <StackPanel IsEnabled="{Binding CanSubmitActions}">
+                                    <DockPanel Margin="0,0,0,4">
+                                        <Button DockPanel.Dock="Right"
+                                                Style="{StaticResource CoreGuardInfoButtonStyle}"
+                                                Click="OnInfoButtonClick"
+                                                Tag="CoreGuard checks GitLab Releases every 6 hours automatically and verifies every update with CoreGuard's pinned Ed25519 key before showing this banner. Nothing installs until you approve below, and upgrading keeps anti-tampering locked." />
+                                        <Border DockPanel.Dock="Right" Style="{StaticResource RecommendedBadgeBorderStyle}">
+                                            <TextBlock Text="ED25519 VERIFIED" Style="{StaticResource RecommendedBadgeTextStyle}" />
+                                        </Border>
+                                        <TextBlock Text="{Binding UpdateBannerTitle}" FontSize="15.5" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardSuccessBrush}" TextWrapping="Wrap" />
+                                    </DockPanel>
+                                    <TextBlock Text="{Binding UpdateBannerSubtitle}" Style="{StaticResource CoreGuardFieldHintStyle}" />
+                                    <WrapPanel>
+                                        <ui:Button Content="Install Verified Update" Appearance="Primary" Command="{Binding InstallVerifiedUpdateCommand}" Margin="0,0,8,4" />
+                                        <ui:Button Content="Re-Check Now" Appearance="Secondary" Command="{Binding CheckForUpdatesCommand}" Margin="0,0,8,4" />
+                                    </WrapPanel>
+                                </StackPanel>
+                            </Border>
+
                             <UniformGrid Columns="3" Margin="0,0,0,14">
                                 <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,7,0">
                                     <StackPanel>
@@ -2711,13 +2734,37 @@
                                 </StackPanel>
                             </Border>
 
+                            <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
+                                <StackPanel IsEnabled="{Binding CanSubmitActions}">
+                                    <DockPanel Margin="0,0,0,6">
+                                        <Button DockPanel.Dock="Right"
+                                                Style="{StaticResource CoreGuardInfoButtonStyle}"
+                                                Click="OnInfoButtonClick"
+                                                Tag="CoreGuard checks GitLab Releases every 6 hours automatically using DNS-over-HTTPS bootstrap routing and verifies updates against BlockerLab's pinned Ed25519 signing key. Updates are never installed automatically without your click, and upgrading works while anti-tamper Service Permissions stay locked." />
+                                        <Border DockPanel.Dock="Right" Style="{StaticResource RecommendedBadgeBorderStyle}">
+                                            <TextBlock Text="ZERO-UNLOCK UPGRADE" Style="{StaticResource RecommendedBadgeTextStyle}" />
+                                        </Border>
+                                        <TextBlock Text="CoreGuard Software Updates (Ed25519 Verified)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
+                                    </DockPanel>
+                                    <TextBlock Text="{Binding UpdateStatusText}" TextWrapping="Wrap" Foreground="{StaticResource CoreGuardTextSecondary}" FontSize="12.5" Margin="0,0,0,10" />
+                                    <WrapPanel>
+                                        <ui:Button Content="Check for Updates" Appearance="Secondary" Command="{Binding CheckForUpdatesCommand}" Margin="0,0,8,4" />
+                                        <ui:Button Content="Install Verified Update"
+                                                   Appearance="Primary"
+                                                   Command="{Binding InstallVerifiedUpdateCommand}"
+                                                   IsEnabled="{Binding CanInstallUpdate}"
+                                                   Margin="0,0,8,4" />
+                                    </WrapPanel>
+                                </StackPanel>
+                            </Border>
+
                             <Border Style="{StaticResource CoreGuardCardStyle}">
                                 <StackPanel>
                                     <DockPanel Margin="0,0,0,8">
                                         <Button DockPanel.Dock="Right"
                                                 Style="{StaticResource CoreGuardInfoButtonStyle}"
                                                 Click="OnInfoButtonClick"
-                                                Tag="Verifies official BlockerLab CoreGuard release archives using the embedded Ed25519 signing public key and SHA-256 package hash." />
+                                                Tag="Verifies official BlockerLab CoreGuard release archives using the embedded Ed25519 signing public key and SHA-256 package hash, or installs a signed offline .zip archive cleanly while anti-tamper stays locked." />
                                         <TextBlock Text="Release Package Ed25519 Signature Verifier" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
                                     </DockPanel>
                                     <Grid Margin="0,0,0,6">
@@ -2733,12 +2780,15 @@
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
-                                        <ui:TextBox Grid.Column="0" PlaceholderText="Optional release package (.zip / .exe) to check SHA-256" Text="{Binding ReleasePackagePathInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0" />
+                                        <ui:TextBox Grid.Column="0" PlaceholderText="Optional release package (.zip / .exe) to check SHA-256 or install offline ZIP" Text="{Binding ReleasePackagePathInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0" />
                                         <ui:Button Grid.Column="1" Content="Browse..." Appearance="Secondary" Click="OnBrowseReleasePackageClick" />
                                     </Grid>
                                     <TextBlock Text="Trusted Ed25519 Public Key (Base64)" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" Margin="0,4,0,3" />
                                     <ui:TextBox Text="{Binding ReleasePublicKeyInput, UpdateSourceTrigger=PropertyChanged}" FontFamily="Consolas" FontSize="11" Margin="0,0,0,10" />
-                                    <ui:Button Content="Verify Release Signature" Appearance="Primary" Command="{Binding VerifyReleasePackageCommand}" Margin="0,0,0,8" />
+                                    <WrapPanel Margin="0,0,0,8">
+                                        <ui:Button Content="Verify Release Signature" Appearance="Primary" Command="{Binding VerifyReleasePackageCommand}" Margin="0,0,8,4" />
+                                        <ui:Button Content="Install Verified Offline ZIP" Appearance="Secondary" Command="{Binding InstallOfflineVerifiedUpdateCommand}" Margin="0,0,8,4" />
+                                    </WrapPanel>
                                     <TextBlock Text="{Binding ReleaseVerificationResultText}" TextWrapping="Wrap" Foreground="{StaticResource CoreGuardTextSecondary}" />
                                 </StackPanel>
                             </Border>

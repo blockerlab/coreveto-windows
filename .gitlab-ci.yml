@@ -178,17 +178,26 @@ publish_windows_release:
       rids = ["win-x64", "win-arm64", "win-x86"]
       zip_hashes = {rid: sha256_file(f"dist/CoreGuard-Windows-{rid}-{version}.zip") for rid in rids}
       installer_hashes = {rid: sha256_file(f"dist/CoreGuard-Windows-{rid}-Setup-{version}.exe") for rid in rids}
+      binaries_by_runtime = {
+          rid: {
+              "appBinarySha256": sha256_file(f"dist/publish/{rid}/App/CoreGuard.App.exe"),
+              "serviceBinarySha256": sha256_file(f"dist/publish/{rid}/Service/CoreGuard.Service.exe"),
+              "agentBinarySha256": sha256_file(f"dist/publish/{rid}/Agent/CoreGuard.Agent.exe"),
+          }
+          for rid in rids
+      }
       manifest = {
           "version": version,
           "buildNumber": build_num,
-          "appBinarySha256": sha256_file("dist/publish/win-x64/App/CoreGuard.App.exe"),
-          "serviceBinarySha256": sha256_file("dist/publish/win-x64/Service/CoreGuard.Service.exe"),
-          "agentBinarySha256": sha256_file("dist/publish/win-x64/Agent/CoreGuard.Agent.exe"),
+          "appBinarySha256": binaries_by_runtime["win-x64"]["appBinarySha256"],
+          "serviceBinarySha256": binaries_by_runtime["win-x64"]["serviceBinarySha256"],
+          "agentBinarySha256": binaries_by_runtime["win-x64"]["agentBinarySha256"],
           "publishedAtIso8601": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
           "gitlabProject": "blockerlab/coreguard-windows",
           "installerSha256": installer_hashes["win-x64"],
           "installerSha256ByRuntime": installer_hashes,
           "zipSha256ByRuntime": zip_hashes,
+          "binariesByRuntime": binaries_by_runtime,
           "keyId": "blockerguy-release-2026-v1",
       }
       with open("dist/ReleaseManifest.json", "w", encoding="utf-8") as fh:

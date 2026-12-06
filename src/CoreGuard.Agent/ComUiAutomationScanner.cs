@@ -51,6 +51,10 @@ public sealed record CachedLockedWindowSnapshot(
 /// </summary>
 public sealed class ComUiAutomationScanner
 {
+    internal static readonly HashSet<string> BrowserProcessNames = new(
+        ["chrome", "msedge", "brave", "firefox", "opera", "vivaldi", "arc", "zen", "waterfox", "librewolf"],
+        StringComparer.OrdinalIgnoreCase);
+
     [ThreadStatic]
     private static IUIAutomation? t_automation;
 
@@ -141,11 +145,12 @@ public sealed class ComUiAutomationScanner
             exePath = hosted.FullPath;
         }
 
+        var isBrowser = BrowserProcessNames.Contains(processName);
         string? focusedText = null;
         string? addressBarUrl = null;
-        var shouldReadFocused = includeFocusedText || (includeFocusedTextForBrowsers && scanBrowserAddressBar);
+        var shouldReadFocused = includeFocusedText || (includeFocusedTextForBrowsers && isBrowser);
 
-        if ((shouldReadFocused || scanBrowserAddressBar) && shouldSkipUia?.Invoke(processName, exePath) != true)
+        if ((shouldReadFocused || (scanBrowserAddressBar && isBrowser)) && shouldSkipUia?.Invoke(processName, exePath) != true)
         {
             IUIAutomationElement? focused = null;
             try
@@ -156,13 +161,21 @@ public sealed class ComUiAutomationScanner
                     focused = uia.GetFocusedElement();
                     if (focused is not null && focused.CurrentIsPassword == 0)
                     {
-                        var name = SafeBstr(focused.CurrentName);
-                        var value = TryReadValuePattern(focused);
-                        focusedText = string.IsNullOrWhiteSpace(value) ? name : $"{name} {value}".Trim();
+                        var ctrlType = (int)focused.CurrentControlType;
+                        // Restrict focused capture strictly to editable inputs (Edit=50004, ComboBox=50003)
+                        // so Document roots, hyperlinks, cards, and search snippets never synthesize false positives.
+                        if (ctrlType is 50004 or 50003)
+                        {
+                            var value = TryReadValuePattern(focused)?.Trim();
+                            if (!string.IsNullOrEmpty(value))
+                            {
+                                focusedText = value.Length > 512 ? value[..512] : value;
+                            }
+                        }
                     }
                 }
 
-                if (scanBrowserAddressBar && uia is not null)
+                if (scanBrowserAddressBar && isBrowser && uia is not null)
                 {
                     addressBarUrl = TryReadBrowserAddressBar(uia, hwnd);
                 }
@@ -198,21 +211,23 @@ public sealed class ComUiAutomationScanner
             root = null; // Ownership transferred to queue.
             var visited = 0;
 
-            while (queue.Count > 0 && visited < 320)
+            while (queue.Count > 0 && visited < 750)
             {
                 var current = queue.Dequeue();
                 visited++;
                 try
                 {
                     var ctrlType = current.CurrentControlType;
+                    var ctrlTypeId = (int)ctrlType;
                     if (ctrlType == UIA_CONTROLTYPE_ID.UIA_DocumentControlTypeId ||
                         ctrlType == UIA_CONTROLTYPE_ID.UIA_TabControlTypeId ||
                         ctrlType == UIA_CONTROLTYPE_ID.UIA_MenuBarControlTypeId ||
                         ctrlType == UIA_CONTROLTYPE_ID.UIA_MenuControlTypeId ||
                         ctrlType == UIA_CONTROLTYPE_ID.UIA_ListControlTypeId ||
-                        ctrlType == UIA_CONTROLTYPE_ID.UIA_TreeControlTypeId)
+                        ctrlType == UIA_CONTROLTYPE_ID.UIA_TreeControlTypeId ||
+                        ctrlTypeId is 50019 or 50014 or 50022)
                     {
-                        // Prune webpage DOM, tab strips, menus, and lists during browser address bar lookup.
+                        // Prune webpage DOM, tab strips, menus, lists, status bars, scrollbars, and tooltips.
                         continue;
                     }
 
@@ -247,7 +262,7 @@ public sealed class ComUiAutomationScanner
                         var next = walker.GetNextSiblingElement(child);
                         try
                         {
-                            if (queue.Count < 512)
+                            if (queue.Count < 1024)
                             {
                                 queue.Enqueue(child);
                             }

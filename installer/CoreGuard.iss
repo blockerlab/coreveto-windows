@@ -1,11 +1,11 @@
 ; CoreGuard for Windows — Production Inno Setup 6 Installer Script
 ; Compiles on Windows with Inno Setup 6:
-;   ISCC.exe /DMyAppVersion=1.0.3 /DMyAppRid=win-x64 installer\CoreGuard.iss
-;   ISCC.exe /DMyAppVersion=1.0.3 /DMyAppRid=win-arm64 installer\CoreGuard.iss
-;   ISCC.exe /DMyAppVersion=1.0.3 /DMyAppRid=win-x86 installer\CoreGuard.iss
+;   ISCC.exe /DMyAppVersion=1.0.4 /DMyAppRid=win-x64 installer\CoreGuard.iss
+;   ISCC.exe /DMyAppVersion=1.0.4 /DMyAppRid=win-arm64 installer\CoreGuard.iss
+;   ISCC.exe /DMyAppVersion=1.0.4 /DMyAppRid=win-x86 installer\CoreGuard.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.3"
+  #define MyAppVersion "1.0.4"
 #endif
 
 #ifndef MyAppRid
@@ -48,8 +48,8 @@ OutputDir=Output
 OutputBaseFilename=CoreGuard-Windows-{#MyAppRid}-Setup-{#MyAppVersion}
 SetupIconFile=..\src\CoreGuard.App\Assets\CoreGuard.ico
 UninstallDisplayIcon={app}\App\{#MyAppExeName}
-Compression=lzma2/normal
-SolidCompression=yes
+Compression=lzma
+SolidCompression=no
 WizardStyle=modern
 DisableProgramGroupPage=yes
 CloseApplications=yes
@@ -72,7 +72,7 @@ Filename: "{sys}\sc.exe"; Parameters: "failure {#MyServiceName} reset= 86400 act
 Filename: "{sys}\sc.exe"; Parameters: "start {#MyServiceName}"; Flags: runhidden waituntilterminated
 
 ; Register SYSTEM recovery watchdog Scheduled Task ensuring CoreGuardService stays running every 5 minutes
-Filename: "{sys}\schtasks.exe"; Parameters: "/Create /F /RU SYSTEM /SC MINUTE /MO 5 /TN ""{#MyWatchdogTaskName}"" /TR ""{sys}\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command if ((Get-Service {#MyServiceName} -ErrorAction SilentlyContinue).Status -ne 'Running') {{ Start-Service {#MyServiceName} }"""; Flags: runhidden waituntilterminated
+Filename: "{sys}\schtasks.exe"; Parameters: "/Create /F /RU SYSTEM /SC MINUTE /MO 5 /TN ""{#MyWatchdogTaskName}"" /TR ""\""{app}\Service\CoreGuard.Service.exe\"" --ensure-running"""; Flags: runhidden waituntilterminated
 
 Filename: "{app}\App\{#MyAppExeName}"; Description: "Launch CoreGuard"; Flags: nowait postinstall skipifsilent
 
@@ -86,6 +86,67 @@ Filename: "{sys}\sc.exe"; Parameters: "stop {#MyServiceName}"; Flags: runhidden 
 Filename: "{sys}\sc.exe"; Parameters: "delete {#MyServiceName}"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteCoreGuardService"
 
 [Code]
+type
+  TServiceStatus = record
+    dwServiceType: DWORD;
+    dwCurrentState: DWORD;
+    dwControlsAccepted: DWORD;
+    dwWin32ExitCode: DWORD;
+    dwServiceSpecificExitCode: DWORD;
+    dwCheckPoint: DWORD;
+    dwWaitHint: DWORD;
+  end;
+
+const
+  SC_MANAGER_CONNECT = $0001;
+  SERVICE_QUERY_STATUS = $0004;
+  SERVICE_STOPPED = $00000001;
+  ERROR_ACCESS_DENIED = 5;
+
+function OpenSCManagerW(lpMachineName: DWORD; lpDatabaseName: DWORD; dwDesiredAccess: DWORD): THandle;
+  external 'OpenSCManagerW@advapi32.dll stdcall';
+function OpenServiceW(hSCManager: THandle; lpServiceName: String; dwDesiredAccess: DWORD): THandle;
+  external 'OpenServiceW@advapi32.dll stdcall';
+function QueryServiceStatus(hService: THandle; var lpServiceStatus: TServiceStatus): BOOL;
+  external 'QueryServiceStatus@advapi32.dll stdcall';
+function CloseServiceHandle(hSCObject: THandle): BOOL;
+  external 'CloseServiceHandle@advapi32.dll stdcall';
+
+function IsCoreGuardServicePresent(var IsRunning: Boolean): Boolean;
+var
+  ScmHandle, SvcHandle: THandle;
+  Status: TServiceStatus;
+begin
+  Result := False;
+  IsRunning := False;
+  ScmHandle := OpenSCManagerW(0, 0, SC_MANAGER_CONNECT);
+  if ScmHandle = 0 then
+    exit;
+  try
+    SvcHandle := OpenServiceW(ScmHandle, '{#MyServiceName}', SERVICE_QUERY_STATUS);
+    if SvcHandle = 0 then
+    begin
+      if DLLGetLastError = ERROR_ACCESS_DENIED then
+      begin
+        Result := True;
+        IsRunning := True;
+      end;
+      exit;
+    end;
+    try
+      Result := True;
+      if QueryServiceStatus(SvcHandle, Status) then
+        IsRunning := (Status.dwCurrentState <> SERVICE_STOPPED)
+      else
+        IsRunning := True;
+    finally
+      CloseServiceHandle(SvcHandle);
+    end;
+  finally
+    CloseServiceHandle(ScmHandle);
+  end;
+end;
+
 function IsUninstallAuthorized(): Boolean;
 var
   AuthVal: Cardinal;
@@ -109,10 +170,10 @@ end;
 
 function InitializeUninstall(): Boolean;
 var
-  ResultCode: Integer;
+  ServiceRunning: Boolean;
 begin
   Result := True;
-  if Exec(ExpandConstant('{sys}\sc.exe'), 'query {#MyServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+  if IsCoreGuardServicePresent(ServiceRunning) then
   begin
     if not IsUninstallAuthorized() then
     begin
@@ -158,31 +219,31 @@ begin
   ServiceRunningAfterStop := False;
   while WaitMs < 10000 do
   begin
-    if not Exec(ExpandConstant('{sys}\cmd.exe'), '/C tasklist /FI "IMAGENAME eq CoreGuard.Service.exe" | find /I "CoreGuard.Service.exe" >NUL', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+    if not IsCoreGuardServicePresent(ServiceRunningAfterStop) or (not ServiceRunningAfterStop) then
+    begin
+      Sleep(400);
       break;
+    end;
     Sleep(400);
     WaitMs := WaitMs + 400;
   end;
 
-  if Exec(ExpandConstant('{sys}\cmd.exe'), '/C tasklist /FI "IMAGENAME eq CoreGuard.Service.exe" | find /I "CoreGuard.Service.exe" >NUL', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
-    ServiceRunningAfterStop := True;
-
-  if ServiceRunningAfterStop then
+  if IsCoreGuardServicePresent(ServiceRunningAfterStop) and ServiceRunningAfterStop then
   begin
     Exec(ExpandConstant('{sys}\schtasks.exe'), '/Change /TN "{#MyWatchdogTaskName}" /ENABLE', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Result := 'CoreGuardService could not be stopped (Access Denied or service lock active). Authorize upgrade/uninstall or unlock Service DACL Protection before upgrading.';
+    Result := 'CoreGuardService is protected by anti-tamper lock. To upgrade cleanly without disabling protection, open CoreGuard -> Recovery & Backups (or Dashboard) -> Check for Updates -> Install Verified Update. (Or unlock "Protect CoreGuard Service Permissions" under Settings & System Locks before running Setup.)';
     exit;
   end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  ResultCode: Integer;
+  ServiceRunning: Boolean;
 begin
   if CurUninstallStep = usPostUninstall then
   begin
     // Remove ProgramData state only if CoreGuardService was cleanly deleted (i.e. not locked by anti-tamper).
-    if not Exec(ExpandConstant('{sys}\sc.exe'), 'query {#MyServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+    if not IsCoreGuardServicePresent(ServiceRunning) then
       DelTree(ExpandConstant('{commonappdata}\CoreGuard'), True, True, True);
   end;
 end;
