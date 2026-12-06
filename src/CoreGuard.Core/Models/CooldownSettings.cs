@@ -11,8 +11,8 @@ public sealed record CooldownSettings
     public static readonly TimeSpan MaximumDelay = TimeSpan.FromHours(48);
     public static readonly TimeSpan ConfirmationWindow = TimeSpan.FromHours(24);
 
-    public TimeSpan StandardDelay { get; init; } = TimeSpan.FromMinutes(15);
-    public TimeSpan CriticalMinimumDelay { get; init; } = TimeSpan.FromHours(4);
+    public TimeSpan StandardDelay { get; init; } = TimeSpan.Zero;
+    public TimeSpan CriticalMinimumDelay { get; init; } = TimeSpan.FromMinutes(15);
     public bool PermitDirectTightening { get; init; } = true;
 
     public TimeSpan EffectiveDelay(PolicyChangeSeverity severity, TimeSpan? customDelay = null)

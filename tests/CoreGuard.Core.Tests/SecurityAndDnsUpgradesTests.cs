@@ -83,7 +83,10 @@ public sealed class SecurityAndDnsUpgradesTests
     public void PolicyEngine_CustomOverrides_AllowedDomains_AndNetworkBlockedApps_EnforceAsymmetry()
     {
         var t0 = new DateTimeOffset(2026, 6, 1, 10, 0, 0, TimeSpan.Zero);
-        var engine = new PolicyEngine();
+        var engine = new PolicyEngine
+        {
+            Cooldown = new CooldownSettings { StandardDelay = TimeSpan.FromMinutes(15), CriticalMinimumDelay = TimeSpan.FromHours(4) }
+        };
 
         var rule1 = new CustomDnsOverrideRule
         {
@@ -236,7 +239,10 @@ public sealed class SecurityAndDnsUpgradesTests
     public void PolicyEngine_DelayBeforeLaunchQueue_And_ProtectAppLifecycle()
     {
         var t0 = new DateTimeOffset(2026, 6, 1, 10, 0, 0, TimeSpan.Zero);
-        var engine = new PolicyEngine();
+        var engine = new PolicyEngine
+        {
+            Cooldown = new CooldownSettings { StandardDelay = TimeSpan.FromMinutes(15), CriticalMinimumDelay = TimeSpan.FromHours(4) }
+        };
         Assert.True(engine.SetAppBlocker(
             new AppBlockerUpdateDto(NewAppGuardMode.DelayBeforeLaunch, [], [], [], FocusModeEnabled: false),
             t0).AppliedImmediately);
@@ -829,7 +835,10 @@ public sealed class SecurityAndDnsUpgradesTests
         var t0 = new DateTimeOffset(2026, 11, 28, 12, 0, 0, TimeSpan.Zero);
 
         // 1. VM Suspend/Resume (+8h same-boot jump while GetTickCount64 paused) -> rolled back when online consensus matches wall clock.
-        var vmEngine = new PolicyEngine();
+        var vmEngine = new PolicyEngine
+        {
+            Cooldown = new CooldownSettings { StandardDelay = TimeSpan.FromMinutes(15), CriticalMinimumDelay = TimeSpan.FromHours(4) }
+        };
         vmEngine.DefendClockTamper(new SystemBootClockReading("kboot-1", 10_000, t0));
         var sub = vmEngine.SubmitChange("web:domains", "Allow domain", ChangeDirection.Loosening, PolicyChangeSeverity.Standard, "{}", t0);
         var originalReady = sub.QueuedChange!.ReadyAt;
@@ -853,7 +862,10 @@ public sealed class SecurityAndDnsUpgradesTests
         Assert.Empty(vmEngine.PendingChanges);
 
         // 2. Real offline forward tamper (+2h ahead of real UTC) -> confirmed & retained until ReconcileAuthorizedClockSync fixes OS clock.
-        var cheatEngine = new PolicyEngine();
+        var cheatEngine = new PolicyEngine
+        {
+            Cooldown = new CooldownSettings { StandardDelay = TimeSpan.FromMinutes(15), CriticalMinimumDelay = TimeSpan.FromHours(4) }
+        };
         cheatEngine.DefendClockTamper(new SystemBootClockReading("kboot-2", 10_000, t0));
         cheatEngine.SubmitChange("dns:disable", "Disable DNS", ChangeDirection.Loosening, PolicyChangeSeverity.Standard, "{}", t0);
         var forgedWall = t0.AddHours(2);
@@ -1150,7 +1162,10 @@ public sealed class SecurityAndDnsUpgradesTests
     public void PolicyEngine_ScanTypedTextFields_EnforcesAsymmetricCooldown()
     {
         var t0 = new DateTimeOffset(2026, 6, 1, 10, 0, 0, TimeSpan.Zero);
-        var engine = new PolicyEngine();
+        var engine = new PolicyEngine
+        {
+            Cooldown = new CooldownSettings { StandardDelay = TimeSpan.FromMinutes(15), CriticalMinimumDelay = TimeSpan.FromHours(4) }
+        };
         Assert.True(engine.Configuration.WebFilter.ScanTypedTextFields);
 
         // Activate restrictions first so loosening queues cooldown.
@@ -1244,5 +1259,122 @@ public sealed class SecurityAndDnsUpgradesTests
         Assert.True(res.AppliedImmediately);
         Assert.True(engine.Configuration.Shields.BlockVirtualizationAndWslWhenLocked);
         Assert.Empty(engine.PendingChanges);
+    }
+
+    [Fact]
+    public void Release105_SystemCriticalProcesses_InboxWebView2_And_AutoTokenApprovals_AreNeverSelfBricked()
+    {
+        var now = new DateTimeOffset(2026, 12, 6, 12, 0, 0, TimeSpan.Zero);
+        var aggressiveConfig = new PolicyConfiguration
+        {
+            BrowserHardening = new BrowserHardeningPolicy
+            {
+                AutoDetectHeuristicBrowsers = true,
+                BlockEmbeddedWebViewApps = true
+            },
+            AppBlocker = new AppBlockerPolicy
+            {
+                NewAppGuard = NewAppGuardMode.LockCompletely,
+                BlockUnsignedOrTamperedApps = true,
+                ApprovedAppIdentifiers = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    "auto:name=customtool",
+                    @"path:C:\Tools\SafeApp.exe"
+                }
+            },
+            Shields = new ShieldProtectionPolicy
+            {
+                BlockShellsAndAdminToolsWhenLocked = true,
+                SystemTimeAndAuthProtectionEnabled = true,
+                CliSelfProtectionLevel = CliSelfProtectionLevel.Strict
+            }
+        };
+
+        // Win11 24H2 ShellHost / LockApp / LogonUI / CredentialUIBroker / TextInputHost / sshd must never be terminated.
+        Assert.False(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(201, "ShellHost", @"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\ShellHost.exe", AuthenticodeValid: false, HasWebView2Engine: true),
+            aggressiveConfig, now).ShouldTerminate);
+        Assert.False(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(202, "LockApp", @"C:\Windows\SystemApps\Microsoft.LockApp_cw5n1h2txyewy\LockApp.exe", AuthenticodeValid: false, HasWebView2Engine: true),
+            aggressiveConfig, now).ShouldTerminate);
+        Assert.False(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(203, "LogonUI", @"C:\Windows\System32\LogonUI.exe", AuthenticodeValid: false),
+            aggressiveConfig, now).ShouldTerminate);
+        Assert.False(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(204, "CredentialUIBroker", @"C:\Windows\System32\CredentialUIBroker.exe", AuthenticodeValid: false),
+            aggressiveConfig, now).ShouldTerminate);
+        Assert.False(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(205, "TextInputHost", @"C:\Windows\SystemApps\MicrosoftWindows.Client.Core_cw5n1h2txyewy\TextInputHost.exe", AuthenticodeValid: false),
+            aggressiveConfig, now).ShouldTerminate);
+        Assert.False(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(206, "sshd", @"C:\Windows\System32\OpenSSH\sshd.exe", AuthenticodeValid: true),
+            aggressiveConfig, now).ShouldTerminate);
+
+        // WindowsApps inbox UWP apps & shared EdgeWebView2 runtime must be exempt from heuristic/quarantine/WebView2 blocks.
+        Assert.False(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(207, "wt", @"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.22.0.0_arm64__8wekyb3d8bbwe\wt.exe", AuthenticodeValid: true, HasWebView2Engine: true),
+            aggressiveConfig, now).ShouldTerminate);
+        Assert.False(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(208, "msedgewebview2", @"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\131.0.0.0\msedgewebview2.exe", AuthenticodeValid: true, HasEmbeddedBrowserEngine: true, HasWebView2Engine: true),
+            aggressiveConfig, now).ShouldTerminate);
+
+        // Approved auto:name= and path: tokens exempt matching binaries even under Heuristic/NewAppGuard/WebView2.
+        Assert.False(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(209, "customtool", @"C:\Custom\customtool.exe", AuthenticodeValid: true, HasEmbeddedBrowserEngine: true, HasWebView2Engine: true),
+            aggressiveConfig, now).ShouldTerminate);
+        Assert.False(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(210, "SafeApp", @"C:\Tools\SafeApp.exe", AuthenticodeValid: true, HasEmbeddedBrowserEngine: true),
+            aggressiveConfig, now).ShouldTerminate);
+
+        // w32tm read-only /query and /resync must not spam blocks, while tamper flags remain blocked.
+        Assert.False(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(211, "w32tm", @"C:\Windows\System32\w32tm.exe", AuthenticodeValid: true, CommandLine: "w32tm /query /status"),
+            aggressiveConfig, now).ShouldTerminate);
+        Assert.False(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(212, "w32tm", @"C:\Windows\System32\w32tm.exe", AuthenticodeValid: true, CommandLine: "w32tm /resync"),
+            aggressiveConfig, now).ShouldTerminate);
+        Assert.True(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(213, "w32tm", @"C:\Windows\System32\w32tm.exe", AuthenticodeValid: true, CommandLine: "w32tm /config /syncfromflags:manual"),
+            aggressiveConfig, now).ShouldTerminate);
+    }
+
+    [Fact]
+    public void Release105_Defaults_EdgeExtensions_And_YouTubeDomainDetection_MatchSpec()
+    {
+        var cooldownDefaults = new CooldownSettings();
+        Assert.Equal(TimeSpan.Zero, cooldownDefaults.StandardDelay);
+        Assert.Equal(TimeSpan.FromMinutes(15), cooldownDefaults.CriticalMinimumDelay);
+        Assert.Equal(TimeSpan.Zero, cooldownDefaults.EffectiveDelay(PolicyChangeSeverity.Standard));
+        Assert.Equal(TimeSpan.FromMinutes(15), cooldownDefaults.EffectiveDelay(PolicyChangeSeverity.Critical));
+
+        var configDefaults = new PolicyConfiguration();
+        Assert.Equal(KeywordBlockingScope.BrowsersOnly, configDefaults.WebFilter.KeywordScope);
+
+        Assert.True(SafeSearchDnsCatalog.IsYouTubeDomain("www.youtube.com"));
+        Assert.True(SafeSearchDnsCatalog.IsYouTubeDomain("music.youtube.com"));
+        Assert.True(SafeSearchDnsCatalog.IsYouTubeDomain("youtu.be"));
+        Assert.True(SafeSearchDnsCatalog.IsYouTubeDomain("youtubei.googleapis.com"));
+        Assert.False(SafeSearchDnsCatalog.IsYouTubeDomain("www.google.com"));
+
+        var extConfig = new PolicyConfiguration
+        {
+            BrowserHardening = new BrowserHardeningPolicy
+            {
+                ManagedBrowsersEnabled = true,
+                ForcedExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    "uBlock Origin Lite",
+                    "AdGuard AdBlocker",
+                    "BlockSite",
+                    "Blocksi AI Web Filter"
+                }
+            }
+        };
+
+        var edgePlan = BrowserPolicyPayloadBuilder.BuildChromiumPlan(extConfig, ManagedBrowserKind.Edge);
+        Assert.Contains(edgePlan.ExtensionInstallForcelist, x => x == $"pdffkfellgipmhklpdmokmckkkfcopbh;{BrowserExtensionParser.EdgeUpdateUrl}");
+        Assert.Contains(edgePlan.ExtensionInstallForcelist, x => x == $"ddkjiahejlhfcafbddmgiahcphecmpfh;{BrowserExtensionParser.ChromeUpdateUrl}");
+        Assert.Contains(edgePlan.ExtensionInstallForcelist, x => x == $"eiimnmioipafcokbfikbljfdeojpcgbh;{BrowserExtensionParser.ChromeUpdateUrl}");
+        Assert.Contains(edgePlan.ExtensionInstallForcelist, x => x == $"celjchjgliegnlalhjegfcaacphgdkij;{BrowserExtensionParser.ChromeUpdateUrl}");
     }
 }

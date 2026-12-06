@@ -298,6 +298,7 @@ public sealed partial class MainViewModel : ObservableObject
     public ObservableCollection<PendingAppApprovalDisplayItem> PendingNewAppApprovals { get; } = [];
     public ObservableCollection<string> ActiveSettingsGuardRules { get; } = [];
     public ObservableCollection<RunningAppOption> RunningApps { get; } = [];
+    public ObservableCollection<RunningAppOption> FilteredFocusApps { get; } = [];
     public ObservableCollection<ForcedExtensionDisplayItem> ForcedExtensionItems { get; } = [];
     public ObservableCollection<CloudDriveLocation> DetectedCloudDrives { get; } = [];
 
@@ -450,30 +451,30 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(StandardDelayPreviewText))]
     [NotifyPropertyChangedFor(nameof(CriticalDelayPreviewText))]
-    private string _standardDelayMinutesText = "15";
+    private string _standardDelayMinutesText = "0";
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CriticalDelayPreviewText))]
-    private string _criticalDelayMinutesText = "240";
+    private string _criticalDelayMinutesText = "15";
 
     public string StandardDelayPreviewText =>
-        double.TryParse(StandardDelayMinutesText, NumberStyles.Float, CultureInfo.InvariantCulture, out var mins) && mins is >= 1 and <= 2880
+        double.TryParse(StandardDelayMinutesText, NumberStyles.Float, CultureInfo.InvariantCulture, out var mins) && mins is >= 0 and <= 2880
             ? $"= {FormatMinutesPreview(mins)}"
-            : "Enter 1–2880 minutes (up to 48 hours)";
+            : "Enter 0–2880 minutes (up to 48 hours)";
 
     public string CriticalDelayPreviewText
     {
         get
         {
             if (!double.TryParse(CriticalDelayMinutesText, NumberStyles.Float, CultureInfo.InvariantCulture, out var critMins) ||
-                critMins is < 1 or > 2880)
+                critMins is < 0 or > 2880)
             {
-                return "Enter 1–2880 minutes (up to 48 hours)";
+                return "Enter 0–2880 minutes (up to 48 hours)";
             }
 
             var text = $"= {FormatMinutesPreview(critMins)}";
             if (double.TryParse(StandardDelayMinutesText, NumberStyles.Float, CultureInfo.InvariantCulture, out var stdMins) &&
-                stdMins is >= 1 and <= 2880 &&
+                stdMins is >= 0 and <= 2880 &&
                 critMins < stdMins)
             {
                 text += $" • Effective: {FormatMinutesPreview(stdMins)} (never shorter than Standard)";
@@ -486,6 +487,11 @@ public sealed partial class MainViewModel : ObservableObject
     private static string FormatMinutesPreview(double minutes)
     {
         var rounded = Math.Round(minutes, 2);
+        if (rounded <= 0)
+        {
+            return "0 min (Immediate)";
+        }
+
         if (rounded < 60)
         {
             return $"{rounded:0.##} min";
@@ -754,7 +760,10 @@ public sealed partial class MainViewModel : ObservableObject
     };
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsBrowserDohFallbackEditable))]
     private bool _dnsEnforcementEnabled;
+
+    public bool IsBrowserDohFallbackEditable => !DnsEnforcementEnabled;
 
     [ObservableProperty]
     private bool _autoBindInterfaceDns = true;
@@ -842,7 +851,7 @@ public sealed partial class MainViewModel : ObservableObject
     private SearchEngineEnforcementMode _selectedSearchEngineMode = SearchEngineEnforcementMode.Unrestricted;
 
     [ObservableProperty]
-    private KeywordBlockingScope _selectedKeywordScope = KeywordBlockingScope.BrowsersAndApps;
+    private KeywordBlockingScope _selectedKeywordScope = KeywordBlockingScope.BrowsersOnly;
 
     // Browser Hardening (Tab 6)
     [ObservableProperty]
@@ -933,6 +942,19 @@ public sealed partial class MainViewModel : ObservableObject
     private string _appPickerSearchText = string.Empty;
 
     partial void OnAppPickerSearchTextChanged(string value) => ApplyAppPickerFilter();
+
+    [ObservableProperty]
+    private string _focusAppPickerSearchText = string.Empty;
+
+    partial void OnFocusAppPickerSearchTextChanged(string value) => ApplyFocusAppPickerFilter();
+
+    [ObservableProperty]
+    private bool _focusDistractingAppsOnly = true;
+
+    partial void OnFocusDistractingAppsOnlyChanged(bool value) => ApplyFocusAppPickerFilter();
+
+    [ObservableProperty]
+    private RunningAppOption? _selectedFocusAppPickerOption;
 
     [ObservableProperty]
     private RunningAppOption? _selectedRunningApp;
@@ -2018,11 +2040,11 @@ public sealed partial class MainViewModel : ObservableObject
     private async Task<bool> ApplyCooldownSettingsCoreAsync(CancellationToken cancellationToken)
     {
         if (!double.TryParse(StandardDelayMinutesText, NumberStyles.Float, CultureInfo.InvariantCulture, out var stdMins) ||
-            stdMins is < 1 or > 2880 ||
+            stdMins is < 0 or > 2880 ||
             !double.TryParse(CriticalDelayMinutesText, NumberStyles.Float, CultureInfo.InvariantCulture, out var critMins) ||
-            critMins is < 1 or > 2880)
+            critMins is < 0 or > 2880)
         {
-            SetFeedback("Enter Standard Delay and Critical Delay between 1 and 2880 minutes (up to 48 hours).", "Warning");
+            SetFeedback("Enter Standard Delay and Critical Delay between 0 and 2880 minutes (up to 48 hours).", "Warning");
             return false;
         }
 
@@ -2679,13 +2701,42 @@ public sealed partial class MainViewModel : ObservableObject
     private Task ApplyAppBlockerAsync(CancellationToken cancellationToken) =>
         ApplyAppBlockerCoreAsync(cancellationToken);
 
-    private Task<bool> ApplyAppBlockerCoreAsync(CancellationToken cancellationToken)
+    private async Task<bool> ApplyAppBlockerCoreAsync(CancellationToken cancellationToken)
     {
         if (BlockUnsignedOrTamperedApps &&
             !_localPolicy.Configuration.AppBlocker.BlockUnsignedOrTamperedApps &&
             !Confirm("Confirm Block Unsigned Executables", "Enabling this terminates any unsigned or binary-edited executable running outside C:\\Windows\\. Continue?"))
         {
-            return Task.FromResult(false);
+            return false;
+        }
+
+        // Auto-snapshot installed/running user apps when turning Smart Quarantine ON so existing apps aren't locked out.
+        if (SelectedNewAppGuard != NewAppGuardMode.Off &&
+            _localPolicy.Configuration.AppBlocker.NewAppGuard == NewAppGuardMode.Off)
+        {
+            var snapshotApps = await Task.Run(AppIdentityInspector.ListInstalledAndRunningApps, cancellationToken);
+            var existingApproved = SplitRulesSmart(ApprovedAppsInput);
+            var addedPaths = 0;
+            foreach (var app in snapshotApps)
+            {
+                var p = app.ExecutablePath?.Trim();
+                if (string.IsNullOrWhiteSpace(p) || p.Contains(@"\Windows\", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var token = $"path:{p}";
+                if (existingApproved.Add(token))
+                {
+                    ApprovedAppsInput = AppendTokenToInput(ApprovedAppsInput, token);
+                    addedPaths++;
+                }
+            }
+
+            if (addedPaths > 0)
+            {
+                SetFeedback($"Auto-approved {addedPaths} existing installed/running app(s) for Smart Quarantine baseline.", "Info");
+            }
         }
 
         var dto = new AppBlockerUpdateDto(
@@ -2695,7 +2746,7 @@ public sealed partial class MainViewModel : ObservableObject
             ApprovedAppIdentifiers: [.. SplitRulesSmart(ApprovedAppsInput)],
             FocusModeEnabled: FocusModeEnabled,
             BlockUnsignedOrTamperedApps: BlockUnsignedOrTamperedApps);
-        return SendMutationAsync(IpcCommandType.SetAppBlocker, dto, cancellationToken);
+        return await SendMutationAsync(IpcCommandType.SetAppBlocker, dto, cancellationToken);
     }
 
     [RelayCommand(CanExecute = nameof(CanApproveSelectedPendingNewApp))]
@@ -4253,13 +4304,53 @@ public sealed partial class MainViewModel : ObservableObject
         var list = await Task.Run(AppIdentityInspector.ListInstalledAndRunningApps);
         _allDiscoveredApps = list;
         ApplyAppPickerFilter();
+        ApplyFocusAppPickerFilter();
     }
+
+    private static readonly string[] DistractingAppTokens =
+    [
+        "discord", "steam", "epicgames", "battle.net", "riot", "origin", "ea ", "ubisoft",
+        "spotify", "twitch", "netflix", "telegram", "whatsapp", "slack", "reddit", "tiktok",
+        "instagram", "vlc", "roblox", "minecraft", "chrome", "msedge", "firefox", "brave", "opera"
+    ];
 
     private void ApplyAppPickerFilter()
     {
         var prevPath = SelectedRunningApp?.ExecutablePath;
-        var query = AppPickerSearchText.Trim();
+        var filtered = FilterDiscoveredApps(AppPickerSearchText, distractingOnly: false);
+        SyncCollection(RunningApps, filtered, a => a.ExecutablePath, StringComparer.OrdinalIgnoreCase);
+        if (prevPath is not null)
+        {
+            SelectedRunningApp = RunningApps.FirstOrDefault(a =>
+                string.Equals(a.ExecutablePath, prevPath, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    private void ApplyFocusAppPickerFilter()
+    {
+        var prevPath = SelectedFocusAppPickerOption?.ExecutablePath;
+        var filtered = FilterDiscoveredApps(FocusAppPickerSearchText, distractingOnly: FocusDistractingAppsOnly);
+        SyncCollection(FilteredFocusApps, filtered, a => a.ExecutablePath, StringComparer.OrdinalIgnoreCase);
+        if (prevPath is not null)
+        {
+            SelectedFocusAppPickerOption = FilteredFocusApps.FirstOrDefault(a =>
+                string.Equals(a.ExecutablePath, prevPath, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    private List<RunningAppOption> FilterDiscoveredApps(string searchQuery, bool distractingOnly)
+    {
         IEnumerable<RunningAppOption> source = _allDiscoveredApps;
+        if (distractingOnly)
+        {
+            source = source.Where(a =>
+            {
+                var hay = $"{a.DisplayLabel} {a.ProcessName} {a.ExecutablePath}";
+                return DistractingAppTokens.Any(tok => hay.Contains(tok, StringComparison.OrdinalIgnoreCase));
+            });
+        }
+
+        var query = searchQuery.Trim();
         if (!string.IsNullOrWhiteSpace(query))
         {
             var terms = query.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -4270,13 +4361,37 @@ public sealed partial class MainViewModel : ObservableObject
             });
         }
 
-        var filtered = source.ToList();
-        SyncCollection(RunningApps, filtered, a => a.ExecutablePath, StringComparer.OrdinalIgnoreCase);
-        if (prevPath is not null)
+        return source.ToList();
+    }
+
+    public bool ConfirmNetworkBlockForPath(string executablePath)
+    {
+        var name = System.IO.Path.GetFileName(executablePath);
+        return Confirm(
+            "Confirm Network Firewall Block",
+            $"Block all internet access for:\n\n{name}\n{executablePath}\n\nAdd to WFP Network Blocklist now?");
+    }
+
+    [RelayCommand]
+    private async Task AddSelectedFocusAppAsync()
+    {
+        if (SelectedFocusAppPickerOption is null)
         {
-            SelectedRunningApp = RunningApps.FirstOrDefault(a =>
-                string.Equals(a.ExecutablePath, prevPath, StringComparison.OrdinalIgnoreCase));
+            SetFeedback("Select or pick an app first.", "Warning");
+            return;
         }
+
+        await AddFocusBlockedFromPathAsync(SelectedFocusAppPickerOption.ExecutablePath);
+    }
+
+    public async Task AddFocusBlockedFromPathAsync(string executablePath)
+    {
+        var info = await Task.Run(() => AppIdentityInspector.InspectExecutable(executablePath));
+        var token = info is not null
+            ? AppIdentityInspector.BuildRuleToken(info, AppIdentityRuleMode.AutoSmartIdentity)
+            : $"path:{executablePath.Trim()}";
+        FocusBlockedAppsInput = AppendTokenToInput(FocusBlockedAppsInput, token);
+        SetFeedback($"Added '{System.IO.Path.GetFileName(executablePath)}' to Focus-Session Blocked Apps. Click 'Apply Focus Mode Settings' to save.", "Info");
     }
 
     public async Task InspectAppExecutableAsync(string executablePath)

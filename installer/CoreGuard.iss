@@ -1,11 +1,11 @@
 ; CoreGuard for Windows — Production Inno Setup 6 Installer Script
 ; Compiles on Windows with Inno Setup 6:
-;   ISCC.exe /DMyAppVersion=1.0.4 /DMyAppRid=win-x64 installer\CoreGuard.iss
-;   ISCC.exe /DMyAppVersion=1.0.4 /DMyAppRid=win-arm64 installer\CoreGuard.iss
-;   ISCC.exe /DMyAppVersion=1.0.4 /DMyAppRid=win-x86 installer\CoreGuard.iss
+;   ISCC.exe /DMyAppVersion=1.0.5 /DMyAppRid=win-x64 installer\CoreGuard.iss
+;   ISCC.exe /DMyAppVersion=1.0.5 /DMyAppRid=win-arm64 installer\CoreGuard.iss
+;   ISCC.exe /DMyAppVersion=1.0.5 /DMyAppRid=win-x86 installer\CoreGuard.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.4"
+  #define MyAppVersion "1.0.5"
 #endif
 
 #ifndef MyAppRid

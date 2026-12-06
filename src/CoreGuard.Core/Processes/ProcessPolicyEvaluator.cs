@@ -284,7 +284,9 @@ public static class ProcessPolicyEvaluator
             if (config.BrowserHardening.AutoDetectHeuristicBrowsers &&
                 proc.HasEmbeddedBrowserEngine &&
                 !isAllowedManaged &&
-                MatchesConfiguredApps(null, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers, isAllowlist: true) is null)
+                !IsWindowsSystemExecutablePath(proc.ExecutablePath) &&
+                !(config.WebFilter.AutoTrustSafeWindowsApps && IsSafeMicrosoftInboxWebViewApp(proc, canonicalTokens)) &&
+                MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers, isAllowlist: true) is null)
             {
                 return new ProcessEnforcementDecision(
                     true,
@@ -389,7 +391,8 @@ public static class ProcessPolicyEvaluator
 
         // 9. Smart Quarantine (New App Guard): blocks non-OS user-space apps outside approved baseline.
         if (config.AppBlocker.NewAppGuard != NewAppGuardMode.Off &&
-            !IsWindowsSystemExecutablePath(proc.ExecutablePath))
+            !IsWindowsSystemExecutablePath(proc.ExecutablePath) &&
+            !(config.WebFilter.AutoTrustSafeWindowsApps && IsSafeMicrosoftInboxWebViewApp(proc, canonicalTokens)))
         {
             var isApproved = MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers, isAllowlist: true) is not null;
             var isAllowedManagedBrowser = IsAuthenticManagedBrowserProcess(proc, config.BrowserHardening.AllowedManagedBrowsers, canonicalTokens);
@@ -657,6 +660,13 @@ public static class ProcessPolicyEvaluator
             {
                 return hashMatch || signerMatch;
             }
+
+            if (string.IsNullOrEmpty(pathPattern) && !string.IsNullOrEmpty(nameToken))
+            {
+                var canon = PolicyConfiguration.CanonicalAppToken(nameToken);
+                return rawCandidates.Any(c => string.Equals(c, nameToken, StringComparison.OrdinalIgnoreCase)) ||
+                       (!string.IsNullOrEmpty(canon) && canonicalTokens.Contains(canon));
+            }
         }
         else if (hashMatch || signerMatch)
         {
@@ -764,8 +774,19 @@ public static class ProcessPolicyEvaluator
                 BlockedEventKind.TamperAttempt);
         }
 
+        var isW32TmTamper =
+            lowerCmd.Contains("w32tm", StringComparison.Ordinal) &&
+            (lowerCmd.Contains("/unregister", StringComparison.Ordinal) ||
+             lowerCmd.Contains("-unregister", StringComparison.Ordinal) ||
+             lowerCmd.Contains("/config", StringComparison.Ordinal) ||
+             lowerCmd.Contains("-config", StringComparison.Ordinal) ||
+             lowerCmd.Contains("/disable", StringComparison.Ordinal) ||
+             lowerCmd.Contains("-disable", StringComparison.Ordinal) ||
+             lowerCmd.Contains("syncfromflags:no", StringComparison.Ordinal) ||
+             lowerCmd.Contains("/manualpeerlist", StringComparison.Ordinal));
+
         if (config.Shields.SystemTimeAndAuthProtectionEnabled &&
-            (lowerCmd.Contains("w32tm", StringComparison.Ordinal) ||
+            (isW32TmTamper ||
              lowerCmd.Contains("tzutil", StringComparison.Ordinal) ||
              lowerCmd.Contains("set-timezone", StringComparison.Ordinal) ||
              lowerCmd.Contains("timedate.cpl", StringComparison.Ordinal) ||
@@ -885,6 +906,22 @@ public static class ProcessPolicyEvaluator
         var inLocalMicrosoftOneDrive =
             normalized.Contains(@"\AppData\Local\Microsoft\OneDrive\", StringComparison.OrdinalIgnoreCase);
 
+        // Windows 10/11 C:\Windows\SystemApps\ (SearchHost, StartMenuExperienceHost, ShellHost, LockApp, etc.)
+        if (IsWindowsSystemExecutablePath(normalized) &&
+            normalized.Contains(@"\SystemApps\", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // Authentic Microsoft Edge WebView2 runtime under Program Files (used by Start Menu, Widgets, Lock Screen, Office)
+        if (inMicrosoftProgramFiles &&
+            normalized.Contains(@"\Microsoft\EdgeWebView\", StringComparison.OrdinalIgnoreCase) &&
+            canonicalTokens.Contains("msedgewebview2") &&
+            proc.AuthenticodeValid != false)
+        {
+            return true;
+        }
+
         if (!inWindowsApps && !inMicrosoftProgramFiles && !inLocalMicrosoftOneDrive)
         {
             return false;
@@ -904,7 +941,10 @@ public static class ProcessPolicyEvaluator
 
         if (inWindowsApps && proc.AuthenticodeValid != false)
         {
-            var remainder = normalized[windowsAppsPrefixSuffix.Length..];
+            var idx = normalized.IndexOf(windowsAppsPrefixSuffix, StringComparison.OrdinalIgnoreCase);
+            var remainder = idx >= 0
+                ? normalized[(idx + windowsAppsPrefixSuffix.Length)..]
+                : normalized;
             var slashIdx = remainder.IndexOf('\\');
             var packageFolder = slashIdx > 0 ? remainder[..slashIdx] : remainder;
             var familyOrFolder = !string.IsNullOrWhiteSpace(proc.PackageFamilyName)

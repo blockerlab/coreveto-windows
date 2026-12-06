@@ -55,6 +55,30 @@ public static partial class SafeSearchDnsCatalog
         "youtube-nocookie.com", "www.youtube-nocookie.com", "youtu.be"
     };
 
+    public static bool IsYouTubeDomain(string qname)
+    {
+        var normalized = qname.Trim().TrimEnd('.').ToLowerInvariant();
+        if (string.IsNullOrEmpty(normalized))
+        {
+            return false;
+        }
+
+        if (YouTubeDomains.Contains(normalized))
+        {
+            return true;
+        }
+
+        foreach (var yt in YouTubeDomains)
+        {
+            if (normalized.EndsWith("." + yt, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public static bool IsSafeSearchOrYouTubeHost(string qname)
     {
         var normalized = qname.Trim().TrimEnd('.').ToLowerInvariant();

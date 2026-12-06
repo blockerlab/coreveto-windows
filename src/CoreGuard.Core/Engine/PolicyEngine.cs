@@ -634,10 +634,24 @@ public sealed class PolicyEngine
             return new ChangeSubmissionResult(true, null, "Web & Keyword Filter applied immediately.");
         }
 
+        var adultWebFilterLoosened =
+            coreGuardLoosened ||
+            (!current.AllowlistExemptsKeywords && normalized.AllowlistExemptsKeywords) ||
+            normalized.KeywordScope < current.KeywordScope ||
+            normalized.SearchEngineMode < current.SearchEngineMode ||
+            (current.SearchEngineMode != SearchEngineEnforcementMode.Unrestricted &&
+             normalized.ApprovedSearchEngineIds.Any(id => !current.ApprovedSearchEngineIds.Contains(id))) ||
+            current.BlockedDomains.Any(d => !normalized.BlockedDomains.Contains(d)) ||
+            current.BlockedKeywords.Any(k => !normalized.BlockedKeywords.Contains(k)) ||
+            normalized.IgnoredKeywords.Any(k => !current.IgnoredKeywords.Contains(k)) ||
+            normalized.AllowedWebPatterns.Any(a => !current.AllowedWebPatterns.Contains(a)) ||
+            current.EnabledCategoryPacks.Any(p => !normalized.EnabledCategoryPacks.Contains(p)) ||
+            mixedLoosened;
+
         return QueuePending(
             "web.filter",
             "Relax Web & Keyword Filter rules",
-            coreGuardLoosened ? PolicyChangeSeverity.Critical : PolicyChangeSeverity.Standard,
+            adultWebFilterLoosened ? PolicyChangeSeverity.Critical : PolicyChangeSeverity.Standard,
             JsonSerializer.Serialize(normalized, PolicyEngineJson.Options),
             now);
     }

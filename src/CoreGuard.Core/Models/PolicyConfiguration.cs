@@ -252,7 +252,7 @@ public sealed record WebFilterPolicy
     public bool SafeSearchEnforced { get; init; }
     public bool HostsProtectionEnabled { get; init; }
     public HashSet<BlocklistCategoryPack> EnabledCategoryPacks { get; init; } = [];
-    public KeywordBlockingScope KeywordScope { get; init; } = KeywordBlockingScope.BrowsersAndApps;
+    public KeywordBlockingScope KeywordScope { get; init; } = KeywordBlockingScope.BrowsersOnly;
     public SearchEngineEnforcementMode SearchEngineMode { get; init; } = SearchEngineEnforcementMode.Unrestricted;
     public HashSet<string> ApprovedSearchEngineIds { get; init; } =
         new(SearchEngineCatalog.DefaultApprovedEngineIds, StringComparer.OrdinalIgnoreCase);
@@ -899,7 +899,11 @@ public sealed record PolicyConfiguration
         "coreguard", "coreguardapp", "coreguardservice", "coreguardagent",
         "explorer", "csrss", "smss", "wininit", "winlogon", "services", "lsass",
         "svchost", "dwm", "conhost", "sihost", "ctfmon", "fontdrvhost", "runtimebroker",
-        "searchhost", "startmenuexperiencehost", "shellexperiencehost", "msmpeng"
+        "searchhost", "startmenuexperiencehost", "shellexperiencehost", "shellhost",
+        "lockapp", "logonui", "credentialuibroker", "textinputhost", "applicationframehost",
+        "taskhostw", "dllhost", "backgroundtaskhost", "systemsettings", "smartscreen",
+        "securityhealthservice", "securityhealthsystray", "sshd", "useroobebroker",
+        "ngciso", "bioiso", "audiodg", "spoolsv", "werfault", "msmpeng"
     };
 
     public DnsPolicy Dns { get; init; } = new();

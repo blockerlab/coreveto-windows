@@ -573,7 +573,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnBrowseNetworkBlockedAppClick(object sender, RoutedEventArgs e)
+    private async void OnBrowseNetworkBlockedAppClick(object sender, RoutedEventArgs e)
     {
         try
         {
@@ -585,11 +585,157 @@ public partial class MainWindow : Window
             if (dlg.ShowDialog() == Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.FileName))
             {
                 _viewModel.NetworkBlockedAppPathInput = dlg.FileName;
+                if (_viewModel.ConfirmNetworkBlockForPath(dlg.FileName))
+                {
+                    await _viewModel.AddNetworkBlockedAppCommand.ExecuteAsync(null);
+                }
             }
         }
         catch (Exception ex)
         {
             _viewModel.ReportUiError(ex);
+        }
+    }
+
+    private async void OnPickWindowNetworkBlockedAppClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var exePath = await TryPickWindowExecutableAsync("network blocklist");
+            if (string.IsNullOrWhiteSpace(exePath))
+            {
+                return;
+            }
+
+            _viewModel.NetworkBlockedAppPathInput = exePath;
+            if (_viewModel.ConfirmNetworkBlockForPath(exePath))
+            {
+                await _viewModel.AddNetworkBlockedAppCommand.ExecuteAsync(null);
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
+    }
+
+    private async void OnPickWindowPickedAppExeClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var exePath = await TryPickWindowExecutableAsync("App Blocker rule");
+            if (!string.IsNullOrWhiteSpace(exePath))
+            {
+                await _viewModel.InspectAppExecutableAsync(exePath);
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
+    }
+
+    private async void OnPickWindowFocusBlockedAppClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var exePath = await TryPickWindowExecutableAsync("Focus-Session blocklist");
+            if (!string.IsNullOrWhiteSpace(exePath))
+            {
+                await _viewModel.AddFocusBlockedFromPathAsync(exePath);
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
+    }
+
+    private async void OnAddSelectedNetworkAppClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (_viewModel.SelectedRunningApp is null)
+            {
+                _viewModel.SetPickerStatusMessage("Select an installed or running app from the dropdown first.", "Warning");
+                return;
+            }
+
+            var path = _viewModel.SelectedRunningApp.ExecutablePath;
+            _viewModel.NetworkBlockedAppPathInput = path;
+            if (_viewModel.ConfirmNetworkBlockForPath(path))
+            {
+                await _viewModel.AddNetworkBlockedAppCommand.ExecuteAsync(null);
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
+    }
+
+    private async Task<string?> TryPickWindowExecutableAsync(string targetPurpose)
+    {
+        var previousState = WindowState;
+        _viewModel.SetPickerStatusMessage($"Click any open app window within 8 seconds to capture its .exe for {targetPurpose} (press Esc to cancel)...", "Info");
+        WindowState = WindowState.Minimized;
+        try
+        {
+            // Wait until initial click releases.
+            var releaseDeadline = Environment.TickCount64 + 1000;
+            while ((GetAsyncKeyState(0x01) & 0x8000) != 0 && Environment.TickCount64 < releaseDeadline)
+            {
+                await Task.Delay(30);
+            }
+
+            var deadline = Environment.TickCount64 + 8000;
+            while (Environment.TickCount64 < deadline)
+            {
+                if ((GetAsyncKeyState(0x1B) & 0x8000) != 0) // VK_ESCAPE
+                {
+                    _viewModel.SetPickerStatusMessage("Window selection cancelled.", "Info");
+                    return null;
+                }
+
+                if ((GetAsyncKeyState(0x01) & 0x8000) != 0) // VK_LBUTTON
+                {
+                    if (GetCursorPos(out var pt))
+                    {
+                        var hwnd = WindowFromPoint(pt);
+                        var root = hwnd != 0 ? GetAncestor(hwnd, 2) : 0;
+                        var target = root != 0 ? root : hwnd;
+                        if (target != 0 &&
+                            GetWindowThreadProcessId(target, out var pid) != 0 &&
+                            pid > 4 &&
+                            pid != Environment.ProcessId)
+                        {
+                            try
+                            {
+                                using var proc = System.Diagnostics.Process.GetProcessById((int)pid);
+                                var path = proc.MainModule?.FileName;
+                                if (!string.IsNullOrWhiteSpace(path))
+                                {
+                                    return path;
+                                }
+                            }
+                            catch
+                            {
+                                // Access denied or exited.
+                            }
+                        }
+                    }
+                }
+
+                await Task.Delay(45);
+            }
+
+            _viewModel.SetPickerStatusMessage("Timed out waiting for window click.", "Warning");
+            return null;
+        }
+        finally
+        {
+            WindowState = previousState == WindowState.Minimized ? WindowState.Normal : previousState;
+            Activate();
         }
     }
 
@@ -929,4 +1075,26 @@ public partial class MainWindow : Window
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(nint hwnd, int attr, ref uint attrValue, int attrSize);
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out WinPoint lpPoint);
+
+    [DllImport("user32.dll")]
+    private static extern nint WindowFromPoint(WinPoint point);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetAncestor(nint hwnd, uint gaFlags);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WinPoint
+    {
+        public int X;
+        public int Y;
+    }
 }

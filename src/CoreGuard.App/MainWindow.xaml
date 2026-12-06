@@ -610,7 +610,7 @@
                                         <Button DockPanel.Dock="Right"
                                                 Style="{StaticResource CoreGuardInfoButtonStyle}"
                                                 Click="OnInfoButtonClick"
-                                                Tag="Both delays are entered in minutes (1–2,880 min = up to 48 hours).&#x0a;• Immediate Tightening: Adding stronger rules takes effect in 0s.&#x0a;• Standard Delay: Waiting period before removing everyday domain, keyword, app, schedule, or offline firewall rules.&#x0a;• Critical Delay: Minimum waiting floor (always at least as long as Standard Delay) before weakening DNS/Firewall, Browser Hardening, SafeSearch, Category Packs, System Shields, Passcode, Cooldowns, Protected Files, or Uninstalling." />
+                                                Tag="Both delays are entered in minutes (0–2,880 min = up to 48 hours; 0 = immediate).&#x0a;• Immediate Tightening: Adding stronger rules takes effect in 0s.&#x0a;• Standard Delay (Default: 0 min): Waiting period before removing productivity/app/schedule rules so you can troubleshoot freely.&#x0a;• Critical Delay (Default: 15 min): Minimum waiting floor (always at least as long as Standard Delay) before weakening adult/web filters, Search/Keyword scope, DNS/Firewall, Browser Hardening, System Shields, Passcode, Cooldowns, Protected Files, or Uninstalling." />
                                         <TextBlock Text="Two-Tier Cooldown Delays" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
                                     </DockPanel>
                                     <TextBlock Text="Adding stricter blocks takes effect right away, while weakening rules enters the Pending Cooldown queue above."
@@ -1666,10 +1666,27 @@
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
                                         <ui:TextBox Grid.Column="0" PlaceholderText="C:\Program Files\App\app.exe" Text="{Binding NetworkBlockedAppPathInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0" />
-                                        <ui:Button Grid.Column="1" Content="Browse..." Appearance="Secondary" Click="OnBrowseNetworkBlockedAppClick" Margin="0,0,8,0" />
-                                        <ui:Button Grid.Column="2" Content="Block App Network" Appearance="Primary" Command="{Binding AddNetworkBlockedAppCommand}" />
+                                        <ui:Button Grid.Column="1" Content="Pick Window..." Appearance="Secondary" Click="OnPickWindowNetworkBlockedAppClick" Margin="0,0,8,0" ToolTip="Click any visible app window to select its .exe and confirm adding to Network Blocklist" />
+                                        <ui:Button Grid.Column="2" Content="Browse..." Appearance="Secondary" Click="OnBrowseNetworkBlockedAppClick" Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="3" Content="Block App Network" Appearance="Primary" Command="{Binding AddNetworkBlockedAppCommand}" />
+                                    </Grid>
+                                    <Grid Margin="0,0,0,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <ComboBox Grid.Column="0"
+                                                  ItemsSource="{Binding RunningApps}"
+                                                  DisplayMemberPath="DisplayLabel"
+                                                  SelectedItem="{Binding SelectedRunningApp}"
+                                                  AutomationProperties.Name="Pick Installed or Running App for Network Block"
+                                                  Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="1" Content="Refresh" Appearance="Secondary" Command="{Binding RefreshRunningAppsCommand}" Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="2" Content="Block Selected App..." Appearance="Secondary" Click="OnAddSelectedNetworkAppClick" />
                                     </Grid>
                                     <Grid Margin="0,0,0,8">
                                         <ListBox ItemsSource="{Binding NetworkBlockedApps}"
@@ -2096,8 +2113,8 @@
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
-                                        <CheckBox Grid.Column="0" IsChecked="{Binding ForceBrowserDoH}" AutomationProperties.Name="Use Provider DoH Template Inside Browsers (Fallback When Loopback DNS Is Off)" Margin="0,0,8,0">
-                                            <TextBlock Text="Use Provider DoH Template Inside Browsers (Fallback When Loopback DNS Is Off)" TextWrapping="Wrap" />
+                                        <CheckBox Grid.Column="0" IsChecked="{Binding ForceBrowserDoH}" IsEnabled="{Binding IsBrowserDohFallbackEditable}" AutomationProperties.Name="Use Provider DoH Template Inside Browsers (Fallback When Loopback DNS Is Off)" Margin="0,0,8,0">
+                                            <TextBlock Text="Use Provider DoH Template Inside Browsers (Fallback When Loopback DNS Is Off — Disabled Automatically While Loopback DNS Is Active)" TextWrapping="Wrap" />
                                         </CheckBox>
                                         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                                             <Border Style="{StaticResource AdvancedBadgeBorderStyle}"><TextBlock Text="ADVANCED" Style="{StaticResource AdvancedBadgeTextStyle}" /></Border>
@@ -2238,6 +2255,7 @@
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
                                         <ComboBox Grid.Column="0"
                                                   ItemsSource="{Binding RunningApps}"
@@ -2246,7 +2264,8 @@
                                                   AutomationProperties.Name="Pick Installed or Running App"
                                                   Margin="0,0,8,0" />
                                         <ui:Button Grid.Column="1" Content="Refresh" Appearance="Secondary" Command="{Binding RefreshRunningAppsCommand}" Margin="0,0,8,0" />
-                                        <ui:Button Grid.Column="2" Content="Browse .exe..." Appearance="Secondary" Click="OnBrowsePickedAppExeClick" />
+                                        <ui:Button Grid.Column="2" Content="Pick Window..." Appearance="Secondary" Click="OnPickWindowPickedAppExeClick" Margin="0,0,8,0" ToolTip="Click any visible app window on your screen to inspect its executable" />
+                                        <ui:Button Grid.Column="3" Content="Browse .exe..." Appearance="Secondary" Click="OnBrowsePickedAppExeClick" />
                                     </Grid>
                                     <UniformGrid Columns="2" Margin="0,0,0,4">
                                         <StackPanel Margin="0,0,8,0">
@@ -2386,9 +2405,35 @@
                                     <CheckBox Content="Enable Focus Mode App Blocking" IsChecked="{Binding FocusModeEnabled}" />
                                     <TextBlock Text="Blocks the apps below while Focus Mode, a Commitment Lock, or a scheduled Focus window is active."
                                                Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+                                    <TextBlock Text="Search Installed / Running Apps for Focus Blocklist" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,4,0,4" />
+                                    <Grid Margin="0,0,0,6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <ui:TextBox Grid.Column="0" PlaceholderText="Search apps (e.g., spotify, steam, discord, chrome)..." Text="{Binding FocusAppPickerSearchText, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0" />
+                                        <CheckBox Grid.Column="1" Content="Distracting Apps Only" IsChecked="{Binding FocusDistractingAppsOnly}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="2" Content="Refresh" Appearance="Secondary" Command="{Binding RefreshRunningAppsCommand}" />
+                                    </Grid>
+                                    <Grid Margin="0,0,0,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <ComboBox Grid.Column="0"
+                                                  ItemsSource="{Binding FilteredFocusApps}"
+                                                  DisplayMemberPath="DisplayLabel"
+                                                  SelectedItem="{Binding SelectedFocusAppPickerOption}"
+                                                  AutomationProperties.Name="Select App to Add to Focus Blocklist"
+                                                  Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="1" Content="+ Add Selected" Appearance="Secondary" Command="{Binding AddSelectedFocusAppCommand}" Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="2" Content="Pick Window..." Appearance="Secondary" Click="OnPickWindowFocusBlockedAppClick" />
+                                    </Grid>
                                     <TextBlock Text="Focus-Session Blocked Apps (comma-separated auto:/signer:/sha256:/path: or names)" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,4,0,4" />
                                     <ui:TextBox PlaceholderText="spotify, slack, discord" Text="{Binding FocusBlockedAppsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,4" />
-                                    <TextBlock Text="You can also search and add installed apps directly to this list using the '+ Focus Blocked' button on the App Blocker tab."
+                                    <TextBlock Text="Use the searchable picker or Pick Window above (or '+ Focus Blocked' on the App Blocker tab) to add apps safely."
                                                Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,10" />
                                     <ui:Button Content="Apply Focus Mode Settings" Appearance="Primary" Command="{Binding ApplyAppBlockerCommand}" />
                                 </StackPanel>

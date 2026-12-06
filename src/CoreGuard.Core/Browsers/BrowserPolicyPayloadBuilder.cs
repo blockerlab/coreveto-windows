@@ -246,11 +246,7 @@ public static class BrowserPolicyPayloadBuilder
                 switch (parsed.FriendlyName)
                 {
                     case "uBlock Origin Lite":
-                        AddForcedChromiumExt(
-                            browserKind == ManagedBrowserKind.Edge
-                                ? "ddkjannfhhnihujecfhbmklehcfjeoed"
-                                : "ddkjiahejlhfcafbddmgiahcphecmpfh",
-                            chromiumUpdateUrl);
+                        AddForcedChromiumExt("ddkjiahejlhfcafbddmgiahcphecmpfh", BrowserExtensionParser.ChromeUpdateUrl);
                         break;
                     case "uBlock Origin":
                         // Chrome deprecated MV2 uBlock Origin; map Chrome to uBlock Origin Lite automatically.
@@ -274,19 +270,23 @@ public static class BrowserPolicyPayloadBuilder
                         }
                         break;
                     case "AdGuard AdBlocker":
-                        AddForcedChromiumExt("bgnkhhnnamicmpeenaelnjfhikgbkllg", chromiumUpdateUrl);
+                        AddForcedChromiumExt(
+                            browserKind == ManagedBrowserKind.Edge
+                                ? "pdffkfellgipmhklpdmokmckkkfcopbh"
+                                : "bgnkhhnnamicmpeenaelnjfhikgbkllg",
+                            chromiumUpdateUrl);
                         break;
                     case "BlockSite":
-                        AddForcedChromiumExt("eiimnmioipafcokbfikbljfdeojpcgbh", chromiumUpdateUrl);
+                        AddForcedChromiumExt("eiimnmioipafcokbfikbljfdeojpcgbh", BrowserExtensionParser.ChromeUpdateUrl);
                         break;
                     case "Blocksi AI Web Filter":
-                        AddForcedChromiumExt("celjchjgliegnlalhjegfcaacphgdkij", chromiumUpdateUrl);
+                        AddForcedChromiumExt("celjchjgliegnlalhjegfcaacphgdkij", BrowserExtensionParser.ChromeUpdateUrl);
                         break;
                 }
             }
             else if (parsed.ExtensionId is { } extId &&
                      parsed.UpdateUrl is { } updateUrl &&
-                     ((parsed.Store == ExtensionStoreKind.ChromeWebStore && browserKind != ManagedBrowserKind.Edge) ||
+                     (parsed.Store == ExtensionStoreKind.ChromeWebStore ||
                       (parsed.Store == ExtensionStoreKind.EdgeAddons && browserKind == ManagedBrowserKind.Edge)))
             {
                 AddForcedChromiumExt(extId, updateUrl);

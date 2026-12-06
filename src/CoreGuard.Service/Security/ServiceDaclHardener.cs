@@ -32,6 +32,7 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
     private bool? _lastSafeBootState;
     private bool? _lastSafeBootHardened;
     private bool? _lastInstallDirHardened;
+    private bool? _lastWatchdogHardened;
 
     public void InvalidateCache()
     {
@@ -39,6 +40,7 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
         _lastSafeBootState = null;
         _lastSafeBootHardened = null;
         _lastInstallDirHardened = null;
+        _lastWatchdogHardened = null;
     }
 
     public void Reconcile(ShieldProtectionPolicy shields, bool isUninstallAuthorized)
@@ -77,6 +79,8 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
                 _lastSafeBootHardened = wantSafeBootHardened;
             }
         }
+
+        ReconcileWatchdogScheduledTask(hardenAcl: shouldHarden, isUninstallAuthorized: isUninstallAuthorized);
     }
 
     private unsafe bool ApplyServiceDacl(string sddl, bool hardenOwner)
@@ -309,12 +313,48 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
                 }
                 else
                 {
-                    if (!acl.AreAccessRulesProtected) continue;
-                    acl.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
-                    foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+                    // Propagate inheritance reset to child subdirectories (e.g. App\cs) so unlocked upgrades never hit Access Denied.
+                    var dirsToReset = new List<string> { sub };
+                    try
                     {
-                        acl.RemoveAccessRule(rule);
+                        dirsToReset.AddRange(Directory.EnumerateDirectories(sub, "*", SearchOption.AllDirectories));
                     }
+                    catch
+                    {
+                        // Best effort enumeration.
+                    }
+
+                    foreach (var dirPath in dirsToReset)
+                    {
+                        try
+                        {
+                            var childInfo = new DirectoryInfo(dirPath);
+                            var childAcl = childInfo.GetAccessControl();
+                            var changed = false;
+                            if (childAcl.AreAccessRulesProtected)
+                            {
+                                childAcl.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
+                                changed = true;
+                            }
+
+                            foreach (FileSystemAccessRule rule in childAcl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+                            {
+                                childAcl.RemoveAccessRule(rule);
+                                changed = true;
+                            }
+
+                            if (changed)
+                            {
+                                childInfo.SetAccessControl(childAcl);
+                            }
+                        }
+                        catch
+                        {
+                            // Best-effort child reset.
+                        }
+                    }
+
+                    continue;
                 }
 
                 info.SetAccessControl(acl);
@@ -323,6 +363,86 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
         catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException or IOException or PrivilegeNotHeldException)
         {
             logger.LogDebug(ex, "Skipping install directory ACL hardening.");
+        }
+    }
+
+    private void ReconcileWatchdogScheduledTask(bool hardenAcl, bool isUninstallAuthorized)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        try
+        {
+            var baseDir = Path.GetFullPath(AppContext.BaseDirectory)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var installRoot = Directory.GetParent(baseDir)?.FullName;
+            var serviceExe = Path.Combine(baseDir, "CoreGuard.Service.exe");
+            var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            var pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+            var underProgramFiles = !string.IsNullOrWhiteSpace(installRoot) &&
+                ((!string.IsNullOrWhiteSpace(pf) && installRoot.StartsWith(pf, StringComparison.OrdinalIgnoreCase)) ||
+                 (!string.IsNullOrWhiteSpace(pf86) && installRoot.StartsWith(pf86, StringComparison.OrdinalIgnoreCase)));
+            if (!underProgramFiles || !File.Exists(serviceExe))
+            {
+                return;
+            }
+
+            var tasksDir = Path.Combine(Environment.SystemDirectory, "Tasks");
+            var taskFilePath = Path.Combine(tasksDir, "CoreGuardServiceWatchdog");
+
+            if (!isUninstallAuthorized && !File.Exists(taskFilePath))
+            {
+                var schtasks = Path.Combine(Environment.SystemDirectory, "schtasks.exe");
+                using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = schtasks,
+                    Arguments = $"/Create /F /RU SYSTEM /SC MINUTE /MO 5 /TN \"CoreGuardServiceWatchdog\" /TR \"\\\"{serviceExe}\\\" --ensure-running\"",
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                });
+                proc?.WaitForExit(8000);
+                _lastWatchdogHardened = null;
+                logger.LogWarning("Self-healed missing CoreGuardServiceWatchdog scheduled task.");
+            }
+
+            if (File.Exists(taskFilePath) && _lastWatchdogHardened != hardenAcl)
+            {
+                var fi = new FileInfo(taskFilePath);
+                var acl = fi.GetAccessControl();
+                if (hardenAcl)
+                {
+                    var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+                    var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+                    var usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+                    acl.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+                    foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+                    {
+                        acl.RemoveAccessRule(rule);
+                    }
+                    acl.SetAccessRule(new FileSystemAccessRule(systemSid, FileSystemRights.FullControl, AccessControlType.Allow));
+                    acl.SetAccessRule(new FileSystemAccessRule(adminsSid, FileSystemRights.ReadAndExecute, AccessControlType.Allow));
+                    acl.SetAccessRule(new FileSystemAccessRule(usersSid, FileSystemRights.ReadAndExecute, AccessControlType.Allow));
+                }
+                else
+                {
+                    acl.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
+                    foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+                    {
+                        acl.RemoveAccessRule(rule);
+                    }
+                }
+
+                fi.SetAccessControl(acl);
+                _lastWatchdogHardened = hardenAcl;
+            }
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException or IOException or PrivilegeNotHeldException)
+        {
+            logger.LogDebug(ex, "Skipping CoreGuardServiceWatchdog task protection.");
         }
     }
 }

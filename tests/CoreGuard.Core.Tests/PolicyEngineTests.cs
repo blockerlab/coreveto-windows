@@ -55,7 +55,10 @@ public sealed class PolicyEngineTests
     [Fact]
     public void DuplicateLooseningSubmission_ReturnsExistingPendingChange()
     {
-        var engine = new PolicyEngine();
+        var engine = new PolicyEngine
+        {
+            Cooldown = new CooldownSettings { StandardDelay = TimeSpan.FromMinutes(15), CriticalMinimumDelay = TimeSpan.FromHours(4) }
+        };
 
         var first = engine.SubmitChange("web:allow-example", "Allow example.com", ChangeDirection.Loosening, PolicyChangeSeverity.Standard, "{}", BaseTime);
         var second = engine.SubmitChange("web:allow-example", "Allow example.com", ChangeDirection.Loosening, PolicyChangeSeverity.Standard, "{}", BaseTime.AddMinutes(5));
@@ -67,7 +70,10 @@ public sealed class PolicyEngineTests
     [Fact]
     public void LockFocusSession_ExtendsExistingPendingChanges_AndBlocksEarlyConfirmation()
     {
-        var engine = new PolicyEngine();
+        var engine = new PolicyEngine
+        {
+            Cooldown = new CooldownSettings { StandardDelay = TimeSpan.FromMinutes(15), CriticalMinimumDelay = TimeSpan.FromHours(4) }
+        };
         var queued = engine.SubmitChange("web:allow-social", "Allow social media", ChangeDirection.Loosening, PolicyChangeSeverity.Standard, "{}", BaseTime);
         Assert.Equal(BaseTime.AddMinutes(15), queued.QueuedChange!.ReadyAt);
 
@@ -209,7 +215,10 @@ public sealed class PolicyEngineTests
     [Fact]
     public void BackupExportAndImport_IsSecretFree_AndEnforcesCooldownAsymmetry()
     {
-        var engine = new PolicyEngine();
+        var engine = new PolicyEngine
+        {
+            Cooldown = new CooldownSettings { StandardDelay = TimeSpan.FromMinutes(15), CriticalMinimumDelay = TimeSpan.FromHours(4) }
+        };
         engine.SetPasscode("Top-Secret-Pass", null, BaseTime);
         engine.SetFirewallMode(FirewallMode.StrictAntiBypass, BaseTime);
         engine.Configuration = engine.Configuration with
@@ -252,7 +261,10 @@ public sealed class PolicyEngineTests
     [Fact]
     public void ClockTamperDefense_NeutralizesSameBootForwardJump_AndFlagsCrossRebootBackwardJump()
     {
-        var engine = new PolicyEngine();
+        var engine = new PolicyEngine
+        {
+            Cooldown = new CooldownSettings { StandardDelay = TimeSpan.FromMinutes(15), CriticalMinimumDelay = TimeSpan.FromHours(4) }
+        };
         engine.DefendClockTamper(new SystemBootClockReading("boot-1", 10_000, BaseTime));
 
         var queued = engine.SubmitChange("dns:disable", "Disable DNS", ChangeDirection.Loosening, PolicyChangeSeverity.Standard, "{}", BaseTime);

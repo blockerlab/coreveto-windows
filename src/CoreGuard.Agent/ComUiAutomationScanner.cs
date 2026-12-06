@@ -737,9 +737,11 @@ public sealed class ComUiAutomationScanner
             return null;
         }
 
+        var isBrowserTarget = BrowserProcessNames.Contains(procName);
         var nowMs = Environment.TickCount64;
         var windowChanged = targetHwnd != _lastActiveEnforceHwnd || !string.Equals(winTitle, _lastActiveEnforceTitle, StringComparison.Ordinal);
-        if (!windowChanged && nowMs - _lastActiveEnforceTickMs < 1500)
+        var rescanIntervalMs = isBrowserTarget ? 650 : 1200;
+        if (!windowChanged && nowMs - _lastActiveEnforceTickMs < rescanIntervalMs)
         {
             return null;
         }
@@ -758,6 +760,8 @@ public sealed class ComUiAutomationScanner
         var focusedLocked = false;
         string? focusedReason = null;
         (string Target, string Reason)? pendingResult = null;
+        var maxVisited = isBrowserTarget ? 3500 : 1000;
+        var maxQueue = isBrowserTarget ? 4096 : 1400;
 
         IUIAutomationElement? root = null;
         IUIAutomationElement? focusedEl = null;
@@ -791,21 +795,23 @@ public sealed class ComUiAutomationScanner
             root = null;
             var visited = 0;
 
-            while (queue.Count > 0 && visited < 800)
+            while (queue.Count > 0 && visited < maxVisited)
             {
                 var current = queue.Dequeue();
                 visited++;
                 try
                 {
-                    if (current.CurrentControlType == UIA_CONTROLTYPE_ID.UIA_DocumentControlTypeId)
+                    var ctrlType = current.CurrentControlType;
+                    if (!isBrowserTarget && ctrlType == UIA_CONTROLTYPE_ID.UIA_DocumentControlTypeId)
                     {
                         continue;
                     }
 
                     var elName = SafeBstr(current.CurrentName);
                     var elAutoId = SafeBstr(current.CurrentAutomationId);
-                    var elControlType = current.CurrentControlType.ToString();
-                    var elInfo = new SettingsUiElementInfo(procName, winTitle, elName, elAutoId, elControlType);
+                    var elControlType = ctrlType.ToString();
+                    var toggleState = TryReadTogglePattern(current);
+                    var elInfo = new SettingsUiElementInfo(procName, winTitle, elName, elAutoId, elControlType, ToggleIsOn: toggleState);
                     var elDecision = SettingsGuardRules.EvaluateUiInteraction(elInfo, config.Shields, isEnforcementActive: true);
                     if (elDecision.BlockInput && hitBoxes.Count < 128)
                     {
@@ -916,7 +922,7 @@ public sealed class ComUiAutomationScanner
                     while (child is not null)
                     {
                         var next = walker.GetNextSiblingElement(child);
-                        if (queue.Count < 1200)
+                        if (queue.Count < maxQueue)
                         {
                             queue.Enqueue(child);
                         }

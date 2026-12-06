@@ -275,7 +275,10 @@ public sealed class AuditFixRegressionTests
     [Fact]
     public void PolicyEngine_SetDailySchedule_And_UnprotectFolder_EnforceCooldownAsymmetry()
     {
-        var engine = new PolicyEngine();
+        var engine = new PolicyEngine
+        {
+            Cooldown = new CooldownSettings { StandardDelay = TimeSpan.FromMinutes(15), CriticalMinimumDelay = TimeSpan.FromHours(4) }
+        };
         var sched = new DailyScheduleWindow
         {
             Enabled = true,
@@ -368,7 +371,10 @@ public sealed class AuditFixRegressionTests
     [Fact]
     public void DefendClockTamper_AccumulatesSubThresholdSteps_AndFlags45mCrossRebootForwardJump()
     {
-        var engine = new PolicyEngine();
+        var engine = new PolicyEngine
+        {
+            Cooldown = new CooldownSettings { StandardDelay = TimeSpan.FromMinutes(15), CriticalMinimumDelay = TimeSpan.FromHours(4) }
+        };
         engine.DefendClockTamper(new SystemBootClockReading("boot-1", 1_000, T0));
         var sub = engine.SubmitChange("dns:disable", "Disable DNS", ChangeDirection.Loosening, PolicyChangeSeverity.Standard, "{}", T0);
         var originalReadyAt = sub.QueuedChange!.ReadyAt;
@@ -436,7 +442,10 @@ public sealed class AuditFixRegressionTests
     [Fact]
     public void QueuePending_ReplacesUpdatedPayloadWithoutShorteningCooldown_AndDeserializeNormalizesNulls()
     {
-        var engine = new PolicyEngine();
+        var engine = new PolicyEngine
+        {
+            Cooldown = new CooldownSettings { StandardDelay = TimeSpan.FromMinutes(15), CriticalMinimumDelay = TimeSpan.FromHours(4) }
+        };
         var s1 = engine.SubmitChange("web.test", "First", ChangeDirection.Loosening, PolicyChangeSeverity.Standard, "{\"v\":1}", T0);
         var s2 = engine.SubmitChange("web.test", "Same", ChangeDirection.Loosening, PolicyChangeSeverity.Standard, "{\"v\":1}", T0.AddMinutes(2));
         Assert.Equal(s1.QueuedChange!.ReadyAt, s2.QueuedChange!.ReadyAt);

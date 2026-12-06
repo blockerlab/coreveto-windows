@@ -48,6 +48,7 @@ public sealed class LocalDnsServer : ILocalDnsServer
     private Task? _loopTask;
 
     private volatile string _upstreamDohUrl = DnsProvider.CleanBrowsingFamily.ServerUrl;
+    private volatile string? _youTubeUnrestrictedDohUrl;
     private volatile string? _lastPolicyFingerprint;
     private volatile bool _allowlistOnlyActive;
     private long _lastUpstreamLatencyMs;
@@ -216,6 +217,18 @@ public sealed class LocalDnsServer : ILocalDnsServer
             _upstreamDohUrl = config.Dns.Provider.ServerUrl;
             _safeSearchTargetCache.Clear();
         }
+
+        var upstreamMayForceYouTubeRestricted =
+            config.Dns.Provider.Kind is DnsProviderKind.CleanBrowsingFamily
+                or DnsProviderKind.AdGuardFamily
+                or DnsProviderKind.ControlDFamily
+                or DnsProviderKind.CustomDoH;
+        _youTubeUnrestrictedDohUrl =
+            config.Dns.Enabled &&
+            config.BrowserHardening.YouTubeMode == YouTubeRestrictionMode.Unrestricted &&
+            upstreamMayForceYouTubeRestricted
+                ? DnsProvider.CleanBrowsingAdult.ServerUrl
+                : null;
 
         _bootstrapResolver?.SetActiveProvider(config.Dns.Provider);
 
@@ -724,10 +737,27 @@ public sealed class LocalDnsServer : ILocalDnsServer
 
     private async Task<byte[]> ForwardViaDohAsync(DnsQueryPacket query, CancellationToken ct)
     {
+        var ytOverrideUrl = _youTubeUnrestrictedDohUrl;
+        if (!string.IsNullOrEmpty(ytOverrideUrl) &&
+            CoreGuard.Core.Dns.SafeSearchDnsCatalog.IsYouTubeDomain(query.Question.Name))
+        {
+            var overrideBytes = await SendDohQueryAsync(ytOverrideUrl, query, updateTelemetry: false, ct);
+            if (overrideBytes is not null)
+            {
+                return overrideBytes;
+            }
+        }
+
+        return await SendDohQueryAsync(_upstreamDohUrl, query, updateTelemetry: true, ct)
+               ?? DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.ServerFailure);
+    }
+
+    private async Task<byte[]?> SendDohQueryAsync(string targetUrl, DnsQueryPacket query, bool updateTelemetry, CancellationToken ct)
+    {
         var sw = Stopwatch.StartNew();
         try
         {
-            using var req = new HttpRequestMessage(HttpMethod.Post, _upstreamDohUrl)
+            using var req = new HttpRequestMessage(HttpMethod.Post, targetUrl)
             {
                 Version = HttpVersion.Version20,
                 VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
@@ -743,16 +773,16 @@ public sealed class LocalDnsServer : ILocalDnsServer
             sw.Stop();
             if (!resp.IsSuccessStatusCode)
             {
-                Volatile.Write(ref _upstreamHealthy, 0);
-                return DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.ServerFailure);
+                if (updateTelemetry) Volatile.Write(ref _upstreamHealthy, 0);
+                return null;
             }
 
             if (resp.Content.Headers.ContentLength is > MaxUpstreamDohResponseBytes)
             {
-                Volatile.Write(ref _upstreamHealthy, 0);
+                if (updateTelemetry) Volatile.Write(ref _upstreamHealthy, 0);
                 _logger.LogWarning("Rejected oversized DoH response ({Len} bytes) for {QName}.",
                     resp.Content.Headers.ContentLength, query.Question.Name);
-                return DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.ServerFailure);
+                return null;
             }
 
             await using var bodyStream = await resp.Content.ReadAsStreamAsync(timeoutCts.Token);
@@ -763,10 +793,10 @@ public sealed class LocalDnsServer : ILocalDnsServer
             {
                 if (ms.Length + n > MaxUpstreamDohResponseBytes)
                 {
-                    Volatile.Write(ref _upstreamHealthy, 0);
+                    if (updateTelemetry) Volatile.Write(ref _upstreamHealthy, 0);
                     _logger.LogWarning("Aborted oversized DoH stream (>{Limit} bytes) for {QName}.",
                         MaxUpstreamDohResponseBytes, query.Question.Name);
-                    return DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.ServerFailure);
+                    return null;
                 }
 
                 ms.Write(chunk, 0, n);
@@ -775,24 +805,27 @@ public sealed class LocalDnsServer : ILocalDnsServer
             var bytes = ms.ToArray();
             if (bytes.Length >= 12)
             {
-                Interlocked.Exchange(ref _lastUpstreamLatencyMs, sw.ElapsedMilliseconds);
-                Volatile.Write(ref _upstreamHealthy, 1);
+                if (updateTelemetry)
+                {
+                    Interlocked.Exchange(ref _lastUpstreamLatencyMs, sw.ElapsedMilliseconds);
+                    Volatile.Write(ref _upstreamHealthy, 1);
+                }
                 return DnsWireCodec.RewriteTransactionId(bytes, query.TransactionId);
             }
 
-            return DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.ServerFailure);
+            return null;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            Volatile.Write(ref _upstreamHealthy, 0);
+            if (updateTelemetry) Volatile.Write(ref _upstreamHealthy, 0);
             _logger.LogDebug("DoH upstream timed out for {QName}.", query.Question.Name);
-            return DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.ServerFailure);
+            return null;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            Volatile.Write(ref _upstreamHealthy, 0);
+            if (updateTelemetry) Volatile.Write(ref _upstreamHealthy, 0);
             _logger.LogDebug(ex, "DoH upstream forward failed for {QName}.", query.Question.Name);
-            return DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.ServerFailure);
+            return null;
         }
     }
 

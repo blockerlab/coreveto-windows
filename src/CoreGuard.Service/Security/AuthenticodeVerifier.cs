@@ -137,11 +137,12 @@ public sealed class AuthenticodeVerifier
             }
         }
 
-        // Fall back to Windows Security Catalog verification (e.g., catalog-signed inbox Windows & Store/MSIX binaries).
-        return VerifyViaSecurityCatalog(fullPath);
+        // Fall back to Windows Security Catalog verification (try Win10/11 SHA-256 catalogs first, then SHA-1).
+        var sha256Result = VerifyViaSecurityCatalog(fullPath, "SHA256");
+        return sha256Result.IsValidSignature ? sha256Result : VerifyViaSecurityCatalog(fullPath, null);
     }
 
-    private static AuthenticodeCheckResult VerifyViaSecurityCatalog(string fullPath)
+    private static AuthenticodeCheckResult VerifyViaSecurityCatalog(string fullPath, string? hashAlgorithm)
     {
         var hCatAdmin = nint.Zero;
         var hCatInfo = nint.Zero;
@@ -155,21 +156,35 @@ public sealed class AuthenticodeVerifier
 
         try
         {
-            if (!CryptCATAdminAcquireContext(out hCatAdmin, nint.Zero, 0) || hCatAdmin == nint.Zero)
+            var acquired = !string.IsNullOrEmpty(hashAlgorithm)
+                ? CryptCATAdminAcquireContext2(out hCatAdmin, nint.Zero, hashAlgorithm, nint.Zero, 0)
+                : CryptCATAdminAcquireContext(out hCatAdmin, nint.Zero, 0);
+            if (!acquired || hCatAdmin == nint.Zero)
             {
                 return new AuthenticodeCheckResult(false, null, null);
             }
 
             using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             uint hashSize = 0;
-            CryptCATAdminCalcHashFromFileHandle(fs.SafeFileHandle.DangerousGetHandle(), ref hashSize, null, 0);
+            if (!string.IsNullOrEmpty(hashAlgorithm))
+            {
+                CryptCATAdminCalcHashFromFileHandle2(hCatAdmin, fs.SafeFileHandle.DangerousGetHandle(), ref hashSize, null, 0);
+            }
+            else
+            {
+                CryptCATAdminCalcHashFromFileHandle(fs.SafeFileHandle.DangerousGetHandle(), ref hashSize, null, 0);
+            }
+
             if (hashSize is 0 or > 128)
             {
                 return new AuthenticodeCheckResult(false, null, null);
             }
 
             var hashBytes = new byte[hashSize];
-            if (!CryptCATAdminCalcHashFromFileHandle(fs.SafeFileHandle.DangerousGetHandle(), ref hashSize, hashBytes, 0))
+            var hashed = !string.IsNullOrEmpty(hashAlgorithm)
+                ? CryptCATAdminCalcHashFromFileHandle2(hCatAdmin, fs.SafeFileHandle.DangerousGetHandle(), ref hashSize, hashBytes, 0)
+                : CryptCATAdminCalcHashFromFileHandle(fs.SafeFileHandle.DangerousGetHandle(), ref hashSize, hashBytes, 0);
+            if (!hashed)
             {
                 return new AuthenticodeCheckResult(false, null, null);
             }
@@ -202,7 +217,9 @@ public sealed class AuthenticodeVerifier
                 pcwszMemberFilePath = nint.Zero,
                 hMemberFile = fs.SafeFileHandle.DangerousGetHandle(),
                 pbCalculatedFileHash = hashPtr,
-                cbCalculatedFileHash = hashSize
+                cbCalculatedFileHash = hashSize,
+                pcCatalogContext = nint.Zero,
+                hCatAdmin = hCatAdmin
             };
 
             catInfoPtr = Marshal.AllocCoTaskMem(Marshal.SizeOf<WINTRUST_CATALOG_INFO>());
@@ -331,6 +348,15 @@ public sealed class AuthenticodeVerifier
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CryptCATAdminAcquireContext(out nint phCatAdmin, nint pgSubsystem, uint dwFlags);
 
+    [DllImport("wintrust.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CryptCATAdminAcquireContext2(
+        out nint phCatAdmin,
+        nint pgSubsystem,
+        string? pwszHashAlgorithm,
+        nint pStrongHashPolicy,
+        uint dwFlags);
+
     [DllImport("wintrust.dll", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CryptCATAdminReleaseContext(nint hCatAdmin, uint dwFlags);
@@ -338,6 +364,15 @@ public sealed class AuthenticodeVerifier
     [DllImport("wintrust.dll", ExactSpelling = true, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CryptCATAdminCalcHashFromFileHandle(
+        nint hFile,
+        ref uint pcbHash,
+        [Out] byte[]? pbHash,
+        uint dwFlags);
+
+    [DllImport("wintrust.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CryptCATAdminCalcHashFromFileHandle2(
+        nint hCatAdmin,
         nint hFile,
         ref uint pcbHash,
         [Out] byte[]? pbHash,
@@ -384,6 +419,8 @@ public sealed class AuthenticodeVerifier
         public nint hMemberFile;
         public nint pbCalculatedFileHash;
         public uint cbCalculatedFileHash;
+        public nint pcCatalogContext;
+        public nint hCatAdmin;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
