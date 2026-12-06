@@ -941,7 +941,7 @@ public static class ProcessPolicyEvaluator
             }
         }
 
-        if (inWindowsApps && proc.AuthenticodeValid != false)
+        if (inWindowsApps)
         {
             var idx = normalized.IndexOf(windowsAppsPrefixSuffix, StringComparison.OrdinalIgnoreCase);
             var remainder = idx >= 0
@@ -982,8 +982,13 @@ public static class ProcessPolicyEvaluator
         var normalized = executablePath.Trim().Replace('/', '\\');
         var underAdminProgramFiles =
             ((IsDrivePrefix(normalized, @":\Program Files\SPICE Guest Tools\") ||
-              IsDrivePrefix(normalized, @":\Program Files (x86)\SPICE Guest Tools\")) &&
+              IsDrivePrefix(normalized, @":\Program Files (x86)\SPICE Guest Tools\") ||
+              IsDrivePrefix(normalized, @":\Program Files\UTM Guest Tools\") ||
+              IsDrivePrefix(normalized, @":\Program Files (x86)\UTM Guest Tools\")) &&
              canonicalTokens.Overlaps(["vdagent", "vdservice"])) ||
+            ((IsDrivePrefix(normalized, @":\Program Files\SPICE webdavd\") ||
+              IsDrivePrefix(normalized, @":\Program Files (x86)\SPICE webdavd\")) &&
+             canonicalTokens.Overlaps(["spice-webdavd", "spicewebdavd"])) ||
             ((IsDrivePrefix(normalized, @":\Program Files\Virtio-Win\") ||
               IsDrivePrefix(normalized, @":\Program Files\Qemu-ga\")) &&
              canonicalTokens.Overlaps(["qemu-ga", "qemuga", "vdagent", "vdservice"])) ||

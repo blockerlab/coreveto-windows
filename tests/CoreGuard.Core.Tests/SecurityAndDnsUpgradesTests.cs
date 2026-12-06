@@ -1558,12 +1558,24 @@ public sealed class SecurityAndDnsUpgradesTests
             new ProcessInspectionInfo(301, "vdagent", @"C:\Program Files\SPICE Guest Tools\vdagent.exe", AuthenticodeValid: false),
             config, now).ShouldTerminate);
         Assert.False(ProcessPolicyEvaluator.Evaluate(
-            new ProcessInspectionInfo(302, "rdpclip", @"C:\Windows\System32\rdpclip.exe", AuthenticodeValid: false),
+            new ProcessInspectionInfo(302, "vdagent", @"C:\Program Files (x86)\UTM Guest Tools\ARM64\vdagent.exe", AuthenticodeValid: false),
+            config, now).ShouldTerminate);
+        Assert.False(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(303, "vdservice", @"C:\Program Files (x86)\UTM Guest Tools\ARM64\vdservice.exe", AuthenticodeValid: false),
+            config, now).ShouldTerminate);
+        Assert.False(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(304, "spice-webdavd", @"C:\Program Files\SPICE webdavd\spice-webdavd.exe", AuthenticodeValid: false),
+            config, now).ShouldTerminate);
+        Assert.False(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(305, "rdpclip", @"C:\Windows\System32\rdpclip.exe", AuthenticodeValid: false),
+            config, now).ShouldTerminate);
+        Assert.False(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(306, "WinStore.App", @"C:\Program Files\WindowsApps\Microsoft.WindowsStore_22610.1401.18.0_arm64__8wekyb3d8bbwe\WinStore.App.exe", AuthenticodeValid: false),
             config, now).ShouldTerminate);
 
         // User-space impostor with same name in Downloads is still blocked.
         Assert.True(ProcessPolicyEvaluator.Evaluate(
-            new ProcessInspectionInfo(303, "vdagent", @"C:\Users\you\Downloads\vdagent.exe", AuthenticodeValid: false),
+            new ProcessInspectionInfo(307, "vdagent", @"C:\Users\you\Downloads\vdagent.exe", AuthenticodeValid: false),
             config, now).ShouldTerminate);
     }
 }

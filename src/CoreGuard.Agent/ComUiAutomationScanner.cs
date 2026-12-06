@@ -52,7 +52,7 @@ public sealed record CachedLockedWindowSnapshot(
 public sealed class ComUiAutomationScanner
 {
     internal static readonly HashSet<string> BrowserProcessNames = new(
-        ["chrome", "msedge", "brave", "firefox", "opera", "vivaldi", "arc", "zen", "waterfox", "librewolf", "msedgewebview2", "copilot", "webviewhost"],
+        ["chrome", "msedge", "brave", "firefox", "opera", "vivaldi", "arc", "zen", "waterfox", "librewolf", "msedgewebview2", "copilot", "copilotapp", "webviewhost"],
         StringComparer.OrdinalIgnoreCase);
 
     private static readonly HashSet<string> ElementGuardExemptTokens = new(StringComparer.OrdinalIgnoreCase)
@@ -189,6 +189,36 @@ public sealed class ComUiAutomationScanner
 
         var token = PolicyConfiguration.CanonicalAppToken(processName);
         return !string.IsNullOrEmpty(token) && ElementGuardExemptTokens.Contains(token);
+    }
+
+    private static bool IsCustomMonitoredOrPairedWebView(string processName, IReadOnlySet<string>? customMonitoredProcesses)
+    {
+        if (customMonitoredProcesses is null || customMonitoredProcesses.Count == 0)
+        {
+            return false;
+        }
+
+        if (customMonitoredProcesses.Contains(processName))
+        {
+            return true;
+        }
+
+        var isCopilot = string.Equals(processName, "Copilot", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(processName, "CopilotApp", StringComparison.OrdinalIgnoreCase);
+        if (isCopilot)
+        {
+            return customMonitoredProcesses.Contains("msedgewebview2") ||
+                   customMonitoredProcesses.Contains("copilot") ||
+                   customMonitoredProcesses.Contains("copilotapp");
+        }
+
+        if (string.Equals(processName, "msedgewebview2", StringComparison.OrdinalIgnoreCase))
+        {
+            return customMonitoredProcesses.Contains("copilot") ||
+                   customMonitoredProcesses.Contains("copilotapp");
+        }
+
+        return false;
     }
 
     public static bool IsSettingsHostProcess(string processName) =>
@@ -438,10 +468,7 @@ public sealed class ComUiAutomationScanner
         }
 
         var isSettingsHost = IsSettingsHostProcess(processName);
-        var isCustomMonitored = customMonitoredProcesses is not null &&
-                                (customMonitoredProcesses.Contains(processName) ||
-                                 (string.Equals(processName, "Copilot", StringComparison.OrdinalIgnoreCase) && customMonitoredProcesses.Contains("msedgewebview2")) ||
-                                 (string.Equals(processName, "msedgewebview2", StringComparison.OrdinalIgnoreCase) && customMonitoredProcesses.Contains("copilot")));
+        var isCustomMonitored = IsCustomMonitoredOrPairedWebView(processName, customMonitoredProcesses);
         if (!isSettingsHost && !isCustomMonitored)
         {
             return false;
@@ -820,15 +847,13 @@ public sealed class ComUiAutomationScanner
             return null;
         }
 
-        var isCustomMonitored = customMonitored.Contains(procName);
+        var isCustomMonitored = IsCustomMonitoredOrPairedWebView(procName, customMonitored);
         var procToken = SettingsGuardRules.NormalizeProcessToken(procName);
-        var hasRulesForProc = config.Shields.BlockedSettingsItems
+        var hasRulesForProc = IsSettingsHostProcess(procName) || isCustomMonitored || config.Shields.BlockedSettingsItems
             .Select(SettingsGuardRules.ParseRule)
             .Any(r => r is not null &&
                       (string.IsNullOrWhiteSpace(r.ProcessName) ||
-                       string.Equals(r.ProcessName, procToken, StringComparison.OrdinalIgnoreCase) ||
-                       (string.Equals(procToken, "copilot", StringComparison.OrdinalIgnoreCase) && string.Equals(r.ProcessName, "msedgewebview2", StringComparison.OrdinalIgnoreCase)) ||
-                       (string.Equals(procToken, "msedgewebview2", StringComparison.OrdinalIgnoreCase) && string.Equals(r.ProcessName, "copilot", StringComparison.OrdinalIgnoreCase))));
+                       string.Equals(r.ProcessName, procToken, StringComparison.OrdinalIgnoreCase)));
         if (!hasRulesForProc)
         {
             _lockedWindowCache.TryRemove(targetHwnd, out _);
