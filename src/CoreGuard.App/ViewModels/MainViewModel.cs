@@ -652,6 +652,9 @@ public sealed partial class MainViewModel : ObservableObject
     private string _blockedSettingsItemsInput = string.Join(Environment.NewLine, ShieldProtectionPolicy.DefaultBlockedSettingsItems);
 
     [ObservableProperty]
+    private bool _lockSetTimeAutomatically = true;
+
+    [ObservableProperty]
     private bool _hideSettingsDateAndTime = true;
 
     [ObservableProperty]
@@ -661,10 +664,19 @@ public sealed partial class MainViewModel : ObservableObject
     private bool _hideSettingsVpn = true;
 
     [ObservableProperty]
+    private bool _hideSettingsWifiAndEthernet;
+
+    [ObservableProperty]
     private bool _hideSettingsOtherUsers = true;
 
     [ObservableProperty]
     private bool _hideSettingsRecovery = true;
+
+    [ObservableProperty]
+    private bool _hideSettingsWindowsUpdate;
+
+    [ObservableProperty]
+    private bool _hideSettingsAppsFeatures;
 
     [ObservableProperty]
     private bool _hideSettingsDefender;
@@ -675,11 +687,15 @@ public sealed partial class MainViewModel : ObservableObject
         SyncSettingsCheckboxesFromInput(value);
     }
 
-    partial void OnHideSettingsDateAndTimeChanged(bool value) => ToggleBlockedSettingsToken("date & time", value, "dateandtime");
+    partial void OnLockSetTimeAutomaticallyChanged(bool value) => ToggleRawSettingsLine("lock_on:set time automatically", value);
+    partial void OnHideSettingsDateAndTimeChanged(bool value) => ToggleBlockedSettingsToken("date & time", value, "dateandtime", "regionformatting");
     partial void OnHideSettingsProxyChanged(bool value) => ToggleBlockedSettingsToken("proxy", value, "network-proxy");
     partial void OnHideSettingsVpnChanged(bool value) => ToggleBlockedSettingsToken("vpn", value, "network-vpn");
-    partial void OnHideSettingsOtherUsersChanged(bool value) => ToggleBlockedSettingsToken("other users", value, "accounts-otherusers");
+    partial void OnHideSettingsWifiAndEthernetChanged(bool value) => ToggleBlockedSettingsToken("wifi & ethernet", value, "network-wifisettings", "network-ethernet");
+    partial void OnHideSettingsOtherUsersChanged(bool value) => ToggleBlockedSettingsToken("other users", value, "accounts-otherusers", "accounts-family");
     partial void OnHideSettingsRecoveryChanged(bool value) => ToggleBlockedSettingsToken("recovery", value);
+    partial void OnHideSettingsWindowsUpdateChanged(bool value) => ToggleBlockedSettingsToken("windows update", value, "windowsupdate");
+    partial void OnHideSettingsAppsFeaturesChanged(bool value) => ToggleBlockedSettingsToken("apps & features", value, "appsfeatures");
     partial void OnHideSettingsDefenderChanged(bool value) => ToggleBlockedSettingsToken("windows defender", value, "windowsdefender");
 
     // Element Picker / Settings Control Rule Builder (Tab 3)
@@ -4247,6 +4263,68 @@ public sealed partial class MainViewModel : ObservableObject
            .Where(s => !string.IsNullOrWhiteSpace(s))
            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
+    private static readonly string[] BuiltInSettingsPageTokens =
+    [
+        "lock_on:set time automatically",
+        "date & time", "date and time", "dateandtime", "regionformatting",
+        "proxy", "internet properties", "network-proxy",
+        "vpn", "network-vpn",
+        "wifi & ethernet", "network connections", "network-wifisettings", "network-ethernet",
+        "other users", "users & groups", "accounts-otherusers", "accounts-family",
+        "recovery", "startup disk",
+        "windows update", "windowsupdate",
+        "apps & features", "appsfeatures",
+        "windows defender", "windowsdefender"
+    ];
+
+    [RelayCommand]
+    private void ClearBuiltInSettingsPages()
+    {
+        var items = SplitLines(BlockedSettingsItemsInput);
+        items.RemoveWhere(t =>
+            string.Equals(t.Trim(), "lock_on:set time automatically", StringComparison.OrdinalIgnoreCase) ||
+            BuiltInSettingsPageTokens.Any(tok => MatchesSettingsTokenOrUri(t, tok)));
+        BlockedSettingsItemsInput = string.Join(Environment.NewLine, items.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        SetFeedback("Cleared built-in Windows Settings page locks while preserving your custom Element Blocker rules. Click 'Apply System Shields & Settings Locks' to save.", "Info");
+    }
+
+    [RelayCommand]
+    private void SelectRecommendedSettingsPages()
+    {
+        var items = SplitLines(BlockedSettingsItemsInput);
+        foreach (var rec in ShieldProtectionPolicy.DefaultBlockedSettingsItems)
+        {
+            items.Add(rec);
+        }
+
+        BlockedSettingsItemsInput = string.Join(Environment.NewLine, items.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        SetFeedback("Selected recommended Windows Settings page locks while preserving custom rules.", "Info");
+    }
+
+    private void ToggleRawSettingsLine(string rawLine, bool enable)
+    {
+        if (_syncingSettingsCheckboxes) return;
+        _syncingSettingsCheckboxes = true;
+        try
+        {
+            var items = SplitLines(BlockedSettingsItemsInput);
+            if (enable)
+            {
+                items.Add(rawLine);
+            }
+            else
+            {
+                items.RemoveWhere(t => string.Equals(t.Trim(), rawLine, StringComparison.OrdinalIgnoreCase));
+            }
+
+            BlockedSettingsItemsInput = string.Join(Environment.NewLine, items.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            _syncingSettingsCheckboxes = false;
+        }
+    }
+
     private void ToggleBlockedSettingsToken(string token, bool enable, params string[] aliases)
     {
         if (_syncingSettingsCheckboxes) return;
@@ -4279,11 +4357,15 @@ public sealed partial class MainViewModel : ObservableObject
         try
         {
             var items = SplitLines(input);
+            LockSetTimeAutomatically = items.Any(t => string.Equals(t.Trim(), "lock_on:set time automatically", StringComparison.OrdinalIgnoreCase));
             HideSettingsDateAndTime = items.Any(t => MatchesSettingsTokenOrUri(t, "date & time") || MatchesSettingsTokenOrUri(t, "dateandtime"));
             HideSettingsProxy = items.Any(t => MatchesSettingsTokenOrUri(t, "proxy") || MatchesSettingsTokenOrUri(t, "network-proxy"));
             HideSettingsVpn = items.Any(t => MatchesSettingsTokenOrUri(t, "vpn") || MatchesSettingsTokenOrUri(t, "network-vpn"));
+            HideSettingsWifiAndEthernet = items.Any(t => MatchesSettingsTokenOrUri(t, "wifi & ethernet") || MatchesSettingsTokenOrUri(t, "network-wifisettings") || MatchesSettingsTokenOrUri(t, "network-ethernet"));
             HideSettingsOtherUsers = items.Any(t => MatchesSettingsTokenOrUri(t, "other users") || MatchesSettingsTokenOrUri(t, "accounts-otherusers"));
             HideSettingsRecovery = items.Any(t => MatchesSettingsTokenOrUri(t, "recovery"));
+            HideSettingsWindowsUpdate = items.Any(t => MatchesSettingsTokenOrUri(t, "windows update") || MatchesSettingsTokenOrUri(t, "windowsupdate"));
+            HideSettingsAppsFeatures = items.Any(t => MatchesSettingsTokenOrUri(t, "apps & features") || MatchesSettingsTokenOrUri(t, "appsfeatures"));
             HideSettingsDefender = items.Any(t => MatchesSettingsTokenOrUri(t, "windows defender") || MatchesSettingsTokenOrUri(t, "windowsdefender"));
         }
         finally

@@ -313,22 +313,32 @@ internal static class Program
         CancellationToken ct)
     {
         var tabCloseAttempts = new Dictionary<(nint Hwnd, string HitKeyword), (string Title, int Attempts, long LastTickMs)>();
+        long lastFullScanTickMs = 0;
 
         while (!ct.IsCancellationRequested)
         {
             try
             {
                 var policy = _activePolicy;
-                if (policy is not null &&
-                    scanner.TryEnforceActiveWindowRules(policy) is { } activeEnforce)
+                if (policy?.Shields.ProtectSensitiveSettingsPanesWhenLocked == true)
                 {
-                    eventWriter.TryWrite(new BlockedEventRecord(
-                        Guid.NewGuid(),
-                        DateTimeOffset.Now,
-                        BlockedEventKind.TamperAttempt,
-                        activeEnforce.Target,
-                        activeEnforce.Reason));
+                    scanner.ProbeCursorElement(policy);
                 }
+
+                var loopNowMs = Environment.TickCount64;
+                if (loopNowMs - lastFullScanTickMs >= 650)
+                {
+                    lastFullScanTickMs = loopNowMs;
+                    if (policy is not null &&
+                        scanner.TryEnforceActiveWindowRules(policy) is { } activeEnforce)
+                    {
+                        eventWriter.TryWrite(new BlockedEventRecord(
+                            Guid.NewGuid(),
+                            DateTimeOffset.Now,
+                            BlockedEventKind.TamperAttempt,
+                            activeEnforce.Target,
+                            activeEnforce.Reason));
+                    }
 
                 var matcher = _keywordMatcher;
                 if (matcher is not null && !matcher.IsEmpty && policy is not null)
@@ -432,6 +442,7 @@ internal static class Program
                         }
                     }
                 }
+                }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -442,7 +453,8 @@ internal static class Program
                 Debug.WriteLine($"[CoreGuard.Agent] Scanner loop error: {ex.Message}");
             }
 
-            if (ct.WaitHandle.WaitOne(750))
+            var waitMs = _activePolicy?.Shields.ProtectSensitiveSettingsPanesWhenLocked == true ? 120 : 750;
+            if (ct.WaitHandle.WaitOne(waitMs))
             {
                 break;
             }

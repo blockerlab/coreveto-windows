@@ -1377,4 +1377,137 @@ public sealed class SecurityAndDnsUpgradesTests
         Assert.Contains(edgePlan.ExtensionInstallForcelist, x => x == $"eiimnmioipafcokbfikbljfdeojpcgbh;{BrowserExtensionParser.ChromeUpdateUrl}");
         Assert.Contains(edgePlan.ExtensionInstallForcelist, x => x == $"celjchjgliegnlalhjegfcaacphgdkij;{BrowserExtensionParser.ChromeUpdateUrl}");
     }
+
+    [Fact]
+    public void CompositeSetters_RebasePendingLooseningOnOtherFieldTighten_AndMergeMultipleLoosenings()
+    {
+        var t0 = new DateTimeOffset(2026, 12, 6, 12, 0, 0, TimeSpan.Zero);
+        var engine = new PolicyEngine
+        {
+            Cooldown = new CooldownSettings
+            {
+                StandardDelay = TimeSpan.FromMinutes(15),
+                CriticalMinimumDelay = TimeSpan.FromMinutes(15)
+            }
+        };
+
+        // 1. SetShieldsCore: queue loosening A, then tighten B -> pending A must survive with its original ReadyAt and rebased B.
+        var shieldsInit = new ShieldsCoreUpdateDto(
+            ServiceDaclHardeningEnabled: true,
+            SafeModeRegistrationEnabled: true,
+            SystemTimeAndAuthProtectionEnabled: true,
+            BlockShellsAndAdminToolsWhenLocked: true,
+            LockEnforcementFilesImmutable: false,
+            BlockVpnAndProxyAppsWhenLocked: false,
+            ProtectSensitiveSettingsPanesWhenLocked: true,
+            BlockedSettingsItems: ["proxy"]);
+        Assert.True(engine.SetShieldsCore(shieldsInit, t0).AppliedImmediately);
+
+        var shieldsLoosenA = engine.SetShieldsCore(shieldsInit with { ServiceDaclHardeningEnabled = false }, t0.AddMinutes(1));
+        Assert.False(shieldsLoosenA.AppliedImmediately);
+        var pendShieldId = shieldsLoosenA.QueuedChange!.Id;
+        var pendShieldReady = shieldsLoosenA.QueuedChange!.ReadyAt;
+
+        // UI resets ServiceDaclHardeningEnabled back to active true, user tightens BlockVpnAndProxyAppsWhenLocked = true.
+        var shieldsTightenB = engine.SetShieldsCore(shieldsInit with { BlockVpnAndProxyAppsWhenLocked = true }, t0.AddMinutes(2));
+        Assert.True(shieldsTightenB.AppliedImmediately);
+        Assert.True(engine.Configuration.Shields.BlockVpnAndProxyAppsWhenLocked);
+        var survivingShield = Assert.Single(engine.PendingChanges, p => p.DeduplicationKey == "shields.core");
+        Assert.Equal(pendShieldId, survivingShield.Id);
+        Assert.Equal(pendShieldReady, survivingShield.ReadyAt);
+
+        // User also queues loosening of BlockShellsAndAdminToolsWhenLocked (while UI still shows ServiceDaclHardeningEnabled = true) -> both must merge.
+        var shieldsLoosenC = engine.SetShieldsCore(
+            shieldsInit with { BlockVpnAndProxyAppsWhenLocked = true, BlockShellsAndAdminToolsWhenLocked = false },
+            t0.AddMinutes(3));
+        Assert.False(shieldsLoosenC.AppliedImmediately);
+        Assert.True(engine.ConfirmPendingChange(pendShieldId, shieldsLoosenC.QueuedChange!.ReadyAt.AddSeconds(1)).Succeeded);
+        Assert.False(engine.Configuration.Shields.ServiceDaclHardeningEnabled);
+        Assert.False(engine.Configuration.Shields.BlockShellsAndAdminToolsWhenLocked);
+        Assert.True(engine.Configuration.Shields.BlockVpnAndProxyAppsWhenLocked);
+
+        // 2. SetWebFilter: queue domain removal, then add keyword -> pending removal survives & confirmed filter keeps new keyword.
+        var webInit = new WebFilterPolicy
+        {
+            BlockedDomains = new HashSet<string>(["bad.example"], StringComparer.OrdinalIgnoreCase),
+            BlockedKeywords = new HashSet<string>(["kw1"], StringComparer.OrdinalIgnoreCase)
+        };
+        Assert.True(engine.SetWebFilter(webInit, t0).AppliedImmediately);
+        var webLoosen = engine.SetWebFilter(webInit with { BlockedDomains = [] }, t0.AddMinutes(1));
+        Assert.False(webLoosen.AppliedImmediately);
+        var webPendId = webLoosen.QueuedChange!.Id;
+
+        Assert.True(engine.SetWebFilter(
+            webInit with { BlockedKeywords = new HashSet<string>(["kw1", "kw2"], StringComparer.OrdinalIgnoreCase) },
+            t0.AddMinutes(2)).AppliedImmediately);
+        Assert.Contains(engine.PendingChanges, p => p.Id == webPendId);
+        Assert.True(engine.ConfirmPendingChange(webPendId, webLoosen.QueuedChange.ReadyAt.AddSeconds(1)).Succeeded);
+        Assert.Empty(engine.Configuration.WebFilter.BlockedDomains);
+        Assert.Contains("kw2", engine.Configuration.WebFilter.BlockedKeywords);
+
+        // 3. SetBrowserHardening: queue DisableIncognito=false, then tighten DisableDeveloperTools=true -> pending survives.
+        var brInit = new BrowserHardeningPolicy { ManagedBrowsersEnabled = true, DisableIncognito = true, DisableDeveloperTools = false };
+        Assert.True(engine.SetBrowserHardening(brInit, t0).AppliedImmediately);
+        var brLoosen = engine.SetBrowserHardening(brInit with { DisableIncognito = false }, t0.AddMinutes(1));
+        Assert.False(brLoosen.AppliedImmediately);
+        var brPendId = brLoosen.QueuedChange!.Id;
+
+        Assert.True(engine.SetBrowserHardening(brInit with { DisableDeveloperTools = true }, t0.AddMinutes(2)).AppliedImmediately);
+        Assert.Contains(engine.PendingChanges, p => p.Id == brPendId);
+        Assert.True(engine.ConfirmPendingChange(brPendId, brLoosen.QueuedChange.ReadyAt.AddSeconds(1)).Succeeded);
+        Assert.False(engine.Configuration.BrowserHardening.DisableIncognito);
+        Assert.True(engine.Configuration.BrowserHardening.DisableDeveloperTools);
+
+        // 4. SetAppBlocker: queue FocusModeEnabled=false, then add always-blocked app -> pending survives.
+        var appInit = new AppBlockerUpdateDto(NewAppGuardMode.Off, ["app1.exe"], [], [], FocusModeEnabled: true);
+        Assert.True(engine.SetAppBlocker(appInit, t0).AppliedImmediately);
+        var appLoosen = engine.SetAppBlocker(appInit with { FocusModeEnabled = false }, t0.AddMinutes(1));
+        Assert.False(appLoosen.AppliedImmediately);
+        var appPendId = appLoosen.QueuedChange!.Id;
+
+        Assert.True(engine.SetAppBlocker(appInit with { AlwaysBlockedAppIdentifiers = ["app1.exe", "app2.exe"] }, t0.AddMinutes(2)).AppliedImmediately);
+        Assert.Contains(engine.PendingChanges, p => p.Id == appPendId);
+        Assert.True(engine.ConfirmPendingChange(appPendId, appLoosen.QueuedChange.ReadyAt.AddSeconds(1)).Succeeded);
+        Assert.False(engine.Configuration.AppBlocker.FocusModeEnabled);
+        Assert.Contains("app2.exe", engine.Configuration.AppBlocker.AlwaysBlockedAppIdentifiers);
+    }
+
+    [Fact]
+    public void SettingsGuardRules_GranularVisibility_KeepsWifiAndWindowsUpdateIndependentFromVpnAndRecovery()
+    {
+        var vpnAndRecoveryOnly = new PolicyConfiguration
+        {
+            Dns = new DnsPolicy { Enabled = true },
+            Shields = new ShieldProtectionPolicy
+            {
+                ProtectSensitiveSettingsPanesWhenLocked = true,
+                BlockedSettingsItems = new HashSet<string>(["vpn", "recovery"], StringComparer.OrdinalIgnoreCase)
+            }
+        };
+
+        var visOnly = SettingsGuardRules.BuildSettingsPageVisibilityValue(vpnAndRecoveryOnly);
+        Assert.NotNull(visOnly);
+        Assert.Contains("network-vpn", visOnly, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("recovery", visOnly, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("network-wifisettings", visOnly, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("network-ethernet", visOnly, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("windowsupdate", visOnly, StringComparison.OrdinalIgnoreCase);
+
+        var explicitPages = new PolicyConfiguration
+        {
+            Dns = new DnsPolicy { Enabled = true },
+            Shields = new ShieldProtectionPolicy
+            {
+                ProtectSensitiveSettingsPanesWhenLocked = true,
+                BlockedSettingsItems = new HashSet<string>(["wifi & ethernet", "windows update", "apps & features"], StringComparer.OrdinalIgnoreCase)
+            }
+        };
+
+        var visExplicit = SettingsGuardRules.BuildSettingsPageVisibilityValue(explicitPages);
+        Assert.NotNull(visExplicit);
+        Assert.Contains("network-wifisettings", visExplicit, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("network-ethernet", visExplicit, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("windowsupdate", visExplicit, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("appsfeatures", visExplicit, StringComparison.OrdinalIgnoreCase);
+    }
 }

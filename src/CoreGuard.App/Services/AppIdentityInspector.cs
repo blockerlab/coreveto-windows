@@ -16,6 +16,14 @@ public sealed record RunningAppOption(
     public override string ToString() => DisplayLabel;
 }
 
+public sealed record AppPickerEntry(
+    string DisplayName,
+    string ProcessName,
+    string ExecutablePath,
+    string SecondaryInfo,
+    string Category,
+    int InstanceCount = 1);
+
 public sealed record AppExecutableIdentity(
     string ProcessName,
     string ExecutablePath,
@@ -52,6 +60,271 @@ public static class AppIdentityInspector
     {
         "msiexec", "cmd", "powershell", "pwsh", "conhost", "wscript", "cscript", "rundll32", "regsvr32"
     };
+
+    public static List<AppPickerEntry> ListActiveWindows()
+    {
+        var results = new List<AppPickerEntry>();
+        var seenHwnds = new HashSet<nint>();
+        var selfPid = Environment.ProcessId;
+
+        EnumWindows((hwnd, _) =>
+        {
+            if (hwnd == 0 || !seenHwnds.Add(hwnd) || !IsWindowVisible(hwnd))
+            {
+                return true;
+            }
+
+            GetWindowThreadProcessId(hwnd, out var pid);
+            if (pid <= 4 || pid == selfPid)
+            {
+                return true;
+            }
+
+            var title = ReadWindowTitle(hwnd);
+            if (string.IsNullOrWhiteSpace(title))
+            {
+                return true;
+            }
+
+            var procId = (int)pid;
+            var procName = TryGetProcessName(procId);
+            if (string.Equals(procName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase))
+            {
+                var childPid = ResolveUwpChildProcessId(hwnd, pid);
+                if (childPid > 4 && childPid != selfPid)
+                {
+                    procId = (int)childPid;
+                    procName = TryGetProcessName(procId);
+                }
+            }
+
+            if (IsCoreGuardProcess(procName) || SelfAndSystemSkip.Contains(procName))
+            {
+                return true;
+            }
+
+            var exePath = TryResolveProcessExecutablePath(procId);
+            if (string.IsNullOrWhiteSpace(exePath))
+            {
+                return true;
+            }
+
+            var resolvedProcName = Path.GetFileNameWithoutExtension(exePath);
+            results.Add(new AppPickerEntry(
+                DisplayName: title.Trim(),
+                ProcessName: resolvedProcName,
+                ExecutablePath: exePath,
+                SecondaryInfo: $"{resolvedProcName}.exe — {exePath}",
+                Category: "Window",
+                InstanceCount: 1));
+            return true;
+        }, 0);
+
+        return results
+            .OrderBy(r => r.DisplayName, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(r => r.ProcessName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    public static List<AppPickerEntry> ListRunningProcessesDetailed(bool includeDeveloperTools)
+    {
+        var byPath = new Dictionary<string, (string ProcName, string? Title, int Count)>(StringComparer.OrdinalIgnoreCase);
+        var selfPid = Environment.ProcessId;
+
+        foreach (var proc in Process.GetProcesses())
+        {
+            using (proc)
+            {
+                try
+                {
+                    if (proc.Id <= 4 || proc.Id == selfPid)
+                    {
+                        continue;
+                    }
+
+                    var procName = proc.ProcessName;
+                    if (IsCoreGuardProcess(procName) ||
+                        (!includeDeveloperTools && SelfAndSystemSkip.Contains(procName)) ||
+                        (includeDeveloperTools && procName is "idle" or "system" or "registry" or "smss" or "csrss"))
+                    {
+                        continue;
+                    }
+
+                    var exePath = TryResolveProcessExecutablePath(proc.Id, proc);
+                    if (string.IsNullOrWhiteSpace(exePath))
+                    {
+                        continue;
+                    }
+
+                    var title = string.IsNullOrWhiteSpace(proc.MainWindowTitle) ? null : proc.MainWindowTitle.Trim();
+                    if (byPath.TryGetValue(exePath, out var existing))
+                    {
+                        byPath[exePath] = (existing.ProcName, existing.Title ?? title, existing.Count + 1);
+                    }
+                    else
+                    {
+                        byPath[exePath] = (Path.GetFileNameWithoutExtension(exePath), title, 1);
+                    }
+                }
+                catch
+                {
+                    // Skip protected/exited processes.
+                }
+            }
+        }
+
+        var list = new List<AppPickerEntry>(byPath.Count);
+        foreach (var (exePath, info) in byPath)
+        {
+            var countLabel = info.Count > 1 ? $" ({info.Count} processes)" : string.Empty;
+            var primary = !string.IsNullOrWhiteSpace(info.Title)
+                ? $"{info.ProcName}.exe — {info.Title}"
+                : $"{info.ProcName}.exe{countLabel}";
+            list.Add(new AppPickerEntry(
+                DisplayName: primary,
+                ProcessName: info.ProcName,
+                ExecutablePath: exePath,
+                SecondaryInfo: $"{info.ProcName}.exe{countLabel} — {exePath}",
+                Category: "Process",
+                InstanceCount: info.Count));
+        }
+
+        return list.OrderBy(r => r.ProcessName, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    public static List<AppPickerEntry> ListInstalledAppsDetailed()
+    {
+        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var installed = new List<RunningAppOption>();
+        CollectStartMenuApps(seenPaths, installed);
+        CollectUninstallRegistryApps(seenPaths, installed);
+
+        return installed
+            .Select(a => new AppPickerEntry(
+                DisplayName: a.DisplayLabel.StartsWith("[Installed] ", StringComparison.Ordinal)
+                    ? a.DisplayLabel["[Installed] ".Length..]
+                    : a.DisplayLabel,
+                ProcessName: a.ProcessName,
+                ExecutablePath: a.ExecutablePath,
+                SecondaryInfo: $"{a.ProcessName}.exe — {a.ExecutablePath}",
+                Category: "Installed",
+                InstanceCount: 1))
+            .OrderBy(a => a.DisplayName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    private static bool IsCoreGuardProcess(string? procName) =>
+        !string.IsNullOrWhiteSpace(procName) &&
+        procName.StartsWith("coreguard", StringComparison.OrdinalIgnoreCase);
+
+    private static string TryGetProcessName(int pid)
+    {
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            return proc.ProcessName;
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    private static string? TryResolveProcessExecutablePath(int pid, Process? existingProc = null)
+    {
+        const uint processQueryLimitedInfo = 0x1000;
+        var hProc = OpenProcess(processQueryLimitedInfo, false, (uint)pid);
+        if (hProc != 0)
+        {
+            try
+            {
+                var buffer = new char[1024];
+                var len = (uint)buffer.Length;
+                if (QueryFullProcessImageNameW(hProc, 0, buffer, ref len) && len > 0)
+                {
+                    var raw = new string(buffer, 0, (int)len);
+                    var normalized = NormalizePathSafe(raw);
+                    if (!string.IsNullOrWhiteSpace(normalized))
+                    {
+                        return normalized;
+                    }
+                }
+            }
+            finally
+            {
+                CloseHandle(hProc);
+            }
+        }
+
+        try
+        {
+            if (existingProc is not null)
+            {
+                return NormalizePathSafe(existingProc.MainModule?.FileName ?? string.Empty);
+            }
+
+            using var proc = Process.GetProcessById(pid);
+            return NormalizePathSafe(proc.MainModule?.FileName ?? string.Empty);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static uint ResolveUwpChildProcessId(nint frameHwnd, uint hostPid)
+    {
+        uint resolved = 0;
+        EnumChildWindows(frameHwnd, (child, _) =>
+        {
+            GetWindowThreadProcessId(child, out var childPid);
+            if (childPid != 0 && childPid != hostPid)
+            {
+                resolved = childPid;
+                return false;
+            }
+            return true;
+        }, 0);
+        return resolved;
+    }
+
+    private static string ReadWindowTitle(nint hwnd)
+    {
+        var buf = new char[512];
+        var len = GetWindowTextW(hwnd, buf, buf.Length);
+        return len > 0 ? new string(buf, 0, len) : string.Empty;
+    }
+
+    private delegate bool EnumWindowsProc(nint hWnd, nint lParam);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, nint lParam);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumChildWindows(nint hwndParent, EnumWindowsProc lpEnumFunc, nint lParam);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindowVisible(nint hWnd);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern uint GetWindowThreadProcessId(nint hwnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextW(nint hwnd, [Out] char[] lpString, int nMaxCount);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern nint OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageNameW(nint hProcess, uint dwFlags, [Out] char[] lpExeName, ref uint lpdwSize);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(nint hObject);
 
     public static List<RunningAppOption> ListInstalledAndRunningApps()
     {

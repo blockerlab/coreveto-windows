@@ -488,6 +488,53 @@ public partial class MainWindow : Window
         }
     }
 
+    private string? ShowAppPickerDialog(
+        bool includeDeveloperTools,
+        AppPickerInitialTab initialTab,
+        string title)
+    {
+        var dialog = new AppPickerDialog(includeDeveloperTools, initialTab, title)
+        {
+            Owner = this
+        };
+        return dialog.ShowDialog() == true ? dialog.SelectedExecutablePath : null;
+    }
+
+    private void OnOpenAppPickerAllowedDevToolClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var path = ShowAppPickerDialog(
+                includeDeveloperTools: true,
+                AppPickerInitialTab.RunningProcesses,
+                "Choose Allowed Developer Tool or Terminal");
+            if (!string.IsNullOrWhiteSpace(path))
+            {
+                _viewModel.AddAllowedDevToolFromExe(path);
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
+    }
+
+    private async void OnPickWindowAllowedDevToolClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var exePath = await TryPickWindowExecutableAsync("Allowed Developer Tools");
+            if (!string.IsNullOrWhiteSpace(exePath))
+            {
+                _viewModel.AddAllowedDevToolFromExe(exePath);
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
+    }
+
     private void OnBrowseAllowedDevToolExeClick(object sender, RoutedEventArgs e)
     {
         try
@@ -589,6 +636,88 @@ public partial class MainWindow : Window
                 {
                     await _viewModel.AddNetworkBlockedAppCommand.ExecuteAsync(null);
                 }
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
+    }
+
+    private async void OnOpenAppPickerNetworkBlockClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var exePath = ShowAppPickerDialog(
+                includeDeveloperTools: false,
+                AppPickerInitialTab.ActiveWindows,
+                "Select App to Block from Internet");
+            if (string.IsNullOrWhiteSpace(exePath))
+            {
+                return;
+            }
+
+            _viewModel.NetworkBlockedAppPathInput = exePath;
+            if (_viewModel.ConfirmNetworkBlockForPath(exePath))
+            {
+                await _viewModel.AddNetworkBlockedAppCommand.ExecuteAsync(null);
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
+    }
+
+    private async void OnOpenAppPickerPickedAppClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var exePath = ShowAppPickerDialog(
+                includeDeveloperTools: false,
+                AppPickerInitialTab.ActiveWindows,
+                "Select App to Inspect for App Blocker Rule");
+            if (!string.IsNullOrWhiteSpace(exePath))
+            {
+                await _viewModel.InspectAppExecutableAsync(exePath);
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
+    }
+
+    private async void OnOpenAppPickerFocusBlockedClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var exePath = ShowAppPickerDialog(
+                includeDeveloperTools: false,
+                AppPickerInitialTab.ActiveWindows,
+                "Select App to Add to Focus Blocklist");
+            if (!string.IsNullOrWhiteSpace(exePath))
+            {
+                await _viewModel.AddFocusBlockedFromPathAsync(exePath);
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
+    }
+
+    private void OnOpenAppPickerProtectedAppClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var exePath = ShowAppPickerDialog(
+                includeDeveloperTools: true,
+                AppPickerInitialTab.RunningProcesses,
+                "Select Executable to Lock & Pin");
+            if (!string.IsNullOrWhiteSpace(exePath))
+            {
+                _viewModel.ProtectedAppPathInput = exePath;
             }
         }
         catch (Exception ex)

@@ -16,8 +16,10 @@ namespace CoreGuard.Agent;
 public sealed class SettingsInputHook : IDisposable
 {
     private const uint WmLButtonDown = 0x0201;
+    private const uint WmLButtonUp = 0x0202;
     private const uint WmLButtonDblClk = 0x0203;
     private const uint WmRButtonDown = 0x0204;
+    private const uint WmRButtonUp = 0x0205;
     private const uint WmMButtonDown = 0x0207;
     private const uint WmMouseWheel = 0x020A;
     private const uint WmXButtonDown = 0x020B;
@@ -44,6 +46,8 @@ public sealed class SettingsInputHook : IDisposable
     private HHOOK _mouseHook;
     private HHOOK _keyboardHook;
     private int _inHookCallback;
+    private int _swallowNextLButtonUp;
+    private int _swallowNextRButtonUp;
 
     public SettingsInputHook(
         ComUiAutomationScanner scanner,
@@ -109,20 +113,42 @@ public sealed class SettingsInputHook : IDisposable
         Interlocked.Increment(ref _inHookCallback);
         try
         {
-            if (code >= 0 && (wParam.Value == WmLButtonDown ||
-                              wParam.Value == WmLButtonDblClk ||
-                              wParam.Value == WmRButtonDown ||
-                              wParam.Value == WmMButtonDown ||
-                              wParam.Value == WmXButtonDown ||
-                              wParam.Value == WmMouseWheel))
+            if (code >= 0)
             {
-                var config = _policyProvider();
-                if (config is not null && config.Shields.ProtectSensitiveSettingsPanesWhenLocked)
+                if (wParam.Value == WmLButtonUp && Interlocked.Exchange(ref _swallowNextLButtonUp, 0) == 1)
                 {
-                    var hookStruct = *(MSLLHOOKSTRUCT*)lParam.Value;
-                    if (ShouldSwallowAtPoint(hookStruct.pt.X, hookStruct.pt.Y, useForegroundWindow: false, config))
+                    return new LRESULT(1);
+                }
+
+                if (wParam.Value == WmRButtonUp && Interlocked.Exchange(ref _swallowNextRButtonUp, 0) == 1)
+                {
+                    return new LRESULT(1);
+                }
+
+                if (wParam.Value == WmLButtonDown ||
+                    wParam.Value == WmLButtonDblClk ||
+                    wParam.Value == WmRButtonDown ||
+                    wParam.Value == WmMButtonDown ||
+                    wParam.Value == WmXButtonDown ||
+                    wParam.Value == WmMouseWheel)
+                {
+                    var config = _policyProvider();
+                    if (config is not null && config.Shields.ProtectSensitiveSettingsPanesWhenLocked)
                     {
-                        return new LRESULT(1);
+                        var hookStruct = *(MSLLHOOKSTRUCT*)lParam.Value;
+                        if (ShouldSwallowAtPoint(hookStruct.pt.X, hookStruct.pt.Y, useForegroundWindow: false, config))
+                        {
+                            if (wParam.Value == WmLButtonDown || wParam.Value == WmLButtonDblClk)
+                            {
+                                Interlocked.Exchange(ref _swallowNextLButtonUp, 1);
+                            }
+                            else if (wParam.Value == WmRButtonDown)
+                            {
+                                Interlocked.Exchange(ref _swallowNextRButtonUp, 1);
+                            }
+
+                            return new LRESULT(1);
+                        }
                     }
                 }
             }
@@ -213,6 +239,12 @@ public sealed class SettingsInputHook : IDisposable
             return true;
         }
 
+        var hoverBoxes = _scanner.GetCachedHoverHitBoxes(targetHwnd);
+        if (hoverBoxes is not null && TryMatchHitBoxes(hoverBoxes, x, y, targetHwnd))
+        {
+            return true;
+        }
+
         var cachedWindow = _scanner.GetCachedLockedWindow(targetHwnd);
         if (cachedWindow is null)
         {
@@ -251,7 +283,12 @@ public sealed class SettingsInputHook : IDisposable
             return false;
         }
 
-        foreach (var hit in cachedWindow.HitBoxes)
+        return TryMatchHitBoxes(cachedWindow.HitBoxes, x, y, targetHwnd);
+    }
+
+    private bool TryMatchHitBoxes(IReadOnlyList<LockedControlHitBox> boxes, int x, int y, nint targetHwnd)
+    {
+        foreach (var hit in boxes)
         {
             if (hit.Contains(x, y))
             {

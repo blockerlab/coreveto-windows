@@ -474,17 +474,33 @@ public sealed class PolicyEngine
         };
         var nextRemote = currentRemote with { Enabled = remoteListsEnabled };
 
+        var currentDto = new Ipc.DnsOptionsDto(
+            currentDns.DisableSmartMultiHomedNameResolution,
+            currentDns.CaptivePortalBypassAllowed,
+            currentDns.AutoBindInterfaceDns,
+            currentDns.EnforceSafeSearchAtDns,
+            currentRemote.Enabled,
+            currentDns.BlockQuicAndDohBypassIps,
+            currentDns.BlockVpnTunnelPorts);
+        var incomingDto = new Ipc.DnsOptionsDto(
+            disableSmhnr,
+            captivePortalBypassAllowed,
+            autoBindInterfaceDns,
+            enforceSafeSearchAtDns,
+            remoteListsEnabled,
+            nextBlockQuic,
+            nextBlockVpnPorts);
+
         if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
         {
             Configuration = Configuration with { Dns = nextDns, RemoteLists = nextRemote };
-            CancelPendingByKey("dns.options", now);
+            RebaseOrCancelCompositePending("dns.options", currentDto, incomingDto, MergeDnsOptionsDelta, Equals, now);
             AppendAudit(now, AuditActionKind.AppliedImmediately, "Updated DNS & remote blocklist options");
             return new ChangeSubmissionResult(true, null, "DNS & remote blocklist options applied.");
         }
 
-        var payload = JsonSerializer.Serialize(
-            new Ipc.DnsOptionsDto(disableSmhnr, captivePortalBypassAllowed, autoBindInterfaceDns, enforceSafeSearchAtDns, remoteListsEnabled, nextBlockQuic, nextBlockVpnPorts),
-            PolicyEngineJson.Options);
+        var mergedDnsDto = MergeCompositeLoosening("dns.options", currentDto, incomingDto, MergeDnsOptionsDelta);
+        var payload = JsonSerializer.Serialize(mergedDnsDto, PolicyEngineJson.Options);
         return QueuePending(
             "dns.options",
             "Relax DNS or remote blocklist protection options",
@@ -540,16 +556,17 @@ public sealed class PolicyEngine
         if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
         {
             Configuration = Configuration with { BrowserHardening = normalized };
-            CancelPendingByKey("browser.hardening", now);
+            RebaseOrCancelCompositePending("browser.hardening", current, normalized, MergeBrowserHardeningDelta, Equals, now);
             AppendAudit(now, AuditActionKind.AppliedImmediately, "Updated Browser Hardening policy");
             return new ChangeSubmissionResult(true, null, "Browser Hardening applied immediately.");
         }
 
+        var mergedBrowser = MergeCompositeLoosening("browser.hardening", current, normalized, MergeBrowserHardeningDelta);
         return QueuePending(
             "browser.hardening",
             "Relax Browser Hardening policy",
             PolicyChangeSeverity.Critical,
-            JsonSerializer.Serialize(normalized, PolicyEngineJson.Options),
+            JsonSerializer.Serialize(mergedBrowser, PolicyEngineJson.Options),
             now);
     }
 
@@ -629,30 +646,31 @@ public sealed class PolicyEngine
         if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
         {
             Configuration = Configuration with { WebFilter = normalized };
-            CancelPendingByKey("web.filter", now);
+            RebaseOrCancelCompositePending("web.filter", current, normalized, MergeWebFilterDelta, Equals, now);
             AppendAudit(now, AuditActionKind.AppliedImmediately, "Updated Web & Keyword Filter rules");
             return new ChangeSubmissionResult(true, null, "Web & Keyword Filter applied immediately.");
         }
 
+        var mergedWeb = MergeCompositeLoosening("web.filter", current, normalized, MergeWebFilterDelta);
         var adultWebFilterLoosened =
             coreGuardLoosened ||
-            (!current.AllowlistExemptsKeywords && normalized.AllowlistExemptsKeywords) ||
-            normalized.KeywordScope < current.KeywordScope ||
-            normalized.SearchEngineMode < current.SearchEngineMode ||
+            (!current.AllowlistExemptsKeywords && mergedWeb.AllowlistExemptsKeywords) ||
+            mergedWeb.KeywordScope < current.KeywordScope ||
+            mergedWeb.SearchEngineMode < current.SearchEngineMode ||
             (current.SearchEngineMode != SearchEngineEnforcementMode.Unrestricted &&
-             normalized.ApprovedSearchEngineIds.Any(id => !current.ApprovedSearchEngineIds.Contains(id))) ||
-            current.BlockedDomains.Any(d => !normalized.BlockedDomains.Contains(d)) ||
-            current.BlockedKeywords.Any(k => !normalized.BlockedKeywords.Contains(k)) ||
-            normalized.IgnoredKeywords.Any(k => !current.IgnoredKeywords.Contains(k)) ||
-            normalized.AllowedWebPatterns.Any(a => !current.AllowedWebPatterns.Contains(a)) ||
-            current.EnabledCategoryPacks.Any(p => !normalized.EnabledCategoryPacks.Contains(p)) ||
+             mergedWeb.ApprovedSearchEngineIds.Any(id => !current.ApprovedSearchEngineIds.Contains(id))) ||
+            current.BlockedDomains.Any(d => !mergedWeb.BlockedDomains.Contains(d)) ||
+            current.BlockedKeywords.Any(k => !mergedWeb.BlockedKeywords.Contains(k)) ||
+            mergedWeb.IgnoredKeywords.Any(k => !current.IgnoredKeywords.Contains(k)) ||
+            mergedWeb.AllowedWebPatterns.Any(a => !current.AllowedWebPatterns.Contains(a)) ||
+            current.EnabledCategoryPacks.Any(p => !mergedWeb.EnabledCategoryPacks.Contains(p)) ||
             mixedLoosened;
 
         return QueuePending(
             "web.filter",
             "Relax Web & Keyword Filter rules",
             adultWebFilterLoosened ? PolicyChangeSeverity.Critical : PolicyChangeSeverity.Standard,
-            JsonSerializer.Serialize(normalized, PolicyEngineJson.Options),
+            JsonSerializer.Serialize(mergedWeb, PolicyEngineJson.Options),
             now);
     }
 
@@ -745,6 +763,21 @@ public sealed class PolicyEngine
             current.BlockedAppIdentifiers.Any(a => !nextBlocked.Contains(a)) ||
             (allowlistEnforced && nextApproved.Any(a => !current.ApprovedAppIdentifiers.Contains(a)));
 
+        var currentDto = new Ipc.AppBlockerUpdateDto(
+            current.NewAppGuard,
+            [.. current.AlwaysBlockedAppIdentifiers],
+            [.. current.BlockedAppIdentifiers],
+            [.. current.ApprovedAppIdentifiers],
+            current.FocusModeEnabled,
+            current.BlockUnsignedOrTamperedApps);
+        var normalizedDto = new Ipc.AppBlockerUpdateDto(
+            dto.NewAppGuard,
+            [.. nextAlways],
+            [.. nextBlocked],
+            [.. nextApproved],
+            dto.FocusModeEnabled,
+            dto.BlockUnsignedOrTamperedApps);
+
         if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
         {
             Configuration = Configuration with
@@ -759,16 +792,17 @@ public sealed class PolicyEngine
                     FocusModeEnabled = dto.FocusModeEnabled
                 }
             };
-            CancelPendingByKey("appBlocker.rules", now);
+            RebaseOrCancelCompositePending("appBlocker.rules", currentDto, normalizedDto, MergeAppBlockerDelta, AreAppBlockerDtosEqual, now);
             AppendAudit(now, AuditActionKind.AppliedImmediately, $"Updated App Blocker (NewAppGuard={dto.NewAppGuard}, BlockUnsigned={dto.BlockUnsignedOrTamperedApps})");
             return new ChangeSubmissionResult(true, null, "App Blocker settings applied immediately.");
         }
 
+        var mergedAppDto = MergeCompositeLoosening("appBlocker.rules", currentDto, normalizedDto, MergeAppBlockerDelta);
         return QueuePending(
             "appBlocker.rules",
             "Relax App Blocker / Smart Quarantine rules",
             PolicyChangeSeverity.Standard,
-            JsonSerializer.Serialize(dto, PolicyEngineJson.Options),
+            JsonSerializer.Serialize(mergedAppDto, PolicyEngineJson.Options),
             now);
     }
 
@@ -798,6 +832,22 @@ public sealed class PolicyEngine
             dto.CliSelfProtectionLevel < current.CliSelfProtectionLevel ||
             settingsItemsLoosened;
 
+        var currentDto = new Ipc.ShieldsCoreUpdateDto(
+            current.ServiceDaclHardeningEnabled,
+            current.SafeModeRegistrationEnabled,
+            current.SystemTimeAndAuthProtectionEnabled,
+            current.BlockShellsAndAdminToolsWhenLocked,
+            current.LockEnforcementFilesImmutable,
+            current.BlockVpnAndProxyAppsWhenLocked,
+            current.ProtectSensitiveSettingsPanesWhenLocked,
+            [.. current.BlockedSettingsItems],
+            current.BlockVirtualizationAndWslWhenLocked,
+            current.CliSelfProtectionLevel,
+            current.BlockUsbBootAndDiskToolsWhenLocked,
+            current.BlockRemovableUsbStorageWhenLocked,
+            current.ProtectRecoveryAndBootEntryWhenLocked);
+        var normalizedDto = dto with { BlockedSettingsItems = [.. nextItems] };
+
         if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
         {
             Configuration = Configuration with
@@ -819,11 +869,12 @@ public sealed class PolicyEngine
                     CliSelfProtectionLevel = dto.CliSelfProtectionLevel
                 }
             };
-            CancelPendingByKey("shields.core", now);
+            RebaseOrCancelCompositePending("shields.core", currentDto, normalizedDto, MergeShieldsCoreDelta, AreShieldsCoreDtosEqual, now);
             AppendAudit(now, AuditActionKind.AppliedImmediately, "Updated System Shields & Settings Guard");
             return new ChangeSubmissionResult(true, null, "System Shields & Settings Guard applied immediately.");
         }
 
+        var mergedShieldsDto = MergeCompositeLoosening("shields.core", currentDto, normalizedDto, MergeShieldsCoreDelta);
         TimeSpan? customDelay = null;
         if (settingsItemsLoosened)
         {
@@ -838,7 +889,7 @@ public sealed class PolicyEngine
             "shields.core",
             "Relax System Shields or Settings Guard rules",
             PolicyChangeSeverity.Critical,
-            JsonSerializer.Serialize(dto, PolicyEngineJson.Options),
+            JsonSerializer.Serialize(mergedShieldsDto, PolicyEngineJson.Options),
             now,
             customDelay);
     }
@@ -1373,16 +1424,17 @@ public sealed class PolicyEngine
             {
                 Shields = Configuration.Shields with { OsTamperLocks = normalized }
             };
-            CancelPendingByKey("shields.osTamperLocks", now);
+            RebaseOrCancelCompositePending("shields.osTamperLocks", current, normalized, MergeOsTamperLocksDelta, Equals, now);
             AppendAudit(now, AuditActionKind.AppliedImmediately, "Updated optional OS Tamper Locks");
             return new ChangeSubmissionResult(true, null, "Optional OS Tamper Locks updated immediately.");
         }
 
+        var mergedOsLocks = MergeCompositeLoosening("shields.osTamperLocks", current, normalized, MergeOsTamperLocksDelta);
         return QueuePending(
             "shields.osTamperLocks",
             "Relax optional OS Tamper Locks (TaskMgr/Regedit/CMD)",
             PolicyChangeSeverity.Critical,
-            JsonSerializer.Serialize(normalized, PolicyEngineJson.Options),
+            JsonSerializer.Serialize(mergedOsLocks, PolicyEngineJson.Options),
             now);
     }
 
@@ -1416,16 +1468,17 @@ public sealed class PolicyEngine
             {
                 Shields = Configuration.Shields with { AppLocker = normalized }
             };
-            CancelPendingByKey("shields.appLocker", now);
+            RebaseOrCancelCompositePending("shields.appLocker", current, normalized, MergeAppLockerDelta, Equals, now);
             AppendAudit(now, AuditActionKind.AppliedImmediately, $"Updated AppLocker pre-launch mode ({normalized.Mode})");
             return new ChangeSubmissionResult(true, null, $"AppLocker updated ({normalized.Mode}).");
         }
 
+        var mergedAppLocker = MergeCompositeLoosening("shields.appLocker", current, normalized, MergeAppLockerDelta);
         return QueuePending(
             "shields.appLocker",
-            $"Relax AppLocker policy (mode: {normalized.Mode})",
+            $"Relax AppLocker policy (mode: {mergedAppLocker.Mode})",
             PolicyChangeSeverity.Critical,
-            JsonSerializer.Serialize(normalized, PolicyEngineJson.Options),
+            JsonSerializer.Serialize(mergedAppLocker, PolicyEngineJson.Options),
             now);
     }
 
@@ -2966,6 +3019,264 @@ public sealed class PolicyEngine
             }
         }
     }
+
+    private void RebaseOrCancelCompositePending<T>(
+        string deduplicationKey,
+        T previousActive,
+        T nextActive,
+        Func<T, T, T, T> applyDeltaToPending,
+        Func<T, T, bool> equalsActive,
+        DateTimeOffset now)
+    {
+        var idx = PendingChanges.FindIndex(
+            c => string.Equals(c.DeduplicationKey, deduplicationKey, StringComparison.Ordinal));
+        if (idx < 0)
+        {
+            return;
+        }
+
+        T? pending;
+        try
+        {
+            pending = JsonSerializer.Deserialize<T>(PendingChanges[idx].PayloadJson, PolicyEngineJson.Options);
+        }
+        catch
+        {
+            pending = default;
+        }
+
+        if (pending is null)
+        {
+            CancelPendingByKey(deduplicationKey, now);
+            return;
+        }
+
+        var rebased = applyDeltaToPending(previousActive, nextActive, pending);
+        if (equalsActive(rebased, nextActive))
+        {
+            CancelPendingByKey(deduplicationKey, now);
+            return;
+        }
+
+        PendingChanges[idx] = PendingChanges[idx] with
+        {
+            PayloadJson = JsonSerializer.Serialize(rebased, PolicyEngineJson.Options)
+        };
+    }
+
+    private T MergeCompositeLoosening<T>(
+        string deduplicationKey,
+        T currentActive,
+        T incomingLoosening,
+        Func<T, T, T, T> applyDeltaToPending)
+    {
+        var idx = PendingChanges.FindIndex(
+            c => string.Equals(c.DeduplicationKey, deduplicationKey, StringComparison.Ordinal));
+        if (idx < 0)
+        {
+            return incomingLoosening;
+        }
+
+        try
+        {
+            var existingPending = JsonSerializer.Deserialize<T>(PendingChanges[idx].PayloadJson, PolicyEngineJson.Options);
+            return existingPending is null
+                ? incomingLoosening
+                : applyDeltaToPending(currentActive, incomingLoosening, existingPending);
+        }
+        catch
+        {
+            return incomingLoosening;
+        }
+    }
+
+    private static TPick PickDelta<TPick>(TPick prev, TPick next, TPick pending) =>
+        EqualityComparer<TPick>.Default.Equals(next, prev) ? pending : next;
+
+    private static HashSet<T> MergeSetDelta<T>(
+        IEnumerable<T> prev,
+        IEnumerable<T> next,
+        IEnumerable<T> pending,
+        IEqualityComparer<T>? comparer = null)
+    {
+        var cmp = comparer ?? EqualityComparer<T>.Default;
+        var prevSet = prev.ToHashSet(cmp);
+        var nextSet = next.ToHashSet(cmp);
+        var result = pending.ToHashSet(cmp);
+        foreach (var item in prevSet)
+        {
+            if (!nextSet.Contains(item))
+            {
+                result.Remove(item);
+            }
+        }
+
+        foreach (var item in nextSet)
+        {
+            if (!prevSet.Contains(item))
+            {
+                result.Add(item);
+            }
+        }
+
+        return result;
+    }
+
+    private static Ipc.DnsOptionsDto MergeDnsOptionsDelta(Ipc.DnsOptionsDto prev, Ipc.DnsOptionsDto next, Ipc.DnsOptionsDto pending) =>
+        new(
+            PickDelta(prev.DisableSmartMultiHomedNameResolution, next.DisableSmartMultiHomedNameResolution, pending.DisableSmartMultiHomedNameResolution),
+            PickDelta(prev.CaptivePortalBypassAllowed, next.CaptivePortalBypassAllowed, pending.CaptivePortalBypassAllowed),
+            PickDelta(prev.AutoBindInterfaceDns, next.AutoBindInterfaceDns, pending.AutoBindInterfaceDns),
+            PickDelta(prev.EnforceSafeSearchAtDns, next.EnforceSafeSearchAtDns, pending.EnforceSafeSearchAtDns),
+            PickDelta(prev.RemoteListsEnabled, next.RemoteListsEnabled, pending.RemoteListsEnabled),
+            PickDelta(prev.BlockQuicAndDohBypassIps, next.BlockQuicAndDohBypassIps, pending.BlockQuicAndDohBypassIps),
+            PickDelta(prev.BlockVpnTunnelPorts, next.BlockVpnTunnelPorts, pending.BlockVpnTunnelPorts));
+
+    private static BrowserHardeningPolicy MergeBrowserHardeningDelta(
+        BrowserHardeningPolicy prev,
+        BrowserHardeningPolicy next,
+        BrowserHardeningPolicy pending) =>
+        pending with
+        {
+            ManagedBrowsersEnabled = PickDelta(prev.ManagedBrowsersEnabled, next.ManagedBrowsersEnabled, pending.ManagedBrowsersEnabled),
+            DisableIncognito = PickDelta(prev.DisableIncognito, next.DisableIncognito, pending.DisableIncognito),
+            DisableHistoryDeletion = PickDelta(prev.DisableHistoryDeletion, next.DisableHistoryDeletion, pending.DisableHistoryDeletion),
+            DisableGuestAndProfileCreation = PickDelta(prev.DisableGuestAndProfileCreation, next.DisableGuestAndProfileCreation, pending.DisableGuestAndProfileCreation),
+            DisableDeveloperTools = PickDelta(prev.DisableDeveloperTools, next.DisableDeveloperTools, pending.DisableDeveloperTools),
+            TextOnlyNoImagesMode = PickDelta(prev.TextOnlyNoImagesMode, next.TextOnlyNoImagesMode, pending.TextOnlyNoImagesMode),
+            ForcedExtensions = MergeSetDelta(prev.ForcedExtensions, next.ForcedExtensions, pending.ForcedExtensions, StringComparer.OrdinalIgnoreCase),
+            ForceBrowserDoH = PickDelta(prev.ForceBrowserDoH, next.ForceBrowserDoH, pending.ForceBrowserDoH),
+            BlockUnmanagedBrowsers = PickDelta(prev.BlockUnmanagedBrowsers, next.BlockUnmanagedBrowsers, pending.BlockUnmanagedBrowsers),
+            AutoDetectHeuristicBrowsers = PickDelta(prev.AutoDetectHeuristicBrowsers, next.AutoDetectHeuristicBrowsers, pending.AutoDetectHeuristicBrowsers),
+            BlockEmbeddedWebViewApps = PickDelta(prev.BlockEmbeddedWebViewApps, next.BlockEmbeddedWebViewApps, pending.BlockEmbeddedWebViewApps),
+            BlockedBrowserNames = MergeSetDelta(prev.BlockedBrowserNames, next.BlockedBrowserNames, pending.BlockedBrowserNames, StringComparer.OrdinalIgnoreCase),
+            BlockInternalBrowserEscapeRoutes = PickDelta(prev.BlockInternalBrowserEscapeRoutes, next.BlockInternalBrowserEscapeRoutes, pending.BlockInternalBrowserEscapeRoutes),
+            BlockInstallerDownloads = PickDelta(prev.BlockInstallerDownloads, next.BlockInstallerDownloads, pending.BlockInstallerDownloads),
+            YouTubeMode = PickDelta(prev.YouTubeMode, next.YouTubeMode, pending.YouTubeMode),
+            LockSafeSearchUrlParameters = PickDelta(prev.LockSafeSearchUrlParameters, next.LockSafeSearchUrlParameters, pending.LockSafeSearchUrlParameters),
+            AllowedManagedBrowsers = MergeSetDelta(prev.AllowedManagedBrowsers, next.AllowedManagedBrowsers, pending.AllowedManagedBrowsers),
+            BlockUnapprovedExtensions = PickDelta(prev.BlockUnapprovedExtensions, next.BlockUnapprovedExtensions, pending.BlockUnapprovedExtensions),
+            ProtectForcedExtensionSettingsOnDisk = PickDelta(prev.ProtectForcedExtensionSettingsOnDisk, next.ProtectForcedExtensionSettingsOnDisk, pending.ProtectForcedExtensionSettingsOnDisk)
+        };
+
+    private static WebFilterPolicy MergeWebFilterDelta(WebFilterPolicy prev, WebFilterPolicy next, WebFilterPolicy pending)
+    {
+        var prevMixed = prev.MixedServiceBlocks.GroupBy(m => m.Service).ToDictionary(g => g.Key, g => g.First().Scope);
+        var nextMixed = next.MixedServiceBlocks.GroupBy(m => m.Service).ToDictionary(g => g.Key, g => g.First().Scope);
+        var pendMixed = pending.MixedServiceBlocks.GroupBy(m => m.Service).ToDictionary(g => g.Key, g => g.First().Scope);
+        foreach (var svc in prevMixed.Keys.Union(nextMixed.Keys))
+        {
+            prevMixed.TryGetValue(svc, out var ps);
+            nextMixed.TryGetValue(svc, out var ns);
+            if (ps != ns)
+            {
+                if (ns == MixedServiceScope.Off) pendMixed.Remove(svc);
+                else pendMixed[svc] = ns;
+            }
+        }
+
+        return pending with
+        {
+            BlockedDomains = MergeSetDelta(prev.BlockedDomains, next.BlockedDomains, pending.BlockedDomains, StringComparer.OrdinalIgnoreCase),
+            AllowedWebPatterns = MergeSetDelta(prev.AllowedWebPatterns, next.AllowedWebPatterns, pending.AllowedWebPatterns, StringComparer.OrdinalIgnoreCase),
+            BlockedKeywords = MergeSetDelta(prev.BlockedKeywords, next.BlockedKeywords, pending.BlockedKeywords, StringComparer.OrdinalIgnoreCase),
+            IgnoredKeywords = MergeSetDelta(prev.IgnoredKeywords, next.IgnoredKeywords, pending.IgnoredKeywords, StringComparer.OrdinalIgnoreCase),
+            AllowlistExemptsKeywords = PickDelta(prev.AllowlistExemptsKeywords, next.AllowlistExemptsKeywords, pending.AllowlistExemptsKeywords),
+            AutoTrustSafeWindowsApps = PickDelta(prev.AutoTrustSafeWindowsApps, next.AutoTrustSafeWindowsApps, pending.AutoTrustSafeWindowsApps),
+            ScanTypedTextFields = PickDelta(prev.ScanTypedTextFields, next.ScanTypedTextFields, pending.ScanTypedTextFields),
+            TrustedScannerAppIdentifiers = MergeSetDelta(prev.TrustedScannerAppIdentifiers, next.TrustedScannerAppIdentifiers, pending.TrustedScannerAppIdentifiers, StringComparer.OrdinalIgnoreCase),
+            SafeSearchEnforced = PickDelta(prev.SafeSearchEnforced, next.SafeSearchEnforced, pending.SafeSearchEnforced),
+            HostsProtectionEnabled = PickDelta(prev.HostsProtectionEnabled, next.HostsProtectionEnabled, pending.HostsProtectionEnabled),
+            EnabledCategoryPacks = MergeSetDelta(prev.EnabledCategoryPacks, next.EnabledCategoryPacks, pending.EnabledCategoryPacks),
+            KeywordScope = PickDelta(prev.KeywordScope, next.KeywordScope, pending.KeywordScope),
+            SearchEngineMode = PickDelta(prev.SearchEngineMode, next.SearchEngineMode, pending.SearchEngineMode),
+            ApprovedSearchEngineIds = MergeSetDelta(prev.ApprovedSearchEngineIds, next.ApprovedSearchEngineIds, pending.ApprovedSearchEngineIds, StringComparer.OrdinalIgnoreCase),
+            MixedServiceBlocks = pendMixed.Select(kv => new MixedServiceBlock(kv.Key, kv.Value)).ToList()
+        };
+    }
+
+    private static Ipc.AppBlockerUpdateDto MergeAppBlockerDelta(
+        Ipc.AppBlockerUpdateDto prev,
+        Ipc.AppBlockerUpdateDto next,
+        Ipc.AppBlockerUpdateDto pending) =>
+        new(
+            PickDelta(prev.NewAppGuard, next.NewAppGuard, pending.NewAppGuard),
+            [.. MergeSetDelta(prev.AlwaysBlockedAppIdentifiers, next.AlwaysBlockedAppIdentifiers, pending.AlwaysBlockedAppIdentifiers, StringComparer.OrdinalIgnoreCase)],
+            [.. MergeSetDelta(prev.BlockedAppIdentifiers, next.BlockedAppIdentifiers, pending.BlockedAppIdentifiers, StringComparer.OrdinalIgnoreCase)],
+            [.. MergeSetDelta(prev.ApprovedAppIdentifiers, next.ApprovedAppIdentifiers, pending.ApprovedAppIdentifiers, StringComparer.OrdinalIgnoreCase)],
+            PickDelta(prev.FocusModeEnabled, next.FocusModeEnabled, pending.FocusModeEnabled),
+            PickDelta(prev.BlockUnsignedOrTamperedApps, next.BlockUnsignedOrTamperedApps, pending.BlockUnsignedOrTamperedApps));
+
+    private static bool AreAppBlockerDtosEqual(Ipc.AppBlockerUpdateDto a, Ipc.AppBlockerUpdateDto b) =>
+        a.NewAppGuard == b.NewAppGuard &&
+        a.FocusModeEnabled == b.FocusModeEnabled &&
+        a.BlockUnsignedOrTamperedApps == b.BlockUnsignedOrTamperedApps &&
+        CleanStringSet(a.AlwaysBlockedAppIdentifiers).SetEquals(CleanStringSet(b.AlwaysBlockedAppIdentifiers)) &&
+        CleanStringSet(a.BlockedAppIdentifiers).SetEquals(CleanStringSet(b.BlockedAppIdentifiers)) &&
+        CleanStringSet(a.ApprovedAppIdentifiers).SetEquals(CleanStringSet(b.ApprovedAppIdentifiers));
+
+    private static Ipc.ShieldsCoreUpdateDto MergeShieldsCoreDelta(
+        Ipc.ShieldsCoreUpdateDto prev,
+        Ipc.ShieldsCoreUpdateDto next,
+        Ipc.ShieldsCoreUpdateDto pending) =>
+        new(
+            PickDelta(prev.ServiceDaclHardeningEnabled, next.ServiceDaclHardeningEnabled, pending.ServiceDaclHardeningEnabled),
+            PickDelta(prev.SafeModeRegistrationEnabled, next.SafeModeRegistrationEnabled, pending.SafeModeRegistrationEnabled),
+            PickDelta(prev.SystemTimeAndAuthProtectionEnabled, next.SystemTimeAndAuthProtectionEnabled, pending.SystemTimeAndAuthProtectionEnabled),
+            PickDelta(prev.BlockShellsAndAdminToolsWhenLocked, next.BlockShellsAndAdminToolsWhenLocked, pending.BlockShellsAndAdminToolsWhenLocked),
+            PickDelta(prev.LockEnforcementFilesImmutable, next.LockEnforcementFilesImmutable, pending.LockEnforcementFilesImmutable),
+            PickDelta(prev.BlockVpnAndProxyAppsWhenLocked, next.BlockVpnAndProxyAppsWhenLocked, pending.BlockVpnAndProxyAppsWhenLocked),
+            PickDelta(prev.ProtectSensitiveSettingsPanesWhenLocked, next.ProtectSensitiveSettingsPanesWhenLocked, pending.ProtectSensitiveSettingsPanesWhenLocked),
+            [.. MergeSetDelta(prev.BlockedSettingsItems, next.BlockedSettingsItems, pending.BlockedSettingsItems, StringComparer.OrdinalIgnoreCase)],
+            PickDelta(prev.BlockVirtualizationAndWslWhenLocked, next.BlockVirtualizationAndWslWhenLocked, pending.BlockVirtualizationAndWslWhenLocked),
+            PickDelta(prev.CliSelfProtectionLevel, next.CliSelfProtectionLevel, pending.CliSelfProtectionLevel),
+            PickDelta(prev.BlockUsbBootAndDiskToolsWhenLocked, next.BlockUsbBootAndDiskToolsWhenLocked, pending.BlockUsbBootAndDiskToolsWhenLocked),
+            PickDelta(prev.BlockRemovableUsbStorageWhenLocked, next.BlockRemovableUsbStorageWhenLocked, pending.BlockRemovableUsbStorageWhenLocked),
+            PickDelta(prev.ProtectRecoveryAndBootEntryWhenLocked, next.ProtectRecoveryAndBootEntryWhenLocked, pending.ProtectRecoveryAndBootEntryWhenLocked));
+
+    private static bool AreShieldsCoreDtosEqual(Ipc.ShieldsCoreUpdateDto a, Ipc.ShieldsCoreUpdateDto b) =>
+        a.ServiceDaclHardeningEnabled == b.ServiceDaclHardeningEnabled &&
+        a.SafeModeRegistrationEnabled == b.SafeModeRegistrationEnabled &&
+        a.SystemTimeAndAuthProtectionEnabled == b.SystemTimeAndAuthProtectionEnabled &&
+        a.BlockShellsAndAdminToolsWhenLocked == b.BlockShellsAndAdminToolsWhenLocked &&
+        a.LockEnforcementFilesImmutable == b.LockEnforcementFilesImmutable &&
+        a.BlockVpnAndProxyAppsWhenLocked == b.BlockVpnAndProxyAppsWhenLocked &&
+        a.ProtectSensitiveSettingsPanesWhenLocked == b.ProtectSensitiveSettingsPanesWhenLocked &&
+        a.BlockVirtualizationAndWslWhenLocked == b.BlockVirtualizationAndWslWhenLocked &&
+        a.CliSelfProtectionLevel == b.CliSelfProtectionLevel &&
+        a.BlockUsbBootAndDiskToolsWhenLocked == b.BlockUsbBootAndDiskToolsWhenLocked &&
+        a.BlockRemovableUsbStorageWhenLocked == b.BlockRemovableUsbStorageWhenLocked &&
+        a.ProtectRecoveryAndBootEntryWhenLocked == b.ProtectRecoveryAndBootEntryWhenLocked &&
+        CleanStringSet(a.BlockedSettingsItems).SetEquals(CleanStringSet(b.BlockedSettingsItems));
+
+    private static OsTamperLockOptions MergeOsTamperLocksDelta(
+        OsTamperLockOptions prev,
+        OsTamperLockOptions next,
+        OsTamperLockOptions pending) =>
+        pending with
+        {
+            DisableTaskManager = PickDelta(prev.DisableTaskManager, next.DisableTaskManager, pending.DisableTaskManager),
+            DisableRegistryTools = PickDelta(prev.DisableRegistryTools, next.DisableRegistryTools, pending.DisableRegistryTools),
+            CommandPromptLock = PickDelta(prev.CommandPromptLock, next.CommandPromptLock, pending.CommandPromptLock),
+            HideRunDialog = PickDelta(prev.HideRunDialog, next.HideRunDialog, pending.HideRunDialog),
+            DisableControlPanelAndSettings = PickDelta(prev.DisableControlPanelAndSettings, next.DisableControlPanelAndSettings, pending.DisableControlPanelAndSettings),
+            ExemptShellAndAdminTokens = MergeSetDelta(prev.ExemptShellAndAdminTokens, next.ExemptShellAndAdminTokens, pending.ExemptShellAndAdminTokens, StringComparer.OrdinalIgnoreCase),
+            CustomBlockedProcessTokens = MergeSetDelta(prev.CustomBlockedProcessTokens, next.CustomBlockedProcessTokens, pending.CustomBlockedProcessTokens, StringComparer.OrdinalIgnoreCase)
+        };
+
+    private static AppLockerOptions MergeAppLockerDelta(AppLockerOptions prev, AppLockerOptions next, AppLockerOptions pending) =>
+        pending with
+        {
+            Mode = PickDelta(prev.Mode, next.Mode, pending.Mode),
+            BlockUnmanagedBrowsers = PickDelta(prev.BlockUnmanagedBrowsers, next.BlockUnmanagedBrowsers, pending.BlockUnmanagedBrowsers),
+            BlockAlwaysBlockedApps = PickDelta(prev.BlockAlwaysBlockedApps, next.BlockAlwaysBlockedApps, pending.BlockAlwaysBlockedApps),
+            BlockShellsAndAdminTools = PickDelta(prev.BlockShellsAndAdminTools, next.BlockShellsAndAdminTools, pending.BlockShellsAndAdminTools),
+            QuarantineUserDirectories = PickDelta(prev.QuarantineUserDirectories, next.QuarantineUserDirectories, pending.QuarantineUserDirectories),
+            CustomDenyPaths = MergeSetDelta(prev.CustomDenyPaths, next.CustomDenyPaths, pending.CustomDenyPaths, StringComparer.OrdinalIgnoreCase),
+            CustomAllowPaths = MergeSetDelta(prev.CustomAllowPaths, next.CustomAllowPaths, pending.CustomAllowPaths, StringComparer.OrdinalIgnoreCase),
+            CustomDenyHashes = MergeSetDelta(prev.CustomDenyHashes, next.CustomDenyHashes, pending.CustomDenyHashes).ToList(),
+            CustomAllowPublisherNames = MergeSetDelta(prev.CustomAllowPublisherNames, next.CustomAllowPublisherNames, pending.CustomAllowPublisherNames, StringComparer.OrdinalIgnoreCase)
+        };
 
     internal void NormalizeAfterDeserialization()
     {

@@ -953,8 +953,43 @@
                                             <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
                                         </StackPanel>
                                     </Grid>
-                                    <TextBlock Text="Enforces your Element Picker rules and hides sensitive Settings pages (Proxy, VPN, Recovery, Other Users). Starts the Desktop Session Guard automatically."
+                                    <TextBlock Text="Enforces your Element Picker rules and the customizable Windows Settings protections below. Starts the Desktop Session Guard automatically."
                                                Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+
+                                    <Border Background="#18FFFFFF" CornerRadius="6" Padding="12,10" Margin="24,2,0,10">
+                                        <StackPanel>
+                                            <DockPanel Margin="0,0,0,6">
+                                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                                    <ui:Button Content="Element Blocker Only (No Hidden Pages)" Appearance="Secondary" Command="{Binding ClearBuiltInSettingsPagesCommand}" Margin="0,0,6,0" ToolTip="Keep Element Blocker ON without hiding any built-in Windows Settings pages" />
+                                                    <ui:Button Content="Select Recommended" Appearance="Secondary" Command="{Binding SelectRecommendedSettingsPagesCommand}" />
+                                                </StackPanel>
+                                                <TextBlock Text="Customizable Windows Settings Pages &amp; Controls to Lock" FontWeight="SemiBold" VerticalAlignment="Center" TextWrapping="Wrap" />
+                                            </DockPanel>
+                                            <UniformGrid Columns="2" Margin="0,0,0,8">
+                                                <CheckBox Content="Lock 'Set time automatically' toggle ON" IsChecked="{Binding LockSetTimeAutomatically}" Margin="0,2" />
+                                                <CheckBox Content="Hide Date &amp; Time page" IsChecked="{Binding HideSettingsDateAndTime}" Margin="0,2" />
+                                                <CheckBox Content="Hide Proxy Settings page" IsChecked="{Binding HideSettingsProxy}" Margin="0,2" />
+                                                <CheckBox Content="Hide VPN Settings page" IsChecked="{Binding HideSettingsVpn}" Margin="0,2" />
+                                                <CheckBox Content="Hide Wi-Fi &amp; Ethernet Settings pages" IsChecked="{Binding HideSettingsWifiAndEthernet}" Margin="0,2" />
+                                                <CheckBox Content="Hide Other Users / Accounts page" IsChecked="{Binding HideSettingsOtherUsers}" Margin="0,2" />
+                                                <CheckBox Content="Hide Recovery &amp; Reset page" IsChecked="{Binding HideSettingsRecovery}" Margin="0,2" />
+                                                <CheckBox Content="Hide Windows Update page" IsChecked="{Binding HideSettingsWindowsUpdate}" Margin="0,2" />
+                                                <CheckBox Content="Hide Apps &amp; Features page" IsChecked="{Binding HideSettingsAppsFeatures}" Margin="0,2" />
+                                                <CheckBox Content="Hide Windows Security / Defender page" IsChecked="{Binding HideSettingsDefender}" Margin="0,2" />
+                                            </UniformGrid>
+                                            <TextBlock Text="Custom Settings &amp; Element Blocker Rules (one rule per line)" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,4" />
+                                            <ui:TextBox PlaceholderText="lock_on:set time automatically&#x0a;block@msedge:Sign in with Apple"
+                                                        Text="{Binding BlockedSettingsItemsInput, UpdateSourceTrigger=PropertyChanged}"
+                                                        AcceptsReturn="True"
+                                                        TextWrapping="Wrap"
+                                                        MinHeight="68"
+                                                        MaxHeight="150"
+                                                        VerticalScrollBarVisibility="Auto"
+                                                        Margin="0,0,0,4" />
+                                            <TextBlock Text="Uncheck everything or click 'Element Blocker Only' if you only want custom Element Picker rules without hiding built-in Settings pages."
+                                                       Style="{StaticResource CoreGuardFieldHintStyle}" />
+                                        </StackPanel>
+                                    </Border>
 
                                     <Grid VerticalAlignment="Center">
                                         <Grid.ColumnDefinitions>
@@ -1006,9 +1041,11 @@
                                                         Tag="Click 'Browse .exe (Tamper-Proof)...' to add a cryptographically verified publisher rule (signer:...) or hash (sha256:...) so a blocked renamed tool cannot pretend to be your terminal. Plain process names like 'pwsh, wt' are also supported for convenience." />
                                                 <TextBlock Text="Allowed Developer Tools &amp; Terminals (When Shells Are Blocked)" FontWeight="SemiBold" TextWrapping="Wrap" FontSize="12.5" />
                                             </DockPanel>
-                                            <Grid Margin="0,0,0,4">
+                                            <Grid Margin="0,0,0,6">
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="Auto" />
                                                     <ColumnDefinition Width="Auto" />
                                                 </Grid.ColumnDefinitions>
                                                 <ui:TextBox Grid.Column="0"
@@ -1016,7 +1053,19 @@
                                                             Text="{Binding ExemptShellTokensInput, UpdateSourceTrigger=PropertyChanged}"
                                                             Margin="0,0,8,0" />
                                                 <ui:Button Grid.Column="1"
-                                                           Content="Browse .exe (Tamper-Proof)..."
+                                                           Content="Window / Process List..."
+                                                           Appearance="Secondary"
+                                                           Click="OnOpenAppPickerAllowedDevToolClick"
+                                                           Margin="0,0,8,0"
+                                                           ToolTip="Choose an active window or running process (like Windows Terminal, PowerShell, VS Code)" />
+                                                <ui:Button Grid.Column="2"
+                                                           Content="Pick Window..."
+                                                           Appearance="Secondary"
+                                                           Click="OnPickWindowAllowedDevToolClick"
+                                                           Margin="0,0,8,0"
+                                                           ToolTip="Click any visible terminal or developer window on your screen to exempt it" />
+                                                <ui:Button Grid.Column="3"
+                                                           Content="Browse .exe..."
                                                            Appearance="Secondary"
                                                            Click="OnBrowseAllowedDevToolExeClick" />
                                             </Grid>
@@ -1119,27 +1168,6 @@
                                     <TextBlock Text="Balanced (Recommended) stops scripts trying to modify CoreGuard, DNS, hosts, clock, boot config, or service settings while allowing everyday commands. Strict (Advanced) blocks encoded PowerShell (-enc), living-off-the-land scripting engines, and risky download tools."
                                                Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,10" />
 
-                                    <TextBlock Text="Choose Windows Settings Pages to Hide When Locked" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,4,0,6" />
-                                    <UniformGrid Columns="2" Margin="0,0,0,8">
-                                        <CheckBox Content="Hide Date &amp; Time page" IsChecked="{Binding HideSettingsDateAndTime}" Margin="0,2" />
-                                        <CheckBox Content="Hide Proxy Settings page" IsChecked="{Binding HideSettingsProxy}" Margin="0,2" />
-                                        <CheckBox Content="Hide VPN Settings page" IsChecked="{Binding HideSettingsVpn}" Margin="0,2" />
-                                        <CheckBox Content="Hide Other Users / Accounts page" IsChecked="{Binding HideSettingsOtherUsers}" Margin="0,2" />
-                                        <CheckBox Content="Hide Recovery &amp; Reset page" IsChecked="{Binding HideSettingsRecovery}" Margin="0,2" />
-                                        <CheckBox Content="Hide Windows Security / Defender page" IsChecked="{Binding HideSettingsDefender}" Margin="0,2" />
-                                    </UniformGrid>
-
-                                    <TextBlock Text="Additional Settings &amp; Element Picker Rules (one rule per line)" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,4" />
-                                    <ui:TextBox PlaceholderText="lock_on:set time automatically&#x0a;date &amp; time&#x0a;proxy&#x0a;vpn"
-                                                Text="{Binding BlockedSettingsItemsInput, UpdateSourceTrigger=PropertyChanged}"
-                                                AcceptsReturn="True"
-                                                TextWrapping="Wrap"
-                                                MinHeight="72"
-                                                MaxHeight="150"
-                                                VerticalScrollBarVisibility="Auto"
-                                                Margin="0,0,0,4" />
-                                    <TextBlock Text="Use the checkboxes above for whole Settings pages, or build button/toggle-level rules in Element Picker (you can leave Date &amp; Time visible and lock only the 'Set time automatically' switch)."
-                                               Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,12" />
                                     <ui:Button Content="Apply System Shields &amp; Settings Locks" Appearance="Primary" Command="{Binding ApplyShieldsCoreCommand}" />
                                 </StackPanel>
                             </Border>
@@ -1673,11 +1701,13 @@
                                             <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
                                         <ui:TextBox Grid.Column="0" PlaceholderText="C:\Program Files\App\app.exe" Text="{Binding NetworkBlockedAppPathInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0" />
-                                        <ui:Button Grid.Column="1" Content="Pick Window..." Appearance="Secondary" Click="OnPickWindowNetworkBlockedAppClick" Margin="0,0,8,0" ToolTip="Click any visible app window to select its .exe and confirm adding to Network Blocklist" />
-                                        <ui:Button Grid.Column="2" Content="Browse..." Appearance="Secondary" Click="OnBrowseNetworkBlockedAppClick" Margin="0,0,8,0" />
-                                        <ui:Button Grid.Column="3" Content="Block App Network" Appearance="Primary" Command="{Binding AddNetworkBlockedAppCommand}" />
+                                        <ui:Button Grid.Column="1" Content="Window / Process List..." Appearance="Secondary" Click="OnOpenAppPickerNetworkBlockClick" Margin="0,0,8,0" ToolTip="Pick from active windows or running processes (with icons)" />
+                                        <ui:Button Grid.Column="2" Content="Pick Window..." Appearance="Secondary" Click="OnPickWindowNetworkBlockedAppClick" Margin="0,0,8,0" ToolTip="Click any visible app window to select its .exe and confirm adding to Network Blocklist" />
+                                        <ui:Button Grid.Column="3" Content="Browse..." Appearance="Secondary" Click="OnBrowseNetworkBlockedAppClick" Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="4" Content="Block App Network" Appearance="Primary" Command="{Binding AddNetworkBlockedAppCommand}" />
                                     </Grid>
                                     <Grid Margin="0,0,0,8">
                                         <Grid.ColumnDefinitions>
@@ -2262,6 +2292,7 @@
                                             <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
                                         <ComboBox Grid.Column="0"
                                                   ItemsSource="{Binding RunningApps}"
@@ -2270,8 +2301,9 @@
                                                   AutomationProperties.Name="Pick Installed or Running App"
                                                   Margin="0,0,8,0" />
                                         <ui:Button Grid.Column="1" Content="Refresh" Appearance="Secondary" Command="{Binding RefreshRunningAppsCommand}" Margin="0,0,8,0" />
-                                        <ui:Button Grid.Column="2" Content="Pick Window..." Appearance="Secondary" Click="OnPickWindowPickedAppExeClick" Margin="0,0,8,0" ToolTip="Click any visible app window on your screen to inspect its executable" />
-                                        <ui:Button Grid.Column="3" Content="Browse .exe..." Appearance="Secondary" Click="OnBrowsePickedAppExeClick" />
+                                        <ui:Button Grid.Column="2" Content="Window / Process List..." Appearance="Secondary" Click="OnOpenAppPickerPickedAppClick" Margin="0,0,8,0" ToolTip="Pick from active windows, running processes (with icons), or installed apps" />
+                                        <ui:Button Grid.Column="3" Content="Pick Window..." Appearance="Secondary" Click="OnPickWindowPickedAppExeClick" Margin="0,0,8,0" ToolTip="Click any visible app window on your screen to inspect its executable" />
+                                        <ui:Button Grid.Column="4" Content="Browse .exe..." Appearance="Secondary" Click="OnBrowsePickedAppExeClick" />
                                     </Grid>
                                     <UniformGrid Columns="2" Margin="0,0,0,4">
                                         <StackPanel Margin="0,0,8,0">
@@ -2427,6 +2459,7 @@
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
                                         <ComboBox Grid.Column="0"
                                                   ItemsSource="{Binding FilteredFocusApps}"
@@ -2435,7 +2468,8 @@
                                                   AutomationProperties.Name="Select App to Add to Focus Blocklist"
                                                   Margin="0,0,8,0" />
                                         <ui:Button Grid.Column="1" Content="+ Add Selected" Appearance="Secondary" Command="{Binding AddSelectedFocusAppCommand}" Margin="0,0,8,0" />
-                                        <ui:Button Grid.Column="2" Content="Pick Window..." Appearance="Secondary" Click="OnPickWindowFocusBlockedAppClick" />
+                                        <ui:Button Grid.Column="2" Content="Window / Process List..." Appearance="Secondary" Click="OnOpenAppPickerFocusBlockedClick" Margin="0,0,8,0" ToolTip="Browse active windows and running processes (with icons)" />
+                                        <ui:Button Grid.Column="3" Content="Pick Window..." Appearance="Secondary" Click="OnPickWindowFocusBlockedAppClick" />
                                     </Grid>
                                     <TextBlock Text="Focus-Session Blocked Apps (comma-separated auto:/signer:/sha256:/path: or names)" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,4,0,4" />
                                     <ui:TextBox PlaceholderText="spotify, slack, discord" Text="{Binding FocusBlockedAppsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,4" />
@@ -2651,10 +2685,12 @@
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
                                         <ui:TextBox Grid.Column="0" PlaceholderText="C:\Program Files\MyApp\MyApp.exe" Text="{Binding ProtectedAppPathInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0" />
-                                        <ui:Button Grid.Column="1" Content="Browse..." Appearance="Secondary" Click="OnBrowseProtectedAppClick" Margin="0,0,8,0" />
-                                        <ui:Button Grid.Column="2" Content="Lock &amp; Pin App" Appearance="Primary" Command="{Binding ProtectAppCommand}" />
+                                        <ui:Button Grid.Column="1" Content="Window / Process List..." Appearance="Secondary" Click="OnOpenAppPickerProtectedAppClick" Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="2" Content="Browse..." Appearance="Secondary" Click="OnBrowseProtectedAppClick" Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="3" Content="Lock &amp; Pin App" Appearance="Primary" Command="{Binding ProtectAppCommand}" />
                                     </Grid>
                                     <Grid Margin="0,0,0,10">
                                         <ListBox ItemsSource="{Binding ProtectedApps}"
