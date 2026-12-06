@@ -73,6 +73,56 @@ public sealed class ComUiAutomationScanner
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int vKey);
 
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetWindowRect(nint hWnd, out NativeRect lpRect);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    private static bool IsNonControlContainerType(UIA_CONTROLTYPE_ID ctrlType) =>
+        ctrlType is UIA_CONTROLTYPE_ID.UIA_WindowControlTypeId
+            or UIA_CONTROLTYPE_ID.UIA_DocumentControlTypeId
+            or UIA_CONTROLTYPE_ID.UIA_PaneControlTypeId
+            or UIA_CONTROLTYPE_ID.UIA_TitleBarControlTypeId
+            or UIA_CONTROLTYPE_ID.UIA_ScrollBarControlTypeId
+            or UIA_CONTROLTYPE_ID.UIA_StatusBarControlTypeId
+            or UIA_CONTROLTYPE_ID.UIA_ToolBarControlTypeId
+            or UIA_CONTROLTYPE_ID.UIA_MenuBarControlTypeId;
+
+    private static bool IsReasonableControlRect(int left, int top, int right, int bottom, NativeRect winRect)
+    {
+        var w = right - left;
+        var h = bottom - top;
+        if (w <= 0 || h <= 0)
+        {
+            return false;
+        }
+
+        if (w > 700 && h > 220)
+        {
+            return false;
+        }
+
+        var winW = winRect.Right - winRect.Left;
+        var winH = winRect.Bottom - winRect.Top;
+        if (winW > 0 && winH > 0)
+        {
+            if ((long)w * h > (long)winW * winH * 35 / 100)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private static IUIAutomation? GetThreadAutomation()
     {
         if (t_automation is not null)
@@ -518,6 +568,12 @@ public sealed class ComUiAutomationScanner
             walker = uia.ControlViewWalker;
             for (var depth = 0; depth < 5 && current is not null; depth++)
             {
+                var ctrlType = current.CurrentControlType;
+                if (IsNonControlContainerType(ctrlType))
+                {
+                    break;
+                }
+
                 var name = SafeBstr(current.CurrentName);
                 var autoId = SafeBstr(current.CurrentAutomationId);
                 var toggle = TryReadTogglePattern(current);
@@ -538,6 +594,11 @@ public sealed class ComUiAutomationScanner
                 if (string.IsNullOrWhiteSpace(bestValue) && !string.IsNullOrWhiteSpace(val))
                 {
                     bestValue = val;
+                }
+
+                if (depth == 0 && ctrlType == UIA_CONTROLTYPE_ID.UIA_EditControlTypeId)
+                {
+                    break;
                 }
 
                 if (toggle is not null || !string.IsNullOrWhiteSpace(val))
@@ -797,6 +858,8 @@ public sealed class ComUiAutomationScanner
         var focusedLocked = false;
         string? focusedReason = null;
         (string Target, string Reason)? pendingResult = null;
+        NativeRect winRect = default;
+        GetWindowRect(targetHwnd, out winRect);
         var maxVisited = isBrowserTarget || isCustomMonitored ? 6000 : 1000;
         var maxQueue = isBrowserTarget || isCustomMonitored ? 8192 : 1400;
 
@@ -844,136 +907,140 @@ public sealed class ComUiAutomationScanner
                         continue;
                     }
 
-                    var elName = SafeBstr(current.CurrentName);
-                    var elAutoId = SafeBstr(current.CurrentAutomationId);
-                    var elControlType = ctrlType.ToString();
-                    var toggleState = TryReadTogglePattern(current);
-                    var elInfo = new SettingsUiElementInfo(procName, winTitle, elName, elAutoId, elControlType, ToggleIsOn: toggleState);
-                    var elDecision = SettingsGuardRules.EvaluateUiInteraction(elInfo, config.Shields, isEnforcementActive: true);
-                    string? matchedElemProc = null;
-                    if (!elDecision.BlockInput)
+                    if (!IsNonControlContainerType(ctrlType))
                     {
-                        try
+                        var elName = SafeBstr(current.CurrentName);
+                        var elAutoId = SafeBstr(current.CurrentAutomationId);
+                        var elControlType = ctrlType.ToString();
+                        var toggleState = TryReadTogglePattern(current);
+                        var elInfo = new SettingsUiElementInfo(procName, winTitle, elName, elAutoId, elControlType, ToggleIsOn: toggleState);
+                        var elDecision = SettingsGuardRules.EvaluateUiInteraction(elInfo, config.Shields, isEnforcementActive: true);
+                        string? matchedElemProc = null;
+                        if (!elDecision.BlockInput)
                         {
-                            var elPid = current.CurrentProcessId;
-                            if (elPid > 4)
+                            try
                             {
-                                var innerProc = ResolveProcessName(elPid);
-                                if (!string.IsNullOrWhiteSpace(innerProc) &&
-                                    !string.Equals(innerProc, procName, StringComparison.OrdinalIgnoreCase))
+                                var elPid = current.CurrentProcessId;
+                                if (elPid > 4)
                                 {
-                                    matchedElemProc = innerProc;
-                                    var innerInfo = new SettingsUiElementInfo(innerProc, winTitle, elName, elAutoId, elControlType, ToggleIsOn: toggleState);
-                                    elDecision = SettingsGuardRules.EvaluateUiInteraction(innerInfo, config.Shields, isEnforcementActive: true);
-                                }
-                            }
-                        }
-                        catch
-                        {
-                            // Ignore element PID lookup failure.
-                        }
-                    }
-
-                    if (elDecision.BlockInput && hitBoxes.Count < 256)
-                    {
-                        AddInflatedHitBoxWithContainer(
-                            walker,
-                            current,
-                            elName ?? elAutoId ?? winTitle,
-                            elDecision.Reason ?? "Blocked restricted Settings interaction.",
-                            elDecision.CloseWindow,
-                            hitBoxes,
-                            maxBoxes: 256);
-                    }
-
-                    if (elDecision.CloseWindow && pendingResult is null && CloseWindow(targetHwnd))
-                    {
-                        var label = !string.IsNullOrWhiteSpace(elName) ? elName : winTitle;
-                        pendingResult = (label, elDecision.Reason ?? $"Auto-closed restricted view '{label}'.");
-                    }
-
-                    var activeProcToken = SettingsGuardRules.NormalizeProcessToken(matchedElemProc ?? procName);
-                    foreach (var rule in config.Shields.BlockedSettingsItems
-                                 .Select(SettingsGuardRules.ParseRule)
-                                 .Where(r => r is not null &&
-                                             (string.IsNullOrWhiteSpace(r.ProcessName) ||
-                                              string.Equals(r.ProcessName, procToken, StringComparison.OrdinalIgnoreCase) ||
-                                              string.Equals(r.ProcessName, activeProcToken, StringComparison.OrdinalIgnoreCase)) &&
-                                             r.Mode is SettingsControlLockMode.LockOn or SettingsControlLockMode.LockOff or SettingsControlLockMode.LockValue or SettingsControlLockMode.TrapClose)
-                                 .Cast<ParsedSettingsRule>())
-                    {
-                        var compactTarget = SettingsGuardRules.NormalizeCompact(rule.TargetTerm);
-                        var matchesName = !string.IsNullOrWhiteSpace(elName) &&
-                                          (elName.Contains(rule.TargetTerm, StringComparison.OrdinalIgnoreCase) ||
-                                           (!string.IsNullOrEmpty(compactTarget) &&
-                                            SettingsGuardRules.NormalizeCompact(elName).Contains(compactTarget, StringComparison.Ordinal)));
-                        var matchesAutoId = !string.IsNullOrWhiteSpace(elAutoId) &&
-                                            (elAutoId.Contains(rule.TargetTerm, StringComparison.OrdinalIgnoreCase) ||
-                                             (!string.IsNullOrEmpty(compactTarget) &&
-                                              SettingsGuardRules.NormalizeCompact(elAutoId).Contains(compactTarget, StringComparison.Ordinal)));
-                        if (!matchesName && !matchesAutoId)
-                        {
-                            continue;
-                        }
-
-                        var label = !string.IsNullOrWhiteSpace(elName) ? elName : rule.TargetTerm;
-                        if (rule.Mode == SettingsControlLockMode.TrapClose)
-                        {
-                            if (pendingResult is null && CloseWindow(targetHwnd))
-                            {
-                                pendingResult = (label, $"Auto-closed restricted view '{label}'.");
-                            }
-                            continue;
-                        }
-
-                        if (rule.Mode is SettingsControlLockMode.LockOn or SettingsControlLockMode.LockOff)
-                        {
-                            var desiredOn = rule.Mode == SettingsControlLockMode.LockOn;
-                            var (toggleTarget, ownsTarget) = FindToggleElement(walker, current);
-                            if (toggleTarget is not null)
-                            {
-                                try
-                                {
-                                    var state = TryReadTogglePattern(toggleTarget);
-                                    if (state is { } isOn && isOn != desiredOn && TryInvokeToggle(toggleTarget))
+                                    var innerProc = ResolveProcessName(elPid);
+                                    if (!string.IsNullOrWhiteSpace(innerProc) &&
+                                        !string.Equals(innerProc, procName, StringComparison.OrdinalIgnoreCase))
                                     {
-                                        var stateLabel = desiredOn ? "ON" : "OFF";
-                                        pendingResult ??= (label, $"Reverted '{label}' back {stateLabel} ({rule.RawRule}).");
-                                    }
-                                }
-                                finally
-                                {
-                                    if (ownsTarget)
-                                    {
-                                        ReleaseCom(toggleTarget);
+                                        matchedElemProc = innerProc;
+                                        var innerInfo = new SettingsUiElementInfo(innerProc, winTitle, elName, elAutoId, elControlType, ToggleIsOn: toggleState);
+                                        elDecision = SettingsGuardRules.EvaluateUiInteraction(innerInfo, config.Shields, isEnforcementActive: true);
                                     }
                                 }
                             }
-                        }
-                        else if (rule.Mode == SettingsControlLockMode.LockValue && !string.IsNullOrEmpty(rule.LockedValue))
-                        {
-                            var currentVal = TryReadValuePattern(current);
-                            if (currentVal is not null)
+                            catch
                             {
-                                if (!string.Equals(currentVal.Trim(), rule.LockedValue, StringComparison.OrdinalIgnoreCase) &&
-                                    TrySetValue(current, rule.LockedValue))
+                                // Ignore element PID lookup failure.
+                            }
+                        }
+
+                        if (elDecision.BlockInput && hitBoxes.Count < 256)
+                        {
+                            AddInflatedHitBoxWithContainer(
+                                walker,
+                                current,
+                                elName ?? elAutoId ?? winTitle,
+                                elDecision.Reason ?? "Blocked restricted Settings interaction.",
+                                elDecision.CloseWindow,
+                                hitBoxes,
+                                maxBoxes: 256,
+                                winRect);
+                        }
+
+                        if (elDecision.CloseWindow && pendingResult is null && CloseWindow(targetHwnd))
+                        {
+                            var label = !string.IsNullOrWhiteSpace(elName) ? elName : winTitle;
+                            pendingResult = (label, elDecision.Reason ?? $"Auto-closed restricted view '{label}'.");
+                        }
+
+                        var activeProcToken = SettingsGuardRules.NormalizeProcessToken(matchedElemProc ?? procName);
+                        foreach (var rule in config.Shields.BlockedSettingsItems
+                                     .Select(SettingsGuardRules.ParseRule)
+                                     .Where(r => r is not null &&
+                                                 (string.IsNullOrWhiteSpace(r.ProcessName) ||
+                                                  string.Equals(r.ProcessName, procToken, StringComparison.OrdinalIgnoreCase) ||
+                                                  string.Equals(r.ProcessName, activeProcToken, StringComparison.OrdinalIgnoreCase)) &&
+                                                 r.Mode is SettingsControlLockMode.LockOn or SettingsControlLockMode.LockOff or SettingsControlLockMode.LockValue or SettingsControlLockMode.TrapClose)
+                                     .Cast<ParsedSettingsRule>())
+                        {
+                            var compactTarget = SettingsGuardRules.NormalizeCompact(rule.TargetTerm);
+                            var matchesName = !string.IsNullOrWhiteSpace(elName) &&
+                                              (elName.Contains(rule.TargetTerm, StringComparison.OrdinalIgnoreCase) ||
+                                               (!string.IsNullOrEmpty(compactTarget) &&
+                                                SettingsGuardRules.NormalizeCompact(elName).Contains(compactTarget, StringComparison.Ordinal)));
+                            var matchesAutoId = !string.IsNullOrWhiteSpace(elAutoId) &&
+                                                (elAutoId.Contains(rule.TargetTerm, StringComparison.OrdinalIgnoreCase) ||
+                                                 (!string.IsNullOrEmpty(compactTarget) &&
+                                                  SettingsGuardRules.NormalizeCompact(elAutoId).Contains(compactTarget, StringComparison.Ordinal)));
+                            if (!matchesName && !matchesAutoId)
+                            {
+                                continue;
+                            }
+
+                            var label = !string.IsNullOrWhiteSpace(elName) ? elName : rule.TargetTerm;
+                            if (rule.Mode == SettingsControlLockMode.TrapClose)
+                            {
+                                if (pendingResult is null && CloseWindow(targetHwnd))
+                                {
+                                    pendingResult = (label, $"Auto-closed restricted view '{label}'.");
+                                }
+                                continue;
+                            }
+
+                            if (rule.Mode is SettingsControlLockMode.LockOn or SettingsControlLockMode.LockOff)
+                            {
+                                var desiredOn = rule.Mode == SettingsControlLockMode.LockOn;
+                                var (toggleTarget, ownsTarget) = FindToggleElement(walker, current);
+                                if (toggleTarget is not null)
+                                {
+                                    try
+                                    {
+                                        var state = TryReadTogglePattern(toggleTarget);
+                                        if (state is { } isOn && isOn != desiredOn && TryInvokeToggle(toggleTarget))
+                                        {
+                                            var stateLabel = desiredOn ? "ON" : "OFF";
+                                            pendingResult ??= (label, $"Reverted '{label}' back {stateLabel} ({rule.RawRule}).");
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        if (ownsTarget)
+                                        {
+                                            ReleaseCom(toggleTarget);
+                                        }
+                                    }
+                                }
+                            }
+                            else if (rule.Mode == SettingsControlLockMode.LockValue && !string.IsNullOrEmpty(rule.LockedValue))
+                            {
+                                var currentVal = TryReadValuePattern(current);
+                                if (currentVal is not null)
+                                {
+                                    if (!string.Equals(currentVal.Trim(), rule.LockedValue, StringComparison.OrdinalIgnoreCase) &&
+                                        TrySetValue(current, rule.LockedValue))
+                                    {
+                                        pendingResult ??= (label, $"Restored '{label}' to locked value '{rule.LockedValue}'.");
+                                    }
+                                }
+                                else if (double.TryParse(rule.LockedValue, System.Globalization.NumberStyles.Float,
+                                             System.Globalization.CultureInfo.InvariantCulture, out var targetNum) &&
+                                         TryReadRangeValuePattern(current) is { } curNum &&
+                                         Math.Abs(curNum - targetNum) > 0.001 &&
+                                         TrySetRangeValue(current, targetNum))
                                 {
                                     pendingResult ??= (label, $"Restored '{label}' to locked value '{rule.LockedValue}'.");
                                 }
-                            }
-                            else if (double.TryParse(rule.LockedValue, System.Globalization.NumberStyles.Float,
-                                         System.Globalization.CultureInfo.InvariantCulture, out var targetNum) &&
-                                     TryReadRangeValuePattern(current) is { } curNum &&
-                                     Math.Abs(curNum - targetNum) > 0.001 &&
-                                     TrySetRangeValue(current, targetNum))
-                            {
-                                pendingResult ??= (label, $"Restored '{label}' to locked value '{rule.LockedValue}'.");
-                            }
-                            else if (TryReadSelectionPattern(current) is { } curSel &&
-                                     !string.Equals(curSel.Trim(), rule.LockedValue, StringComparison.OrdinalIgnoreCase) &&
-                                     TrySelectChildItem(walker, current, rule.LockedValue))
-                            {
-                                pendingResult ??= (label, $"Restored '{label}' selection to '{rule.LockedValue}'.");
+                                else if (TryReadSelectionPattern(current) is { } curSel &&
+                                         !string.Equals(curSel.Trim(), rule.LockedValue, StringComparison.OrdinalIgnoreCase) &&
+                                         TrySelectChildItem(walker, current, rule.LockedValue))
+                                {
+                                    pendingResult ??= (label, $"Restored '{label}' selection to '{rule.LockedValue}'.");
+                                }
                             }
                         }
                     }
@@ -1075,10 +1142,18 @@ public sealed class ComUiAutomationScanner
                 return;
             }
 
+            NativeRect winRect = default;
+            GetWindowRect(targetHwnd, out winRect);
+
             var matchedBoxes = new List<LockedControlHitBox>(4);
             for (var depth = 0; depth < 6 && current is not null; depth++)
             {
                 var ctrlType = current.CurrentControlType;
+                if (IsNonControlContainerType(ctrlType))
+                {
+                    break;
+                }
+
                 var elName = SafeBstr(current.CurrentName);
                 var elAutoId = SafeBstr(current.CurrentAutomationId);
                 if (string.IsNullOrWhiteSpace(elName) && IsInteractiveControlType(ctrlType))
@@ -1126,7 +1201,8 @@ public sealed class ComUiAutomationScanner
                         decision.Reason ?? "Blocked restricted Settings interaction.",
                         decision.CloseWindow,
                         matchedBoxes,
-                        maxBoxes: 8);
+                        maxBoxes: 8,
+                        winRect);
                     break;
                 }
 
@@ -1208,12 +1284,16 @@ public sealed class ComUiAutomationScanner
         string reason,
         bool closeWindow,
         List<LockedControlHitBox> hitBoxes,
-        int maxBoxes)
+        int maxBoxes,
+        NativeRect winRect)
     {
         try
         {
             var rect = element.CurrentBoundingRectangle;
-            if (rect.right > rect.left && rect.bottom > rect.top && hitBoxes.Count < maxBoxes)
+            if ((closeWindow || IsReasonableControlRect(rect.left, rect.top, rect.right, rect.bottom, winRect)) &&
+                rect.right > rect.left &&
+                rect.bottom > rect.top &&
+                hitBoxes.Count < maxBoxes)
             {
                 hitBoxes.Add(new LockedControlHitBox(
                     rect.left - 4,
@@ -1239,7 +1319,9 @@ public sealed class ComUiAutomationScanner
                 if (IsInteractiveControlType(ancestor.CurrentControlType))
                 {
                     var aRect = ancestor.CurrentBoundingRectangle;
-                    if (aRect.right > aRect.left && aRect.bottom > aRect.top)
+                    if ((closeWindow || IsReasonableControlRect(aRect.left, aRect.top, aRect.right, aRect.bottom, winRect)) &&
+                        aRect.right > aRect.left &&
+                        aRect.bottom > aRect.top)
                     {
                         hitBoxes.Add(new LockedControlHitBox(
                             aRect.left - 4,

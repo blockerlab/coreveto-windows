@@ -1510,4 +1510,60 @@ public sealed class SecurityAndDnsUpgradesTests
         Assert.Contains("windowsupdate", visExplicit, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("appsfeatures", visExplicit, StringComparison.OrdinalIgnoreCase);
     }
+
+    [Fact]
+    public void SettingsGuardRules_AppScopedBlock_DoesNotMatchWindowTitleOrUnrelatedControls()
+    {
+        var shields = new ShieldProtectionPolicy
+        {
+            ProtectSensitiveSettingsPanesWhenLocked = true,
+            BlockedSettingsItems = new HashSet<string>(["block@msedge:sign in"], StringComparer.OrdinalIgnoreCase)
+        };
+
+        // Tab title containing "Sign in" must NOT lock the entire browser window, address bar, or Cancel button.
+        Assert.False(SettingsGuardRules.EvaluateUiInteraction(
+            new SettingsUiElementInfo("msedge", "Sign in - Microsoft Edge", null, null, "Window"),
+            shields,
+            isEnforcementActive: true).BlockInput);
+        Assert.False(SettingsGuardRules.EvaluateUiInteraction(
+            new SettingsUiElementInfo("msedge", "Sign in - Microsoft Edge", "Address and search bar", "view_1022", "Edit"),
+            shields,
+            isEnforcementActive: true).BlockInput);
+        Assert.False(SettingsGuardRules.EvaluateUiInteraction(
+            new SettingsUiElementInfo("msedge", "Sign in - Microsoft Edge", "Cancel", "cancelBtn", "Button"),
+            shields,
+            isEnforcementActive: true).BlockInput);
+
+        // The actual matching button IS still blocked.
+        Assert.True(SettingsGuardRules.EvaluateUiInteraction(
+            new SettingsUiElementInfo("msedge", "Sign in - Microsoft Edge", "Sign in with Apple", "appleAuthBtn", "Button"),
+            shields,
+            isEnforcementActive: true).BlockInput);
+    }
+
+    [Fact]
+    public void ProcessPolicyEvaluator_SparesTrustedVmAndRdpClipboardAgents_WhileBlockingUserSpaceCopies()
+    {
+        var now = new DateTimeOffset(2026, 12, 6, 12, 0, 0, TimeSpan.Zero);
+        var config = new PolicyConfiguration
+        {
+            AppBlocker = new AppBlockerPolicy
+            {
+                NewAppGuard = NewAppGuardMode.LockCompletely,
+                BlockUnsignedOrTamperedApps = true
+            }
+        };
+
+        Assert.False(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(301, "vdagent", @"C:\Program Files\SPICE Guest Tools\vdagent.exe", AuthenticodeValid: false),
+            config, now).ShouldTerminate);
+        Assert.False(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(302, "rdpclip", @"C:\Windows\System32\rdpclip.exe", AuthenticodeValid: false),
+            config, now).ShouldTerminate);
+
+        // User-space impostor with same name in Downloads is still blocked.
+        Assert.True(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(303, "vdagent", @"C:\Users\you\Downloads\vdagent.exe", AuthenticodeValid: false),
+            config, now).ShouldTerminate);
+    }
 }

@@ -903,7 +903,7 @@ public sealed record PolicyConfiguration
         "lockapp", "logonui", "credentialuibroker", "textinputhost", "applicationframehost",
         "taskhostw", "dllhost", "backgroundtaskhost", "systemsettings", "smartscreen",
         "securityhealthservice", "securityhealthsystray", "sshd", "useroobebroker",
-        "ngciso", "bioiso", "audiodg", "spoolsv", "werfault", "msmpeng"
+        "ngciso", "bioiso", "audiodg", "spoolsv", "werfault", "rdpclip", "msmpeng"
     };
 
     public DnsPolicy Dns { get; init; } = new();

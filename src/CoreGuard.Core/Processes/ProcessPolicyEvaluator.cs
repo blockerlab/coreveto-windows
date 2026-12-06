@@ -381,6 +381,7 @@ public static class ProcessPolicyEvaluator
             proc.AuthenticodeValid == false &&
             !IsWindowsSystemExecutablePath(proc.ExecutablePath) &&
             !(config.WebFilter.AutoTrustSafeWindowsApps && IsSafeMicrosoftInboxWebViewApp(proc, canonicalTokens)) &&
+            !IsTrustedVmOrClipboardAgentPath(proc.ExecutablePath, canonicalTokens) &&
             MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers, isAllowlist: true) is null)
         {
             return new ProcessEnforcementDecision(
@@ -392,7 +393,8 @@ public static class ProcessPolicyEvaluator
         // 9. Smart Quarantine (New App Guard): blocks non-OS user-space apps outside approved baseline.
         if (config.AppBlocker.NewAppGuard != NewAppGuardMode.Off &&
             !IsWindowsSystemExecutablePath(proc.ExecutablePath) &&
-            !(config.WebFilter.AutoTrustSafeWindowsApps && IsSafeMicrosoftInboxWebViewApp(proc, canonicalTokens)))
+            !(config.WebFilter.AutoTrustSafeWindowsApps && IsSafeMicrosoftInboxWebViewApp(proc, canonicalTokens)) &&
+            !IsTrustedVmOrClipboardAgentPath(proc.ExecutablePath, canonicalTokens))
         {
             var isApproved = MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers, isAllowlist: true) is not null;
             var isAllowedManagedBrowser = IsAuthenticManagedBrowserProcess(proc, config.BrowserHardening.AllowedManagedBrowsers, canonicalTokens);
@@ -966,5 +968,32 @@ public static class ProcessPolicyEvaluator
         }
 
         return false;
+    }
+
+    private static bool IsTrustedVmOrClipboardAgentPath(
+        string? executablePath,
+        IReadOnlySet<string> canonicalTokens)
+    {
+        if (string.IsNullOrWhiteSpace(executablePath))
+        {
+            return false;
+        }
+
+        var normalized = executablePath.Trim().Replace('/', '\\');
+        var underAdminProgramFiles =
+            ((IsDrivePrefix(normalized, @":\Program Files\SPICE Guest Tools\") ||
+              IsDrivePrefix(normalized, @":\Program Files (x86)\SPICE Guest Tools\")) &&
+             canonicalTokens.Overlaps(["vdagent", "vdservice"])) ||
+            ((IsDrivePrefix(normalized, @":\Program Files\Virtio-Win\") ||
+              IsDrivePrefix(normalized, @":\Program Files\Qemu-ga\")) &&
+             canonicalTokens.Overlaps(["qemu-ga", "qemuga", "vdagent", "vdservice"])) ||
+            (IsDrivePrefix(normalized, @":\Program Files\VMware\VMware Tools\") &&
+             canonicalTokens.Contains("vmtoolsd")) ||
+            (IsDrivePrefix(normalized, @":\Program Files\Oracle\VirtualBox Guest Additions\") &&
+             canonicalTokens.Overlaps(["vboxtray", "vboxservice"])) ||
+            (IsDrivePrefix(normalized, @":\Program Files\Parallels\Parallels Tools\") &&
+             canonicalTokens.Overlaps(["prl_cc", "prl_tools", "prlcc", "prltools"]));
+
+        return underAdminProgramFiles;
     }
 }

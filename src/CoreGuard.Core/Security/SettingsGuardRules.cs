@@ -379,11 +379,13 @@ public static class SettingsGuardRules
                 continue;
             }
 
-            // Control-level rules (LockOn/LockOff/LockValue) must only match the targeted control itself
-            // (ElementName or AutomationId), never WindowTitle, or unrelated toggles on the same page get blocked.
-            var haystacks = rule.Mode is SettingsControlLockMode.Block or SettingsControlLockMode.TrapClose
-                ? pageHaystacks
-                : controlHaystacks;
+            // Only unscoped Windows Settings page rules (e.g. "proxy", "vpn", "date & time") or explicit TrapClose rules
+            // match WindowTitle. App-scoped Block rules (e.g. block@msedge:Sign in) target a specific control and must
+            // NEVER match WindowTitle or lock the entire browser window/keyboard when the tab title contains that text.
+            var matchesWindowTitle =
+                rule.Mode == SettingsControlLockMode.TrapClose ||
+                (rule.Mode == SettingsControlLockMode.Block && string.IsNullOrWhiteSpace(rule.ProcessName));
+            var haystacks = matchesWindowTitle ? pageHaystacks : controlHaystacks;
 
             var compactTarget = NormalizeCompact(rule.TargetTerm);
             var matched = haystacks.Any(h => h.Contains(rule.TargetTerm, StringComparison.Ordinal));
