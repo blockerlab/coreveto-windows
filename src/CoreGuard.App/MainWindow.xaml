@@ -64,6 +64,12 @@
                                    Visibility="{Binding IsServiceOffline, Converter={StaticResource BoolToVis}}"
                                    HorizontalAlignment="Stretch"
                                    Margin="0,6,0,0" />
+                        <ui:Button Content="Check for Updates"
+                                   Appearance="Secondary"
+                                   Command="{Binding CheckForUpdatesCommand}"
+                                   IsEnabled="{Binding CanSubmitActions}"
+                                   HorizontalAlignment="Stretch"
+                                   Margin="0,6,0,0" />
                     </StackPanel>
                 </Border>
 
