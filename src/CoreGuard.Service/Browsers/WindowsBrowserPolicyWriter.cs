@@ -394,6 +394,8 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
         }
     }
 
+    private static readonly SecurityIdentifier AllAppPackagesSid = new("S-1-15-2-1");
+
     private void ReconcileRegistryKeyAcl(string subKeyPath, bool lockReadOnlyForNonSystem)
     {
         try
@@ -408,17 +410,22 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
             }
 
             var sec = key.GetAccessControl();
+            var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            var usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+
             if (lockReadOnlyForNonSystem)
             {
+                if (IsRegistryKeyAclAlreadyLocked(sec, systemSid, adminsSid, usersSid, AllAppPackagesSid))
+                {
+                    return;
+                }
+
                 sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
                 foreach (RegistryAccessRule r in sec.GetAccessRules(true, false, typeof(SecurityIdentifier)))
                 {
                     sec.RemoveAccessRule(r);
                 }
-
-                var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
-                var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
-                var usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
 
                 sec.SetAccessRule(new RegistryAccessRule(
                     systemSid, RegistryRights.FullControl,
@@ -430,6 +437,10 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
                     PropagationFlags.None, AccessControlType.Allow));
                 sec.SetAccessRule(new RegistryAccessRule(
                     usersSid, RegistryRights.ReadKey,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None, AccessControlType.Allow));
+                sec.SetAccessRule(new RegistryAccessRule(
+                    AllAppPackagesSid, RegistryRights.ReadKey,
                     InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
                     PropagationFlags.None, AccessControlType.Allow));
             }
@@ -455,6 +466,61 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
         }
     }
 
+    private static bool IsRegistryKeyAclAlreadyLocked(
+        RegistrySecurity sec,
+        SecurityIdentifier systemSid,
+        SecurityIdentifier adminsSid,
+        SecurityIdentifier usersSid,
+        SecurityIdentifier allAppPackagesSid)
+    {
+        if (!sec.AreAccessRulesProtected)
+        {
+            return false;
+        }
+
+        var hasSystemFull = false;
+        var hasAdminsRead = false;
+        var hasUsersRead = false;
+        var hasAppPackagesRead = false;
+
+        foreach (RegistryAccessRule rule in sec.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+        {
+            if (rule.AccessControlType != AccessControlType.Allow)
+            {
+                return false;
+            }
+
+            if (rule.IdentityReference.Equals(systemSid) && rule.RegistryRights.HasFlag(RegistryRights.FullControl))
+            {
+                hasSystemFull = true;
+            }
+            else if (rule.IdentityReference.Equals(adminsSid) &&
+                     (rule.RegistryRights & (RegistryRights.SetValue | RegistryRights.CreateSubKey | RegistryRights.Delete | RegistryRights.ChangePermissions | RegistryRights.TakeOwnership)) == 0 &&
+                     rule.RegistryRights.HasFlag(RegistryRights.ReadKey))
+            {
+                hasAdminsRead = true;
+            }
+            else if (rule.IdentityReference.Equals(usersSid) &&
+                     (rule.RegistryRights & (RegistryRights.SetValue | RegistryRights.CreateSubKey | RegistryRights.Delete | RegistryRights.ChangePermissions | RegistryRights.TakeOwnership)) == 0 &&
+                     rule.RegistryRights.HasFlag(RegistryRights.ReadKey))
+            {
+                hasUsersRead = true;
+            }
+            else if (rule.IdentityReference.Equals(allAppPackagesSid) &&
+                     (rule.RegistryRights & (RegistryRights.SetValue | RegistryRights.CreateSubKey | RegistryRights.Delete | RegistryRights.ChangePermissions | RegistryRights.TakeOwnership)) == 0 &&
+                     rule.RegistryRights.HasFlag(RegistryRights.ReadKey))
+            {
+                hasAppPackagesRead = true;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        return hasSystemFull && hasAdminsRead && hasUsersRead && hasAppPackagesRead;
+    }
+
     private void TryLockDirectoryReadOnlyForNonSystem(string dirPath)
     {
         try
@@ -462,24 +528,87 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
             var info = new DirectoryInfo(dirPath);
             if (!info.Exists) return;
             var acl = info.GetAccessControl();
+            var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            var usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+
+            if (IsDirectoryAclAlreadyLocked(acl, systemSid, adminsSid, usersSid, AllAppPackagesSid))
+            {
+                return;
+            }
+
             acl.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
             foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
             {
                 acl.RemoveAccessRule(rule);
             }
 
-            var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
-            var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
-            var usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
-            acl.SetAccessRule(new FileSystemAccessRule(systemSid, FileSystemRights.FullControl, AccessControlType.Allow));
-            acl.SetAccessRule(new FileSystemAccessRule(adminsSid, FileSystemRights.ReadAndExecute, AccessControlType.Allow));
-            acl.SetAccessRule(new FileSystemAccessRule(usersSid, FileSystemRights.ReadAndExecute, AccessControlType.Allow));
+            const InheritanceFlags inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+            acl.SetAccessRule(new FileSystemAccessRule(systemSid, FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
+            acl.SetAccessRule(new FileSystemAccessRule(adminsSid, FileSystemRights.ReadAndExecute, inherit, PropagationFlags.None, AccessControlType.Allow));
+            acl.SetAccessRule(new FileSystemAccessRule(usersSid, FileSystemRights.ReadAndExecute, inherit, PropagationFlags.None, AccessControlType.Allow));
+            acl.SetAccessRule(new FileSystemAccessRule(AllAppPackagesSid, FileSystemRights.ReadAndExecute, inherit, PropagationFlags.None, AccessControlType.Allow));
             info.SetAccessControl(acl);
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException or IOException or PrivilegeNotHeldException)
         {
             logger.LogDebug(ex, "Could not lock Firefox distribution directory ACL at {Path}.", dirPath);
         }
+    }
+
+    private static bool IsDirectoryAclAlreadyLocked(
+        DirectorySecurity acl,
+        SecurityIdentifier systemSid,
+        SecurityIdentifier adminsSid,
+        SecurityIdentifier usersSid,
+        SecurityIdentifier allAppPackagesSid)
+    {
+        if (!acl.AreAccessRulesProtected)
+        {
+            return false;
+        }
+
+        var hasSystemFull = false;
+        var hasAdminsRx = false;
+        var hasUsersRx = false;
+        var hasAppPackagesRx = false;
+
+        foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+        {
+            if (rule.AccessControlType != AccessControlType.Allow)
+            {
+                return false;
+            }
+
+            if (rule.IdentityReference.Equals(systemSid) && rule.FileSystemRights.HasFlag(FileSystemRights.FullControl))
+            {
+                hasSystemFull = true;
+            }
+            else if (rule.IdentityReference.Equals(adminsSid) &&
+                     (rule.FileSystemRights & FileSystemRights.Write) == 0 &&
+                     rule.FileSystemRights.HasFlag(FileSystemRights.ReadAndExecute))
+            {
+                hasAdminsRx = true;
+            }
+            else if (rule.IdentityReference.Equals(usersSid) &&
+                     (rule.FileSystemRights & FileSystemRights.Write) == 0 &&
+                     rule.FileSystemRights.HasFlag(FileSystemRights.ReadAndExecute))
+            {
+                hasUsersRx = true;
+            }
+            else if (rule.IdentityReference.Equals(allAppPackagesSid) &&
+                     (rule.FileSystemRights & FileSystemRights.Write) == 0 &&
+                     rule.FileSystemRights.HasFlag(FileSystemRights.ReadAndExecute))
+            {
+                hasAppPackagesRx = true;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        return hasSystemFull && hasAdminsRx && hasUsersRx && hasAppPackagesRx;
     }
 
     private void TryRestoreDirectoryAcl(string dirPath)
@@ -514,6 +643,7 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
             if (!acl.AreAccessRulesProtected) return false;
 
             var hasSystemFull = false;
+            var hasAppPackagesRx = false;
             foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
             {
                 if (rule.IdentityReference is not SecurityIdentifier sid) continue;
@@ -523,6 +653,13 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
                 {
                     hasSystemFull = true;
                 }
+                else if (sid.Equals(AllAppPackagesSid) &&
+                         rule.AccessControlType == AccessControlType.Allow &&
+                         (rule.FileSystemRights & FileSystemRights.Write) == 0 &&
+                         rule.FileSystemRights.HasFlag(FileSystemRights.ReadAndExecute))
+                {
+                    hasAppPackagesRx = true;
+                }
                 else if (rule.AccessControlType == AccessControlType.Allow &&
                          (rule.FileSystemRights & (FileSystemRights.Write | FileSystemRights.Delete | FileSystemRights.Modify)) != 0)
                 {
@@ -530,7 +667,7 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
                 }
             }
 
-            return hasSystemFull;
+            return hasSystemFull && hasAppPackagesRx;
         }
         catch
         {
@@ -559,6 +696,10 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
                 AccessControlType.Allow));
             acl.SetAccessRule(new FileSystemAccessRule(
                 new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                FileSystemRights.ReadAndExecute,
+                AccessControlType.Allow));
+            acl.SetAccessRule(new FileSystemAccessRule(
+                AllAppPackagesSid,
                 FileSystemRights.ReadAndExecute,
                 AccessControlType.Allow));
             info.SetAccessControl(acl);

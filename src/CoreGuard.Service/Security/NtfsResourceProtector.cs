@@ -3,7 +3,9 @@ using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using CoreGuard.Core.Models;
+using CoreGuard.Service.Platform;
 using Microsoft.Extensions.Logging;
+using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
 namespace CoreGuard.Service.Security;
@@ -38,12 +40,16 @@ public sealed class NtfsResourceProtector(
         [Out] char[] lpszFilePath,
         uint cchFilePath,
         uint dwFlags);
+    private const string ManagedStatePath = @"SOFTWARE\CoreGuard\ManagedState";
+    private const string ProtectedFoldersValueName = "ProtectedFolders";
+    private const string ProtectedExecutablesValueName = "ProtectedExecutables";
     private static readonly TimeSpan PeriodicReapplyInterval = TimeSpan.FromMinutes(5);
     private readonly HashSet<string> _trackedProtectedFolders = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, (FolderProtectionMode Mode, DateTimeOffset AppliedAtUtc)> _appliedFolderModes = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTimeOffset> _appliedExecutableLocks = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _trackedProtectedApps = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _lastTamperEventUtc = new(StringComparer.OrdinalIgnoreCase);
+    private bool _hasLoadedPersisted;
 
     public void Reconcile(
         ResourceProtectionPolicy policy,
@@ -52,6 +58,7 @@ public sealed class NtfsResourceProtector(
         Action<string, string?, string?, string?>? onAppVerification = null,
         Action<BlockedEventRecord>? onTamperEvent = null)
     {
+        LoadPersistedTrackingIfNeeded();
         var currentFolderPaths = policy.ProtectedFolders
             .Select(f => f.Path)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -206,11 +213,15 @@ public sealed class NtfsResourceProtector(
 
             if (isUninstallAuthorized || !app.ProtectExecutableImmutable || inUpdateWindow)
             {
-                if (_appliedExecutableLocks.ContainsKey(app.ExecutablePath) || isUninstallAuthorized || inUpdateWindow)
+                if (_appliedExecutableLocks.ContainsKey(app.ExecutablePath) || _trackedProtectedApps.Contains(app.ExecutablePath) || isUninstallAuthorized || inUpdateWindow)
                 {
                     if (TryClearFileDenyRules(canonicalExe))
                     {
                         _appliedExecutableLocks.Remove(app.ExecutablePath);
+                        if (isUninstallAuthorized || !app.ProtectExecutableImmutable)
+                        {
+                            _trackedProtectedApps.Remove(app.ExecutablePath);
+                        }
                     }
                 }
             }
@@ -225,6 +236,85 @@ public sealed class NtfsResourceProtector(
                 }
                 _trackedProtectedApps.Add(app.ExecutablePath);
             }
+        }
+
+        PersistTrackingState();
+    }
+
+    private void LoadPersistedTrackingIfNeeded()
+    {
+        if (_hasLoadedPersisted)
+        {
+            return;
+        }
+
+        _hasLoadedPersisted = true;
+        try
+        {
+            using var key = NativeRegistry.LocalMachine().OpenSubKey(ManagedStatePath, writable: false);
+            if (key?.GetValue(ProtectedFoldersValueName) is string[] folders)
+            {
+                foreach (var f in folders.Where(s => !string.IsNullOrWhiteSpace(s)))
+                {
+                    _trackedProtectedFolders.Add(f);
+                }
+            }
+
+            if (key?.GetValue(ProtectedExecutablesValueName) is string[] exes)
+            {
+                foreach (var e in exes.Where(s => !string.IsNullOrWhiteSpace(s)))
+                {
+                    _trackedProtectedApps.Add(e);
+                }
+            }
+        }
+        catch
+        {
+            // Non-Windows or uninitialized registry.
+        }
+    }
+
+    private void PersistTrackingState()
+    {
+        try
+        {
+            var lm = NativeRegistry.LocalMachine();
+            if (_trackedProtectedFolders.Count == 0 && _trackedProtectedApps.Count == 0)
+            {
+                using var key = lm.OpenSubKey(ManagedStatePath, writable: true);
+                key?.DeleteValue(ProtectedFoldersValueName, throwOnMissingValue: false);
+                key?.DeleteValue(ProtectedExecutablesValueName, throwOnMissingValue: false);
+                return;
+            }
+
+            using var writeKey = lm.CreateSubKey(ManagedStatePath, writable: true);
+            if (_trackedProtectedFolders.Count == 0)
+            {
+                writeKey.DeleteValue(ProtectedFoldersValueName, throwOnMissingValue: false);
+            }
+            else
+            {
+                writeKey.SetValue(
+                    ProtectedFoldersValueName,
+                    _trackedProtectedFolders.OrderBy(s => s, StringComparer.OrdinalIgnoreCase).ToArray(),
+                    RegistryValueKind.MultiString);
+            }
+
+            if (_trackedProtectedApps.Count == 0)
+            {
+                writeKey.DeleteValue(ProtectedExecutablesValueName, throwOnMissingValue: false);
+            }
+            else
+            {
+                writeKey.SetValue(
+                    ProtectedExecutablesValueName,
+                    _trackedProtectedApps.OrderBy(s => s, StringComparer.OrdinalIgnoreCase).ToArray(),
+                    RegistryValueKind.MultiString);
+            }
+        }
+        catch
+        {
+            // Best-effort persistence across service restarts.
         }
     }
 

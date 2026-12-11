@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Net.NetworkInformation;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using CoreGuard.Core;
@@ -56,6 +57,7 @@ public sealed class CoreGuardEnforcementWorker(
     private DateTimeOffset _lastOnlineClockCheckUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastClockAnchorPersistUtc = DateTimeOffset.MinValue;
     private bool _pendingOnlineClockVerification;
+    private bool _watchdogDeletedForUninstall;
     private readonly ConcurrentDictionary<string, DateTimeOffset> _recentDnsBlockLogUtc = new(StringComparer.OrdinalIgnoreCase);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -65,7 +67,7 @@ public sealed class CoreGuardEnforcementWorker(
         await stateStore.InitializeAsync(stoppingToken);
         verifiedUpdateManager.CleanupStaleStaging();
         _pendingOnlineClockVerification = stateStore.PendingOnlineClockVerification;
-        localDnsServer.OnAllowlistIpsChanged = () => tamperWatcher.RequestImmediateReconcile("Allowlist IP resolved");
+        localDnsServer.OnAllowlistIpsChanged = () => tamperWatcher.RequestImmediateReconcile("Allowlist IP resolved", TamperSubsystem.BrowserOrDns);
         localDnsServer.OnQueryBlocked = (domain, reason) => RecordDnsBlockSafely(domain, reason);
 
         // Start LocalDnsServer and bind loopback interfaces BEFORE any HTTP/DoH/remote-sync calls run
@@ -74,6 +76,7 @@ public sealed class CoreGuardEnforcementWorker(
 
         tamperWatcher.Start(stoppingToken);
         etwProcessMonitor.Start(stoppingToken);
+        NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
 
         var ipcTask = ipcServer.RunAsync(stoppingToken);
         var processLoopTask = RunProcessLoopAsync(stoppingToken);
@@ -87,6 +90,10 @@ public sealed class CoreGuardEnforcementWorker(
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
             logger.LogInformation("CoreGuard.Service shutting down cleanly.");
+        }
+        finally
+        {
+            NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
         }
 
         await RunIsolatedAsync("StateStore(FlushStatsOnShutdown)",
@@ -306,7 +313,10 @@ public sealed class CoreGuardEnforcementWorker(
             firstRun = false;
             try
             {
-                await ReconcileAllAsync(DateTimeOffset.UtcNow, DateTimeOffset.Now, forceSelfHeal: tamperTriggered, stoppingToken);
+                var triggeredSubsystems = tamperTriggered
+                    ? tamperWatcher.ConsumePendingSubsystems()
+                    : TamperSubsystem.None;
+                await ReconcileAllAsync(DateTimeOffset.UtcNow, DateTimeOffset.Now, triggeredSubsystems, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -447,19 +457,38 @@ public sealed class CoreGuardEnforcementWorker(
     private async Task ReconcileAllAsync(
         DateTimeOffset now,
         DateTimeOffset localNow,
-        bool forceSelfHeal,
+        TamperSubsystem triggeredSubsystems,
         CancellationToken cancellationToken)
     {
-        if (forceSelfHeal)
+        if (triggeredSubsystems != TamperSubsystem.None)
         {
-            serviceDaclHardener.InvalidateCache();
-            osPolicyHardener.InvalidateCache();
-            appLockerManager.InvalidateCache();
-            settingsVisibilityWriter.InvalidateCache();
-            interfaceDnsManager.InvalidateCache();
-            if (wfpFirewallManager is WfpFirewallManager concreteWfp)
+            if (triggeredSubsystems.HasFlag(TamperSubsystem.ServiceDacl))
             {
-                concreteWfp.InvalidateCache();
+                serviceDaclHardener.InvalidateCache();
+            }
+
+            if (triggeredSubsystems.HasFlag(TamperSubsystem.OsPolicy))
+            {
+                osPolicyHardener.InvalidateCache();
+            }
+
+            if (triggeredSubsystems.HasFlag(TamperSubsystem.AppLocker))
+            {
+                appLockerManager.InvalidateCache();
+            }
+
+            if (triggeredSubsystems.HasFlag(TamperSubsystem.SettingsVisibility))
+            {
+                settingsVisibilityWriter.InvalidateCache();
+            }
+
+            if (triggeredSubsystems.HasFlag(TamperSubsystem.BrowserOrDns))
+            {
+                interfaceDnsManager.InvalidateCache();
+                if (wfpFirewallManager is WfpFirewallManager concreteWfp)
+                {
+                    concreteWfp.InvalidateCache();
+                }
             }
         }
 
@@ -603,6 +632,8 @@ public sealed class CoreGuardEnforcementWorker(
                                (config.Shields.ProtectSensitiveSettingsPanesWhenLocked &&
                                 SettingsGuardRules.HasLockOnTimeRule(config.Shields));
 
+        using var selfMutationGuard = tamperWatcher.SuppressDuringSelfMutation(postGraceMs: 400);
+
         await RunIsolatedAsync("WindowsTimeSyncManager", async () =>
         {
             var outcome = await timeSyncManager.ReconcileIfDueAsync(autoTimeEnforced, isUninstallAuthorized, cancellationToken);
@@ -668,6 +699,12 @@ public sealed class CoreGuardEnforcementWorker(
 
         if (isUninstallAuthorized)
         {
+            if (!_watchdogDeletedForUninstall)
+            {
+                RunIsolated("DeleteWatchdogTask(UninstallAuthorized)", DeleteWatchdogScheduledTask);
+                _watchdogDeletedForUninstall = true;
+            }
+
             var emptyConfig = new PolicyConfiguration();
             RunIsolated("WindowsSettingsVisibilityWriter(Uninstall)", () =>
                 settingsVisibilityWriter.Reconcile(emptyConfig));
@@ -702,6 +739,8 @@ public sealed class CoreGuardEnforcementWorker(
             return;
         }
 
+        _watchdogDeletedForUninstall = false;
+
         var captiveGraceActive = false;
         await RunIsolatedAsync("CaptivePortalDetector", async () =>
         {
@@ -731,6 +770,10 @@ public sealed class CoreGuardEnforcementWorker(
                 if (!localDnsServer.IsRunning)
                 {
                     await localDnsServer.StartAsync(config, remoteSnapshot.RuleBundle.Domains, cancellationToken);
+                }
+                else
+                {
+                    await localDnsServer.EnsureAllSocketsBoundAsync(cancellationToken);
                 }
 
                 localDnsServer.ApplyPolicy(config, remoteSnapshot.RuleBundle.Domains, captiveGraceActive, remoteSnapshot.LastSyncedUtc);
@@ -797,6 +840,11 @@ public sealed class CoreGuardEnforcementWorker(
         await RunIsolatedAsync("StateStore(FlushStats)",
             () => stateStore.FlushPendingStatsAsync(cancellationToken),
             cancellationToken);
+    }
+
+    private void OnNetworkAddressChanged(object? sender, EventArgs e)
+    {
+        tamperWatcher.RequestImmediateReconcile("Network address/adapter changed", TamperSubsystem.BrowserOrDns);
     }
 
     private void RunIsolated(string component, Action action)

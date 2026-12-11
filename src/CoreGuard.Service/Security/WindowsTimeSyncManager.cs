@@ -288,7 +288,7 @@ public sealed class WindowsTimeSyncManager(
 
             using var paramsKey = w32Key.OpenSubKey("Parameters", writable: false);
             var typeVal = paramsKey?.GetValue("Type") as string;
-            if (!string.Equals(typeVal, "NTP", StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(typeVal, "NTP", StringComparison.OrdinalIgnoreCase) && !IsDomainSyncType(typeVal))
             {
                 return true;
             }

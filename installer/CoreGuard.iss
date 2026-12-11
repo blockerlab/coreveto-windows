@@ -79,12 +79,10 @@ Filename: "{app}\App\{#MyAppExeName}"; Description: "Launch CoreGuard"; Flags: n
 
 [UninstallRun]
 ; Service DACL & Admin Demotion automatically restore once CoreGuard authorizes uninstall via cooldown or passcode.
+; Note: service stop (with SERVICE_STOPPED polling) and deletion run cleanly inside CurUninstallStepChanged(usUninstall).
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /F /TN ""{#MyWatchdogTaskName}"""; Flags: runhidden waituntilterminated; RunOnceId: "DeleteWatchdogTask"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM CoreGuard.App.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillCoreGuardApp"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM CoreGuard.Agent.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillCoreGuardAgent"
-Filename: "{sys}\sc.exe"; Parameters: "failure {#MyServiceName} reset= 0 actions= """""; Flags: runhidden waituntilterminated; RunOnceId: "ResetCoreGuardFailure"
-Filename: "{sys}\sc.exe"; Parameters: "stop {#MyServiceName}"; Flags: runhidden waituntilterminated; RunOnceId: "StopCoreGuardService"
-Filename: "{sys}\sc.exe"; Parameters: "delete {#MyServiceName}"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteCoreGuardService"
 
 [Code]
 type
@@ -231,6 +229,7 @@ begin
 
   if IsCoreGuardServicePresent(ServiceRunningAfterStop) and ServiceRunningAfterStop then
   begin
+    Exec(ExpandConstant('{sys}\sc.exe'), 'failure {#MyServiceName} reset= 86400 actions= restart/1000/restart/1000/restart/5000', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec(ExpandConstant('{sys}\schtasks.exe'), '/Change /TN "{#MyWatchdogTaskName}" /ENABLE', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Result := 'CoreGuardService is protected by anti-tamper lock. To upgrade cleanly without disabling protection, open CoreGuard -> Recovery & Backups (or Dashboard) -> Check for Updates -> Install Verified Update. (Or unlock "Protect CoreGuard Service Permissions" under Settings & System Locks before running Setup.)';
     exit;
@@ -240,8 +239,32 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   ServiceRunning: Boolean;
+  ResultCode, WaitMs: Integer;
 begin
-  if CurUninstallStep = usPostUninstall then
+  if CurUninstallStep = usUninstall then
+  begin
+    Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /F /TN "{#MyWatchdogTaskName}"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM CoreGuard.App.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM CoreGuard.Agent.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec(ExpandConstant('{sys}\sc.exe'), 'failure {#MyServiceName} reset= 0 actions= ""', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec(ExpandConstant('{sys}\sc.exe'), 'stop {#MyServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
+    WaitMs := 0;
+    ServiceRunning := False;
+    while WaitMs < 30000 do
+    begin
+      if not IsCoreGuardServicePresent(ServiceRunning) or (not ServiceRunning) then
+      begin
+        Sleep(500);
+        break;
+      end;
+      Sleep(400);
+      WaitMs := WaitMs + 400;
+    end;
+
+    Exec(ExpandConstant('{sys}\sc.exe'), 'delete {#MyServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end
+  else if CurUninstallStep = usPostUninstall then
   begin
     // Remove ProgramData state only if CoreGuardService was cleanly deleted (i.e. not locked by anti-tamper).
     if not IsCoreGuardServicePresent(ServiceRunning) then

@@ -15,6 +15,7 @@ public interface ILocalDnsServer : IAsyncDisposable
     Action<string, string>? OnQueryBlocked { get => null; set { } }
     IReadOnlyCollection<IPAddress> GetAllowlistResolvedIps();
     Task StartAsync(PolicyConfiguration config, IReadOnlySet<string>? remoteDomains, CancellationToken cancellationToken);
+    Task EnsureAllSocketsBoundAsync(CancellationToken cancellationToken);
     void ApplyPolicy(
         PolicyConfiguration config,
         IReadOnlySet<string>? remoteDomains,

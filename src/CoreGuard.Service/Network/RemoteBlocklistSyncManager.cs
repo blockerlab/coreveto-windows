@@ -3,6 +3,7 @@ using System.Text.Json;
 using CoreGuard.Core;
 using CoreGuard.Core.Engine;
 using CoreGuard.Core.Models;
+using CoreGuard.Core.Network;
 using CoreGuard.Core.Services;
 using Microsoft.Extensions.Logging;
 
@@ -465,9 +466,9 @@ public sealed class RemoteBlocklistSyncManager(
             foreach (var raw in await File.ReadAllLinesAsync(dohPath, cancellationToken))
             {
                 var token = raw.Split('#')[0].Trim();
-                if (IPAddress.TryParse(token, out var ip))
+                if (WfpFilterPlanBuilder.TryParseIpOrCidr(token, out _, out _, out var normalized))
                 {
-                    dohIps.Add(ip.ToString());
+                    dohIps.Add(normalized);
                 }
             }
         }

@@ -36,8 +36,17 @@ public sealed class DnsFilterEngine
         "cloudflare-dns.com",
         "dns.google",
         "dns.quad9.net",
+        "dns9.quad9.net",
+        "dns10.quad9.net",
+        "dns11.quad9.net",
         "use-application-dns.net",
-        "_dns.resolver.arpa"
+        "_dns.resolver.arpa",
+        "mask.icloud.com",
+        "mask-h2.icloud.com",
+        "doh.dns.apple.com",
+        "dns.controld.com",
+        "doh.opendns.com",
+        "doh.mullvad.net"
     ];
 
     private sealed record CompiledCustomOverride(
@@ -56,7 +65,8 @@ public sealed class DnsFilterEngine
         FirewallMode FirewallMode,
         bool EnforceSafeSearch,
         YouTubeRestrictionMode YouTubeMode,
-        bool CaptivePortalGraceActive);
+        bool CaptivePortalGraceActive,
+        bool BlockQuicAndDohBypassIps);
 
     private volatile Snapshot _snapshot = new(
         new HashSet<string>(StringComparer.OrdinalIgnoreCase),
@@ -67,7 +77,8 @@ public sealed class DnsFilterEngine
         FirewallMode.Standard,
         EnforceSafeSearch: false,
         YouTubeMode: YouTubeRestrictionMode.Unrestricted,
-        CaptivePortalGraceActive: false);
+        CaptivePortalGraceActive: false,
+        BlockQuicAndDohBypassIps: false);
 
     public void UpdateSnapshot(
         PolicyConfiguration config,
@@ -112,7 +123,14 @@ public sealed class DnsFilterEngine
                 !string.IsNullOrWhiteSpace(providerUri.Host))
             {
                 var providerHost = providerUri.Host.Trim().TrimEnd('.').ToLowerInvariant();
-                if (!allowed.Contains(providerHost) && !WebFilterPolicy.IsHostSparedByExceptions(providerHost, exceptionHosts))
+                var isCustomDohWithoutPinnedIps =
+                    config.Dns.Provider.Kind == DnsProviderKind.CustomDoH &&
+                    config.Dns.Provider.ServerAddresses.Count == 0;
+                if (isCustomDohWithoutPinnedIps)
+                {
+                    allowed.Add(providerHost);
+                }
+                else if (!allowed.Contains(providerHost) && !WebFilterPolicy.IsHostSparedByExceptions(providerHost, exceptionHosts))
                 {
                     blocked.Add(providerHost);
                 }
@@ -157,7 +175,8 @@ public sealed class DnsFilterEngine
             FirewallMode: config.Dns.FirewallMode,
             EnforceSafeSearch: config.Dns.EnforceSafeSearchAtDns || config.WebFilter.SafeSearchEnforced,
             YouTubeMode: config.BrowserHardening.YouTubeMode,
-            CaptivePortalGraceActive: captivePortalGraceActive);
+            CaptivePortalGraceActive: captivePortalGraceActive,
+            BlockQuicAndDohBypassIps: config.Dns.BlockQuicAndDohBypassIps);
     }
 
     public DnsFilterDecision Evaluate(string qname, DnsRecordType qtype = DnsRecordType.A)
@@ -209,16 +228,39 @@ public sealed class DnsFilterEngine
             return new DnsFilterDecision(DnsDecisionKind.BlockSinkhole, $"Blocked domain ({blockedRule})", blockedRule);
         }
 
-        if (qtype is DnsRecordType.HTTPS or DnsRecordType.SVCB &&
-            snap.FirewallMode is FirewallMode.StrictAntiBypass or FirewallMode.AllowlistOnly)
+        return CheckSafeSearchOrForward(host, qtype, snap, "Permitted");
+    }
+
+    public DnsFilterDecision EvaluateCnameTarget(string cname)
+    {
+        var snap = _snapshot;
+        var host = cname.Trim().TrimEnd('.').ToLowerInvariant();
+        if (string.IsNullOrEmpty(host))
         {
-            return new DnsFilterDecision(
-                DnsDecisionKind.ReturnNodata,
-                $"Stripped HTTPS/SVCB DoH/ECH hints in {snap.FirewallMode} mode",
-                host);
+            return new DnsFilterDecision(DnsDecisionKind.ForwardUpstream, "Empty CNAME target");
         }
 
-        return CheckSafeSearchOrForward(host, qtype, snap, "Permitted");
+        if (!snap.CaptivePortalGraceActive && snap.FirewallMode == FirewallMode.InternetBlackout)
+        {
+            return new DnsFilterDecision(DnsDecisionKind.BlockSinkhole, "Internet Blackout mode active", "*");
+        }
+
+        if (MatchesDomainSet(host, snap.AllowedDomains) is { } allowedRule)
+        {
+            return new DnsFilterDecision(DnsDecisionKind.ForwardUpstream, $"Allowed CNAME target ({allowedRule})");
+        }
+
+        if (MatchesDomainSet(host, snap.SparedExceptionHosts) is { } sparedRule)
+        {
+            return new DnsFilterDecision(DnsDecisionKind.ForwardUpstream, $"Spared CNAME target ({sparedRule})");
+        }
+
+        if (MatchesDomainSet(host, snap.BlockedDomains) is { } blockedRule)
+        {
+            return new DnsFilterDecision(DnsDecisionKind.BlockSinkhole, $"Blocked CNAME target ({blockedRule})", blockedRule);
+        }
+
+        return new DnsFilterDecision(DnsDecisionKind.ForwardUpstream, "Permitted CNAME target");
     }
 
     private static DnsFilterDecision CheckSafeSearchOrForward(
@@ -272,6 +314,15 @@ public sealed class DnsFilterEngine
                 $"SafeSearch/Restricted rewrite -> {target}",
                 host,
                 target);
+        }
+
+        if (qtype is DnsRecordType.HTTPS or DnsRecordType.SVCB &&
+            (snap.BlockQuicAndDohBypassIps || snap.FirewallMode is FirewallMode.StrictAntiBypass or FirewallMode.AllowlistOnly))
+        {
+            return new DnsFilterDecision(
+                DnsDecisionKind.ReturnNodata,
+                $"Stripped HTTPS/SVCB DoH/ECH hints in {snap.FirewallMode} mode",
+                host);
         }
 
         return new DnsFilterDecision(DnsDecisionKind.ForwardUpstream, defaultReason);

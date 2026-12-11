@@ -16,6 +16,7 @@ public static class StagedUpdateApplier
 {
     private const string InnoUninstallKeyPath =
         @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8E7B42A1-4D9C-4E12-9B3C-6F1C9D4A2E71}_is1";
+    private const string UpdateInProgressMutexName = @"Global\CoreGuardStagedUpdateInProgress";
 
     public static int Run(string[] args)
     {
@@ -93,9 +94,24 @@ public static class StagedUpdateApplier
                 return 6;
             }
 
-            var backupRoot = Path.Combine(updatesRoot, "backup-" + DateTimeOffset.UtcNow.ToString("yyyyMMddHHmmss"));
+            var backupRoot = Path.Combine(targetFull, ".__cgbackup-" + DateTimeOffset.UtcNow.ToString("yyyyMMddHHmmss"));
+            foreach (var staleDir in Directory.EnumerateDirectories(targetFull, ".__cgbackup-*"))
+            {
+                try { Directory.Delete(staleDir, recursive: true); } catch { /* Best-effort stale backup cleanup */ }
+            }
+
             Directory.CreateDirectory(backupRoot);
             ApplySystemOnlyDirectoryAcl(backupRoot);
+
+            Mutex? updateMutex = null;
+            try
+            {
+                updateMutex = new Mutex(initiallyOwned: true, UpdateInProgressMutexName, out _);
+            }
+            catch
+            {
+                // Best-effort cross-process watchdog suppression mutex.
+            }
 
             Log($"Starting atomic staged update to v{versionArg}: '{sourceFull}' -> '{targetFull}'.");
 
@@ -118,7 +134,23 @@ public static class StagedUpdateApplier
                 stagedPairs.Add((dirName, newTempSub, liveSub, backupSub));
             }
 
-            // 2. Stop CoreGuardService cleanly via SCM as SYSTEM (never weakens DACL or disables Watchdog).
+            // 2. Disable crash-recovery restart & stop CoreGuardService cleanly via SCM as SYSTEM
+            //    (so a lingering force-kill cannot trigger SCM restart/1000 mid-swap).
+            var failureActionsSuspended = false;
+            void EnsureFailureActionsRestored()
+            {
+                if (failureActionsSuspended)
+                {
+                    RunScCommand($"failure {CoreGuardConstants.ServiceName} reset= 86400 actions= restart/1000/restart/1000/restart/5000");
+                    failureActionsSuspended = false;
+                }
+            }
+
+            if (RunScCommand($"failure {CoreGuardConstants.ServiceName} reset= 0 actions= \"\""))
+            {
+                failureActionsSuspended = true;
+            }
+
             StopServiceAndWait(CoreGuardConstants.ServiceName, TimeSpan.FromSeconds(15), Log);
             WaitForProcessExit("CoreGuard.Service", excludePid: Environment.ProcessId, TimeSpan.FromSeconds(25), Log);
 
@@ -155,7 +187,8 @@ public static class StagedUpdateApplier
 
                 UpdateInnoUninstallVersionIfPresent(versionArg, Log);
 
-                // 4. Restart CoreGuardService (new binary!) while Service DACL stays locked.
+                // 4. Restore SCM crash recovery & restart CoreGuardService (new binary!) while Service DACL stays locked.
+                EnsureFailureActionsRestored();
                 if (!StartServiceAndWait(CoreGuardConstants.ServiceName, TimeSpan.FromSeconds(25), Log))
                 {
                     throw new InvalidOperationException("Updated CoreGuardService failed to reach Running state within 25s.");
@@ -181,7 +214,7 @@ public static class StagedUpdateApplier
                         }
                         if (!string.IsNullOrEmpty(backupDir) && Directory.Exists(backupDir))
                         {
-                            Directory.Move(backupDir, liveDir);
+                            MoveDirectoryWithRetries(backupDir, liveDir);
                         }
                     }
                     catch (Exception rbEx)
@@ -190,15 +223,20 @@ public static class StagedUpdateApplier
                     }
                 }
 
+                EnsureFailureActionsRestored();
                 StartServiceAndWait(CoreGuardConstants.ServiceName, TimeSpan.FromSeconds(15), Log);
                 return 1;
             }
             finally
             {
+                EnsureFailureActionsRestored();
                 foreach (var (_, newTempDir, _, _) in stagedPairs)
                 {
                     try { if (Directory.Exists(newTempDir)) Directory.Delete(newTempDir, recursive: true); } catch { }
                 }
+
+                try { updateMutex?.ReleaseMutex(); } catch { }
+                updateMutex?.Dispose();
             }
         }
         catch (Exception ex)
@@ -299,6 +337,18 @@ public static class StagedUpdateApplier
 
     private static void MoveDirectoryWithRetries(string src, string dst)
     {
+        var sameRoot = string.Equals(
+            Path.GetPathRoot(Path.GetFullPath(src)),
+            Path.GetPathRoot(Path.GetFullPath(dst)),
+            StringComparison.OrdinalIgnoreCase);
+
+        if (!sameRoot)
+        {
+            CopyDirectoryPreservingTargetInheritance(src, dst);
+            Directory.Delete(src, recursive: true);
+            return;
+        }
+
         Exception? last = null;
         for (var i = 0; i < 15; i++)
         {
@@ -307,11 +357,27 @@ public static class StagedUpdateApplier
                 Directory.Move(src, dst);
                 return;
             }
+            catch (IOException ex) when (i == 0 && !Directory.Exists(dst))
+            {
+                last = ex;
+                Thread.Sleep(250);
+            }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 last = ex;
                 Thread.Sleep(250);
             }
+        }
+
+        try
+        {
+            CopyDirectoryPreservingTargetInheritance(src, dst);
+            Directory.Delete(src, recursive: true);
+            return;
+        }
+        catch
+        {
+            // Fall through and throw original move failure if cross-volume copy also failed.
         }
 
         throw last ?? new IOException($"Failed to move '{src}' to '{dst}'.");
@@ -321,6 +387,12 @@ public static class StagedUpdateApplier
     {
         if (!OperatingSystem.IsWindows())
         {
+            return 0;
+        }
+
+        if (Mutex.TryOpenExisting(UpdateInProgressMutexName, out var activeUpdateMutex))
+        {
+            activeUpdateMutex.Dispose();
             return 0;
         }
 
@@ -342,6 +414,12 @@ public static class StagedUpdateApplier
                     }
 
                     return 1;
+                }
+
+                if (sc.StartType == ServiceStartMode.Disabled)
+                {
+                    RunScCommand($"config {CoreGuardConstants.ServiceName} start= auto");
+                    sc.Refresh();
                 }
 
                 switch (status)
@@ -373,7 +451,7 @@ public static class StagedUpdateApplier
 
                     case ServiceControllerStatus.StopPending:
                         sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(15));
-                        sc.Start();
+                        StartServiceRecoveringDisabled(sc);
                         sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(25));
                         if (sc.Status == ServiceControllerStatus.Running)
                         {
@@ -382,7 +460,7 @@ public static class StagedUpdateApplier
                         break;
 
                     default:
-                        sc.Start();
+                        StartServiceRecoveringDisabled(sc);
                         sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(25));
                         if (sc.Status == ServiceControllerStatus.Running)
                         {
@@ -409,6 +487,20 @@ public static class StagedUpdateApplier
         return 1;
     }
 
+    private static void StartServiceRecoveringDisabled(ServiceController sc)
+    {
+        try
+        {
+            sc.Start();
+        }
+        catch (InvalidOperationException ex) when (ex.InnerException is System.ComponentModel.Win32Exception { NativeErrorCode: 1058 })
+        {
+            RunScCommand($"config {CoreGuardConstants.ServiceName} start= auto");
+            sc.Refresh();
+            sc.Start();
+        }
+    }
+
     private static bool TryRegisterSelfService()
     {
         var exePath = Environment.ProcessPath;
@@ -428,6 +520,9 @@ public static class StagedUpdateApplier
             $"failure {CoreGuardConstants.ServiceName} reset= 86400 actions= restart/1000/restart/1000/restart/5000");
         return createExit == 0;
     }
+
+    private static bool RunScCommand(string arguments) =>
+        RunScCommand(Path.Combine(Environment.SystemDirectory, "sc.exe"), arguments) == 0;
 
     private static int RunScCommand(string scPath, string arguments)
     {

@@ -18,7 +18,9 @@ public sealed record WfpFilterPlan(
     IReadOnlyList<IPAddress>? AllowlistPermittedIpv6 = null,
     IReadOnlyList<string>? BlockedAppExecutablePaths = null,
     bool BlockVpnTunnelPorts = false,
-    bool ScopeUpstreamDohToServiceOnly = false);
+    bool ScopeUpstreamDohToServiceOnly = false,
+    IReadOnlyList<string>? BlockedDohCidrsV4 = null,
+    IReadOnlyList<string>? BlockedDohCidrsV6 = null);
 
 /// <summary>
 /// Pure deterministic planner that converts CoreGuard policy + HaGeZi DoH bypass IPs + Captive Portal state
@@ -33,7 +35,8 @@ public static class WfpFilterPlanBuilder
         "1.1.1.1", "1.0.0.1", "1.1.1.2", "1.0.0.2", "2606:4700:4700::1111", "2606:4700:4700::1001", "2606:4700:4700::1112", "2606:4700:4700::1002",
         "8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844",
         "9.9.9.9", "149.112.112.112", "9.9.9.10", "149.112.112.10", "2620:fe::fe", "2620:fe::9", "2620:fe::10",
-        "94.140.14.14", "94.140.15.15", "94.140.14.140", "94.140.14.141", "2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff",
+        "94.140.14.14", "94.140.15.15", "94.140.14.140", "94.140.14.141",
+        "2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff", "2a10:50c0::1:ff", "2a10:50c0::2:ff", "2a10:50c0::bad1:ff", "2a10:50c0::bad2:ff",
         "208.67.222.222", "208.67.220.220", "2620:119:35::35", "2620:119:53::53",
         "45.90.28.0", "45.90.30.0", "2a07:a8c0::", "2a07:a8c1::",
         "185.228.168.9", "185.228.169.9", "185.228.168.10", "185.228.169.10",
@@ -42,8 +45,143 @@ public static class WfpFilterPlanBuilder
         "2a0d:2a00:1::1", "2a0d:2a00:2::1",
         "2a0d:2a00:1::2", "2a0d:2a00:2::2",
         "76.76.2.0", "76.76.10.0", "76.76.2.1", "76.76.10.1",
-        "76.76.2.2", "76.76.10.2", "76.76.2.3", "76.76.10.3", "76.76.2.11", "76.76.10.11"
+        "76.76.2.2", "76.76.10.2", "76.76.2.3", "76.76.10.3", "76.76.2.11", "76.76.10.11",
+        "2606:1a40::", "2606:1a40:1::", "2606:1a40::1", "2606:1a40:1::1",
+        "2606:1a40::2", "2606:1a40:1::2", "2606:1a40::3", "2606:1a40:1::3",
+        "2606:1a40::11", "2606:1a40:1::11"
     ];
+
+    public static bool TryParseIpOrCidr(string raw, out IPAddress networkAddress, out byte prefixLength, out string normalized)
+    {
+        networkAddress = IPAddress.None;
+        prefixLength = 0;
+        normalized = string.Empty;
+
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        var trimmed = raw.Trim();
+        var slashIdx = trimmed.IndexOf('/');
+        if (slashIdx < 0)
+        {
+            if (!IPAddress.TryParse(trimmed, out var ip) || !IsUsableRemoteAddress(ip))
+            {
+                return false;
+            }
+
+            networkAddress = ip;
+            prefixLength = ip.AddressFamily == AddressFamily.InterNetwork ? (byte)32 : (byte)128;
+            normalized = ip.ToString();
+            return true;
+        }
+
+        var ipPart = trimmed[..slashIdx].Trim();
+        var prefixPart = trimmed[(slashIdx + 1)..].Trim();
+        if (!IPAddress.TryParse(ipPart, out var baseIp) ||
+            !byte.TryParse(prefixPart, out var parsedPrefix) ||
+            parsedPrefix == 0)
+        {
+            return false;
+        }
+
+        var maxPrefix = baseIp.AddressFamily switch
+        {
+            AddressFamily.InterNetwork => (byte)32,
+            AddressFamily.InterNetworkV6 => (byte)128,
+            _ => (byte)0
+        };
+
+        if (maxPrefix == 0 || parsedPrefix > maxPrefix)
+        {
+            return false;
+        }
+
+        var bytes = baseIp.GetAddressBytes();
+        var fullBytes = parsedPrefix / 8;
+        var remBits = parsedPrefix % 8;
+        if (remBits > 0 && fullBytes < bytes.Length)
+        {
+            var mask = (byte)(0xFF << (8 - remBits));
+            bytes[fullBytes] &= mask;
+            for (var i = fullBytes + 1; i < bytes.Length; i++)
+            {
+                bytes[i] = 0;
+            }
+        }
+        else
+        {
+            for (var i = fullBytes; i < bytes.Length; i++)
+            {
+                bytes[i] = 0;
+            }
+        }
+
+        var masked = new IPAddress(bytes);
+        if (!IsUsableRemoteAddress(masked))
+        {
+            return false;
+        }
+
+        networkAddress = masked;
+        prefixLength = parsedPrefix;
+        normalized = parsedPrefix == maxPrefix ? masked.ToString() : $"{masked}/{parsedPrefix}";
+        return true;
+    }
+
+    public static bool CidrContainsIp(IPAddress networkAddress, byte prefixLength, IPAddress candidate)
+    {
+        if (networkAddress.AddressFamily != candidate.AddressFamily)
+        {
+            return false;
+        }
+
+        var netBytes = networkAddress.GetAddressBytes();
+        var candBytes = candidate.GetAddressBytes();
+        var fullBytes = prefixLength / 8;
+        var remBits = prefixLength % 8;
+
+        for (var i = 0; i < fullBytes && i < netBytes.Length; i++)
+        {
+            if (netBytes[i] != candBytes[i])
+            {
+                return false;
+            }
+        }
+
+        if (remBits > 0 && fullBytes < netBytes.Length)
+        {
+            var mask = (byte)(0xFF << (8 - remBits));
+            if ((netBytes[fullBytes] & mask) != (candBytes[fullBytes] & mask))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsUsableRemoteAddress(IPAddress ip)
+    {
+        if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any))
+        {
+            return false;
+        }
+
+        if (ip.AddressFamily == AddressFamily.InterNetwork)
+        {
+            var bytes = ip.GetAddressBytes();
+            if (bytes[0] == 127 || bytes[0] == 0)
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        return ip.AddressFamily == AddressFamily.InterNetworkV6;
+    }
 
     public static WfpFilterPlan Build(
         DnsPolicy dnsPolicy,
@@ -94,13 +232,11 @@ public static class WfpFilterPlanBuilder
         }
 
         var activeUpstreams = new List<IPAddress>();
-        var activeUpstreamStrings = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var raw in dnsPolicy.Provider.ServerAddresses)
         {
             if (IPAddress.TryParse(raw.Trim(), out var ip))
             {
                 activeUpstreams.Add(ip);
-                activeUpstreamStrings.Add(ip.ToString());
             }
         }
 
@@ -109,6 +245,9 @@ public static class WfpFilterPlanBuilder
                              dnsPolicy.BlockQuicAndDohBypassIps;
         var blockedV4 = new List<IPAddress>();
         var blockedV6 = new List<IPAddress>();
+        var blockedCidrsV4 = new List<string>();
+        var blockedCidrsV6 = new List<string>();
+        var blockedNetworks = new List<(IPAddress Network, byte Prefix)>();
         var blockedDohStrings = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         if (strictDohBlock)
@@ -116,28 +255,40 @@ public static class WfpFilterPlanBuilder
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var raw in DefaultUnfilteredDohIps.Concat(hageziDohBypassIps))
             {
-                var trimmed = raw.Trim();
-                if (!IPAddress.TryParse(trimmed, out var ip))
+                if (!TryParseIpOrCidr(raw, out var netAddr, out var prefixLen, out var canonical))
                 {
                     continue;
                 }
 
-                var canonical = ip.ToString();
-                if (activeUpstreamStrings.Contains(canonical) ||
-                    IPAddress.IsLoopback(ip) ||
+                if (activeUpstreams.Any(upIp => CidrContainsIp(netAddr, prefixLen, upIp)) ||
                     !seen.Add(canonical))
                 {
                     continue;
                 }
 
                 blockedDohStrings.Add(canonical);
-                if (ip.AddressFamily == AddressFamily.InterNetwork)
+                blockedNetworks.Add((netAddr, prefixLen));
+                if (netAddr.AddressFamily == AddressFamily.InterNetwork)
                 {
-                    blockedV4.Add(ip);
+                    if (prefixLen == 32)
+                    {
+                        blockedV4.Add(netAddr);
+                    }
+                    else
+                    {
+                        blockedCidrsV4.Add(canonical);
+                    }
                 }
-                else if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+                else if (netAddr.AddressFamily == AddressFamily.InterNetworkV6)
                 {
-                    blockedV6.Add(ip);
+                    if (prefixLen == 128)
+                    {
+                        blockedV6.Add(netAddr);
+                    }
+                    else
+                    {
+                        blockedCidrsV6.Add(canonical);
+                    }
                 }
             }
         }
@@ -154,6 +305,7 @@ public static class WfpFilterPlanBuilder
                     ip.Equals(IPAddress.Any) ||
                     ip.Equals(IPAddress.IPv6Any) ||
                     blockedDohStrings.Contains(canonical) ||
+                    blockedNetworks.Any(n => CidrContainsIp(n.Network, n.Prefix, ip)) ||
                     !seenAllow.Add(canonical))
                 {
                     continue;
@@ -184,6 +336,8 @@ public static class WfpFilterPlanBuilder
             AllowlistPermittedIpv6: allowV6,
             BlockedAppExecutablePaths: blockedAppPaths,
             BlockVpnTunnelPorts: blockVpnPorts,
-            ScopeUpstreamDohToServiceOnly: dnsPolicy.Enabled);
+            ScopeUpstreamDohToServiceOnly: dnsPolicy.Enabled,
+            BlockedDohCidrsV4: blockedCidrsV4,
+            BlockedDohCidrsV6: blockedCidrsV6);
     }
 }

@@ -8,6 +8,20 @@ using Windows.Win32.System.Registry;
 
 namespace CoreGuard.Service.Workers;
 
+[Flags]
+public enum TamperSubsystem
+{
+    None = 0,
+    ServiceDacl = 1 << 0,
+    BrowserOrDns = 1 << 1,
+    Hosts = 1 << 2,
+    OsPolicy = 1 << 3,
+    AppLocker = 1 << 4,
+    SettingsVisibility = 1 << 5,
+    TimeSync = 1 << 6,
+    All = ~0
+}
+
 /// <summary>
 /// Real-time (~150ms debounced) file and HKLM registry tamper watcher mirroring coreguard-mac's
 /// kqueue FileTamperWatcher.swift. Watches hosts, Firefox policies.json, and HKLM browser/explorer policies
@@ -15,23 +29,36 @@ namespace CoreGuard.Service.Workers;
 /// </summary>
 public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) : IDisposable
 {
-    private static readonly string[] WatchedHklmKeys =
+    private sealed class SelfMutationSuppressionScope(TamperWatcherService owner, int postGraceMs) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                owner.EndSelfMutationSuppression(postGraceMs);
+            }
+        }
+    }
+
+    private static readonly (string KeyPath, TamperSubsystem Subsystem)[] WatchedHklmKeys =
     [
-        @"SOFTWARE\Policies\Google\Chrome",
-        @"SOFTWARE\Policies\Microsoft\Edge",
-        @"SOFTWARE\Policies\BraveSoftware\Brave",
-        @"SOFTWARE\Policies\Mozilla\Firefox",
-        @"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
-        @"SOFTWARE\Policies\Microsoft\Windows\System",
-        @"SOFTWARE\Policies\Microsoft\Windows\SrpV2",
-        @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer",
-        @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
-        $@"SYSTEM\CurrentControlSet\Services\{CoreGuardConstants.ServiceName}",
-        $@"SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal\{CoreGuardConstants.ServiceName}",
-        $@"SYSTEM\CurrentControlSet\Control\SafeBoot\Network\{CoreGuardConstants.ServiceName}",
-        @"SYSTEM\CurrentControlSet\Control\TimeZoneInformation",
-        @"SYSTEM\CurrentControlSet\Services\W32Time\Parameters",
-        @"SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders\NtpClient"
+        (@"SOFTWARE\Policies\Google\Chrome", TamperSubsystem.BrowserOrDns),
+        (@"SOFTWARE\Policies\Microsoft\Edge", TamperSubsystem.BrowserOrDns),
+        (@"SOFTWARE\Policies\BraveSoftware\Brave", TamperSubsystem.BrowserOrDns),
+        (@"SOFTWARE\Policies\Mozilla\Firefox", TamperSubsystem.BrowserOrDns),
+        (@"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient", TamperSubsystem.BrowserOrDns),
+        (@"SOFTWARE\Policies\Microsoft\Windows\System", TamperSubsystem.OsPolicy | TamperSubsystem.SettingsVisibility),
+        (@"SOFTWARE\Policies\Microsoft\Windows\SrpV2", TamperSubsystem.AppLocker),
+        (@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer", TamperSubsystem.OsPolicy | TamperSubsystem.SettingsVisibility),
+        (@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", TamperSubsystem.OsPolicy | TamperSubsystem.SettingsVisibility),
+        ($@"SYSTEM\CurrentControlSet\Services\{CoreGuardConstants.ServiceName}", TamperSubsystem.ServiceDacl),
+        ($@"SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal\{CoreGuardConstants.ServiceName}", TamperSubsystem.ServiceDacl),
+        ($@"SYSTEM\CurrentControlSet\Control\SafeBoot\Network\{CoreGuardConstants.ServiceName}", TamperSubsystem.ServiceDacl),
+        (@"SYSTEM\CurrentControlSet\Control\TimeZoneInformation", TamperSubsystem.TimeSync),
+        (@"SYSTEM\CurrentControlSet\Services\W32Time\Parameters", TamperSubsystem.TimeSync),
+        (@"SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders\NtpClient", TamperSubsystem.TimeSync)
     ];
 
     private static readonly string[] WatchedUserHiveSuffixes =
@@ -47,11 +74,39 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
     private CancellationTokenSource? _internalCts;
     private long _lastSignalTickMs;
     private int _pendingDeferredSignal;
+    private int _selfMutationDepth;
+    private long _suppressUntilTickMs;
+    private int _pendingSubsystems;
 
     public Task<bool> WaitForTamperSignalAsync(TimeSpan timeout, CancellationToken cancellationToken) =>
         _signal.WaitAsync(timeout, cancellationToken);
 
-    public void RequestImmediateReconcile(string reason) => RaiseDebouncedSignal(reason);
+    public IDisposable SuppressDuringSelfMutation(int postGraceMs = 400)
+    {
+        Interlocked.Increment(ref _selfMutationDepth);
+        return new SelfMutationSuppressionScope(this, postGraceMs);
+    }
+
+    private void EndSelfMutationSuppression(int postGraceMs)
+    {
+        var until = Environment.TickCount64 + Math.Max(0, postGraceMs);
+        while (true)
+        {
+            var current = Interlocked.Read(ref _suppressUntilTickMs);
+            if (until <= current || Interlocked.CompareExchange(ref _suppressUntilTickMs, until, current) == current)
+            {
+                break;
+            }
+        }
+
+        Interlocked.Decrement(ref _selfMutationDepth);
+    }
+
+    public TamperSubsystem ConsumePendingSubsystems() =>
+        (TamperSubsystem)Interlocked.Exchange(ref _pendingSubsystems, 0);
+
+    public void RequestImmediateReconcile(string reason, TamperSubsystem subsystems = TamperSubsystem.None) =>
+        RaiseDebouncedSignal(reason, subsystems, bypassSuppression: true);
 
     public void Start(CancellationToken stoppingToken)
     {
@@ -59,19 +114,19 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
         _internalCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         var ct = _internalCts.Token;
 
-        TryWatchFile(Path.GetDirectoryName(CoreGuardConstants.Paths.HostsFile)!, "hosts");
-        TryWatchFile(@"C:\Program Files\Mozilla Firefox\distribution", "policies.json");
-        TryWatchFile(@"C:\Program Files (x86)\Mozilla Firefox\distribution", "policies.json");
+        TryWatchFile(Path.GetDirectoryName(CoreGuardConstants.Paths.HostsFile)!, "hosts", TamperSubsystem.Hosts);
+        TryWatchFile(@"C:\Program Files\Mozilla Firefox\distribution", "policies.json", TamperSubsystem.BrowserOrDns);
+        TryWatchFile(@"C:\Program Files (x86)\Mozilla Firefox\distribution", "policies.json", TamperSubsystem.BrowserOrDns);
 
-        foreach (var subKey in WatchedHklmKeys)
+        foreach (var (subKey, subsystem) in WatchedHklmKeys)
         {
-            _watcherTasks.Add(Task.Run(() => RunRegistryWatcherLoopAsync(useUsersHive: false, subKey, ct), ct));
+            _watcherTasks.Add(Task.Run(() => RunRegistryWatcherLoopAsync(useUsersHive: false, subKey, subsystem, ct), ct));
         }
 
         _watcherTasks.Add(Task.Run(() => RunLoadedUserHivesWatcherLoopAsync(ct), ct));
     }
 
-    private void TryWatchFile(string directory, string filter)
+    private void TryWatchFile(string directory, string filter, TamperSubsystem subsystem)
     {
         try
         {
@@ -86,13 +141,13 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
                 EnableRaisingEvents = true
             };
 
-            watcher.Changed += (_, _) => RaiseDebouncedSignal($"File modified: {filter}");
-            watcher.Deleted += (_, _) => RaiseDebouncedSignal($"File deleted: {filter}");
-            watcher.Renamed += (_, _) => RaiseDebouncedSignal($"File renamed: {filter}");
+            watcher.Changed += (_, _) => RaiseDebouncedSignal($"File modified: {filter}", subsystem);
+            watcher.Deleted += (_, _) => RaiseDebouncedSignal($"File deleted: {filter}", subsystem);
+            watcher.Renamed += (_, _) => RaiseDebouncedSignal($"File renamed: {filter}", subsystem);
             watcher.Error += (_, args) =>
             {
                 logger.LogWarning(args.GetException(), "FileSystemWatcher error on {Dir}\\{Filter}; triggering self-heal.", directory, filter);
-                RaiseDebouncedSignal($"FileSystemWatcher overflow/error: {filter}");
+                RaiseDebouncedSignal($"FileSystemWatcher overflow/error: {filter}", subsystem);
             };
 
             _fileWatchers.Add(watcher);
@@ -121,7 +176,13 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
                         var path = $@"{name}\{suffix}";
                         if (activeKeys.Add(path))
                         {
-                            _watcherTasks.Add(Task.Run(() => RunRegistryWatcherLoopAsync(useUsersHive: true, path, ct), ct));
+                            _watcherTasks.Add(Task.Run(
+                                () => RunRegistryWatcherLoopAsync(
+                                    useUsersHive: true,
+                                    path,
+                                    TamperSubsystem.OsPolicy | TamperSubsystem.SettingsVisibility,
+                                    ct),
+                                ct));
                         }
                     }
                 }
@@ -146,7 +207,7 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
         }
     }
 
-    private async Task RunRegistryWatcherLoopAsync(bool useUsersHive, string subKeyPath, CancellationToken ct)
+    private async Task RunRegistryWatcherLoopAsync(bool useUsersHive, string subKeyPath, TamperSubsystem subsystem, CancellationToken ct)
     {
         var hiveLabel = useUsersHive ? "HKEY_USERS" : "HKLM";
         while (!ct.IsCancellationRequested)
@@ -180,7 +241,7 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
                 }
 
                 await WaitHandleAsync(waitEvent, ct);
-                RaiseDebouncedSignal($"Registry modified: {hiveLabel}\\{subKeyPath}");
+                RaiseDebouncedSignal($"Registry modified: {hiveLabel}\\{subKeyPath}", subsystem);
                 await Task.Delay(150, ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -199,8 +260,20 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
         }
     }
 
-    private void RaiseDebouncedSignal(string reason)
+    private void RaiseDebouncedSignal(string reason, TamperSubsystem subsystem, bool bypassSuppression = false)
     {
+        if (!bypassSuppression &&
+            (Volatile.Read(ref _selfMutationDepth) > 0 ||
+             Environment.TickCount64 < Interlocked.Read(ref _suppressUntilTickMs)))
+        {
+            return;
+        }
+
+        if (subsystem != TamperSubsystem.None)
+        {
+            Interlocked.Or(ref _pendingSubsystems, (int)subsystem);
+        }
+
         var nowMs = Environment.TickCount64;
         var prev = Interlocked.Read(ref _lastSignalTickMs);
         if (nowMs - prev < 150)

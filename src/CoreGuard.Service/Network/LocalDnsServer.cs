@@ -39,13 +39,14 @@ public sealed class LocalDnsServer : ILocalDnsServer
     private readonly ConcurrentDictionary<IPAddress, DateTimeOffset> _allowlistResolvedIps = new();
     private readonly SemaphoreSlim _udpConcurrency = new(MaxConcurrentUdpQueries, MaxConcurrentUdpQueries);
     private readonly SemaphoreSlim _tcpConcurrency = new(MaxConcurrentTcpClients, MaxConcurrentTcpClients);
+    private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
+    private readonly List<Task> _listenerTasks = [];
 
     private CancellationTokenSource? _runCts;
     private UdpClient? _udpV4;
     private UdpClient? _udpV6;
     private TcpListener? _tcpV4;
     private TcpListener? _tcpV6;
-    private Task? _loopTask;
 
     private volatile string _upstreamDohUrl = DnsProvider.CleanBrowsingFamily.ServerUrl;
     private volatile string? _youTubeUnrestrictedDohUrl;
@@ -97,40 +98,113 @@ public sealed class LocalDnsServer : ILocalDnsServer
         return results;
     }
 
-    public Task StartAsync(
+    public async Task StartAsync(
         PolicyConfiguration config,
         IReadOnlySet<string>? remoteDomains,
         CancellationToken cancellationToken)
     {
         ApplyPolicy(config, remoteDomains);
-        if (IsRunning)
-        {
-            return Task.CompletedTask;
-        }
-
-        var runCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var token = runCts.Token;
-        var tasks = new List<Task>();
-
+        await _lifecycleGate.WaitAsync(cancellationToken);
         try
         {
-            _udpV4 = BindHardenedUdpSocket(IPAddress.Loopback, ListenPort);
-            tasks.Add(RunUdpLoopAsync(_udpV4, "127.0.0.1", token));
+            if (IsRunning)
+            {
+                BindMissingSocketsLocked();
+                return;
+            }
+
+            var runCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            _runCts = runCts;
+            _listenerTasks.Clear();
+
+            BindMissingSocketsLocked();
+
+            if (_tcpV4 is null && _udpV4 is not null)
+            {
+                _logger.LogError("IPv4 UDP DNS bound without TCP fallback on 127.0.0.1:{Port}.", ListenPort);
+            }
+
+            if (_listenerTasks.Count == 0)
+            {
+                runCts.Cancel();
+                runCts.Dispose();
+                _runCts = null;
+                _logger.LogError("LocalDnsServer could not bind ANY loopback socket on port {Port}. DNS enforcement will remain inactive.", ListenPort);
+                return;
+            }
+
+            _logger.LogInformation(
+                "LocalDnsServer started on loopback port {Port} (UDP4={U4}, TCP4={T4}, UDP6={U6}, TCP6={T6}) -> upstream DoH {Upstream}.",
+                ListenPort, _udpV4 is not null, _tcpV4 is not null, _udpV6 is not null, _tcpV6 is not null, _upstreamDohUrl);
         }
-        catch (Exception ex)
+        finally
         {
-            _udpV4?.Dispose();
-            _udpV4 = null;
-            _logger.LogError(ex, "Failed to bind IPv4 UDP loopback DNS on 127.0.0.1:{Port}.", ListenPort);
+            _lifecycleGate.Release();
+        }
+    }
+
+    public async Task EnsureAllSocketsBoundAsync(CancellationToken cancellationToken)
+    {
+        if (_runCts is not { IsCancellationRequested: false })
+        {
+            return;
         }
 
-        if (_udpV4 is not null)
+        await _lifecycleGate.WaitAsync(cancellationToken);
+        try
+        {
+            if (_runCts is not { IsCancellationRequested: false })
+            {
+                return;
+            }
+
+            var newlyBound = BindMissingSocketsLocked();
+            if (newlyBound > 0)
+            {
+                _logger.LogInformation(
+                    "LocalDnsServer bound {Count} previously missing loopback socket(s) on port {Port} (UDP4={U4}, TCP4={T4}, UDP6={U6}, TCP6={T6}).",
+                    newlyBound, ListenPort, _udpV4 is not null, _tcpV4 is not null, _udpV6 is not null, _tcpV6 is not null);
+            }
+        }
+        finally
+        {
+            _lifecycleGate.Release();
+        }
+    }
+
+    private int BindMissingSocketsLocked()
+    {
+        var token = _runCts?.Token ?? CancellationToken.None;
+        if (token.IsCancellationRequested)
+        {
+            return 0;
+        }
+
+        var bound = 0;
+        if (_udpV4 is null)
+        {
+            try
+            {
+                _udpV4 = BindHardenedUdpSocket(IPAddress.Loopback, ListenPort);
+                _listenerTasks.Add(RunUdpLoopAsync(_udpV4, "127.0.0.1", token));
+                bound++;
+            }
+            catch (Exception ex)
+            {
+                _udpV4?.Dispose();
+                _udpV4 = null;
+                _logger.LogError(ex, "Failed to bind IPv4 UDP loopback DNS on 127.0.0.1:{Port}.", ListenPort);
+            }
+        }
+
+        if (_tcpV4 is null && _udpV4 is not null)
         {
             try
             {
                 _tcpV4 = new TcpListener(IPAddress.Loopback, ListenPort) { ExclusiveAddressUse = true };
                 _tcpV4.Start();
-                tasks.Add(RunTcpLoopAsync(_tcpV4, "127.0.0.1", token));
+                _listenerTasks.Add(RunTcpLoopAsync(_tcpV4, "127.0.0.1", token));
+                bound++;
             }
             catch (Exception ex)
             {
@@ -139,34 +213,33 @@ public sealed class LocalDnsServer : ILocalDnsServer
                 _logger.LogWarning(ex, "Failed to bind IPv4 TCP loopback DNS on 127.0.0.1:{Port}.", ListenPort);
             }
         }
-        else
-        {
-            _tcpV4?.Stop();
-            _tcpV4 = null;
-            _logger.LogWarning("Skipping IPv4 TCP loopback DNS because UDP 127.0.0.1:{Port} did not bind.", ListenPort);
-        }
 
         if (Socket.OSSupportsIPv6)
         {
-            try
+            if (_udpV6 is null)
             {
-                _udpV6 = BindHardenedUdpSocket(IPAddress.IPv6Loopback, ListenPort);
-                tasks.Add(RunUdpLoopAsync(_udpV6, "[::1]", token));
-            }
-            catch (Exception ex)
-            {
-                _udpV6?.Dispose();
-                _udpV6 = null;
-                _logger.LogWarning(ex, "Failed to bind IPv6 UDP loopback DNS on [::1]:{Port}.", ListenPort);
+                try
+                {
+                    _udpV6 = BindHardenedUdpSocket(IPAddress.IPv6Loopback, ListenPort);
+                    _listenerTasks.Add(RunUdpLoopAsync(_udpV6, "[::1]", token));
+                    bound++;
+                }
+                catch (Exception ex)
+                {
+                    _udpV6?.Dispose();
+                    _udpV6 = null;
+                    _logger.LogWarning(ex, "Failed to bind IPv6 UDP loopback DNS on [::1]:{Port}.", ListenPort);
+                }
             }
 
-            if (_udpV6 is not null)
+            if (_tcpV6 is null && _udpV6 is not null)
             {
                 try
                 {
                     _tcpV6 = new TcpListener(IPAddress.IPv6Loopback, ListenPort) { ExclusiveAddressUse = true };
                     _tcpV6.Start();
-                    tasks.Add(RunTcpLoopAsync(_tcpV6, "[::1]", token));
+                    _listenerTasks.Add(RunTcpLoopAsync(_tcpV6, "[::1]", token));
+                    bound++;
                 }
                 catch (Exception ex)
                 {
@@ -175,34 +248,9 @@ public sealed class LocalDnsServer : ILocalDnsServer
                     _logger.LogWarning(ex, "Failed to bind IPv6 TCP loopback DNS on [::1]:{Port}.", ListenPort);
                 }
             }
-            else
-            {
-                _tcpV6?.Stop();
-                _tcpV6 = null;
-                _logger.LogWarning("Skipping IPv6 TCP loopback DNS because UDP [::1]:{Port} did not bind.", ListenPort);
-            }
         }
 
-        if (_tcpV4 is null && _udpV4 is not null)
-        {
-            _logger.LogError("IPv4 UDP DNS bound without TCP fallback on 127.0.0.1:{Port}.", ListenPort);
-        }
-
-        if (tasks.Count == 0)
-        {
-            runCts.Cancel();
-            runCts.Dispose();
-            _runCts = null;
-            _logger.LogError("LocalDnsServer could not bind ANY loopback socket on port {Port}. DNS enforcement will remain inactive.", ListenPort);
-            return Task.CompletedTask;
-        }
-
-        _runCts = runCts;
-        _loopTask = Task.WhenAll(tasks);
-        _logger.LogInformation(
-            "LocalDnsServer started on loopback port {Port} (UDP4={U4}, TCP4={T4}, UDP6={U6}, TCP6={T6}) -> upstream DoH {Upstream}.",
-            ListenPort, _udpV4 is not null, _tcpV4 is not null, _udpV6 is not null, _tcpV6 is not null, _upstreamDohUrl);
-        return Task.CompletedTask;
+        return bound;
     }
 
     public void ApplyPolicy(
@@ -218,17 +266,19 @@ public sealed class LocalDnsServer : ILocalDnsServer
             _safeSearchTargetCache.Clear();
         }
 
-        var upstreamMayForceYouTubeRestricted =
-            config.Dns.Provider.Kind is DnsProviderKind.CleanBrowsingFamily
-                or DnsProviderKind.AdGuardFamily
-                or DnsProviderKind.ControlDFamily
-                or DnsProviderKind.CustomDoH;
-        _youTubeUnrestrictedDohUrl =
-            config.Dns.Enabled &&
-            config.BrowserHardening.YouTubeMode == YouTubeRestrictionMode.Unrestricted &&
-            upstreamMayForceYouTubeRestricted
-                ? DnsProvider.CleanBrowsingAdult.ServerUrl
-                : null;
+        string? ytOverrideUrl = null;
+        if (config.Dns.Enabled && config.BrowserHardening.YouTubeMode == YouTubeRestrictionMode.Unrestricted)
+        {
+            ytOverrideUrl = config.Dns.Provider.Kind switch
+            {
+                DnsProviderKind.CleanBrowsingFamily => DnsProvider.CleanBrowsingAdult.ServerUrl,
+                DnsProviderKind.AdGuardFamily => "https://dns.adguard-dns.com/dns-query",
+                DnsProviderKind.ControlDFamily => "https://freedns.controld.com/p2",
+                _ => null // Respect CustomDoH and standard providers without diverting to CleanBrowsing.
+            };
+        }
+
+        _youTubeUnrestrictedDohUrl = ytOverrideUrl;
 
         _bootstrapResolver?.SetActiveProvider(config.Dns.Provider);
 
@@ -263,38 +313,46 @@ public sealed class LocalDnsServer : ILocalDnsServer
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
-        if (_runCts is null)
+        await _lifecycleGate.WaitAsync(cancellationToken);
+        try
         {
-            return;
+            if (_runCts is null)
+            {
+                return;
+            }
+
+            await _runCts.CancelAsync();
+
+            _udpV4?.Dispose();
+            _udpV6?.Dispose();
+            _tcpV4?.Stop();
+            _tcpV6?.Stop();
+
+            if (_listenerTasks.Count > 0)
+            {
+                try
+                {
+                    await Task.WhenAll(_listenerTasks).WaitAsync(TimeSpan.FromSeconds(3), cancellationToken);
+                }
+                catch (Exception)
+                {
+                    // Ignore cancellation / timeout during shutdown.
+                }
+            }
+
+            _runCts.Dispose();
+            _runCts = null;
+            _udpV4 = null;
+            _udpV6 = null;
+            _tcpV4 = null;
+            _tcpV6 = null;
+            _listenerTasks.Clear();
+            _responseCache.Clear();
         }
-
-        await _runCts.CancelAsync();
-
-        _udpV4?.Dispose();
-        _udpV6?.Dispose();
-        _tcpV4?.Stop();
-        _tcpV6?.Stop();
-
-        if (_loopTask is not null)
+        finally
         {
-            try
-            {
-                await _loopTask.WaitAsync(TimeSpan.FromSeconds(3), cancellationToken);
-            }
-            catch (Exception)
-            {
-                // Ignore cancellation / timeout during shutdown.
-            }
+            _lifecycleGate.Release();
         }
-
-        _runCts.Dispose();
-        _runCts = null;
-        _udpV4 = null;
-        _udpV6 = null;
-        _tcpV4 = null;
-        _tcpV6 = null;
-        _loopTask = null;
-        _responseCache.Clear();
     }
 
     public async ValueTask DisposeAsync()
@@ -302,6 +360,7 @@ public sealed class LocalDnsServer : ILocalDnsServer
         await StopAsync(CancellationToken.None);
         _udpConcurrency.Dispose();
         _tcpConcurrency.Dispose();
+        _lifecycleGate.Dispose();
     }
 
     private async Task RunUdpLoopAsync(UdpClient udp, string label, CancellationToken ct)
@@ -521,7 +580,17 @@ public sealed class LocalDnsServer : ILocalDnsServer
                     return DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.NoError);
                 }
 
+                if (query.Question.Type is not (DnsRecordType.A or DnsRecordType.AAAA or DnsRecordType.CNAME))
+                {
+                    return await ForwardWithCacheAsync(query, ct);
+                }
+
                 var targetIps = await ResolveSafeSearchTargetAsync(decision.SafeSearchTarget, query.Question.Type, ct);
+                if (query.Question.Type == DnsRecordType.AAAA && targetIps.Count == 0)
+                {
+                    return DnsWireCodec.BuildEmptyResponse(query, DnsResponseCode.NoError);
+                }
+
                 if (_allowlistOnlyActive && targetIps.Count > 0)
                 {
                     RecordAllowlistResolvedIps(targetIps);
@@ -538,7 +607,7 @@ public sealed class LocalDnsServer : ILocalDnsServer
                     var cnameTargets = DnsWireCodec.ExtractCnameTargets(raw);
                     foreach (var cname in cnameTargets)
                     {
-                        var cnameDecision = _filterEngine.Evaluate(cname, query.Question.Type);
+                        var cnameDecision = _filterEngine.EvaluateCnameTarget(cname);
                         if (cnameDecision.Kind == DnsDecisionKind.BlockSinkhole)
                         {
                             OnQueryBlocked?.Invoke(cname, $"CNAME target blocked ({cnameDecision.Reason})");
@@ -727,7 +796,7 @@ public sealed class LocalDnsServer : ILocalDnsServer
 
         var rawResp = await ForwardViaDohAsync(subQuery, ct);
         var ips = rawResp is not null ? DnsWireCodec.ExtractResponseAddresses(rawResp) : [];
-        if (ips.Count > 0)
+        if (ips.Count > 0 || (rawResp is { Length: >= 12 } && (rawResp[3] & 0x0F) == 0))
         {
             _safeSearchTargetCache[cacheKey] = new CachedTargetIps(ips, DateTimeOffset.UtcNow.AddMinutes(5));
         }

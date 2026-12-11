@@ -54,17 +54,13 @@ public sealed class WindowsInterfaceDnsManager(ILogger<WindowsInterfaceDnsManage
         bool ipv4DnsActive = true,
         bool ipv6DnsActive = true)
     {
-        var wantLoopbackV4 = dnsPolicy.Enabled &&
-                             dnsPolicy.AutoBindInterfaceDns &&
-                             ipv4DnsActive &&
-                             !captivePortalGraceActive &&
-                             !isUninstallAuthorized;
+        var dnsLockActive = dnsPolicy.Enabled &&
+                            dnsPolicy.AutoBindInterfaceDns &&
+                            !captivePortalGraceActive &&
+                            !isUninstallAuthorized;
 
-        var wantLoopbackV6 = dnsPolicy.Enabled &&
-                             dnsPolicy.AutoBindInterfaceDns &&
-                             ipv6DnsActive &&
-                             !captivePortalGraceActive &&
-                             !isUninstallAuthorized;
+        var wantLoopbackV4 = dnsLockActive && ipv4DnsActive;
+        var wantLoopbackV6 = dnsLockActive && ipv6DnsActive;
 
         var allInterfaces = GetCandidateInterfaces();
         if (allInterfaces.Count == 0 && !isUninstallAuthorized)
@@ -73,7 +69,7 @@ public sealed class WindowsInterfaceDnsManager(ILogger<WindowsInterfaceDnsManage
         }
 
         LoadBackupsIfNeeded();
-        var wantAnyLoopback = wantLoopbackV4 || wantLoopbackV6;
+        var wantAnyLoopback = wantLoopbackV4 || wantLoopbackV6 || dnsLockActive;
 
         // If we are NOT binding loopback and we never bound loopback (no backup entries & no loopback DNS), skip netsh.
         if (!wantAnyLoopback && _lastBoundState is null or false && (_backups?.Count ?? 0) == 0)
@@ -120,7 +116,7 @@ public sealed class WindowsInterfaceDnsManager(ILogger<WindowsInterfaceDnsManage
 
                 if (nic.V6Index > 0)
                 {
-                    if (wantLoopbackV6 && nic.IsUp && !nic.HasLoopbackV6)
+                    if ((wantLoopbackV6 || dnsLockActive) && nic.IsUp && !nic.HasLoopbackV6)
                     {
                         EnsureBackupCaptured(nic, ref backupsDirty);
                         if (RunNetsh($"interface ipv6 set dnsservers name={nic.V6Index} source=static address=::1 validate=no"))
@@ -133,7 +129,7 @@ public sealed class WindowsInterfaceDnsManager(ILogger<WindowsInterfaceDnsManage
                             allSucceeded = false;
                         }
                     }
-                    else if (!wantLoopbackV6 && (nic.HasLoopbackV6 || HasModifiedV6Backup(nic.Id)))
+                    else if (!dnsLockActive && !wantLoopbackV6 && (nic.HasLoopbackV6 || HasModifiedV6Backup(nic.Id)))
                     {
                         var ok = RestoreIpv6Dns(nic.Id, nic.V6Index, ref backupsDirty);
                         allSucceeded &= ok;
@@ -159,7 +155,7 @@ public sealed class WindowsInterfaceDnsManager(ILogger<WindowsInterfaceDnsManage
                         if (ok) changedCount++;
                     }
 
-                    if (!wantLoopbackV6 && entry.ModifiedV6 && entry.V6Index > 0)
+                    if (!dnsLockActive && !wantLoopbackV6 && entry.ModifiedV6 && entry.V6Index > 0)
                     {
                         var ok = RestoreIpv6Dns(entry.Id, entry.V6Index, ref backupsDirty);
                         allSucceeded &= ok;

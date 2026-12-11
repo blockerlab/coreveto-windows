@@ -15,8 +15,11 @@ public sealed class WindowsSettingsVisibilityWriter(ILogger<WindowsSettingsVisib
 {
     private const string ExplorerPoliciesPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer";
     private const string ValueName = "SettingsPageVisibility";
+    private const string ManagedStatePath = @"SOFTWARE\CoreGuard\ManagedState";
+    private const string ManagedPagesValueName = "ManagedSettingsPages";
     private string? _lastAppliedValue;
     private bool _hasAppliedOnce;
+    private bool _hasLoadedPersistedPages;
     private HashSet<string> _lastCoreGuardPages = new(StringComparer.OrdinalIgnoreCase);
 
     public void InvalidateCache()
@@ -27,6 +30,7 @@ public sealed class WindowsSettingsVisibilityWriter(ILogger<WindowsSettingsVisib
 
     public void Reconcile(PolicyConfiguration config)
     {
+        LoadPersistedPagesIfNeeded();
         var rawDesired = SettingsGuardRules.BuildSettingsPageVisibilityValue(config);
         var coreGuardPages = ParseHideTokens(rawDesired);
         var cacheKey = string.Join(';', coreGuardPages.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
@@ -79,6 +83,7 @@ public sealed class WindowsSettingsVisibilityWriter(ILogger<WindowsSettingsVisib
             }
 
             _lastCoreGuardPages = coreGuardPages;
+            SavePersistedPages(coreGuardPages);
             _lastAppliedValue = cacheKey;
             _hasAppliedOnce = true;
         }
@@ -89,6 +94,57 @@ public sealed class WindowsSettingsVisibilityWriter(ILogger<WindowsSettingsVisib
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Failed to update HKLM\\{Path}\\{Value}.", ExplorerPoliciesPath, ValueName);
+        }
+    }
+
+    private void LoadPersistedPagesIfNeeded()
+    {
+        if (_hasLoadedPersistedPages)
+        {
+            return;
+        }
+
+        _hasLoadedPersistedPages = true;
+        try
+        {
+            using var key = NativeRegistry.LocalMachine().OpenSubKey(ManagedStatePath, writable: false);
+            var raw = key?.GetValue(ManagedPagesValueName) as string;
+            if (!string.IsNullOrWhiteSpace(raw))
+            {
+                foreach (var token in raw.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    _lastCoreGuardPages.Add(token);
+                }
+            }
+        }
+        catch
+        {
+            // Non-Windows or uninitialized registry.
+        }
+    }
+
+    private static void SavePersistedPages(HashSet<string> pages)
+    {
+        try
+        {
+            var lm = NativeRegistry.LocalMachine();
+            if (pages.Count == 0)
+            {
+                using var key = lm.OpenSubKey(ManagedStatePath, writable: true);
+                key?.DeleteValue(ManagedPagesValueName, throwOnMissingValue: false);
+            }
+            else
+            {
+                using var key = lm.CreateSubKey(ManagedStatePath, writable: true);
+                key.SetValue(
+                    ManagedPagesValueName,
+                    string.Join(';', pages.OrderBy(p => p, StringComparer.OrdinalIgnoreCase)),
+                    RegistryValueKind.String);
+            }
+        }
+        catch
+        {
+            // Best-effort persistence across service restarts.
         }
     }
 

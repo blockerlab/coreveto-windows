@@ -218,6 +218,11 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
             var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
             var adminSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
 
+            if (IsRegistryKeyAclAlreadyMatching(sec, harden, systemSid, adminSid))
+            {
+                return true;
+            }
+
             if (harden)
             {
                 try { sec.SetOwner(systemSid); } catch { /* Best-effort owner hardening */ }
@@ -242,7 +247,12 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
             }
             else
             {
+                try { sec.SetOwner(adminSid); } catch { /* Best-effort owner restore */ }
                 sec.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
+                foreach (RegistryAccessRule existing in sec.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+                {
+                    sec.RemoveAccessRule(existing);
+                }
                 sec.SetAccessRule(new RegistryAccessRule(
                     adminSid,
                     RegistryRights.FullControl,
@@ -264,6 +274,114 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
             logger.LogWarning(ex, "Failed to update registry ACL for HKLM\\{Path}.", subKeyPath);
             return false;
         }
+    }
+
+    private static bool IsRegistryKeyAclAlreadyMatching(
+        RegistrySecurity sec,
+        bool harden,
+        SecurityIdentifier systemSid,
+        SecurityIdentifier adminSid)
+    {
+        var currentOwner = sec.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+        var rules = sec.GetAccessRules(includeExplicit: true, includeInherited: false, typeof(SecurityIdentifier));
+
+        if (!harden)
+        {
+            if (sec.AreAccessRulesProtected || (currentOwner is not null && !currentOwner.Equals(adminSid)))
+            {
+                return false;
+            }
+
+            foreach (RegistryAccessRule rule in rules)
+            {
+                if (rule.AccessControlType == AccessControlType.Allow &&
+                    rule.IdentityReference.Equals(adminSid) &&
+                    !rule.RegistryRights.HasFlag(RegistryRights.FullControl))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        if (!sec.AreAccessRulesProtected || (currentOwner is not null && !currentOwner.Equals(systemSid)))
+        {
+            return false;
+        }
+
+        var hasSystemFull = false;
+        var hasAdminRead = false;
+        foreach (RegistryAccessRule rule in rules)
+        {
+            if (rule.AccessControlType != AccessControlType.Allow)
+            {
+                return false;
+            }
+
+            if (rule.IdentityReference.Equals(systemSid) && rule.RegistryRights.HasFlag(RegistryRights.FullControl))
+            {
+                hasSystemFull = true;
+            }
+            else if (rule.IdentityReference.Equals(adminSid) &&
+                     (rule.RegistryRights & (RegistryRights.SetValue | RegistryRights.CreateSubKey | RegistryRights.Delete | RegistryRights.ChangePermissions | RegistryRights.TakeOwnership)) == 0 &&
+                     rule.RegistryRights.HasFlag(RegistryRights.ReadKey))
+            {
+                hasAdminRead = true;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        return hasSystemFull && hasAdminRead;
+    }
+
+    private static bool IsDirectoryAclAlreadyHardened(
+        DirectorySecurity acl,
+        SecurityIdentifier systemSid,
+        SecurityIdentifier adminsSid,
+        SecurityIdentifier usersSid)
+    {
+        if (!acl.AreAccessRulesProtected)
+        {
+            return false;
+        }
+
+        var hasSystemFull = false;
+        var hasAdminsRx = false;
+        var hasUsersRx = false;
+        foreach (FileSystemAccessRule rule in acl.GetAccessRules(includeExplicit: true, includeInherited: false, typeof(SecurityIdentifier)))
+        {
+            if (rule.AccessControlType != AccessControlType.Allow)
+            {
+                return false;
+            }
+
+            if (rule.IdentityReference.Equals(systemSid) && rule.FileSystemRights.HasFlag(FileSystemRights.FullControl))
+            {
+                hasSystemFull = true;
+            }
+            else if (rule.IdentityReference.Equals(adminsSid) &&
+                     (rule.FileSystemRights & FileSystemRights.Write) == 0 &&
+                     rule.FileSystemRights.HasFlag(FileSystemRights.ReadAndExecute))
+            {
+                hasAdminsRx = true;
+            }
+            else if (rule.IdentityReference.Equals(usersSid) &&
+                     (rule.FileSystemRights & FileSystemRights.Write) == 0 &&
+                     rule.FileSystemRights.HasFlag(FileSystemRights.ReadAndExecute))
+            {
+                hasUsersRx = true;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        return hasSystemFull && hasAdminsRx && hasUsersRx;
     }
 
     private void ApplyInstallDirectoryAcl(bool harden)
@@ -300,6 +418,11 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
                 var acl = info.GetAccessControl();
                 if (harden)
                 {
+                    if (IsDirectoryAclAlreadyHardened(acl, systemSid, adminsSid, usersSid))
+                    {
+                        continue;
+                    }
+
                     acl.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
                     foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
                     {
@@ -313,7 +436,7 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
                 }
                 else
                 {
-                    // Propagate inheritance reset to child subdirectories (e.g. App\cs) so unlocked upgrades never hit Access Denied.
+                    // Propagate inheritance reset to child subdirectories and files (e.g. App\cs\*.dll) so unlocked upgrades/uninstalls never hit Access Denied.
                     var dirsToReset = new List<string> { sub };
                     try
                     {
@@ -350,8 +473,45 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
                         }
                         catch
                         {
-                            // Best-effort child reset.
+                            // Best-effort child dir reset.
                         }
+                    }
+
+                    try
+                    {
+                        foreach (var filePath in Directory.EnumerateFiles(sub, "*", SearchOption.AllDirectories))
+                        {
+                            try
+                            {
+                                var fi = new FileInfo(filePath);
+                                var fAcl = fi.GetAccessControl();
+                                var fChanged = false;
+                                if (fAcl.AreAccessRulesProtected)
+                                {
+                                    fAcl.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
+                                    fChanged = true;
+                                }
+
+                                foreach (FileSystemAccessRule rule in fAcl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+                                {
+                                    fAcl.RemoveAccessRule(rule);
+                                    fChanged = true;
+                                }
+
+                                if (fChanged)
+                                {
+                                    fi.SetAccessControl(fAcl);
+                                }
+                            }
+                            catch
+                            {
+                                // Best-effort file reset.
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // Best-effort file enumeration.
                     }
 
                     continue;
@@ -413,30 +573,43 @@ public sealed class ServiceDaclHardener(ILogger<ServiceDaclHardener> logger)
             {
                 var fi = new FileInfo(taskFilePath);
                 var acl = fi.GetAccessControl();
+                var changed = false;
                 if (hardenAcl)
                 {
                     var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
                     var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
                     var usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
-                    acl.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-                    foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+                    if (!acl.AreAccessRulesProtected || acl.GetAccessRules(true, false, typeof(SecurityIdentifier)).Count != 3)
                     {
-                        acl.RemoveAccessRule(rule);
+                        acl.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+                        foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+                        {
+                            acl.RemoveAccessRule(rule);
+                        }
+                        acl.SetAccessRule(new FileSystemAccessRule(systemSid, FileSystemRights.FullControl, AccessControlType.Allow));
+                        acl.SetAccessRule(new FileSystemAccessRule(adminsSid, FileSystemRights.ReadAndExecute, AccessControlType.Allow));
+                        acl.SetAccessRule(new FileSystemAccessRule(usersSid, FileSystemRights.ReadAndExecute, AccessControlType.Allow));
+                        changed = true;
                     }
-                    acl.SetAccessRule(new FileSystemAccessRule(systemSid, FileSystemRights.FullControl, AccessControlType.Allow));
-                    acl.SetAccessRule(new FileSystemAccessRule(adminsSid, FileSystemRights.ReadAndExecute, AccessControlType.Allow));
-                    acl.SetAccessRule(new FileSystemAccessRule(usersSid, FileSystemRights.ReadAndExecute, AccessControlType.Allow));
                 }
                 else
                 {
-                    acl.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
+                    if (acl.AreAccessRulesProtected)
+                    {
+                        acl.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
+                        changed = true;
+                    }
                     foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
                     {
                         acl.RemoveAccessRule(rule);
+                        changed = true;
                     }
                 }
 
-                fi.SetAccessControl(acl);
+                if (changed)
+                {
+                    fi.SetAccessControl(acl);
+                }
                 _lastWatchdogHardened = hardenAcl;
             }
         }

@@ -402,6 +402,7 @@ public sealed class StateStore(ILogger<StateStore> logger)
 
             var dirInfo = new DirectoryInfo(StateDirectory);
             var dirSec = dirInfo.GetAccessControl();
+            try { dirSec.SetOwner(adminSid); } catch { /* Best-effort owner restore */ }
             dirSec.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
             dirSec.SetAccessRule(new FileSystemAccessRule(
                 systemSid,
@@ -417,12 +418,45 @@ public sealed class StateStore(ILogger<StateStore> logger)
                 AccessControlType.Allow));
             dirInfo.SetAccessControl(dirSec);
 
+            foreach (var subDirPath in Directory.EnumerateDirectories(StateDirectory, "*", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    var subInfo = new DirectoryInfo(subDirPath);
+                    var subSec = subInfo.GetAccessControl();
+                    try { subSec.SetOwner(adminSid); } catch { /* Best-effort owner restore */ }
+                    subSec.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
+                    foreach (FileSystemAccessRule existingRule in subSec.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+                    {
+                        subSec.RemoveAccessRule(existingRule);
+                    }
+                    subSec.SetAccessRule(new FileSystemAccessRule(
+                        systemSid,
+                        FileSystemRights.FullControl,
+                        InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                        PropagationFlags.None,
+                        AccessControlType.Allow));
+                    subSec.SetAccessRule(new FileSystemAccessRule(
+                        adminSid,
+                        FileSystemRights.FullControl,
+                        InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                        PropagationFlags.None,
+                        AccessControlType.Allow));
+                    subInfo.SetAccessControl(subSec);
+                }
+                catch
+                {
+                    // Best-effort subdirectory unlock during uninstall.
+                }
+            }
+
             foreach (var filePath in Directory.EnumerateFiles(StateDirectory, "*", SearchOption.AllDirectories))
             {
                 try
                 {
                     var fi = new FileInfo(filePath);
                     var fSec = fi.GetAccessControl();
+                    try { fSec.SetOwner(adminSid); } catch { /* Best-effort owner restore */ }
                     fSec.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
                     fSec.SetAccessRule(new FileSystemAccessRule(systemSid, FileSystemRights.FullControl, AccessControlType.Allow));
                     fSec.SetAccessRule(new FileSystemAccessRule(adminSid, FileSystemRights.FullControl, AccessControlType.Allow));
