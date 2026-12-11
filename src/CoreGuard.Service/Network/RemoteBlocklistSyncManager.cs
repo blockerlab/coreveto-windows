@@ -13,7 +13,8 @@ public sealed record RemoteSyncSnapshot(
     RemoteRuleBundle RuleBundle,
     IReadOnlySet<string> DohBypassIps,
     IReadOnlySet<string> UnmanagedBrowserTokens,
-    DateTimeOffset? LastSyncedUtc);
+    DateTimeOffset? LastSyncedUtc,
+    long KeywordsVersion = 0);
 
 /// <summary>
 /// Downloads, caches, and compiles the shared 14-feed community blocklist catalog plus DoH bypass IPs.
@@ -32,6 +33,7 @@ public sealed class RemoteBlocklistSyncManager(
     private string? _lastCompiledPolicyJson;
     private bool _hasSeededManifest;
     private bool _hasCompiledOnce;
+    private long _keywordsVersion;
 
     public string CacheDirectory { get; init; } = CoreGuardConstants.Paths.RemoteListsDirectory;
 
@@ -94,11 +96,15 @@ public sealed class RemoteBlocklistSyncManager(
                 dohOnlyIps = await ReadDohBypassIpsAsync(dohPath, cancellationToken);
             }
 
+            var nextVersion = CurrentSnapshot.RuleBundle.Keywords.Count > 0
+                ? Interlocked.Increment(ref _keywordsVersion)
+                : CurrentSnapshot.KeywordsVersion;
             CurrentSnapshot = new RemoteSyncSnapshot(
                 RemoteRuleBundle.Empty,
                 dohOnlyIps,
                 new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-                CurrentSnapshot.LastSyncedUtc);
+                CurrentSnapshot.LastSyncedUtc,
+                nextVersion);
             return CurrentSnapshot;
         }
 
@@ -450,7 +456,8 @@ public sealed class RemoteBlocklistSyncManager(
             },
             dohIps,
             browserTokens,
-            lastSyncedUtc);
+            lastSyncedUtc,
+            Interlocked.Increment(ref _keywordsVersion));
     }
 
     private async Task<HashSet<string>> ReadDohBypassIpsAsync(string dohPath, CancellationToken cancellationToken)

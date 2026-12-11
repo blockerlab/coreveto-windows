@@ -2465,7 +2465,6 @@ public sealed partial class MainViewModel : ObservableObject
 
             SetFeedback(string.Join(" | ", messages.Distinct()), anyQueued ? "Warning" : "Success");
             _dirtySections.Remove("WebFilter");
-            _dirtySections.Remove("Dns");
             _preserveUnsavedOtherSections = true;
             try
             {

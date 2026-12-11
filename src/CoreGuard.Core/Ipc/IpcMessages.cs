@@ -183,4 +183,5 @@ public sealed record ServiceStatusSnapshot(
     string? AvailableUpdateVersion = null,
     DateTimeOffset? LastUpdateCheckUtc = null,
     string? UpdateState = null,
-    string? UpdateStatusMessage = null);
+    string? UpdateStatusMessage = null,
+    long RemoteKeywordsVersion = 0);

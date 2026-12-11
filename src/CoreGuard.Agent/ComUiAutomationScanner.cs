@@ -52,7 +52,7 @@ public sealed record CachedLockedWindowSnapshot(
 public sealed class ComUiAutomationScanner
 {
     internal static readonly HashSet<string> BrowserProcessNames = new(
-        ["chrome", "msedge", "brave", "firefox", "opera", "vivaldi", "arc", "zen", "waterfox", "librewolf", "msedgewebview2", "copilot", "copilotapp", "webviewhost"],
+        ["chrome", "msedge", "brave", "firefox", "opera", "vivaldi", "arc", "zen", "waterfox", "librewolf", "copilot", "copilotapp"],
         StringComparer.OrdinalIgnoreCase);
 
     private static readonly HashSet<string> ElementGuardExemptTokens = new(StringComparer.OrdinalIgnoreCase)
@@ -77,6 +77,33 @@ public sealed class ComUiAutomationScanner
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetWindowRect(nint hWnd, out NativeRect lpRect);
 
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ShowWindow(nint hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(nint hWnd);
+
+    private const int SwMinimize = 6;
+
+    private static double GetWindowDpiScale(nint hwnd)
+    {
+        if (hwnd == 0)
+        {
+            return 1.0;
+        }
+
+        try
+        {
+            var dpi = GetDpiForWindow(hwnd);
+            return dpi >= 96 ? dpi / 96.0 : 1.0;
+        }
+        catch
+        {
+            return 1.0;
+        }
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct NativeRect
     {
@@ -96,7 +123,7 @@ public sealed class ComUiAutomationScanner
             or UIA_CONTROLTYPE_ID.UIA_ToolBarControlTypeId
             or UIA_CONTROLTYPE_ID.UIA_MenuBarControlTypeId;
 
-    private static bool IsReasonableControlRect(int left, int top, int right, int bottom, NativeRect winRect)
+    private static bool IsReasonableControlRect(int left, int top, int right, int bottom, NativeRect winRect, double dpiScale = 1.0)
     {
         var w = right - left;
         var h = bottom - top;
@@ -105,7 +132,9 @@ public sealed class ComUiAutomationScanner
             return false;
         }
 
-        if (w > 700 && h > 220)
+        var maxW = (int)Math.Round(700 * dpiScale);
+        var maxH = (int)Math.Round(220 * dpiScale);
+        if (w > maxW && h > maxH)
         {
             return false;
         }
@@ -160,7 +189,7 @@ public sealed class ComUiAutomationScanner
     {
         if (hwnd != 0 &&
             _lockedWindowCache.TryGetValue(hwnd, out var snap) &&
-            Environment.TickCount64 - snap.UpdatedTickMs <= 10_000)
+            Environment.TickCount64 - snap.UpdatedTickMs <= 2_500)
         {
             return snap;
         }
@@ -593,12 +622,30 @@ public sealed class ComUiAutomationScanner
         try
         {
             walker = uia.ControlViewWalker;
-            for (var depth = 0; depth < 5 && current is not null; depth++)
+            for (var depth = 0; depth < 12 && current is not null; depth++)
             {
                 var ctrlType = current.CurrentControlType;
-                if (IsNonControlContainerType(ctrlType))
+                if (ctrlType == UIA_CONTROLTYPE_ID.UIA_WindowControlTypeId)
                 {
                     break;
+                }
+
+                if (IsNonControlContainerType(ctrlType))
+                {
+                    if (walker is null)
+                    {
+                        break;
+                    }
+
+                    var skipParent = walker.GetParentElement(current);
+                    if (ownsCurrent)
+                    {
+                        ReleaseCom(current);
+                    }
+
+                    current = skipParent;
+                    ownsCurrent = true;
+                    continue;
                 }
 
                 var name = SafeBstr(current.CurrentName);
@@ -716,11 +763,11 @@ public sealed class ComUiAutomationScanner
         return PInvoke.SendInput(arr, Marshal.SizeOf<INPUT>()) == (uint)arr.Length;
     }
 
-    public unsafe bool CloseWindow(nint hwndValue)
+    private unsafe bool IsProtectedWindowOwner(nint hwndValue)
     {
         if (hwndValue == 0)
         {
-            return false;
+            return true;
         }
 
         uint pid = 0;
@@ -730,12 +777,20 @@ public sealed class ComUiAutomationScanner
             var procName = ResolveProcessName((int)pid);
             if (PolicyConfiguration.IsProtectedFromBlocking(procName))
             {
-                return false;
+                return true;
             }
         }
 
-        return PInvoke.PostMessage(new HWND(hwndValue), PInvoke.WM_CLOSE, default, default);
+        return false;
     }
+
+    public bool CloseWindow(nint hwndValue) =>
+        !IsProtectedWindowOwner(hwndValue) &&
+        PInvoke.PostMessage(new HWND(hwndValue), PInvoke.WM_CLOSE, default, default);
+
+    public bool MinimizeWindow(nint hwndValue) =>
+        !IsProtectedWindowOwner(hwndValue) &&
+        ShowWindow(hwndValue, SwMinimize);
 
     private static INPUT CreateKeyInput(VIRTUAL_KEY key, bool keyUp)
     {
@@ -805,6 +860,10 @@ public sealed class ComUiAutomationScanner
     private long _lastActiveEnforceTickMs;
     private nint _lastActiveEnforceHwnd;
     private string _lastActiveEnforceTitle = string.Empty;
+    private int _lastCursorX = int.MinValue;
+    private int _lastCursorY = int.MinValue;
+    private nint _lastCursorHwnd;
+    private long _lastCursorProbeTickMs;
 
     /// <summary>
     /// Actively closes opened TrapClose windows and restores drifted LockOn/LockOff/LockValue controls
@@ -885,6 +944,13 @@ public sealed class ComUiAutomationScanner
         (string Target, string Reason)? pendingResult = null;
         NativeRect winRect = default;
         GetWindowRect(targetHwnd, out winRect);
+        var dpiScale = GetWindowDpiScale(targetHwnd);
+        var lockAndTrapRules = config.Shields.BlockedSettingsItems
+            .Select(SettingsGuardRules.ParseRule)
+            .Where(r => r is not null &&
+                        r.Mode is SettingsControlLockMode.LockOn or SettingsControlLockMode.LockOff or SettingsControlLockMode.LockValue or SettingsControlLockMode.TrapClose)
+            .Cast<ParsedSettingsRule>()
+            .ToList();
         var maxVisited = isBrowserTarget || isCustomMonitored ? 6000 : 1000;
         var maxQueue = isBrowserTarget || isCustomMonitored ? 8192 : 1400;
 
@@ -974,7 +1040,8 @@ public sealed class ComUiAutomationScanner
                                 elDecision.CloseWindow,
                                 hitBoxes,
                                 maxBoxes: 256,
-                                winRect);
+                                winRect,
+                                dpiScale);
                         }
 
                         if (elDecision.CloseWindow && pendingResult is null && CloseWindow(targetHwnd))
@@ -984,15 +1051,14 @@ public sealed class ComUiAutomationScanner
                         }
 
                         var activeProcToken = SettingsGuardRules.NormalizeProcessToken(matchedElemProc ?? procName);
-                        foreach (var rule in config.Shields.BlockedSettingsItems
-                                     .Select(SettingsGuardRules.ParseRule)
-                                     .Where(r => r is not null &&
-                                                 (string.IsNullOrWhiteSpace(r.ProcessName) ||
-                                                  string.Equals(r.ProcessName, procToken, StringComparison.OrdinalIgnoreCase) ||
-                                                  string.Equals(r.ProcessName, activeProcToken, StringComparison.OrdinalIgnoreCase)) &&
-                                                 r.Mode is SettingsControlLockMode.LockOn or SettingsControlLockMode.LockOff or SettingsControlLockMode.LockValue or SettingsControlLockMode.TrapClose)
-                                     .Cast<ParsedSettingsRule>())
+                        foreach (var rule in lockAndTrapRules)
                         {
+                            if (!string.IsNullOrWhiteSpace(rule.ProcessName) &&
+                                !string.Equals(rule.ProcessName, procToken, StringComparison.OrdinalIgnoreCase) &&
+                                !string.Equals(rule.ProcessName, activeProcToken, StringComparison.OrdinalIgnoreCase))
+                            {
+                                continue;
+                            }
                             var compactTarget = SettingsGuardRules.NormalizeCompact(rule.TargetTerm);
                             var matchesName = !string.IsNullOrWhiteSpace(elName) &&
                                               (elName.Contains(rule.TargetTerm, StringComparison.OrdinalIgnoreCase) ||
@@ -1150,6 +1216,20 @@ public sealed class ComUiAutomationScanner
             return;
         }
 
+        var nowMs = Environment.TickCount64;
+        if (pt.X == _lastCursorX &&
+            pt.Y == _lastCursorY &&
+            targetHwnd == _lastCursorHwnd &&
+            nowMs - _lastCursorProbeTickMs < 1_500)
+        {
+            return;
+        }
+
+        _lastCursorX = pt.X;
+        _lastCursorY = pt.Y;
+        _lastCursorHwnd = targetHwnd;
+        _lastCursorProbeTickMs = nowMs;
+
         var uia = GetThreadAutomation();
         if (uia is null)
         {
@@ -1169,14 +1249,23 @@ public sealed class ComUiAutomationScanner
 
             NativeRect winRect = default;
             GetWindowRect(targetHwnd, out winRect);
+            var dpiScale = GetWindowDpiScale(targetHwnd);
 
             var matchedBoxes = new List<LockedControlHitBox>(4);
-            for (var depth = 0; depth < 6 && current is not null; depth++)
+            for (var depth = 0; depth < 12 && current is not null; depth++)
             {
                 var ctrlType = current.CurrentControlType;
-                if (IsNonControlContainerType(ctrlType))
+                if (ctrlType == UIA_CONTROLTYPE_ID.UIA_WindowControlTypeId)
                 {
                     break;
+                }
+
+                if (IsNonControlContainerType(ctrlType))
+                {
+                    var skipParent = walker.GetParentElement(current);
+                    ReleaseCom(current);
+                    current = skipParent;
+                    continue;
                 }
 
                 var elName = SafeBstr(current.CurrentName);
@@ -1227,7 +1316,8 @@ public sealed class ComUiAutomationScanner
                         decision.CloseWindow,
                         matchedBoxes,
                         maxBoxes: 8,
-                        winRect);
+                        winRect,
+                        dpiScale);
                     break;
                 }
 
@@ -1310,12 +1400,13 @@ public sealed class ComUiAutomationScanner
         bool closeWindow,
         List<LockedControlHitBox> hitBoxes,
         int maxBoxes,
-        NativeRect winRect)
+        NativeRect winRect,
+        double dpiScale = 1.0)
     {
         try
         {
             var rect = element.CurrentBoundingRectangle;
-            if ((closeWindow || IsReasonableControlRect(rect.left, rect.top, rect.right, rect.bottom, winRect)) &&
+            if ((closeWindow || IsReasonableControlRect(rect.left, rect.top, rect.right, rect.bottom, winRect, dpiScale)) &&
                 rect.right > rect.left &&
                 rect.bottom > rect.top &&
                 hitBoxes.Count < maxBoxes)
@@ -1344,7 +1435,7 @@ public sealed class ComUiAutomationScanner
                 if (IsInteractiveControlType(ancestor.CurrentControlType))
                 {
                     var aRect = ancestor.CurrentBoundingRectangle;
-                    if ((closeWindow || IsReasonableControlRect(aRect.left, aRect.top, aRect.right, aRect.bottom, winRect)) &&
+                    if ((closeWindow || IsReasonableControlRect(aRect.left, aRect.top, aRect.right, aRect.bottom, winRect, dpiScale)) &&
                         aRect.right > aRect.left &&
                         aRect.bottom > aRect.top)
                     {

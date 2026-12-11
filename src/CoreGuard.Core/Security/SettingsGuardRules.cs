@@ -300,7 +300,7 @@ public static class SettingsGuardRules
     public static bool IsSettingsHostProcess(string? processName)
     {
         var token = NormalizeProcessToken(processName);
-        return token is "systemsettings" or "applicationframehost" or "control" or "rundll32";
+        return token is "systemsettings" or "applicationframehost" or "control" or "rundll32" or "mmc";
     }
 
     public static string NormalizeProcessToken(string? processName)

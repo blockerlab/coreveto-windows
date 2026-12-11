@@ -129,8 +129,7 @@ public sealed class SettingsInputHook : IDisposable
                     wParam.Value == WmLButtonDblClk ||
                     wParam.Value == WmRButtonDown ||
                     wParam.Value == WmMButtonDown ||
-                    wParam.Value == WmXButtonDown ||
-                    wParam.Value == WmMouseWheel)
+                    wParam.Value == WmXButtonDown)
                 {
                     var config = _policyProvider();
                     if (config is not null && config.Shields.ProtectSensitiveSettingsPanesWhenLocked)
@@ -239,10 +238,13 @@ public sealed class SettingsInputHook : IDisposable
             return true;
         }
 
-        var hoverBoxes = _scanner.GetCachedHoverHitBoxes(targetHwnd);
-        if (hoverBoxes is not null && TryMatchHitBoxes(hoverBoxes, x, y, targetHwnd))
+        if (!useForegroundWindow)
         {
-            return true;
+            var hoverBoxes = _scanner.GetCachedHoverHitBoxes(targetHwnd);
+            if (hoverBoxes is not null && TryMatchHitBoxes(hoverBoxes, x, y, targetHwnd))
+            {
+                return true;
+            }
         }
 
         var cachedWindow = _scanner.GetCachedLockedWindow(targetHwnd);

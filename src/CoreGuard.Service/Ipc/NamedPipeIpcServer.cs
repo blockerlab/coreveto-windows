@@ -533,7 +533,8 @@ public sealed class NamedPipeIpcServer(
                         AvailableUpdateVersion: updateStatus.LatestVersion,
                         LastUpdateCheckUtc: updateStatus.LastCheckedUtc,
                         UpdateState: updateStatus.State,
-                        UpdateStatusMessage: updateStatus.StatusMessage), cancellationToken);
+                        UpdateStatusMessage: updateStatus.StatusMessage,
+                        RemoteKeywordsVersion: remoteSnap.KeywordsVersion), cancellationToken);
 
                     return new IpcResponse(
                         request.RequestId,

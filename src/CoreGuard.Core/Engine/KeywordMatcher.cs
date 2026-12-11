@@ -102,7 +102,13 @@ public sealed class CompiledKeywordMatcher
         }
     }
 
-    public string? FindMatch(IEnumerable<string> texts)
+    public string? FindMatch(IEnumerable<string> texts) =>
+        FindMatch(texts, browserAddressBarUrl: null, restrictAllowlistToBrowserUrl: false);
+
+    public string? FindMatch(
+        IEnumerable<string> texts,
+        string? browserAddressBarUrl,
+        bool restrictAllowlistToBrowserUrl)
     {
         if (IsEmpty)
         {
@@ -111,9 +117,13 @@ public sealed class CompiledKeywordMatcher
 
         var textList = texts as IList<string> ?? texts.ToList();
 
-        // If any browser URL item in this evaluation matches an allowed web pattern, exempt the call
-        // (so an allowlisted page's WindowTitle does not override its allowlisted URL).
-        if (_allowlistExemptsKeywords && _normalizedAllowedPatterns.Count > 0 && textList.Any(IsTextExemptedByAllowlist))
+        // When scanning foreground windows/apps, ONLY a real browser address bar URL may trigger AllowlistExemptsKeywords
+        // so typing an allowlisted domain into a focused text field never exempts a blocked page or title.
+        var allowlistExempt = _allowlistExemptsKeywords && _normalizedAllowedPatterns.Count > 0 &&
+            (restrictAllowlistToBrowserUrl
+                ? !string.IsNullOrWhiteSpace(browserAddressBarUrl) && IsTextExemptedByAllowlist(browserAddressBarUrl)
+                : textList.Any(IsTextExemptedByAllowlist));
+        if (allowlistExempt)
         {
             return null;
         }

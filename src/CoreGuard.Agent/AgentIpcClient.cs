@@ -43,6 +43,21 @@ public sealed class AgentIpcClient
         }
     }
 
+    public async Task<ServiceStatusSnapshot?> FetchServiceStatusAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            var resp = await SendAsync(new IpcRequest(Guid.NewGuid(), IpcCommandType.GetStatus), cancellationToken);
+            return resp.Ok && !string.IsNullOrWhiteSpace(resp.PayloadJson)
+                ? JsonSerializer.Deserialize<ServiceStatusSnapshot>(resp.PayloadJson, PolicyEngineJson.Options)
+                : null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
     public async Task<string[]> FetchRemoteKeywordsAsync(CancellationToken cancellationToken)
     {
         try

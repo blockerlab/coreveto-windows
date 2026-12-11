@@ -215,7 +215,7 @@ internal static class Program
     {
         var isConnected = false;
         string? lastWebFilterJson = null;
-        var lastRemoteKeywordsFingerprint = string.Empty;
+        long lastRemoteKeywordsVersion = -1;
         string[] cachedRemoteKeywords = [];
         bool? lastWantInputHook = null;
 
@@ -243,18 +243,35 @@ internal static class Program
                                 // Ignore during teardown.
                             }
                         }
-                        var remoteKeywords = snapshot.Configuration.RemoteLists.Enabled
-                            ? await ipc.FetchRemoteKeywordsAsync(ct)
-                            : [];
-                        cachedRemoteKeywords = remoteKeywords;
-                        var remoteFp = ComputeKeywordsFingerprint(remoteKeywords);
+
+                        var remoteKeywordsChanged = false;
+                        if (!snapshot.Configuration.RemoteLists.Enabled)
+                        {
+                            if (lastRemoteKeywordsVersion != -1 || cachedRemoteKeywords.Length > 0)
+                            {
+                                lastRemoteKeywordsVersion = -1;
+                                cachedRemoteKeywords = [];
+                                remoteKeywordsChanged = true;
+                            }
+                        }
+                        else
+                        {
+                            var status = await ipc.FetchServiceStatusAsync(ct);
+                            var serverKwVersion = status?.RemoteKeywordsVersion ?? -2;
+                            if (status is null || serverKwVersion != lastRemoteKeywordsVersion)
+                            {
+                                cachedRemoteKeywords = await ipc.FetchRemoteKeywordsAsync(ct);
+                                lastRemoteKeywordsVersion = serverKwVersion;
+                                remoteKeywordsChanged = true;
+                            }
+                        }
+
                         var webFilterJson = JsonSerializer.Serialize(snapshot.Configuration.WebFilter, PolicyEngineJson.Options);
 
                         if (!string.Equals(webFilterJson, lastWebFilterJson, StringComparison.Ordinal) ||
-                            !string.Equals(remoteFp, lastRemoteKeywordsFingerprint, StringComparison.Ordinal))
+                            remoteKeywordsChanged)
                         {
                             lastWebFilterJson = webFilterJson;
-                            lastRemoteKeywordsFingerprint = remoteFp;
                             var combinedKeywords = new HashSet<string>(
                                 snapshot.Configuration.WebFilter.BlockedKeywords,
                                 StringComparer.OrdinalIgnoreCase);
@@ -290,29 +307,13 @@ internal static class Program
         }
     }
 
-    private static string ComputeKeywordsFingerprint(string[] keywords)
-    {
-        if (keywords.Length == 0)
-        {
-            return string.Empty;
-        }
-
-        using var inc = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        foreach (var kw in keywords)
-        {
-            inc.AppendData(Encoding.UTF8.GetBytes(kw));
-            inc.AppendData([(byte)'\n']);
-        }
-
-        return $"{keywords.Length}:{Convert.ToHexString(inc.GetHashAndReset())}";
-    }
-
     private static void RunScannerLoop(
         ChannelWriter<BlockedEventRecord> eventWriter,
         ComUiAutomationScanner scanner,
         CancellationToken ct)
     {
         var tabCloseAttempts = new Dictionary<(nint Hwnd, string HitKeyword), (string Title, int Attempts, long LastTickMs)>();
+        var nonWebMinimizeCooldowns = new Dictionary<nint, long>();
         long lastFullScanTickMs = 0;
 
         while (!ct.IsCancellationRequested)
@@ -373,7 +374,8 @@ internal static class Program
                                 textList.Add(fg.FocusedElementText);
                             }
 
-                            var hit = matcher.FindMatch(textList);
+                            var browserUrl = isBrowser ? fg.BrowserAddressBarUrl : null;
+                            var hit = matcher.FindMatch(textList, browserAddressBarUrl: browserUrl, restrictAllowlistToBrowserUrl: true);
                             if (hit is not null)
                             {
                                 if (isBrowser)
@@ -388,7 +390,7 @@ internal static class Program
                                             var attempts = sameTitle ? prev.Attempts + 1 : 1;
                                             if (attempts > 2)
                                             {
-                                                if (scanner.CloseWindow(fg.WindowHandle))
+                                                if (scanner.MinimizeWindow(fg.WindowHandle))
                                                 {
                                                     tabCloseAttempts.Remove(key);
                                                     eventWriter.TryWrite(new BlockedEventRecord(
@@ -396,7 +398,7 @@ internal static class Program
                                                         DateTimeOffset.Now,
                                                         BlockedEventKind.KeywordMatch,
                                                         fg.ProcessName,
-                                                        $"Closed browser window matching keyword \"{hit}\"."));
+                                                        $"Minimized browser window matching keyword \"{hit}\"."));
                                                 }
                                             }
                                             else
@@ -429,14 +431,25 @@ internal static class Program
                                             $"Closed browser tab matching keyword \"{hit}\"."));
                                     }
                                 }
-                                else if (scanner.CloseWindow(fg.WindowHandle))
+                                else
                                 {
-                                    eventWriter.TryWrite(new BlockedEventRecord(
-                                        Guid.NewGuid(),
-                                        DateTimeOffset.Now,
-                                        BlockedEventKind.KeywordMatch,
-                                        fg.ProcessName,
-                                        $"Closed window matching keyword \"{hit}\"."));
+                                    var nowMs = Environment.TickCount64;
+                                    if ((!nonWebMinimizeCooldowns.TryGetValue(fg.WindowHandle, out var lastMinMs) || nowMs - lastMinMs >= 5_000) &&
+                                        scanner.MinimizeWindow(fg.WindowHandle))
+                                    {
+                                        if (nonWebMinimizeCooldowns.Count >= 64)
+                                        {
+                                            nonWebMinimizeCooldowns.Clear();
+                                        }
+
+                                        nonWebMinimizeCooldowns[fg.WindowHandle] = nowMs;
+                                        eventWriter.TryWrite(new BlockedEventRecord(
+                                            Guid.NewGuid(),
+                                            DateTimeOffset.Now,
+                                            BlockedEventKind.KeywordMatch,
+                                            fg.ProcessName,
+                                            $"Minimized window matching keyword \"{hit}\"."));
+                                    }
                                 }
                             }
                         }
