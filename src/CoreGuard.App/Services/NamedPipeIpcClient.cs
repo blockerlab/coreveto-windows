@@ -79,6 +79,18 @@ public sealed class NamedPipeIpcClient
         return JsonSerializer.Deserialize<HardwareSecurityAuditDto>(resp.PayloadJson, PolicyEngineJson.Options);
     }
 
+    public async Task<SystemBaselineScanResultDto?> ScanSystemBaselineAsync(CancellationToken cancellationToken = default)
+    {
+        var resp = await SendAsync(new IpcRequest(Guid.NewGuid(), IpcCommandType.ScanSystemBaseline), cancellationToken);
+        LastErrorMessage = resp.Ok ? null : resp.Message;
+        if (!resp.Ok || string.IsNullOrWhiteSpace(resp.PayloadJson))
+        {
+            return null;
+        }
+
+        return JsonSerializer.Deserialize<SystemBaselineScanResultDto>(resp.PayloadJson, PolicyEngineJson.Options);
+    }
+
     public async Task<IpcResponse> SendAsync(IpcRequest request, CancellationToken cancellationToken = default)
     {
         Exception? lastError = null;
@@ -116,7 +128,7 @@ public sealed class NamedPipeIpcClient
             IpcCommandType.InstallVerifiedUpdate or IpcCommandType.InstallOfflineVerifiedUpdate => UpdateIoTimeout,
             IpcCommandType.ForceSyncRemoteLists or IpcCommandType.TestDnsProvider or
             IpcCommandType.SyncSystemClock or IpcCommandType.SyncTimeZone or
-            IpcCommandType.CheckForUpdates => LongIoTimeout,
+            IpcCommandType.CheckForUpdates or IpcCommandType.ScanSystemBaseline => LongIoTimeout,
             _ => IoTimeout
         };
 

@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Windows.Data;
 using CoreGuard.App.Services;
 using CoreGuard.Core.Models;
+using CoreGuard.Core.Processes;
 
 namespace CoreGuard.App.Converters;
 
@@ -36,6 +37,30 @@ public sealed class EnumDisplayNameConverter : IValueConverter
         NewAppGuardMode.Off => "Off (Allow Unblocked Apps Immediately)",
         NewAppGuardMode.DelayBeforeLaunch => "Quarantine & Approve New Apps (Recommended)",
         NewAppGuardMode.LockCompletely => "Block All Unknown New Apps Immediately",
+
+        GuardEnforcementMode.Off => "Off",
+        GuardEnforcementMode.AuditLearning => "Learning Mode (Dry-Run Audit — Zero Kills)",
+        GuardEnforcementMode.Enforce => "Enforce (Active Blocking)",
+
+        UnsignedEnforcementScope.HighRiskAndMotwOnly => "Tier 1: Downloads, Temp, USB, Network & Internet Files (Recommended)",
+        UnsignedEnforcementScope.HighRiskMotwAndUserAppData => "Tier 2: High-Risk + User AppData & Profile Folders",
+        UnsignedEnforcementScope.AllNonSystemPaths => "Tier 3: Legacy Strict (All Non-System Paths — Caution)",
+
+        AuditLearningWindowPreset.Hours24 => "24 Hours (Recommended)",
+        AuditLearningWindowPreset.Hours72 => "72 Hours",
+        AuditLearningWindowPreset.Manual => "Manual (Stay in Learning Mode Until Switched)",
+
+        AppTrustScope.MsixPackage => "MSIX Store Package",
+        AppTrustScope.InstallFolder => "Dedicated Install Folder",
+        AppTrustScope.PublisherAndProduct => "Publisher + Product",
+        AppTrustScope.ExactBinaryHash => "Exact Binary Hash (SHA-256)",
+        AppTrustScope.PublisherGlobal => "Global Publisher Certificate",
+
+        SignatureVerificationStatus.Valid => "Valid Signature",
+        SignatureVerificationStatus.Unsigned => "Unsigned",
+        SignatureVerificationStatus.Tampered => "Tampered / Untrusted Signature",
+        SignatureVerificationStatus.IndeterminateIoError => "I/O Locked (Indeterminate — Spared)",
+        SignatureVerificationStatus.Unknown => "Not Inspected",
 
         AppIdentityRuleMode.AutoSmartIdentity => "Recommended Auto (Publisher + Path)",
         AppIdentityRuleMode.PublisherSignature => "Publisher Signature (signer:...)",

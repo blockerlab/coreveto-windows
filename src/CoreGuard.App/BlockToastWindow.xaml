@@ -57,6 +57,19 @@
                            Visibility="Collapsed" />
 
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                    <Button x:Name="InspectAllowButton"
+                            Content="Inspect / Allow"
+                            Click="OnInspectAllowClick"
+                            Background="#1D3A6E"
+                            BorderBrush="#4F8CFF"
+                            BorderThickness="1"
+                            Foreground="#F8FAFC"
+                            FontWeight="SemiBold"
+                            FontSize="11"
+                            Padding="9,3"
+                            Margin="0,0,8,0"
+                            Cursor="Hand"
+                            Visibility="Collapsed" />
                     <Button Content="View Audit Log"
                             Click="OnOpenAuditLogClick"
                             Background="#252B37"

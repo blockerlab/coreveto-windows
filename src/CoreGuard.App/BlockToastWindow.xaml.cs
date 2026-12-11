@@ -22,7 +22,10 @@ public partial class BlockToastWindow : Window
         };
     }
 
+    private BlockedEventRecord? _lastEvent;
+
     public Action? OpenAuditLogRequested { get; set; }
+    public Action<string?>? InspectInInboxRequested { get; set; }
 
     public void ShowToast(BlockedEventRecord ev, BlockNotificationMode mode)
     {
@@ -32,6 +35,7 @@ public partial class BlockToastWindow : Window
             return;
         }
 
+        _lastEvent = ev;
         var kindLabel = ev.Kind switch
         {
             BlockedEventKind.ProcessTerminated => "App blocked",
@@ -40,6 +44,9 @@ public partial class BlockToastWindow : Window
             BlockedEventKind.DnsBlocked => "DNS blocked",
             _ => "Blocked"
         };
+
+        var showInspectAllow = ev.Kind is BlockedEventKind.ProcessTerminated or BlockedEventKind.TamperAttempt;
+        InspectAllowButton.Visibility = showInspectAllow ? Visibility.Visible : Visibility.Collapsed;
 
         var target = string.IsNullOrWhiteSpace(ev.Target) ? kindLabel : ev.Target.Trim();
         PrimaryText.Text = $"{kindLabel}: {target}";
@@ -70,6 +77,13 @@ public partial class BlockToastWindow : Window
 
         _dismissTimer.Stop();
         _dismissTimer.Start();
+    }
+
+    private void OnInspectAllowClick(object sender, RoutedEventArgs e)
+    {
+        _dismissTimer.Stop();
+        Hide();
+        InspectInInboxRequested?.Invoke(_lastEvent?.Target);
     }
 
     private void OnOpenAuditLogClick(object sender, RoutedEventArgs e)

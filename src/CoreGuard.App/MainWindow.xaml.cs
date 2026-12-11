@@ -351,7 +351,9 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (_viewModel.PendingChanges.Count == 0 && _viewModel.PendingNewAppApprovals.Count == 0)
+        if (_viewModel.PendingChanges.Count == 0 &&
+            _viewModel.PendingNewAppApprovals.Count == 0 &&
+            _viewModel.BlockedAndQuarantinedApps.Count == 0)
         {
             return;
         }
@@ -1061,14 +1063,13 @@ public partial class MainWindow : Window
             {
                 OpenAuditLogRequested = () =>
                 {
-                    Show();
-                    if (WindowState == WindowState.Minimized)
-                    {
-                        WindowState = WindowState.Normal;
-                    }
-
-                    Activate();
+                    RestoreFromTray();
                     SelectAuditLogTab();
+                },
+                InspectInInboxRequested = target =>
+                {
+                    RestoreFromTray();
+                    _viewModel.SelectInboxAppByTarget(target);
                 }
             };
 

@@ -14,6 +14,7 @@ using CoreGuard.Core.Dns;
 using CoreGuard.Core.Engine;
 using CoreGuard.Core.Ipc;
 using CoreGuard.Core.Models;
+using CoreGuard.Core.Processes;
 using CoreGuard.Core.Security;
 
 namespace CoreGuard.App.ViewModels;
@@ -102,6 +103,227 @@ public sealed partial class PendingAppApprovalDisplayItem : ObservableObject
         var secs = totalSecs % 60;
         CountdownText = $"Wait {mins}m {secs:D2}s";
     }
+}
+
+public sealed partial class InboxAppDisplayItem : ObservableObject
+{
+    public BlockedOrQuarantinedAppEntry Entry { get; }
+    public string GroupKey => Entry.GroupKey;
+    public string DisplayName => Entry.DisplayName;
+    public string RuleBadge => string.IsNullOrWhiteSpace(Entry.RuleBadge) ? Entry.MatchedRule.ToString() : Entry.RuleBadge;
+    public string RuleExplanation => Entry.RuleExplanation;
+    public string SampleExecutablePath => Entry.SampleExecutablePath;
+    public IReadOnlyList<string> HelperExecutablePaths => Entry.HelperExecutablePaths;
+    public bool HasHelperExecutables => Entry.HelperExecutablePaths.Count > 0;
+    public string HelpersHeaderText => $"Helper executables ({Entry.HelperExecutablePaths.Count})";
+    public bool HasParentApp => !string.IsNullOrWhiteSpace(Entry.ParentDisplayName) || !string.IsNullOrWhiteSpace(Entry.ParentAppGroupKey);
+    public string ParentAppSummary => !string.IsNullOrWhiteSpace(Entry.ParentDisplayName)
+        ? $"Launched by: {Entry.ParentDisplayName}"
+        : (!string.IsNullOrWhiteSpace(Entry.ParentAppGroupKey) ? $"Parent group: {Entry.ParentAppGroupKey}" : string.Empty);
+    public string HitCountText => Entry.HitCount <= 1 ? "1 hit" : $"{Entry.HitCount} hits";
+    public bool WasDryRunAudit => Entry.WasDryRunAudit;
+    public bool IsTampered => Entry.SignatureStatus == SignatureVerificationStatus.Tampered ||
+                              Entry.MatchedRule == ProcessRuleId.Tier4TamperedSignature;
+    public bool IsReversibleViaAllow => Entry.IsReversibleViaAllow && !IsTampered;
+    public bool IsNonAllowableRule => !IsReversibleViaAllow && !string.IsNullOrWhiteSpace(Entry.DeepLinkSection);
+    public bool CanTrustInstallFolder => IsReversibleViaAllow && Entry.CanTrustInstallFolder && !string.IsNullOrWhiteSpace(Entry.InstallFolderRoot);
+    public bool CanTrustPublisher => IsReversibleViaAllow &&
+                                     Entry.SignatureStatus == SignatureVerificationStatus.Valid &&
+                                     !string.IsNullOrWhiteSpace(Entry.SignerCn);
+    public bool RequiresMegaPublisherWarning => Entry.RequiresMegaPublisherWarning;
+    public string? DeepLinkSection => Entry.DeepLinkSection;
+    public string DeepLinkButtonLabel => Entry.DeepLinkSection switch
+    {
+        "Shields" => "Open System Shields (Cooldown)",
+        "BrowserHardening" => "Open Browser Hardening (Cooldown)",
+        "FocusSchedules" => "Open Focus & Schedules (Cooldown)",
+        "WebFilter" => "Open Web Filter Rules (Cooldown)",
+        _ => "Open App Blocker Rules (Cooldown)"
+    };
+    public string? ShadowedByExplicitRuleWarning => Entry.ShadowedByExplicitRuleWarning;
+    public bool HasShadowWarning => !string.IsNullOrWhiteSpace(Entry.ShadowedByExplicitRuleWarning);
+    public string LastSeenLocalText => Entry.LastSeenUtc.ToLocalTime().ToString("g", CultureInfo.CurrentCulture);
+
+    public AppTrustScope RecommendedAllowScope
+    {
+        get
+        {
+            if (!string.IsNullOrWhiteSpace(Entry.PackageFamilyName))
+            {
+                return AppTrustScope.MsixPackage;
+            }
+
+            if (Entry.SignatureStatus == SignatureVerificationStatus.Valid &&
+                !string.IsNullOrWhiteSpace(Entry.SignerCn) &&
+                !string.IsNullOrWhiteSpace(Entry.ProductName))
+            {
+                return AppTrustScope.PublisherAndProduct;
+            }
+
+            return AppTrustScope.ExactBinaryHash;
+        }
+    }
+
+    public string AllowAppButtonLabel => RecommendedAllowScope switch
+    {
+        AppTrustScope.MsixPackage => "Allow MSIX App",
+        AppTrustScope.PublisherAndProduct => "Allow App (Signed)",
+        _ => "Allow Exact Binary"
+    };
+
+    public string SignatureAndMotwPill
+    {
+        get
+        {
+            var sigText = Entry.SignatureStatus switch
+            {
+                SignatureVerificationStatus.Valid => !string.IsNullOrWhiteSpace(Entry.SignerCn)
+                    ? $"Signed: {Entry.SignerCn}"
+                    : "Valid Signature",
+                SignatureVerificationStatus.Tampered => "TAMPERED SIGNATURE",
+                SignatureVerificationStatus.Unsigned => "Unsigned",
+                SignatureVerificationStatus.IndeterminateIoError => "I/O Locked (Spared)",
+                _ => "Unverified"
+            };
+
+            if (Entry.MotwZoneId is >= 3)
+            {
+                var hostPart = !string.IsNullOrWhiteSpace(Entry.MotwHostUrl)
+                    ? $" · {Entry.MotwHostUrl}"
+                    : string.Empty;
+                return $"{sigText} · Internet Download (Zone {Entry.MotwZoneId}){hostPart}";
+            }
+
+            return sigText;
+        }
+    }
+
+    public string BadgeColorHex => IsTampered
+        ? "#E74C3C"
+        : (WasDryRunAudit
+            ? "#4F8CFF"
+            : (!IsReversibleViaAllow ? "#F5A623" : "#F5A623"));
+
+    [ObservableProperty]
+    private string _countdownText = string.Empty;
+
+    [ObservableProperty]
+    private bool _isReadyToAllow;
+
+    public InboxAppDisplayItem(BlockedOrQuarantinedAppEntry entry, DateTimeOffset nowUtc)
+    {
+        Entry = entry;
+        UpdateCountdown(nowUtc);
+    }
+
+    public void UpdateCountdown(DateTimeOffset nowUtc)
+    {
+        if (IsTampered)
+        {
+            CountdownText = "Cannot allow tampered binary";
+            IsReadyToAllow = false;
+            return;
+        }
+
+        if (!IsReversibleViaAllow)
+        {
+            CountdownText = "Controlled by Shield / Explicit Rule";
+            IsReadyToAllow = false;
+            return;
+        }
+
+        if (WasDryRunAudit)
+        {
+            CountdownText = "Learning Mode · Ready to allow";
+            IsReadyToAllow = true;
+            return;
+        }
+
+        var rem = Entry.ReadyToAllowAtUtc - nowUtc;
+        if (rem <= TimeSpan.Zero)
+        {
+            CountdownText = "Cooldown elapsed · Ready to allow";
+            IsReadyToAllow = true;
+            return;
+        }
+
+        var totalSecs = Math.Max(1, (int)Math.Ceiling(rem.TotalSeconds));
+        var mins = totalSecs / 60;
+        var secs = totalSecs % 60;
+        CountdownText = $"Cooldown: wait {mins}m {secs:D2}s";
+        IsReadyToAllow = false;
+    }
+
+    public override bool Equals(object? obj) =>
+        obj is InboxAppDisplayItem other && Entry.Equals(other.Entry);
+
+    public override int GetHashCode() => Entry.GetHashCode();
+}
+
+public sealed partial class BaselineCandidateDisplayItem : ObservableObject
+{
+    public BaselineAppCandidate Candidate { get; }
+    public string GroupKey => Candidate.GroupKey;
+    public string DisplayName => Candidate.DisplayName;
+    public string SourceCategory => Candidate.SourceCategory;
+    public string SampleExecutablePath => Candidate.SampleExecutablePath;
+    public bool AlreadyTrusted => Candidate.AlreadyTrusted;
+    public string RulePreview => $"{Candidate.SuggestedScope}: {Candidate.Value}";
+    public string SignaturePill => Candidate.SignatureStatus switch
+    {
+        SignatureVerificationStatus.Valid => !string.IsNullOrWhiteSpace(Candidate.SignerCn) ? $"Signed ({Candidate.SignerCn})" : "Valid Signature",
+        SignatureVerificationStatus.Unsigned => "Unsigned",
+        SignatureVerificationStatus.Tampered => "Tampered (Excluded)",
+        _ => "Unknown"
+    };
+
+    [ObservableProperty]
+    private bool _isSelected;
+
+    public BaselineCandidateDisplayItem(BaselineAppCandidate candidate)
+    {
+        Candidate = candidate;
+        _isSelected = !candidate.AlreadyTrusted && candidate.SignatureStatus != SignatureVerificationStatus.Tampered;
+    }
+}
+
+public sealed class AppTrustRuleDisplayItem
+{
+    public AppTrustRule Rule { get; }
+    public string Id => Rule.Id;
+    public string CanonicalKey => Rule.CanonicalKey;
+    public string DisplayName => Rule.DisplayName;
+    public string ScopeLabel => Rule.Scope switch
+    {
+        AppTrustScope.MsixPackage => "MSIX Package",
+        AppTrustScope.InstallFolder => "Install Folder",
+        AppTrustScope.PublisherAndProduct => "Publisher + Product",
+        AppTrustScope.ExactBinaryHash => "Binary SHA-256",
+        AppTrustScope.PublisherGlobal => "Global Publisher",
+        _ => Rule.Scope.ToString()
+    };
+    public string Value => Rule.Value;
+    public string CoverageSummary
+    {
+        get
+        {
+            var parts = new List<string> { "Smart Quarantine" };
+            if (Rule.OverridesUnsigned) parts.Add("Unsigned");
+            if (Rule.OverridesHeuristicAndWebView) parts.Add("WebView/Heuristic");
+            return string.Join(" · ", parts);
+        }
+    }
+    public string ApprovedAtLocal => Rule.ApprovedAtUtc.ToLocalTime().ToString("g", CultureInfo.CurrentCulture);
+
+    public AppTrustRuleDisplayItem(AppTrustRule rule)
+    {
+        Rule = rule;
+    }
+
+    public override bool Equals(object? obj) =>
+        obj is AppTrustRuleDisplayItem other && Rule.Equals(other.Rule);
+
+    public override int GetHashCode() => Rule.GetHashCode();
 }
 
 public sealed partial class CategoryPackItem : ObservableObject
@@ -269,6 +491,9 @@ public sealed partial class MainViewModel : ObservableObject
     ];
     public IReadOnlyList<YouTubeRestrictionMode> YouTubeModes { get; } = Enum.GetValues<YouTubeRestrictionMode>();
     public IReadOnlyList<NewAppGuardMode> NewAppGuardModes { get; } = Enum.GetValues<NewAppGuardMode>();
+    public IReadOnlyList<GuardEnforcementMode> GuardEnforcementModes { get; } = Enum.GetValues<GuardEnforcementMode>();
+    public IReadOnlyList<UnsignedEnforcementScope> UnsignedEnforcementScopes { get; } = Enum.GetValues<UnsignedEnforcementScope>();
+    public IReadOnlyList<AuditLearningWindowPreset> LearningWindowPresets { get; } = Enum.GetValues<AuditLearningWindowPreset>();
     public IReadOnlyList<int> AdminWindowDurationOptions { get; } = [5, 15, 30, 60];
     public IReadOnlyList<CommandPromptLockMode> CommandPromptLockModes { get; } = Enum.GetValues<CommandPromptLockMode>();
     public IReadOnlyList<AppLockerEnforcementMode> AppLockerModes { get; } = Enum.GetValues<AppLockerEnforcementMode>();
@@ -298,6 +523,9 @@ public sealed partial class MainViewModel : ObservableObject
     public ObservableCollection<CustomDnsOverrideRule> CustomDnsOverrides { get; } = [];
     public ObservableCollection<string> NetworkBlockedApps { get; } = [];
     public ObservableCollection<PendingAppApprovalDisplayItem> PendingNewAppApprovals { get; } = [];
+    public ObservableCollection<InboxAppDisplayItem> BlockedAndQuarantinedApps { get; } = [];
+    public ObservableCollection<AppTrustRuleDisplayItem> ActiveAppTrustRules { get; } = [];
+    public ObservableCollection<BaselineCandidateDisplayItem> BaselineCandidates { get; } = [];
     public ObservableCollection<string> ActiveSettingsGuardRules { get; } = [];
     public ObservableCollection<RunningAppOption> RunningApps { get; } = [];
     public ObservableCollection<RunningAppOption> FilteredFocusApps { get; } = [];
@@ -1023,6 +1251,89 @@ public sealed partial class MainViewModel : ObservableObject
     private bool _blockUnsignedOrTamperedApps;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(UnsignedGuardModeDescription))]
+    private GuardEnforcementMode _selectedUnsignedGuardMode = GuardEnforcementMode.Off;
+
+    partial void OnSelectedUnsignedGuardModeChanged(GuardEnforcementMode value)
+    {
+        if (!_isHydratingSnapshot)
+        {
+            BlockUnsignedOrTamperedApps = value != GuardEnforcementMode.Off;
+        }
+    }
+
+    public string UnsignedGuardModeDescription => SelectedUnsignedGuardMode switch
+    {
+        GuardEnforcementMode.Off => "Off: Unsigned executables are not blocked. Tampered signatures are only checked when an app guard is active.",
+        GuardEnforcementMode.AuditLearning => "Recommended first step (Learning Mode): Logs unsigned apps that would be blocked into the Inbox below with ZERO kills so you can review and allow safe tools before enforcing.",
+        GuardEnforcementMode.Enforce => "Enforce: Blocks unsigned executables within the selected risk scope below, and ALWAYS blocks tampered/revoked signatures everywhere.",
+        _ => string.Empty
+    };
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(UnsignedScopeDescription))]
+    [NotifyPropertyChangedFor(nameof(IsLegacyAllPathsScopeWarningVisible))]
+    private UnsignedEnforcementScope _selectedUnsignedScope = UnsignedEnforcementScope.HighRiskAndMotwOnly;
+
+    public string UnsignedScopeDescription => SelectedUnsignedScope switch
+    {
+        UnsignedEnforcementScope.HighRiskAndMotwOnly => "Recommended (Tier 1): Enforces on Mark-of-the-Web internet downloads (ZoneId >= 3), Downloads, Desktop, Temp, %PUBLIC%, USB drives, and network shares. Fixed OS-volume Program Files, WindowsApps & DriverStore stay exempt from Unsigned (Tampered is always blocked everywhere).",
+        UnsignedEnforcementScope.HighRiskMotwAndUserAppData => "Tier 2: Covers Tier 1 plus unsigned binaries inside user-writable %LOCALAPPDATA%, %APPDATA%, and user profile directories. Fixed OS-volume Program Files stays exempt.",
+        UnsignedEnforcementScope.AllNonSystemPaths => "Legacy Strict (Tier 3): Blocks unsigned executables in ALL non-system folders (including unsigned indie/developer tools in Program Files) unless explicitly trusted.",
+        _ => string.Empty
+    };
+
+    public bool IsLegacyAllPathsScopeWarningVisible => SelectedUnsignedScope == UnsignedEnforcementScope.AllNonSystemPaths;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(NewAppEnforcementModeDescription))]
+    private GuardEnforcementMode _selectedNewAppEnforcementMode = GuardEnforcementMode.Off;
+
+    public string NewAppEnforcementModeDescription => SelectedNewAppEnforcementMode switch
+    {
+        GuardEnforcementMode.Off => "Off: Smart Quarantine is disabled.",
+        GuardEnforcementMode.AuditLearning => "Recommended first step (Learning Mode): Discovers unapproved apps in the Inbox below with ZERO kills while you review your SYSTEM Machine Baseline.",
+        GuardEnforcementMode.Enforce => "Enforce: Blocks unknown apps outside your trusted baseline and routes them to the unified Inbox.",
+        _ => string.Empty
+    };
+
+    [ObservableProperty]
+    private AuditLearningWindowPreset _selectedLearningWindowPreset = AuditLearningWindowPreset.Hours24;
+
+    [ObservableProperty]
+    private InboxAppDisplayItem? _selectedInboxApp;
+
+    [ObservableProperty]
+    private bool _hasInboxApps;
+
+    [ObservableProperty]
+    private int _inboxAppCount;
+
+    [ObservableProperty]
+    private string _inboxBadgeHeadline = string.Empty;
+
+    [ObservableProperty]
+    private bool _isBootCircuitBreakerTripped;
+
+    [ObservableProperty]
+    private string _bootCircuitBreakerBannerTitle = "Anti-Brick Safe Mode Active — Tier 6 App Guards Demoted to Learning Mode";
+
+    [ObservableProperty]
+    private string _bootCircuitBreakerBannerDetail = string.Empty;
+
+    [ObservableProperty]
+    private string _bootCircuitBreakerOffendersText = string.Empty;
+
+    [ObservableProperty]
+    private bool _isBootGraceWindowActive;
+
+    [ObservableProperty]
+    private string _baselineScanStatusText = "Run an elevated SYSTEM baseline scan to inventory services, MSIX packages, Program Files roots, and scheduled tasks before enforcing Smart Quarantine.";
+
+    [ObservableProperty]
+    private bool _hasBaselineCandidates;
+
+    [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(ApprovePendingNewAppCommand))]
     private PendingAppApprovalDisplayItem? _selectedPendingNewApp;
 
@@ -1256,6 +1567,14 @@ public sealed partial class MainViewModel : ObservableObject
             EtwStatusText = status.EtwProcessMonitorActive
                 ? "Active (<5 ms Kernel Monitor)"
                 : "1s Polling Fallback";
+            IsBootGraceWindowActive = status.BootGraceWindowActive;
+            IsBootCircuitBreakerTripped = status.BootCircuitBreakerTripped;
+            if (status.BootCircuitBreakerTripped)
+            {
+                BootCircuitBreakerBannerDetail =
+                    (status.BootCircuitBreakerReason ?? "CoreGuard detected repeated shell or boot-window instability and automatically switched Tier 6 guards to Learning Mode.") +
+                    " Core DNS, WFP Firewall, Hosts, Browser Hardening, Cooldowns, and Anti-Tamper remain 100% ENFORCED.";
+            }
             AppLockerHealthText = !status.AppLockerSupported
                 ? "Enterprise/Ed. Only (Real-Time Monitor Active)"
                 : (status.AppLockerActive ? "Active (Enforced)" : "Supported (Disabled)");
@@ -2125,6 +2444,11 @@ public sealed partial class MainViewModel : ObservableObject
             app.UpdateCountdown(now);
         }
 
+        foreach (var inboxApp in BlockedAndQuarantinedApps)
+        {
+            inboxApp.UpdateCountdown(now);
+        }
+
         ConfirmSelectedPendingCommand.NotifyCanExecuteChanged();
         ApprovePendingNewAppCommand.NotifyCanExecuteChanged();
     }
@@ -2735,50 +3059,257 @@ public sealed partial class MainViewModel : ObservableObject
 
     private async Task<bool> ApplyAppBlockerCoreAsync(CancellationToken cancellationToken)
     {
-        if (BlockUnsignedOrTamperedApps &&
-            !_localPolicy.Configuration.AppBlocker.BlockUnsignedOrTamperedApps &&
-            !Confirm("Confirm Block Unsigned Executables", "Enabling this terminates any unsigned or binary-edited executable running outside C:\\Windows\\. Continue?"))
+        var curAb = _localPolicy.Configuration.AppBlocker;
+        var nextUnsignedMode = SelectedUnsignedGuardMode;
+        var nextNewAppGuard = SelectedNewAppGuard;
+        var nextNewAppMode = SelectedNewAppEnforcementMode;
+
+        // If user switched NewAppGuard away from Off while enforcement mode is still Off, default safely to AuditLearning!
+        if (nextNewAppGuard != NewAppGuardMode.Off && nextNewAppMode == GuardEnforcementMode.Off)
+        {
+            nextNewAppMode = GuardEnforcementMode.AuditLearning;
+            SelectedNewAppEnforcementMode = GuardEnforcementMode.AuditLearning;
+        }
+        else if (nextNewAppGuard == NewAppGuardMode.Off && nextNewAppMode != GuardEnforcementMode.Off)
+        {
+            nextNewAppGuard = NewAppGuardMode.DelayBeforeLaunch;
+            SelectedNewAppGuard = NewAppGuardMode.DelayBeforeLaunch;
+        }
+
+        if (nextUnsignedMode == GuardEnforcementMode.Enforce &&
+            curAb.EffectiveUnsignedGuardMode == GuardEnforcementMode.Off &&
+            !Confirm(
+                "Confirm Enforce Block Unsigned",
+                "Tip: Starting in Learning Mode (Dry-Run Audit) first lets you review unsigned tools with zero kills.\n\nSwitch directly to Enforce now? (Tier 1 protects Downloads, Desktop, Temp, USB, network shares, and Internet files while sparing Program Files; tampered signatures are always blocked everywhere.)"))
         {
             return false;
         }
 
-        // Auto-snapshot installed/running user apps when turning Smart Quarantine ON so existing apps aren't locked out.
-        if (SelectedNewAppGuard != NewAppGuardMode.Off &&
-            _localPolicy.Configuration.AppBlocker.NewAppGuard == NewAppGuardMode.Off)
+        if (nextNewAppMode == GuardEnforcementMode.Enforce &&
+            curAb.EffectiveNewAppGuardEnforcementMode == GuardEnforcementMode.Off &&
+            curAb.AppTrustRules.Count == 0 &&
+            !Confirm(
+                "Confirm Smart Quarantine Enforce Without Baseline",
+                "You haven't run the SYSTEM Machine Baseline scan yet. Starting in Learning Mode or running the SYSTEM Baseline scan first is strongly recommended.\n\nSwitch directly to Enforce anyway?"))
         {
-            var snapshotApps = await Task.Run(AppIdentityInspector.ListInstalledAndRunningApps, cancellationToken);
-            var existingApproved = SplitRulesSmart(ApprovedAppsInput);
-            var addedPaths = 0;
-            foreach (var app in snapshotApps)
-            {
-                var p = app.ExecutablePath?.Trim();
-                if (string.IsNullOrWhiteSpace(p) || p.Contains(@"\Windows\", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                var token = $"path:{p}";
-                if (existingApproved.Add(token))
-                {
-                    ApprovedAppsInput = AppendTokenToInput(ApprovedAppsInput, token);
-                    addedPaths++;
-                }
-            }
-
-            if (addedPaths > 0)
-            {
-                SetFeedback($"Auto-approved {addedPaths} existing installed/running app(s) for Smart Quarantine baseline.", "Info");
-            }
+            return false;
         }
 
         var dto = new AppBlockerUpdateDto(
-            NewAppGuard: SelectedNewAppGuard,
+            NewAppGuard: nextNewAppGuard,
             AlwaysBlockedAppIdentifiers: [.. SplitRulesSmart(AlwaysBlockedAppsInput)],
             BlockedAppIdentifiers: [.. SplitRulesSmart(FocusBlockedAppsInput)],
             ApprovedAppIdentifiers: [.. SplitRulesSmart(ApprovedAppsInput)],
             FocusModeEnabled: FocusModeEnabled,
-            BlockUnsignedOrTamperedApps: BlockUnsignedOrTamperedApps);
+            BlockUnsignedOrTamperedApps: nextUnsignedMode != GuardEnforcementMode.Off,
+            UnsignedGuardMode: nextUnsignedMode,
+            UnsignedScope: SelectedUnsignedScope,
+            NewAppGuardEnforcementMode: nextNewAppMode,
+            LearningWindowPreset: SelectedLearningWindowPreset);
         return await SendMutationAsync(IpcCommandType.SetAppBlocker, dto, cancellationToken);
+    }
+
+    [RelayCommand]
+    private async Task RunSystemBaselineScanAsync(CancellationToken cancellationToken)
+    {
+        if (IsBusy) return;
+        await _ipcGate.WaitAsync(cancellationToken);
+        IsBusy = true;
+        try
+        {
+            BaselineScanStatusText = "Scanning Session 0 services, MSIX packages, Program Files roots, and scheduled tasks as SYSTEM...";
+            var result = await _ipcClient.ScanSystemBaselineAsync(cancellationToken);
+            if (result is null)
+            {
+                BaselineScanStatusText = $"SYSTEM baseline scan failed: {_ipcClient.LastErrorMessage ?? "Service unreachable."}";
+                SetFeedback(BaselineScanStatusText, "Error");
+                return;
+            }
+
+            BaselineCandidates.Clear();
+            foreach (var c in result.Candidates)
+            {
+                BaselineCandidates.Add(new BaselineCandidateDisplayItem(c));
+            }
+
+            HasBaselineCandidates = BaselineCandidates.Count > 0;
+            BaselineScanStatusText =
+                $"Found {result.Candidates.Count} grouped app(s) ({result.ServicesScanned} services, {result.MsixScanned} MSIX, {result.ProgramFilesScanned} Program Files dirs, {result.ScheduledTasksScanned} tasks). Review below, then approve.";
+            SetFeedback(BaselineScanStatusText, "Success");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            BaselineScanStatusText = $"SYSTEM baseline scan error: {ex.Message}";
+            SetFeedback(BaselineScanStatusText, "Error");
+        }
+        finally
+        {
+            IsBusy = false;
+            _ipcGate.Release();
+        }
+    }
+
+    [RelayCommand]
+    private Task ApproveBaselineKeepLearningAsync(CancellationToken cancellationToken) =>
+        ApplySelectedBaselineAsync(GuardEnforcementMode.AuditLearning, cancellationToken);
+
+    [RelayCommand]
+    private async Task ApproveBaselineAndEnforceAsync(CancellationToken cancellationToken)
+    {
+        if (!Confirm(
+            "Approve Baseline & Switch to Enforce",
+            "CoreGuard will trust the selected machine baseline apps and switch Smart Quarantine & Block Unsigned (Tier 1) to Enforce mode.\n\nAny future unapproved or unsigned high-risk app will be blocked and routed to the App Inbox. Continue?"))
+        {
+            return;
+        }
+
+        await ApplySelectedBaselineAsync(GuardEnforcementMode.Enforce, cancellationToken);
+    }
+
+    private async Task ApplySelectedBaselineAsync(GuardEnforcementMode targetMode, CancellationToken cancellationToken)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var selectedRules = BaselineCandidates
+            .Where(c => c.IsSelected && c.Candidate.SignatureStatus != SignatureVerificationStatus.Tampered)
+            .Select(c => new AppTrustRule
+            {
+                Scope = c.Candidate.SuggestedScope,
+                Value = c.Candidate.Value,
+                DisplayName = c.Candidate.DisplayName,
+                ApprovedAtUtc = now,
+                OverridesHeuristicAndWebView = true,
+                OverridesUnsigned = true
+            })
+            .ToList();
+
+        var dto = new ApplyBaselineTrustRulesDto(
+            Rules: selectedRules,
+            TargetUnsignedMode: SelectedUnsignedGuardMode == GuardEnforcementMode.Off ? targetMode : (targetMode > SelectedUnsignedGuardMode ? targetMode : SelectedUnsignedGuardMode),
+            TargetNewAppMode: targetMode,
+            TargetNewAppGuard: SelectedNewAppGuard == NewAppGuardMode.Off ? NewAppGuardMode.DelayBeforeLaunch : SelectedNewAppGuard,
+            TargetUnsignedScope: SelectedUnsignedScope,
+            LearningWindowPreset: SelectedLearningWindowPreset);
+
+        if (await SendMutationAsync(IpcCommandType.ApplyBaselineTrustRules, dto, cancellationToken))
+        {
+            BaselineCandidates.Clear();
+            HasBaselineCandidates = false;
+            BaselineScanStatusText = $"Approved {selectedRules.Count} baseline app rule(s) ({targetMode}).";
+        }
+    }
+
+    [RelayCommand]
+    private Task AllowInboxAppAsync(InboxAppDisplayItem? item, CancellationToken cancellationToken)
+    {
+        var target = item ?? SelectedInboxApp;
+        if (target is null) return Task.CompletedTask;
+        return SendMutationAsync(
+            IpcCommandType.ApproveInboxApp,
+            new ApproveInboxAppDto(target.GroupKey, target.RecommendedAllowScope, ConfirmedMegaPublisher: false),
+            cancellationToken);
+    }
+
+    [RelayCommand]
+    private Task TrustInboxInstallFolderAsync(InboxAppDisplayItem? item, CancellationToken cancellationToken)
+    {
+        var target = item ?? SelectedInboxApp;
+        if (target is null || !target.CanTrustInstallFolder) return Task.CompletedTask;
+        return SendMutationAsync(
+            IpcCommandType.ApproveInboxApp,
+            new ApproveInboxAppDto(target.GroupKey, AppTrustScope.InstallFolder, ConfirmedMegaPublisher: false),
+            cancellationToken);
+    }
+
+    [RelayCommand]
+    private async Task TrustInboxPublisherAsync(InboxAppDisplayItem? item, CancellationToken cancellationToken)
+    {
+        var target = item ?? SelectedInboxApp;
+        if (target is null || !target.CanTrustPublisher) return;
+
+        var confirmedMega = false;
+        if (target.RequiresMegaPublisherWarning)
+        {
+            if (!Confirm(
+                "Mega-Publisher Global Trust Warning",
+                $"'{target.Entry.SignerCn}' signs hundreds of different applications and utilities.\n\nTrusting the entire publisher globally will allow EVERY app signed by '{target.Entry.SignerCn}' past Smart Quarantine, Unsigned, and WebView guards. Prefer 'Allow App' instead unless you really want global publisher trust.\n\nTrust '{target.Entry.SignerCn}' globally anyway?"))
+            {
+                return;
+            }
+
+            confirmedMega = true;
+        }
+
+        await SendMutationAsync(
+            IpcCommandType.ApproveInboxApp,
+            new ApproveInboxAppDto(target.GroupKey, AppTrustScope.PublisherGlobal, confirmedMega),
+            cancellationToken);
+    }
+
+    [RelayCommand]
+    private Task DismissInboxAppAsync(InboxAppDisplayItem? item, CancellationToken cancellationToken)
+    {
+        var target = item ?? SelectedInboxApp;
+        if (target is null) return Task.CompletedTask;
+        return SendMutationAsync(IpcCommandType.DismissInboxApp, target.GroupKey, cancellationToken);
+    }
+
+    [RelayCommand]
+    private void OpenInboxRuleSection(InboxAppDisplayItem? item)
+    {
+        var target = item ?? SelectedInboxApp;
+        SelectedTabIndex = target?.DeepLinkSection switch
+        {
+            "Shields" => 2,
+            "WebFilter" => 5,
+            "BrowserHardening" => 6,
+            "AppBlocker" => 7,
+            "FocusSchedules" => 8,
+            _ => 7
+        };
+    }
+
+    [RelayCommand]
+    private void OpenAppInbox()
+    {
+        SelectedTabIndex = 7;
+    }
+
+    public void SelectInboxAppByTarget(string? target)
+    {
+        SelectedTabIndex = 7;
+        if (string.IsNullOrWhiteSpace(target) || BlockedAndQuarantinedApps.Count == 0)
+        {
+            return;
+        }
+
+        var match = BlockedAndQuarantinedApps.FirstOrDefault(a =>
+            a.DisplayName.Contains(target, StringComparison.OrdinalIgnoreCase) ||
+            a.SampleExecutablePath.Contains(target, StringComparison.OrdinalIgnoreCase) ||
+            a.GroupKey.Contains(target, StringComparison.OrdinalIgnoreCase));
+        if (match is not null)
+        {
+            SelectedInboxApp = match;
+        }
+    }
+
+    [RelayCommand]
+    private Task RemoveAppTrustRuleAsync(AppTrustRuleDisplayItem? item, CancellationToken cancellationToken)
+    {
+        if (item is null) return Task.CompletedTask;
+        return SendMutationAsync(IpcCommandType.RemoveAppTrustRule, item.Id, cancellationToken);
+    }
+
+    [RelayCommand]
+    private async Task RearmBootCircuitBreakerAsync(CancellationToken cancellationToken)
+    {
+        if (!Confirm(
+            "Re-Arm Tier 6 App Guards",
+            "Re-arming resumes active enforcement for Block Unsigned, Smart Quarantine, WebView, and Heuristic Browser guards.\n\nMake sure you reviewed and allowed any legitimate apps in the Blocked & Quarantined Apps Inbox first. Continue?"))
+        {
+            return;
+        }
+
+        await SendMutationAsync(IpcCommandType.RearmBootCircuitBreaker, true, cancellationToken);
     }
 
     [RelayCommand(CanExecute = nameof(CanApproveSelectedPendingNewApp))]
@@ -3672,7 +4203,7 @@ public sealed partial class MainViewModel : ObservableObject
         IpcCommandType.SetWebFilter => "WebFilter",
         IpcCommandType.SetBrowserHardening => "BrowserHardening",
         IpcCommandType.SetBlockNotificationMode => "BlockNotifications",
-        IpcCommandType.SetAppBlocker => "AppBlocker",
+        IpcCommandType.SetAppBlocker or IpcCommandType.ApplyBaselineTrustRules => "AppBlocker",
         IpcCommandType.SetDailySchedule => "DailySchedule",
         IpcCommandType.SetDailyAllowance => "DailyAllowance",
         _ => null
@@ -3831,6 +4362,52 @@ public sealed partial class MainViewModel : ObservableObject
         {
             SelectedPendingNewApp = PendingNewAppApprovals.FirstOrDefault(p =>
                 string.Equals(p.Token, selectedPendingAppToken, StringComparison.OrdinalIgnoreCase));
+        }
+
+        // Sync unified Blocked & Quarantined Apps Inbox and Active Tier 5 AppTrustRules.
+        var selectedInboxKey = SelectedInboxApp?.GroupKey;
+        var inboxDisplay = ab.BlockedAndQuarantinedApps
+            .OrderByDescending(e => e.LastSeenUtc)
+            .Select(e => new InboxAppDisplayItem(e, nowUtc))
+            .ToList();
+        SyncCollection(BlockedAndQuarantinedApps, inboxDisplay, e => e.GroupKey, StringComparer.OrdinalIgnoreCase);
+        if (selectedInboxKey is not null)
+        {
+            SelectedInboxApp = BlockedAndQuarantinedApps.FirstOrDefault(e =>
+                string.Equals(e.GroupKey, selectedInboxKey, StringComparison.OrdinalIgnoreCase));
+        }
+
+        InboxAppCount = BlockedAndQuarantinedApps.Count;
+        HasInboxApps = InboxAppCount > 0;
+        var learningHits = BlockedAndQuarantinedApps.Count(i => i.WasDryRunAudit);
+        InboxBadgeHeadline = InboxAppCount == 0
+            ? string.Empty
+            : (learningHits > 0
+                ? $"{InboxAppCount} app(s) in Blocked & Quarantined Inbox ({learningHits} dry-run learning hit(s) ready to review)"
+                : $"{InboxAppCount} app(s) in Blocked & Quarantined Inbox");
+
+        var trustDisplay = ab.AppTrustRules
+            .OrderBy(r => r.DisplayName, StringComparer.OrdinalIgnoreCase)
+            .Select(r => new AppTrustRuleDisplayItem(r))
+            .ToList();
+        SyncCollection(ActiveAppTrustRules, trustDisplay, r => r.CanonicalKey, StringComparer.OrdinalIgnoreCase);
+
+        if (snapshot.BootCircuitBreaker is { } breaker)
+        {
+            IsBootCircuitBreakerTripped = breaker.IsTripped;
+            if (breaker.IsTripped)
+            {
+                BootCircuitBreakerBannerDetail =
+                    (breaker.TripReason ?? "CoreGuard detected repeated shell or boot-window instability and demoted Tier 6 app guards to Learning Mode.") +
+                    " Core DNS, WFP Firewall, Hosts, Browser Hardening, Cooldowns, and Anti-Tamper remain 100% ENFORCED.";
+                BootCircuitBreakerOffendersText = breaker.OffendingProcesses.Count > 0
+                    ? $"Triggering process(es): {string.Join(", ", breaker.OffendingProcesses)}"
+                    : string.Empty;
+            }
+            else
+            {
+                BootCircuitBreakerOffendersText = string.Empty;
+            }
         }
 
         var selectedFolderPath = SelectedProtectedFolder?.Path;
@@ -4064,7 +4641,11 @@ public sealed partial class MainViewModel : ObservableObject
         if (ShouldHydrateSection("AppBlocker"))
         {
             SelectedNewAppGuard = ab.NewAppGuard;
-            BlockUnsignedOrTamperedApps = ab.BlockUnsignedOrTamperedApps;
+            SelectedNewAppEnforcementMode = ab.EffectiveNewAppGuardEnforcementMode;
+            SelectedUnsignedGuardMode = ab.EffectiveUnsignedGuardMode;
+            SelectedUnsignedScope = ab.UnsignedScope;
+            SelectedLearningWindowPreset = ab.LearningWindowPreset;
+            BlockUnsignedOrTamperedApps = ab.EffectiveUnsignedGuardMode != GuardEnforcementMode.Off;
             FocusModeEnabled = ab.FocusModeEnabled;
             AlwaysBlockedAppsInput = JoinRuleLines(ab.AlwaysBlockedAppIdentifiers);
             FocusBlockedAppsInput = JoinRuleLines(ab.BlockedAppIdentifiers);
@@ -4150,6 +4731,8 @@ public sealed partial class MainViewModel : ObservableObject
         nameof(SelectedYouTubeMode) => "YouTubeMode",
         nameof(SelectedBlockNotificationMode) => "BlockNotifications",
         nameof(FocusModeEnabled) or nameof(BlockUnsignedOrTamperedApps) or nameof(SelectedNewAppGuard) or
+        nameof(SelectedUnsignedGuardMode) or nameof(SelectedUnsignedScope) or nameof(SelectedNewAppEnforcementMode) or
+        nameof(SelectedLearningWindowPreset) or
         nameof(AlwaysBlockedAppsInput) or nameof(FocusBlockedAppsInput) or nameof(ApprovedAppsInput) => "AppBlocker",
         nameof(ScheduleEnabled) or nameof(ScheduleStartHourText) or nameof(ScheduleStartMinuteText) or
         nameof(ScheduleEndHourText) or nameof(ScheduleEndMinuteText) or nameof(ScheduleInternetBlackout) or
