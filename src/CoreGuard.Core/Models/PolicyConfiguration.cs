@@ -1,3 +1,5 @@
+using CoreGuard.Core.Processes;
+
 namespace CoreGuard.Core.Models;
 
 public enum FirewallMode
@@ -612,10 +614,38 @@ public sealed record AppBlockerPolicy
     public DailyScheduleWindow DailySchedule { get; init; } = new();
     public NewAppGuardMode NewAppGuard { get; init; } = NewAppGuardMode.Off;
     public bool BlockUnsignedOrTamperedApps { get; init; }
+    public GuardEnforcementMode UnsignedGuardMode { get; init; } = GuardEnforcementMode.Off;
+    public UnsignedEnforcementScope UnsignedScope { get; init; } = UnsignedEnforcementScope.HighRiskAndMotwOnly;
+    public GuardEnforcementMode NewAppGuardEnforcementMode { get; init; } = GuardEnforcementMode.Off;
+    public AuditLearningWindowPreset LearningWindowPreset { get; init; } = AuditLearningWindowPreset.Hours24;
+    public DateTimeOffset? UnsignedLearningEndsUtc { get; init; }
+    public DateTimeOffset? NewAppLearningEndsUtc { get; init; }
     public HashSet<string> ApprovedAppIdentifiers { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public List<AppTrustRule> AppTrustRules { get; init; } = [];
     public List<PendingAppApproval> PendingNewAppApprovals { get; init; } = [];
+    public List<BlockedOrQuarantinedAppEntry> BlockedAndQuarantinedApps { get; init; } = [];
     public DailyAllowanceConfig DailyAllowance { get; init; } = new();
     public TemporaryAllowanceLease ActiveAllowanceLease { get; init; } = new();
+
+    /// <summary>
+    /// Backward-compatible effective enforcement mode for Block Unsigned / Tampered protection.
+    /// Legacy v1.0.6 configs with BlockUnsignedOrTamperedApps = true and UnsignedGuardMode = Off migrate to Enforce.
+    /// </summary>
+    public GuardEnforcementMode EffectiveUnsignedGuardMode =>
+        UnsignedGuardMode != GuardEnforcementMode.Off
+            ? UnsignedGuardMode
+            : (BlockUnsignedOrTamperedApps ? GuardEnforcementMode.Enforce : GuardEnforcementMode.Off);
+
+    /// <summary>
+    /// Backward-compatible effective enforcement mode for Smart Quarantine (New App Guard).
+    /// Legacy v1.0.6 configs with NewAppGuard != Off and NewAppGuardEnforcementMode = Off migrate to Enforce.
+    /// </summary>
+    public GuardEnforcementMode EffectiveNewAppGuardEnforcementMode =>
+        NewAppGuard == NewAppGuardMode.Off
+            ? GuardEnforcementMode.Off
+            : (NewAppGuardEnforcementMode != GuardEnforcementMode.Off
+                ? NewAppGuardEnforcementMode
+                : GuardEnforcementMode.Enforce);
 
     public bool IsLocked(DateTimeOffset now) => LockedUntil is { } until && now < until;
 
@@ -638,8 +668,8 @@ public sealed record AppBlockerPolicy
 
     public bool HasActiveRestrictions =>
         FocusModeEnabled || AlwaysBlockedAppIdentifiers.Count > 0 || BlockedAppIdentifiers.Count > 0 ||
-        LockedUntil is not null || DailySchedule.Enabled || NewAppGuard != NewAppGuardMode.Off ||
-        BlockUnsignedOrTamperedApps;
+        LockedUntil is not null || DailySchedule.Enabled || EffectiveNewAppGuardEnforcementMode != GuardEnforcementMode.Off ||
+        EffectiveUnsignedGuardMode != GuardEnforcementMode.Off;
 
     public bool Equals(AppBlockerPolicy? other)
     {
@@ -652,14 +682,22 @@ public sealed record AppBlockerPolicy
                Equals(DailySchedule, other.DailySchedule) &&
                NewAppGuard == other.NewAppGuard &&
                BlockUnsignedOrTamperedApps == other.BlockUnsignedOrTamperedApps &&
+               UnsignedGuardMode == other.UnsignedGuardMode &&
+               UnsignedScope == other.UnsignedScope &&
+               NewAppGuardEnforcementMode == other.NewAppGuardEnforcementMode &&
+               LearningWindowPreset == other.LearningWindowPreset &&
+               UnsignedLearningEndsUtc == other.UnsignedLearningEndsUtc &&
+               NewAppLearningEndsUtc == other.NewAppLearningEndsUtc &&
                ApprovedAppIdentifiers.SetEquals(other.ApprovedAppIdentifiers) &&
+               AppTrustRules.SequenceEqual(other.AppTrustRules) &&
                PendingNewAppApprovals.SequenceEqual(other.PendingNewAppApprovals) &&
+               BlockedAndQuarantinedApps.SequenceEqual(other.BlockedAndQuarantinedApps) &&
                Equals(DailyAllowance, other.DailyAllowance) &&
                Equals(ActiveAllowanceLease, other.ActiveAllowanceLease);
     }
 
     public override int GetHashCode() => HashCode.Combine(
-        FocusModeEnabled, LockedUntil, DailySchedule, NewAppGuard, BlockUnsignedOrTamperedApps, DailyAllowance);
+        FocusModeEnabled, LockedUntil, DailySchedule, NewAppGuard, EffectiveUnsignedGuardMode, UnsignedScope, EffectiveNewAppGuardEnforcementMode, DailyAllowance);
 }
 
 public sealed record ShieldProtectionPolicy
@@ -900,13 +938,19 @@ public sealed record PolicyConfiguration
     private static readonly HashSet<string> CoreProtectedSystemAndSelfTokens = new(StringComparer.OrdinalIgnoreCase)
     {
         "coreguard", "coreguardapp", "coreguardservice", "coreguardagent",
-        "explorer", "csrss", "smss", "wininit", "winlogon", "services", "lsass",
+        "explorer", "csrss", "smss", "wininit", "winlogon", "services", "lsass", "lsaiso",
         "svchost", "dwm", "conhost", "sihost", "ctfmon", "fontdrvhost", "runtimebroker",
-        "searchhost", "startmenuexperiencehost", "shellexperiencehost", "shellhost",
+        "searchhost", "searchindexer", "startmenuexperiencehost", "shellexperiencehost", "shellhost",
         "lockapp", "logonui", "credentialuibroker", "textinputhost", "applicationframehost",
         "taskhostw", "dllhost", "backgroundtaskhost", "systemsettings", "smartscreen",
         "securityhealthservice", "securityhealthsystray", "sshd", "useroobebroker",
-        "ngciso", "bioiso", "audiodg", "spoolsv", "werfault", "rdpclip", "msmpeng"
+        "ngciso", "bioiso", "audiodg", "spoolsv", "werfault", "rdpclip", "rdpinput",
+        "msmpeng", "nissrv", "mpdefendercoreservice", "mpcmdrun",
+        "wudfhost", "dashost", "wlanext", "wmiprvse", "trustedinstaller", "tiworker",
+        "mousocoreworker", "pickerhost", "comppkgsrv",
+        "narrator", "osk", "magnify", "xtacache",
+        "chsime", "chxreadingstringime", "imjpuex",
+        "tabtip", "officeclicktorun"
     };
 
     public DnsPolicy Dns { get; init; } = new();

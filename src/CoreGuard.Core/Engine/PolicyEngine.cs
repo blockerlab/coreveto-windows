@@ -1,6 +1,7 @@
 using System.Text.Json;
 using CoreGuard.Core.Dns;
 using CoreGuard.Core.Models;
+using CoreGuard.Core.Processes;
 
 namespace CoreGuard.Core.Engine;
 
@@ -40,6 +41,7 @@ public sealed class PolicyEngine
     public List<AuditEntry> AuditLog { get; set; } = [];
     public int FailedPasscodeAttempts { get; set; }
     public DateTimeOffset? PasscodeLockoutUntil { get; set; }
+    public BootCircuitBreakerState BootCircuitBreaker { get; set; } = new();
 
     public bool IsUninstallAuthorized => UninstallAuthorizedAt is not null;
 
@@ -746,28 +748,84 @@ public sealed class PolicyEngine
     public ChangeSubmissionResult SetAppBlocker(Ipc.AppBlockerUpdateDto dto, DateTimeOffset now)
     {
         EnsureDefined(dto.NewAppGuard, nameof(dto.NewAppGuard));
+        if (dto.UnsignedGuardMode is { } uMode) EnsureDefined(uMode, nameof(dto.UnsignedGuardMode));
+        if (dto.UnsignedScope is { } uScope) EnsureDefined(uScope, nameof(dto.UnsignedScope));
+        if (dto.NewAppGuardEnforcementMode is { } nMode) EnsureDefined(nMode, nameof(dto.NewAppGuardEnforcementMode));
+        if (dto.LearningWindowPreset is { } lPreset) EnsureDefined(lPreset, nameof(dto.LearningWindowPreset));
+
         PruneExpiredPendingChanges(now);
         var current = Configuration.AppBlocker;
+        var currentUnsignedMode = current.EffectiveUnsignedGuardMode;
+        var currentNewAppMode = current.EffectiveNewAppGuardEnforcementMode;
+
         var nextAlways = CleanStringSet(dto.AlwaysBlockedAppIdentifiers);
         var nextBlocked = CleanStringSet(dto.BlockedAppIdentifiers);
         var nextApproved = CleanStringSet(dto.ApprovedAppIdentifiers);
 
-        var allowlistEnforced =
-            current.NewAppGuard != NewAppGuardMode.Off ||
-            current.BlockUnsignedOrTamperedApps ||
+        var nextUnsignedMode = dto.UnsignedGuardMode ??
+            (dto.BlockUnsignedOrTamperedApps
+                ? (currentUnsignedMode != GuardEnforcementMode.Off ? currentUnsignedMode : GuardEnforcementMode.Enforce)
+                : GuardEnforcementMode.Off);
+        var nextBlockUnsignedBool = nextUnsignedMode != GuardEnforcementMode.Off;
+        var nextUnsignedScope = dto.UnsignedScope ?? current.UnsignedScope;
+
+        var nextNewAppMode = dto.NewAppGuard == NewAppGuardMode.Off
+            ? GuardEnforcementMode.Off
+            : (dto.NewAppGuardEnforcementMode ??
+               (currentNewAppMode != GuardEnforcementMode.Off ? currentNewAppMode : GuardEnforcementMode.Enforce));
+
+        var nextLearningPreset = dto.LearningWindowPreset ?? current.LearningWindowPreset;
+        var nextTrustRules = dto.AppTrustRules is null
+            ? current.AppTrustRules.ToList()
+            : SanitizeAppTrustRules(dto.AppTrustRules, now);
+
+        var isTurningOnNewAppGuard = currentNewAppMode == GuardEnforcementMode.Off && nextNewAppMode != GuardEnforcementMode.Off;
+
+        var currentTrustByKey = current.AppTrustRules
+            .GroupBy(r => r.CanonicalKey, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+        var existingNewAppEnforcing = currentNewAppMode == GuardEnforcementMode.Enforce;
+        var existingUnsignedEnforcing = currentUnsignedMode == GuardEnforcementMode.Enforce;
+        var existingWebViewOrHeuristicEnforcing =
             Configuration.BrowserHardening.BlockEmbeddedWebViewApps ||
             Configuration.BrowserHardening.AutoDetectHeuristicBrowsers;
 
+        // Adding a unified AppTrustRule is ONLY a loosening if it weakens an ALREADY-ENFORCING guard.
+        // Turning NewAppGuard ON + seeding baseline rules (or curating rules during AuditLearning) is NEVER misclassified as a loosening.
+        var trustRulesLoosened = nextTrustRules.Any(rule =>
+        {
+            if (currentTrustByKey.TryGetValue(rule.CanonicalKey, out var existing))
+            {
+                var widenedUnsigned = !existing.OverridesUnsigned && rule.OverridesUnsigned && existingUnsignedEnforcing;
+                var widenedWebView = !existing.OverridesHeuristicAndWebView && rule.OverridesHeuristicAndWebView && existingWebViewOrHeuristicEnforcing;
+                return widenedUnsigned || widenedWebView;
+            }
+
+            if (existingNewAppEnforcing) return true;
+            if (existingUnsignedEnforcing && rule.OverridesUnsigned) return true;
+            if (existingWebViewOrHeuristicEnforcing && rule.OverridesHeuristicAndWebView) return true;
+            return false;
+        });
+
+        var legacyAllowlistEnforced =
+            existingNewAppEnforcing ||
+            ((existingUnsignedEnforcing || existingWebViewOrHeuristicEnforcing) && !isTurningOnNewAppGuard);
+
         var criticalLoosening =
             dto.NewAppGuard < current.NewAppGuard ||
-            (current.BlockUnsignedOrTamperedApps && !dto.BlockUnsignedOrTamperedApps) ||
+            nextNewAppMode < currentNewAppMode ||
+            nextUnsignedMode < currentUnsignedMode ||
+            (currentUnsignedMode != GuardEnforcementMode.Off && nextUnsignedScope < current.UnsignedScope) ||
+            (current.BlockUnsignedOrTamperedApps && !nextBlockUnsignedBool) ||
             current.AlwaysBlockedAppIdentifiers.Any(a => !nextAlways.Contains(a));
 
         var isLoosening =
             criticalLoosening ||
             (current.FocusModeEnabled && !dto.FocusModeEnabled) ||
             current.BlockedAppIdentifiers.Any(a => !nextBlocked.Contains(a)) ||
-            (allowlistEnforced && nextApproved.Any(a => !current.ApprovedAppIdentifiers.Contains(a)));
+            (legacyAllowlistEnforced && nextApproved.Any(a => !current.ApprovedAppIdentifiers.Contains(a))) ||
+            trustRulesLoosened;
 
         var currentDto = new Ipc.AppBlockerUpdateDto(
             current.NewAppGuard,
@@ -775,31 +833,54 @@ public sealed class PolicyEngine
             [.. current.BlockedAppIdentifiers],
             [.. current.ApprovedAppIdentifiers],
             current.FocusModeEnabled,
-            current.BlockUnsignedOrTamperedApps);
+            current.BlockUnsignedOrTamperedApps,
+            currentUnsignedMode,
+            current.UnsignedScope,
+            currentNewAppMode,
+            current.LearningWindowPreset,
+            current.AppTrustRules.ToList());
         var normalizedDto = new Ipc.AppBlockerUpdateDto(
             dto.NewAppGuard,
             [.. nextAlways],
             [.. nextBlocked],
             [.. nextApproved],
             dto.FocusModeEnabled,
-            dto.BlockUnsignedOrTamperedApps);
+            nextBlockUnsignedBool,
+            nextUnsignedMode,
+            nextUnsignedScope,
+            nextNewAppMode,
+            nextLearningPreset,
+            nextTrustRules);
 
         if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
         {
+            var nextUnsignedLearningEnds = ComputeLearningEndUtc(
+                currentUnsignedMode, nextUnsignedMode, current.UnsignedLearningEndsUtc, nextLearningPreset, now);
+            var nextNewAppLearningEnds = ComputeLearningEndUtc(
+                currentNewAppMode, nextNewAppMode, current.NewAppLearningEndsUtc, nextLearningPreset, now);
+
             Configuration = Configuration with
             {
                 AppBlocker = current with
                 {
                     NewAppGuard = dto.NewAppGuard,
-                    BlockUnsignedOrTamperedApps = dto.BlockUnsignedOrTamperedApps,
+                    BlockUnsignedOrTamperedApps = nextBlockUnsignedBool,
+                    UnsignedGuardMode = nextUnsignedMode,
+                    UnsignedScope = nextUnsignedScope,
+                    NewAppGuardEnforcementMode = nextNewAppMode,
+                    LearningWindowPreset = nextLearningPreset,
+                    UnsignedLearningEndsUtc = nextUnsignedLearningEnds,
+                    NewAppLearningEndsUtc = nextNewAppLearningEnds,
                     AlwaysBlockedAppIdentifiers = nextAlways,
                     BlockedAppIdentifiers = nextBlocked,
                     ApprovedAppIdentifiers = nextApproved,
+                    AppTrustRules = nextTrustRules,
                     FocusModeEnabled = dto.FocusModeEnabled
                 }
             };
             RebaseOrCancelCompositePending("appBlocker.rules", currentDto, normalizedDto, MergeAppBlockerDelta, AreAppBlockerDtosEqual, now);
-            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Updated App Blocker (NewAppGuard={dto.NewAppGuard}, BlockUnsigned={dto.BlockUnsignedOrTamperedApps})");
+            AppendAudit(now, AuditActionKind.AppliedImmediately,
+                $"Updated App Blocker (NewAppGuard={dto.NewAppGuard}/{nextNewAppMode}, Unsigned={nextUnsignedMode}/{nextUnsignedScope})");
             return new ChangeSubmissionResult(true, null, "App Blocker settings applied immediately.");
         }
 
@@ -811,6 +892,136 @@ public sealed class PolicyEngine
             severity,
             JsonSerializer.Serialize(mergedAppDto, PolicyEngineJson.Options),
             now);
+    }
+
+    /// <summary>
+    /// Seeds validated baseline AppTrustRules (from the SYSTEM Machine Baseline Builder) and optionally enables
+    /// Block Unsigned / Smart Quarantine in AuditLearning or Enforce mode without false loosening traps.
+    /// When BlockUnsigned or WebView/Heuristic guards are already enforcing, newly seeded baseline rules automatically
+    /// keep OverridesUnsigned / OverridesHeuristicAndWebView = false so existing guards are never weakened.
+    /// </summary>
+    public ChangeSubmissionResult ApplyBaselineTrustRules(Ipc.ApplyBaselineTrustRulesDto dto, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var current = Configuration.AppBlocker;
+        var existingUnsignedEnforcing = current.EffectiveUnsignedGuardMode == GuardEnforcementMode.Enforce;
+        var existingWebViewOrHeuristicEnforcing =
+            Configuration.BrowserHardening.BlockEmbeddedWebViewApps ||
+            Configuration.BrowserHardening.AutoDetectHeuristicBrowsers;
+
+        var mergedRules = current.AppTrustRules.ToList();
+        var existingKeys = mergedRules.Select(r => r.CanonicalKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var raw in SanitizeAppTrustRules(dto.Rules, now))
+        {
+            if (existingKeys.Contains(raw.CanonicalKey))
+            {
+                continue;
+            }
+
+            var scopedRule = raw with
+            {
+                OverridesUnsigned = !existingUnsignedEnforcing && raw.OverridesUnsigned,
+                OverridesHeuristicAndWebView = !existingWebViewOrHeuristicEnforcing && raw.OverridesHeuristicAndWebView
+            };
+            mergedRules.Add(scopedRule);
+            existingKeys.Add(scopedRule.CanonicalKey);
+        }
+
+        var targetNewAppGuard = dto.TargetNewAppGuard ?? current.NewAppGuard;
+        var targetNewAppMode = dto.TargetNewAppMode ?? current.EffectiveNewAppGuardEnforcementMode;
+        if (targetNewAppMode != GuardEnforcementMode.Off && targetNewAppGuard == NewAppGuardMode.Off)
+        {
+            targetNewAppGuard = NewAppGuardMode.DelayBeforeLaunch;
+        }
+        else if (targetNewAppGuard == NewAppGuardMode.Off)
+        {
+            targetNewAppMode = GuardEnforcementMode.Off;
+        }
+
+        var targetUnsignedMode = dto.TargetUnsignedMode ?? current.EffectiveUnsignedGuardMode;
+        var targetUnsignedScope = dto.TargetUnsignedScope ?? current.UnsignedScope;
+        var targetPreset = dto.LearningWindowPreset ?? current.LearningWindowPreset;
+
+        return SetAppBlocker(
+            new Ipc.AppBlockerUpdateDto(
+                NewAppGuard: targetNewAppGuard,
+                AlwaysBlockedAppIdentifiers: [.. current.AlwaysBlockedAppIdentifiers],
+                BlockedAppIdentifiers: [.. current.BlockedAppIdentifiers],
+                ApprovedAppIdentifiers: [.. current.ApprovedAppIdentifiers],
+                FocusModeEnabled: current.FocusModeEnabled,
+                BlockUnsignedOrTamperedApps: targetUnsignedMode != GuardEnforcementMode.Off,
+                UnsignedGuardMode: targetUnsignedMode,
+                UnsignedScope: targetUnsignedScope,
+                NewAppGuardEnforcementMode: targetNewAppMode,
+                LearningWindowPreset: targetPreset,
+                AppTrustRules: mergedRules),
+            now);
+    }
+
+    private static DateTimeOffset? ComputeLearningEndUtc(
+        GuardEnforcementMode prevMode,
+        GuardEnforcementMode nextMode,
+        DateTimeOffset? existingEndsUtc,
+        AuditLearningWindowPreset preset,
+        DateTimeOffset now)
+    {
+        if (nextMode != GuardEnforcementMode.AuditLearning)
+        {
+            return null;
+        }
+
+        if (prevMode == GuardEnforcementMode.AuditLearning && existingEndsUtc is not null && preset != AuditLearningWindowPreset.Manual)
+        {
+            return existingEndsUtc;
+        }
+
+        return preset switch
+        {
+            AuditLearningWindowPreset.Hours24 => now.AddHours(24),
+            AuditLearningWindowPreset.Hours72 => now.AddHours(72),
+            _ => null
+        };
+    }
+
+    private static List<AppTrustRule> SanitizeAppTrustRules(IEnumerable<AppTrustRule>? rules, DateTimeOffset now)
+    {
+        if (rules is null)
+        {
+            return [];
+        }
+
+        var result = new List<AppTrustRule>();
+        var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var rule in rules)
+        {
+            if (rule is null || string.IsNullOrWhiteSpace(rule.Value) || !Enum.IsDefined(rule.Scope))
+            {
+                continue;
+            }
+
+            if (rule.Scope == AppTrustScope.InstallFolder &&
+                !AppGroupKeyBuilder.IsSafeInstallFolderRuleValue(rule.Value))
+            {
+                continue;
+            }
+
+            var normalized = rule with
+            {
+                Id = string.IsNullOrWhiteSpace(rule.Id) ? Guid.NewGuid().ToString("N") : rule.Id.Trim(),
+                Value = rule.Value.Trim(),
+                DisplayName = string.IsNullOrWhiteSpace(rule.DisplayName) ? rule.Value.Trim() : rule.DisplayName.Trim(),
+                ApprovedAtUtc = rule.ApprovedAtUtc == default ? now : rule.ApprovedAtUtc
+            };
+
+            if (seenKeys.Add(normalized.CanonicalKey))
+            {
+                result.Add(normalized);
+            }
+        }
+
+        return result;
     }
 
     public ChangeSubmissionResult SetShieldsCore(Ipc.ShieldsCoreUpdateDto dto, DateTimeOffset now)
@@ -1374,6 +1585,439 @@ public sealed class PolicyEngine
             AppBlocker = Configuration.AppBlocker with { PendingNewAppApprovals = nextPending }
         };
         AppendAudit(now, AuditActionKind.CancelledPending, $"Dismissed pending new app {token}");
+        return true;
+    }
+
+    /// <summary>
+    /// Records or updates a grouped Blocked &amp; Quarantined App Inbox entry (both active blocks and AuditLearning dry-run hits).
+    /// Deduplicates by deterministic GroupKey, aggregates helper executable paths, and never shortens ReadyToAllowAtUtc.
+    /// </summary>
+    public bool RecordBlockedOrQuarantinedApp(BlockedOrQuarantinedAppEntry incoming, DateTimeOffset now)
+    {
+        if (string.IsNullOrWhiteSpace(incoming.GroupKey))
+        {
+            return false;
+        }
+
+        var groupKey = incoming.GroupKey.Trim();
+        var baseQuarantineDelay = Cooldown.StandardDelay > TimeSpan.Zero
+            ? Cooldown.StandardDelay
+            : Cooldown.CriticalMinimumDelay;
+        var delay = incoming.WasDryRunAudit
+            ? TimeSpan.Zero
+            : (baseQuarantineDelay < TimeSpan.Zero ? TimeSpan.Zero : baseQuarantineDelay);
+
+        if (!incoming.WasDryRunAudit &&
+            Configuration.AppBlocker.LockedUntil is { } lockedUntil &&
+            lockedUntil > now)
+        {
+            var lockRemaining = lockedUntil - now;
+            if (lockRemaining > delay)
+            {
+                delay = lockRemaining;
+            }
+        }
+
+        var candidateReadyAt = now + delay;
+        var list = new List<BlockedOrQuarantinedAppEntry>(Configuration.AppBlocker.BlockedAndQuarantinedApps);
+        var existingIdx = list.FindIndex(e => string.Equals(e.GroupKey, groupKey, StringComparison.OrdinalIgnoreCase));
+
+        if (existingIdx >= 0)
+        {
+            var existing = list[existingIdx];
+            var helpers = new List<string>(existing.HelperExecutablePaths);
+            void AddHelper(string? path)
+            {
+                if (string.IsNullOrWhiteSpace(path)) return;
+                var norm = AppGroupKeyBuilder.NormalizePath(path);
+                if (!string.Equals(norm, existing.SampleExecutablePath, StringComparison.OrdinalIgnoreCase) &&
+                    !helpers.Contains(norm, StringComparer.OrdinalIgnoreCase) &&
+                    helpers.Count < 16)
+                {
+                    helpers.Add(norm);
+                }
+            }
+
+            AddHelper(incoming.SampleExecutablePath);
+            foreach (var h in incoming.HelperExecutablePaths)
+            {
+                AddHelper(h);
+            }
+
+            // Never shorten ReadyToAllowAtUtc once an enforced block timer has started.
+            var nextReadyAt = existing.WasDryRunAudit && !incoming.WasDryRunAudit
+                ? candidateReadyAt
+                : (existing.ReadyToAllowAtUtc > candidateReadyAt ? existing.ReadyToAllowAtUtc : candidateReadyAt);
+
+            list[existingIdx] = existing with
+            {
+                DisplayName = string.IsNullOrWhiteSpace(incoming.DisplayName) ? existing.DisplayName : incoming.DisplayName.Trim(),
+                MatchedRule = incoming.MatchedRule != ProcessRuleId.None ? incoming.MatchedRule : existing.MatchedRule,
+                RuleBadge = string.IsNullOrWhiteSpace(incoming.RuleBadge) ? existing.RuleBadge : incoming.RuleBadge,
+                RuleExplanation = string.IsNullOrWhiteSpace(incoming.RuleExplanation) ? existing.RuleExplanation : incoming.RuleExplanation,
+                WasDryRunAudit = existing.WasDryRunAudit && incoming.WasDryRunAudit,
+                IsReversibleViaAllow = incoming.IsReversibleViaAllow,
+                DeepLinkSection = incoming.DeepLinkSection ?? existing.DeepLinkSection,
+                HelperExecutablePaths = helpers,
+                ParentAppGroupKey = incoming.ParentAppGroupKey ?? existing.ParentAppGroupKey,
+                ParentDisplayName = incoming.ParentDisplayName ?? existing.ParentDisplayName,
+                SignerCn = incoming.SignerCn ?? existing.SignerCn,
+                ProductName = incoming.ProductName ?? existing.ProductName,
+                PackageFamilyName = incoming.PackageFamilyName ?? existing.PackageFamilyName,
+                SignatureStatus = incoming.SignatureStatus != SignatureVerificationStatus.Unknown ? incoming.SignatureStatus : existing.SignatureStatus,
+                MotwZoneId = incoming.MotwZoneId ?? existing.MotwZoneId,
+                MotwHostUrl = incoming.MotwHostUrl ?? existing.MotwHostUrl,
+                Sha256Hash = incoming.Sha256Hash ?? existing.Sha256Hash,
+                HitCount = existing.HitCount + Math.Max(1, incoming.HitCount),
+                LastSeenUtc = now,
+                ReadyToAllowAtUtc = nextReadyAt,
+                CanTrustInstallFolder = existing.CanTrustInstallFolder || incoming.CanTrustInstallFolder,
+                InstallFolderRoot = existing.InstallFolderRoot ?? incoming.InstallFolderRoot,
+                RequiresMegaPublisherWarning = existing.RequiresMegaPublisherWarning || incoming.RequiresMegaPublisherWarning,
+                ShadowedByExplicitRuleWarning = incoming.ShadowedByExplicitRuleWarning ?? existing.ShadowedByExplicitRuleWarning
+            };
+        }
+        else
+        {
+            var installRoot = incoming.InstallFolderRoot ??
+                AppGroupKeyBuilder.TryGetDedicatedInstallFolderRoot(incoming.SampleExecutablePath);
+            var canTrustFolder = !string.IsNullOrWhiteSpace(installRoot) &&
+                                 AppGroupKeyBuilder.IsSafeInstallFolderRuleValue(installRoot);
+            var requiresMegaWarn = incoming.RequiresMegaPublisherWarning ||
+                                   AppGroupKeyBuilder.IsMegaPublisher(incoming.SignerCn);
+
+            list.Add(incoming with
+            {
+                GroupKey = groupKey,
+                SampleExecutablePath = AppGroupKeyBuilder.NormalizePath(incoming.SampleExecutablePath),
+                HelperExecutablePaths = incoming.HelperExecutablePaths
+                    .Where(p => !string.IsNullOrWhiteSpace(p))
+                    .Select(AppGroupKeyBuilder.NormalizePath)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Take(16)
+                    .ToList(),
+                HitCount = Math.Max(1, incoming.HitCount),
+                FirstSeenUtc = incoming.FirstSeenUtc == default ? now : incoming.FirstSeenUtc,
+                LastSeenUtc = now,
+                ReadyToAllowAtUtc = candidateReadyAt,
+                CanTrustInstallFolder = canTrustFolder,
+                InstallFolderRoot = canTrustFolder ? installRoot : null,
+                RequiresMegaPublisherWarning = requiresMegaWarn
+            });
+
+            if (list.Count > 128)
+            {
+                list = list.OrderByDescending(e => e.LastSeenUtc).Take(128).ToList();
+            }
+        }
+
+        Configuration = Configuration with
+        {
+            AppBlocker = Configuration.AppBlocker with { BlockedAndQuarantinedApps = list }
+        };
+        return true;
+    }
+
+    /// <summary>
+    /// Approves an entry from the unified Blocked &amp; Quarantined Apps Inbox into Tier 5 AppTrustRules,
+    /// strictly enforcing Commitment Lock, Smart Quarantine cooldown, Tampered refusal, shared-folder invariants,
+    /// and mega-publisher confirmation.
+    /// </summary>
+    public (bool Succeeded, string Message) ApproveInboxApp(
+        string groupKey,
+        AppTrustScope scope,
+        DateTimeOffset now,
+        bool confirmedMegaPublisher = false)
+    {
+        EnsureDefined(scope, nameof(scope));
+
+        var list = Configuration.AppBlocker.BlockedAndQuarantinedApps;
+        var entry = list.FirstOrDefault(e => string.Equals(e.GroupKey, groupKey, StringComparison.OrdinalIgnoreCase));
+        if (entry is null)
+        {
+            return (false, "Blocked/quarantined app entry was not found.");
+        }
+
+        if (entry.SignatureStatus == SignatureVerificationStatus.Tampered ||
+            entry.MatchedRule == ProcessRuleId.Tier4TamperedSignature)
+        {
+            return (false, "Tampered or revoked binaries cannot be allowed via the Inbox.");
+        }
+
+        if (!entry.IsReversibleViaAllow)
+        {
+            return (false, $"This block ({entry.RuleBadge}) is controlled by {entry.DeepLinkSection ?? "policy rules"} and cannot be overridden via Allow App.");
+        }
+
+        var anyEnforcingGuard =
+            Configuration.AppBlocker.EffectiveNewAppGuardEnforcementMode == GuardEnforcementMode.Enforce ||
+            Configuration.AppBlocker.EffectiveUnsignedGuardMode == GuardEnforcementMode.Enforce ||
+            Configuration.BrowserHardening.BlockEmbeddedWebViewApps ||
+            Configuration.BrowserHardening.AutoDetectHeuristicBrowsers;
+
+        if (!entry.WasDryRunAudit || anyEnforcingGuard)
+        {
+            if (Configuration.AppBlocker.IsLocked(now))
+            {
+                return (false, $"Cannot approve apps while Commitment Lock is active until {Configuration.AppBlocker.LockedUntil!.Value.ToLocalTime():g}.");
+            }
+
+            if (entry.ReadyToAllowAtUtc > now)
+            {
+                return (false, $"Approval cooldown has not elapsed yet (ready at {entry.ReadyToAllowAtUtc.ToLocalTime():g}).");
+            }
+        }
+
+        string? ruleValue;
+        switch (scope)
+        {
+            case AppTrustScope.MsixPackage:
+                ruleValue = AppGroupKeyBuilder.TryResolvePackageFamilyName(entry.PackageFamilyName, entry.SampleExecutablePath);
+                if (string.IsNullOrWhiteSpace(ruleValue))
+                {
+                    return (false, "This app does not have an MSIX Package Family Name.");
+                }
+                break;
+
+            case AppTrustScope.InstallFolder:
+                ruleValue = entry.InstallFolderRoot ?? AppGroupKeyBuilder.TryGetDedicatedInstallFolderRoot(entry.SampleExecutablePath);
+                if (string.IsNullOrWhiteSpace(ruleValue) || !AppGroupKeyBuilder.IsSafeInstallFolderRuleValue(ruleValue))
+                {
+                    return (false, "Trust Install Folder is blocked for shared, temporary, or user-drop directories (Downloads, Desktop, Temp, Windows, Common Files).");
+                }
+                break;
+
+            case AppTrustScope.PublisherAndProduct:
+                if (entry.SignatureStatus != SignatureVerificationStatus.Valid ||
+                    string.IsNullOrWhiteSpace(entry.SignerCn) ||
+                    string.IsNullOrWhiteSpace(entry.ProductName))
+                {
+                    return (false, "Publisher + Product trust requires a valid digital signature and PE ProductName.");
+                }
+                ruleValue = $"{entry.SignerCn.Trim()}|{entry.ProductName.Trim()}";
+                break;
+
+            case AppTrustScope.PublisherGlobal:
+                if (entry.SignatureStatus != SignatureVerificationStatus.Valid ||
+                    string.IsNullOrWhiteSpace(entry.SignerCn))
+                {
+                    return (false, "Trust Publisher requires a valid digital signature.");
+                }
+                if (AppGroupKeyBuilder.IsMegaPublisher(entry.SignerCn) && !confirmedMegaPublisher)
+                {
+                    return (false, $"Explicit confirmation is required before globally trusting mega-publisher '{entry.SignerCn}'.");
+                }
+                ruleValue = entry.SignerCn.Trim();
+                break;
+
+            case AppTrustScope.ExactBinaryHash:
+                ruleValue = !string.IsNullOrWhiteSpace(entry.Sha256Hash)
+                    ? entry.Sha256Hash.Trim().ToLowerInvariant()
+                    : $"path:{AppGroupKeyBuilder.NormalizePath(entry.SampleExecutablePath).ToLowerInvariant()}";
+                break;
+
+            default:
+                return (false, "Unsupported trust scope.");
+        }
+
+        var rule = new AppTrustRule
+        {
+            Scope = scope,
+            Value = ruleValue,
+            DisplayName = entry.DisplayName,
+            ApprovedAtUtc = now,
+            OverridesHeuristicAndWebView = true,
+            OverridesUnsigned = true
+        };
+
+        var nextRules = Configuration.AppBlocker.AppTrustRules
+            .Where(r => !string.Equals(r.CanonicalKey, rule.CanonicalKey, StringComparison.OrdinalIgnoreCase))
+            .Append(rule)
+            .ToList();
+        var nextInbox = list
+            .Where(e => !string.Equals(e.GroupKey, entry.GroupKey, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        var canonicalDisplay = PolicyConfiguration.CanonicalAppToken(entry.DisplayName);
+        var nextLegacyPending = Configuration.AppBlocker.PendingNewAppApprovals
+            .Where(p => !string.Equals(p.ExecutablePath, entry.SampleExecutablePath, StringComparison.OrdinalIgnoreCase) &&
+                        (string.IsNullOrEmpty(canonicalDisplay) || !string.Equals(p.Token, canonicalDisplay, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+
+        Configuration = Configuration with
+        {
+            AppBlocker = Configuration.AppBlocker with
+            {
+                AppTrustRules = nextRules,
+                BlockedAndQuarantinedApps = nextInbox,
+                PendingNewAppApprovals = nextLegacyPending
+            }
+        };
+
+        AppendAudit(now, AuditActionKind.ConfirmedPending, $"Trusted app {entry.DisplayName} via {scope} ({rule.CanonicalKey})");
+
+        var shadowProbe = new ProcessInspectionInfo(
+            ProcessId: 0,
+            ProcessName: entry.DisplayName,
+            ExecutablePath: entry.SampleExecutablePath,
+            ProductName: entry.ProductName,
+            AuthenticodeSigner: entry.SignerCn,
+            PackageFamilyName: entry.PackageFamilyName,
+            Sha256Hash: entry.Sha256Hash,
+            SignatureStatus: entry.SignatureStatus);
+        var shadowWarning = ProcessPolicyEvaluator.DetectTier3ShadowingWarning(shadowProbe, Configuration, now);
+        var msg = string.IsNullOrWhiteSpace(shadowWarning)
+            ? $"Allowed {entry.DisplayName} ({scope})."
+            : $"Allowed {entry.DisplayName} ({scope}). Warning: {shadowWarning}";
+        return (true, msg);
+    }
+
+    public bool DismissInboxApp(string groupKey, DateTimeOffset now)
+    {
+        var nextInbox = Configuration.AppBlocker.BlockedAndQuarantinedApps
+            .Where(e => !string.Equals(e.GroupKey, groupKey, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (nextInbox.Count == Configuration.AppBlocker.BlockedAndQuarantinedApps.Count)
+        {
+            return false;
+        }
+
+        Configuration = Configuration with
+        {
+            AppBlocker = Configuration.AppBlocker with { BlockedAndQuarantinedApps = nextInbox }
+        };
+        AppendAudit(now, AuditActionKind.CancelledPending, $"Dismissed blocked/quarantined app entry {groupKey}");
+        return true;
+    }
+
+    public bool RemoveAppTrustRule(string ruleIdOrCanonicalKey, DateTimeOffset now)
+    {
+        var trimmed = ruleIdOrCanonicalKey.Trim();
+        var nextRules = Configuration.AppBlocker.AppTrustRules
+            .Where(r => !string.Equals(r.Id, trimmed, StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(r.CanonicalKey, trimmed, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (nextRules.Count == Configuration.AppBlocker.AppTrustRules.Count)
+        {
+            return false;
+        }
+
+        Configuration = Configuration with
+        {
+            AppBlocker = Configuration.AppBlocker with { AppTrustRules = nextRules }
+        };
+        AppendAudit(now, AuditActionKind.AppliedImmediately, $"Revoked App Trust Rule ({trimmed})");
+        return true;
+    }
+
+    /// <summary>
+    /// Tracks service restarts within the first 120s of a BootSessionId.
+    /// If CoreGuard.Service crashes/restarts &gt;= 3 times within 120s of OS boot, trips Softened Safe Mode
+    /// (demoting ONLY Tier 6 guards to AuditLearning while keeping DNS/WFP/Hosts/Browser/Anti-Tamper 100% enforced).
+    /// </summary>
+    public bool RecordServiceBootStart(string bootSessionId, DateTimeOffset nowUtc, long uptimeMs)
+    {
+        var current = BootCircuitBreaker ?? new BootCircuitBreakerState();
+        if (!string.Equals(current.BootSessionId, bootSessionId, StringComparison.Ordinal))
+        {
+            // New OS boot session: reset per-boot crash counter cleanly (keep IsTripped if previously tripped until user re-arms).
+            BootCircuitBreaker = current with
+            {
+                BootSessionId = bootSessionId,
+                ServiceCrashCountInBootWindow = uptimeMs <= 120_000 ? 1 : 0,
+                LastServiceStartUtc = nowUtc
+            };
+            return false;
+        }
+
+        if (uptimeMs <= 120_000)
+        {
+            var nextCount = current.ServiceCrashCountInBootWindow + 1;
+            var shouldTrip = nextCount >= 3 && !current.IsTripped;
+            BootCircuitBreaker = current with
+            {
+                ServiceCrashCountInBootWindow = nextCount,
+                LastServiceStartUtc = nowUtc,
+                IsTripped = current.IsTripped || shouldTrip,
+                TrippedAtUtc = shouldTrip ? nowUtc : current.TrippedAtUtc,
+                TripReason = shouldTrip
+                    ? $"CoreGuard.Service restarted {nextCount} times within 120s of boot — demoted Tier 6 app guards to Learning Mode for safety."
+                    : current.TripReason
+            };
+
+            if (shouldTrip)
+            {
+                AppendAudit(nowUtc, AuditActionKind.TamperDefended,
+                    "Boot Health Circuit Breaker tripped (service crash-loop in first 120s of boot)",
+                    BootCircuitBreaker.TripReason);
+                return true;
+            }
+        }
+        else
+        {
+            BootCircuitBreaker = current with { LastServiceStartUtc = nowUtc };
+        }
+
+        return false;
+    }
+
+    public bool TripBootCircuitBreaker(
+        string bootSessionId,
+        string reason,
+        IEnumerable<string>? offendingProcesses,
+        DateTimeOffset nowUtc)
+    {
+        var current = BootCircuitBreaker ?? new BootCircuitBreakerState();
+        var mergedOffenders = new List<string>(current.OffendingProcesses);
+        if (offendingProcesses is not null)
+        {
+            foreach (var proc in offendingProcesses.Where(p => !string.IsNullOrWhiteSpace(p)))
+            {
+                if (!mergedOffenders.Contains(proc, StringComparer.OrdinalIgnoreCase) && mergedOffenders.Count < 16)
+                {
+                    mergedOffenders.Add(proc.Trim());
+                }
+            }
+        }
+
+        var newlyTripped = !current.IsTripped;
+        BootCircuitBreaker = current with
+        {
+            BootSessionId = string.IsNullOrWhiteSpace(bootSessionId) ? current.BootSessionId : bootSessionId,
+            IsTripped = true,
+            TrippedAtUtc = current.TrippedAtUtc ?? nowUtc,
+            TripReason = string.IsNullOrWhiteSpace(current.TripReason) ? reason : current.TripReason,
+            OffendingProcesses = mergedOffenders
+        };
+
+        if (newlyTripped)
+        {
+            AppendAudit(nowUtc, AuditActionKind.TamperDefended,
+                "Boot Health Circuit Breaker tripped — Tier 6 app guards demoted to Learning Mode",
+                reason);
+        }
+
+        return newlyTripped;
+    }
+
+    public bool RearmBootCircuitBreaker(DateTimeOffset nowUtc)
+    {
+        var current = BootCircuitBreaker ?? new BootCircuitBreakerState();
+        if (!current.IsTripped && current.ServiceCrashCountInBootWindow == 0 && current.OffendingProcesses.Count == 0)
+        {
+            return false;
+        }
+
+        BootCircuitBreaker = new BootCircuitBreakerState
+        {
+            BootSessionId = current.BootSessionId,
+            ServiceCrashCountInBootWindow = 0,
+            LastServiceStartUtc = current.LastServiceStartUtc,
+            IsTripped = false,
+            TrippedAtUtc = null,
+            TripReason = null,
+            OffendingProcesses = []
+        };
+        AppendAudit(nowUtc, AuditActionKind.AppliedImmediately, "Re-armed Boot Health Circuit Breaker (Tier 6 app guards restored)");
         return true;
     }
 
@@ -2056,9 +2700,14 @@ public sealed class PolicyEngine
         if (incomingAb.NewAppGuard != curAb.NewAppGuard ||
             incomingAb.FocusModeEnabled != curAb.FocusModeEnabled ||
             incomingAb.BlockUnsignedOrTamperedApps != curAb.BlockUnsignedOrTamperedApps ||
+            incomingAb.EffectiveUnsignedGuardMode != curAb.EffectiveUnsignedGuardMode ||
+            incomingAb.UnsignedScope != curAb.UnsignedScope ||
+            incomingAb.EffectiveNewAppGuardEnforcementMode != curAb.EffectiveNewAppGuardEnforcementMode ||
+            incomingAb.LearningWindowPreset != curAb.LearningWindowPreset ||
             !incomingAb.AlwaysBlockedAppIdentifiers.SetEquals(curAb.AlwaysBlockedAppIdentifiers) ||
             !incomingAb.BlockedAppIdentifiers.SetEquals(curAb.BlockedAppIdentifiers) ||
-            !incomingAb.ApprovedAppIdentifiers.SetEquals(curAb.ApprovedAppIdentifiers))
+            !incomingAb.ApprovedAppIdentifiers.SetEquals(curAb.ApprovedAppIdentifiers) ||
+            !incomingAb.AppTrustRules.SequenceEqual(curAb.AppTrustRules))
         {
             Track(SetAppBlocker(
                 new Ipc.AppBlockerUpdateDto(
@@ -2067,7 +2716,12 @@ public sealed class PolicyEngine
                     [.. incomingAb.BlockedAppIdentifiers],
                     [.. incomingAb.ApprovedAppIdentifiers],
                     incomingAb.FocusModeEnabled,
-                    incomingAb.BlockUnsignedOrTamperedApps),
+                    incomingAb.BlockUnsignedOrTamperedApps,
+                    incomingAb.EffectiveUnsignedGuardMode,
+                    incomingAb.UnsignedScope,
+                    incomingAb.EffectiveNewAppGuardEnforcementMode,
+                    incomingAb.LearningWindowPreset,
+                    incomingAb.AppTrustRules.ToList()),
                 now));
         }
 
@@ -2362,6 +3016,23 @@ public sealed class PolicyEngine
             };
         }
 
+        if (isForwardSkew && Configuration.AppBlocker.BlockedAndQuarantinedApps.Any(e => !e.WasDryRunAudit))
+        {
+            var shiftedInbox = Configuration.AppBlocker.BlockedAndQuarantinedApps
+                .Select(e => e.WasDryRunAudit
+                    ? e
+                    : e with
+                    {
+                        ReadyToAllowAtUtc = SafeShiftDateTimeOffset(e.ReadyToAllowAtUtc, skew),
+                        TentativeForwardShift = e.TentativeForwardShift + skew
+                    })
+                .ToList();
+            Configuration = Configuration with
+            {
+                AppBlocker = Configuration.AppBlocker with { BlockedAndQuarantinedApps = shiftedInbox }
+            };
+        }
+
         if (skew < TimeSpan.Zero)
         {
             if (Configuration.AppBlocker.ActiveAllowanceLease.ActiveUntil is { } leaseUntil)
@@ -2508,6 +3179,25 @@ public sealed class PolicyEngine
             };
         }
 
+        if (nextAppBlocker.BlockedAndQuarantinedApps.Any(e => !e.WasDryRunAudit))
+        {
+            nextAppBlocker = nextAppBlocker with
+            {
+                BlockedAndQuarantinedApps = nextAppBlocker.BlockedAndQuarantinedApps
+                    .Select(e =>
+                    {
+                        if (e.WasDryRunAudit) return e with { TentativeForwardShift = TimeSpan.Zero };
+                        var extra = localAhead - e.TentativeForwardShift;
+                        return e with
+                        {
+                            ReadyToAllowAtUtc = extra > TimeSpan.Zero ? SafeShiftDateTimeOffset(e.ReadyToAllowAtUtc, extra) : e.ReadyToAllowAtUtc,
+                            TentativeForwardShift = TimeSpan.Zero
+                        };
+                    })
+                    .ToList()
+            };
+        }
+
         // Never shift permissive windows (ActiveAllowanceLease / TemporaryAdminWindowUntil) FORWARD on tamper;
         // pull them back / expire them to prevent a duration multiplier when clock is restored.
         if (PasscodeLockoutUntil is { } lockoutUntil)
@@ -2586,6 +3276,22 @@ public sealed class PolicyEngine
                 };
             }
 
+            if (nextAb.BlockedAndQuarantinedApps.Any(e => !e.WasDryRunAudit))
+            {
+                nextAb = nextAb with
+                {
+                    BlockedAndQuarantinedApps = nextAb.BlockedAndQuarantinedApps
+                        .Select(e => e.WasDryRunAudit
+                            ? e with { TentativeForwardShift = TimeSpan.Zero }
+                            : e with
+                            {
+                                ReadyToAllowAtUtc = SafeShiftDateTimeOffset(e.ReadyToAllowAtUtc, delta),
+                                TentativeForwardShift = TimeSpan.Zero
+                            })
+                        .ToList()
+                };
+            }
+
             var nextSh = Configuration.Shields;
             if (nextSh.TemporaryAdminWindowUntil is { } adminUntil)
             {
@@ -2643,6 +3349,25 @@ public sealed class PolicyEngine
                                 TentativeForwardShift = TimeSpan.Zero
                             }
                             : a)
+                        .ToList()
+                }
+            };
+        }
+
+        if (Configuration.AppBlocker.BlockedAndQuarantinedApps.Any(e => e.TentativeForwardShift > TimeSpan.Zero))
+        {
+            Configuration = Configuration with
+            {
+                AppBlocker = Configuration.AppBlocker with
+                {
+                    BlockedAndQuarantinedApps = Configuration.AppBlocker.BlockedAndQuarantinedApps
+                        .Select(e => e.TentativeForwardShift > TimeSpan.Zero
+                            ? e with
+                            {
+                                ReadyToAllowAtUtc = SafeShiftDateTimeOffset(e.ReadyToAllowAtUtc, -e.TentativeForwardShift),
+                                TentativeForwardShift = TimeSpan.Zero
+                            }
+                            : e)
                         .ToList()
                 }
             };
@@ -2888,15 +3613,33 @@ public sealed class PolicyEngine
             case "appBlocker.rules":
                 if (JsonSerializer.Deserialize<Ipc.AppBlockerUpdateDto>(pending.PayloadJson, PolicyEngineJson.Options) is { } appDto)
                 {
+                    var curAbApply = Configuration.AppBlocker;
+                    var appliedUnsignedMode = appDto.UnsignedGuardMode ??
+                        (appDto.BlockUnsignedOrTamperedApps ? GuardEnforcementMode.Enforce : GuardEnforcementMode.Off);
+                    var appliedNewAppMode = appDto.NewAppGuard == NewAppGuardMode.Off
+                        ? GuardEnforcementMode.Off
+                        : (appDto.NewAppGuardEnforcementMode ?? GuardEnforcementMode.Enforce);
+                    var appliedPreset = appDto.LearningWindowPreset ?? curAbApply.LearningWindowPreset;
                     Configuration = Configuration with
                     {
-                        AppBlocker = Configuration.AppBlocker with
+                        AppBlocker = curAbApply with
                         {
                             NewAppGuard = appDto.NewAppGuard,
-                            BlockUnsignedOrTamperedApps = appDto.BlockUnsignedOrTamperedApps,
+                            BlockUnsignedOrTamperedApps = appliedUnsignedMode != GuardEnforcementMode.Off,
+                            UnsignedGuardMode = appliedUnsignedMode,
+                            UnsignedScope = appDto.UnsignedScope ?? curAbApply.UnsignedScope,
+                            NewAppGuardEnforcementMode = appliedNewAppMode,
+                            LearningWindowPreset = appliedPreset,
+                            UnsignedLearningEndsUtc = ComputeLearningEndUtc(
+                                curAbApply.EffectiveUnsignedGuardMode, appliedUnsignedMode, curAbApply.UnsignedLearningEndsUtc, appliedPreset, now),
+                            NewAppLearningEndsUtc = ComputeLearningEndUtc(
+                                curAbApply.EffectiveNewAppGuardEnforcementMode, appliedNewAppMode, curAbApply.NewAppLearningEndsUtc, appliedPreset, now),
                             AlwaysBlockedAppIdentifiers = CleanStringSet(appDto.AlwaysBlockedAppIdentifiers),
                             BlockedAppIdentifiers = CleanStringSet(appDto.BlockedAppIdentifiers),
                             ApprovedAppIdentifiers = CleanStringSet(appDto.ApprovedAppIdentifiers),
+                            AppTrustRules = appDto.AppTrustRules is null
+                                ? curAbApply.AppTrustRules
+                                : SanitizeAppTrustRules(appDto.AppTrustRules, now),
                             FocusModeEnabled = appDto.FocusModeEnabled
                         }
                     };
@@ -3330,22 +4073,72 @@ public sealed class PolicyEngine
     private static Ipc.AppBlockerUpdateDto MergeAppBlockerDelta(
         Ipc.AppBlockerUpdateDto prev,
         Ipc.AppBlockerUpdateDto next,
-        Ipc.AppBlockerUpdateDto pending) =>
-        new(
+        Ipc.AppBlockerUpdateDto pending)
+    {
+        var mergedRules = MergeAppTrustRulesDelta(prev.AppTrustRules, next.AppTrustRules, pending.AppTrustRules);
+        return new(
             PickDelta(prev.NewAppGuard, next.NewAppGuard, pending.NewAppGuard),
             [.. MergeSetDelta(prev.AlwaysBlockedAppIdentifiers, next.AlwaysBlockedAppIdentifiers, pending.AlwaysBlockedAppIdentifiers, StringComparer.OrdinalIgnoreCase)],
             [.. MergeSetDelta(prev.BlockedAppIdentifiers, next.BlockedAppIdentifiers, pending.BlockedAppIdentifiers, StringComparer.OrdinalIgnoreCase)],
             [.. MergeSetDelta(prev.ApprovedAppIdentifiers, next.ApprovedAppIdentifiers, pending.ApprovedAppIdentifiers, StringComparer.OrdinalIgnoreCase)],
             PickDelta(prev.FocusModeEnabled, next.FocusModeEnabled, pending.FocusModeEnabled),
-            PickDelta(prev.BlockUnsignedOrTamperedApps, next.BlockUnsignedOrTamperedApps, pending.BlockUnsignedOrTamperedApps));
+            PickDelta(prev.BlockUnsignedOrTamperedApps, next.BlockUnsignedOrTamperedApps, pending.BlockUnsignedOrTamperedApps),
+            PickDelta(prev.UnsignedGuardMode, next.UnsignedGuardMode, pending.UnsignedGuardMode),
+            PickDelta(prev.UnsignedScope, next.UnsignedScope, pending.UnsignedScope),
+            PickDelta(prev.NewAppGuardEnforcementMode, next.NewAppGuardEnforcementMode, pending.NewAppGuardEnforcementMode),
+            PickDelta(prev.LearningWindowPreset, next.LearningWindowPreset, pending.LearningWindowPreset),
+            mergedRules);
+    }
+
+    private static List<AppTrustRule>? MergeAppTrustRulesDelta(
+        IReadOnlyList<AppTrustRule>? prev,
+        IReadOnlyList<AppTrustRule>? next,
+        IReadOnlyList<AppTrustRule>? pending)
+    {
+        if (prev is null && next is null && pending is null)
+        {
+            return null;
+        }
+
+        var prevMap = (prev ?? []).GroupBy(r => r.CanonicalKey, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        var nextMap = (next ?? []).GroupBy(r => r.CanonicalKey, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        var result = (pending ?? []).GroupBy(r => r.CanonicalKey, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+        foreach (var k in prevMap.Keys)
+        {
+            if (!nextMap.ContainsKey(k))
+            {
+                result.Remove(k);
+            }
+        }
+
+        foreach (var (k, v) in nextMap)
+        {
+            if (!prevMap.TryGetValue(k, out var pv) || !Equals(pv, v))
+            {
+                result[k] = v;
+            }
+        }
+
+        return [.. result.Values];
+    }
 
     private static bool AreAppBlockerDtosEqual(Ipc.AppBlockerUpdateDto a, Ipc.AppBlockerUpdateDto b) =>
         a.NewAppGuard == b.NewAppGuard &&
         a.FocusModeEnabled == b.FocusModeEnabled &&
         a.BlockUnsignedOrTamperedApps == b.BlockUnsignedOrTamperedApps &&
+        a.UnsignedGuardMode == b.UnsignedGuardMode &&
+        a.UnsignedScope == b.UnsignedScope &&
+        a.NewAppGuardEnforcementMode == b.NewAppGuardEnforcementMode &&
+        a.LearningWindowPreset == b.LearningWindowPreset &&
         CleanStringSet(a.AlwaysBlockedAppIdentifiers).SetEquals(CleanStringSet(b.AlwaysBlockedAppIdentifiers)) &&
         CleanStringSet(a.BlockedAppIdentifiers).SetEquals(CleanStringSet(b.BlockedAppIdentifiers)) &&
-        CleanStringSet(a.ApprovedAppIdentifiers).SetEquals(CleanStringSet(b.ApprovedAppIdentifiers));
+        CleanStringSet(a.ApprovedAppIdentifiers).SetEquals(CleanStringSet(b.ApprovedAppIdentifiers)) &&
+        (a.AppTrustRules ?? []).Select(r => r.CanonicalKey).ToHashSet(StringComparer.OrdinalIgnoreCase)
+            .SetEquals((b.AppTrustRules ?? []).Select(r => r.CanonicalKey));
 
     private static Ipc.ShieldsCoreUpdateDto MergeShieldsCoreDelta(
         Ipc.ShieldsCoreUpdateDto prev,
@@ -3489,13 +4282,34 @@ public sealed class PolicyEngine
         };
         ab = ab with
         {
+            // Backward-compatible state.json migration from v1.0.6 configs:
+            // preserve existing active protections without silently downgrading them.
+            UnsignedGuardMode = ab.UnsignedGuardMode != GuardEnforcementMode.Off
+                ? ab.UnsignedGuardMode
+                : (ab.BlockUnsignedOrTamperedApps ? GuardEnforcementMode.Enforce : GuardEnforcementMode.Off),
+            BlockUnsignedOrTamperedApps = ab.UnsignedGuardMode != GuardEnforcementMode.Off || ab.BlockUnsignedOrTamperedApps,
+            NewAppGuardEnforcementMode = ab.NewAppGuard == NewAppGuardMode.Off
+                ? GuardEnforcementMode.Off
+                : (ab.NewAppGuardEnforcementMode != GuardEnforcementMode.Off
+                    ? ab.NewAppGuardEnforcementMode
+                    : GuardEnforcementMode.Enforce),
             AlwaysBlockedAppIdentifiers = ToIgnoreCaseSet(ab.AlwaysBlockedAppIdentifiers),
             BlockedAppIdentifiers = ToIgnoreCaseSet(ab.BlockedAppIdentifiers),
             ApprovedAppIdentifiers = ToIgnoreCaseSet(ab.ApprovedAppIdentifiers),
+            AppTrustRules = SanitizeAppTrustRules(ab.AppTrustRules, DateTimeOffset.UtcNow),
             PendingNewAppApprovals = ab.PendingNewAppApprovals ?? [],
+            BlockedAndQuarantinedApps = (ab.BlockedAndQuarantinedApps ?? [])
+                .Select(e => e with { HelperExecutablePaths = e.HelperExecutablePaths ?? [] })
+                .ToList(),
             DailySchedule = sched,
             DailyAllowance = allow,
             ActiveAllowanceLease = ab.ActiveAllowanceLease ?? new TemporaryAllowanceLease()
+        };
+
+        BootCircuitBreaker = (BootCircuitBreaker ?? new BootCircuitBreakerState()) with
+        {
+            BootSessionId = BootCircuitBreaker?.BootSessionId ?? string.Empty,
+            OffendingProcesses = BootCircuitBreaker?.OffendingProcesses ?? []
         };
 
         var sh = cfg.Shields ?? new ShieldProtectionPolicy();

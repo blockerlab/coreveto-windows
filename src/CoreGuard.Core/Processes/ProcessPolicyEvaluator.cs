@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using CoreGuard.Core.Models;
 
 namespace CoreGuard.Core.Processes;
@@ -17,8 +18,22 @@ public sealed record ProcessInspectionInfo(
     bool HasEmbeddedBrowserEngine = false,
     bool HasWebView2Engine = false,
     string? Sha256Hash = null,
-    string? CommandLine = null)
+    string? CommandLine = null,
+    SignatureVerificationStatus? SignatureStatus = null,
+    int? ParentProcessId = null,
+    string? ParentAppGroupKey = null,
+    int? MotwZoneId = null,
+    string? MotwHostUrl = null,
+    ProcessDriveKind DriveKind = ProcessDriveKind.Unknown)
 {
+    public SignatureVerificationStatus EffectiveSignatureStatus =>
+        SignatureStatus ?? AuthenticodeValid switch
+        {
+            true => SignatureVerificationStatus.Valid,
+            false => SignatureVerificationStatus.Unsigned,
+            null => SignatureVerificationStatus.Unknown
+        };
+
     public IReadOnlyList<string> CandidateTokens()
     {
         var tokens = new List<string>(8);
@@ -53,13 +68,18 @@ public sealed record ProcessEnforcementDecision(
     bool ShouldTerminate,
     string? Reason,
     BlockedEventKind EventKind = BlockedEventKind.ProcessTerminated,
-    bool ShouldQueuePendingApproval = false);
+    bool ShouldQueuePendingApproval = false,
+    ProcessRuleId MatchedRule = ProcessRuleId.None,
+    bool IsDryRunAudit = false,
+    bool ShouldRecordInInbox = false,
+    bool IsReversibleViaAllow = false,
+    string? DeepLinkSection = null,
+    string? RuleBadge = null);
 
 /// <summary>
-/// Pure policy evaluator deciding whether a running Windows process should be terminated.
-/// Inspects both executable path/name and PE VersionInfo metadata (OriginalFileName, ProductName, FileDescription)
-/// so renaming a blocked browser, shell, or VPN .exe cannot bypass enforcement — while validating authentic
-/// system/CoreGuard paths before honoring protected-process exemptions (defeating spoofed explorer.exe bypasses).
+/// Pure deterministic Tier 0-6 policy evaluator deciding whether a running Windows process should be terminated,
+/// dry-run audited, or allowed. Inspects executable path/name, PE VersionInfo metadata, 4-state signature status,
+/// Mark-of-the-Web (Zone.Identifier), volume type, MSIX package identity, and loaded browser/WebView modules.
 /// </summary>
 public static class ProcessPolicyEvaluator
 {
@@ -144,6 +164,30 @@ public static class ProcessPolicyEvaluator
         "mozilla", "nvidia", "intel", "advanced micro devices", "oracle", "jetbrains"
     };
 
+    private static readonly string[] TrustedOemHardwareSigners =
+    [
+        "NVIDIA Corporation",
+        "Advanced Micro Devices",
+        "AMD",
+        "Intel Corporation",
+        "Intel(R)",
+        "Qualcomm",
+        "Realtek Semiconductor",
+        "Synaptics",
+        "ELAN Microelectronics",
+        "Parallels International",
+        "Parallels, Inc",
+        "VMware, Inc",
+        "Broadcom",
+        "Oracle Corporation",
+        "Red Hat, Inc"
+    ];
+
+    private static readonly HashSet<string> DefenderExecutableTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "msmpeng", "nissrv", "mpdefendercoreservice", "mpcmdrun"
+    };
+
     private static readonly HashSet<string> CommandLineTamperEligibleTools = new(StringComparer.OrdinalIgnoreCase)
     {
         "cmd", "powershell", "pwsh", "wt", "windowsterminal", "shutdown",
@@ -163,21 +207,46 @@ public static class ProcessPolicyEvaluator
         @"\epic\", @"\chromium\", @"\falkon\", @"\qutebrowser\", @"\portableapps\"
     ];
 
+    private static readonly string[] WritableSystemRootSubdirs =
+    [
+        @"\Temp\",
+        @"\Tasks\",
+        @"\Tracing\",
+        @"\Debug\",
+        @"\System32\Tasks\",
+        @"\SysWOW64\Tasks\",
+        @"\System32\Com\dmp\",
+        @"\System32\FxsTmp\",
+        @"\System32\spool\PRINTERS\",
+        @"\System32\spool\drivers\color\",
+        @"\System32\Microsoft\Crypto\RSA\MachineKeys\",
+        @"\Registration\CRMLog\"
+    ];
+
+    private static readonly string[] TrustedMicrosoftStorePublisherHashes =
+    [
+        "_8wekyb3d8bbwe",
+        "_cw5n1h2txyewy",
+        "_p2npbhjsxmrez",
+        "_kzf8qxf38zg5c"
+    ];
+
     public static ProcessEnforcementDecision Evaluate(
         ProcessInspectionInfo proc,
         PolicyConfiguration config,
         DateTimeOffset localNow,
-        IReadOnlySet<string>? remoteUnmanagedBrowserTokens = null)
+        IReadOnlySet<string>? remoteUnmanagedBrowserTokens = null) =>
+        Evaluate(proc, config, localNow, remoteUnmanagedBrowserTokens, tier6DemotedToAudit: false);
+
+    public static ProcessEnforcementDecision Evaluate(
+        ProcessInspectionInfo proc,
+        PolicyConfiguration config,
+        DateTimeOffset localNow,
+        IReadOnlySet<string>? remoteUnmanagedBrowserTokens,
+        bool tier6DemotedToAudit)
     {
         var rawCandidates = proc.CandidateTokens();
         if (rawCandidates.Count == 0)
-        {
-            return new ProcessEnforcementDecision(false, null);
-        }
-
-        // Authentic safety wall: ONLY exempt real OS system executables (inside C:\Windows\ outside Temp/Tasks)
-        // or CoreGuard binaries — NEVER allow a user-space binary with spoofed name/PE metadata to evade blocking.
-        if (IsAuthenticallyProtectedProcess(proc))
         {
             return new ProcessEnforcementDecision(false, null);
         }
@@ -187,7 +256,30 @@ public static class ProcessPolicyEvaluator
             .Where(t => !string.IsNullOrEmpty(t))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        // 1. Shields: Admin tools / Shells when locked or hardened (respecting user-configured allowed developer tools & additions).
+        // =========================================================================
+        // TIER 0: Unconditional OS-Safety Wall & Self-Protection
+        // Completely decoupled from WebFilter.AutoTrustSafeWindowsApps.
+        // =========================================================================
+        if (IsAuthenticallyProtectedProcess(proc, canonicalTokens))
+        {
+            return new ProcessEnforcementDecision(
+                ShouldTerminate: false,
+                Reason: null,
+                MatchedRule: ProcessRuleId.Tier0OsSafetyWall);
+        }
+
+        var isTrustedVmGuest = IsTrustedVmOrClipboardAgentPath(proc.ExecutablePath, canonicalTokens);
+
+        // =========================================================================
+        // TIER 1: BootHealthCircuitBreaker / 90s Boot & Logon Grace Window
+        // Demotes ONLY Tier 6 guards to AuditLearning. Tiers 2, 3, and 4 ALWAYS enforce.
+        // =========================================================================
+        var demoteTier6ToAudit = tier6DemotedToAudit;
+
+        // =========================================================================
+        // TIER 2: Hard Anti-Tamper Shields (Shells, CLI tamper, VM/WSL, USB, Recovery, VPN)
+        // Always routes structured non-allowable entries into the Inbox with Shield deep-link.
+        // =========================================================================
         var shieldsLocked = config.AppBlocker.IsLocked(localNow) || config.Shields.ServiceDaclHardeningEnabled;
         var isAllowedDevTool = config.Shields.OsTamperLocks.ExemptShellAndAdminTokens.Count > 0 &&
             MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.Shields.OsTamperLocks.ExemptShellAndAdminTokens, isAllowlist: true) is not null;
@@ -205,58 +297,74 @@ public static class ProcessPolicyEvaluator
             if (shellHit is not null)
             {
                 return new ProcessEnforcementDecision(
-                    true,
-                    $"Blocked admin/shell tool while locked ({shellHit}).",
-                    BlockedEventKind.TamperAttempt);
+                    ShouldTerminate: true,
+                    Reason: $"Blocked admin/shell tool while locked ({shellHit}).",
+                    EventKind: BlockedEventKind.TamperAttempt,
+                    MatchedRule: ProcessRuleId.Tier2ShieldShellOrAdmin,
+                    ShouldRecordInInbox: true,
+                    IsReversibleViaAllow: false,
+                    DeepLinkSection: "Shields",
+                    RuleBadge: "Shield Lock · Shell/Admin");
             }
         }
 
-        // 1a. Command-line CLI self-protection & recovery escape prevention (works even when everyday terminals are allowed).
         if (EvaluateCommandLineTamper(proc, canonicalTokens, config, shieldsLocked, isAllowedDevTool) is { } cliDecision)
         {
             return cliDecision;
         }
 
-        // 1b. Shields: Virtualization, Windows Sandbox, WSL & emulators when locked.
-        if (config.Shields.BlockVirtualizationAndWslWhenLocked && shieldsLocked)
+        // VM / WSL shield runs AFTER VM-guest exemption so VMware/Parallels/SPICE/UTM/QEMU guest agents never get killed.
+        if (config.Shields.BlockVirtualizationAndWslWhenLocked && shieldsLocked && !isTrustedVmGuest)
         {
             var virtHit = canonicalTokens.FirstOrDefault(VirtualizationAndWslTokens.Contains);
             if (virtHit is not null)
             {
                 return new ProcessEnforcementDecision(
-                    true,
-                    $"Blocked virtualization/WSL tool while locked ({virtHit}).",
-                    BlockedEventKind.TamperAttempt);
+                    ShouldTerminate: true,
+                    Reason: $"Blocked virtualization/WSL tool while locked ({virtHit}).",
+                    EventKind: BlockedEventKind.TamperAttempt,
+                    MatchedRule: ProcessRuleId.Tier2ShieldVirtualizationOrWsl,
+                    ShouldRecordInInbox: true,
+                    IsReversibleViaAllow: false,
+                    DeepLinkSection: "Shields",
+                    RuleBadge: "Shield Lock · VM/WSL");
             }
         }
 
-        // 1c. Shields: USB Boot-Creator & Disk/Partition Tools when locked.
         if (config.Shields.BlockUsbBootAndDiskToolsWhenLocked && shieldsLocked)
         {
             var usbBootHit = canonicalTokens.FirstOrDefault(UsbBootAndDiskToolTokens.Contains);
             if (usbBootHit is not null)
             {
                 return new ProcessEnforcementDecision(
-                    true,
-                    $"Blocked USB boot/disk tool while locked ({usbBootHit}).",
-                    BlockedEventKind.TamperAttempt);
+                    ShouldTerminate: true,
+                    Reason: $"Blocked USB boot/disk tool while locked ({usbBootHit}).",
+                    EventKind: BlockedEventKind.TamperAttempt,
+                    MatchedRule: ProcessRuleId.Tier2ShieldUsbBootOrDisk,
+                    ShouldRecordInInbox: true,
+                    IsReversibleViaAllow: false,
+                    DeepLinkSection: "Shields",
+                    RuleBadge: "Shield Lock · USB/Disk");
             }
         }
 
-        // 1d. Shields: Recovery & Boot-Entry Escape Tools when locked (protects WinRE/SafeBoot safely without disabling OS recovery).
         if (config.Shields.ProtectRecoveryAndBootEntryWhenLocked && shieldsLocked)
         {
             var recHit = canonicalTokens.FirstOrDefault(RecoveryEscapeToolTokens.Contains);
             if (recHit is not null)
             {
                 return new ProcessEnforcementDecision(
-                    true,
-                    $"Blocked recovery/boot-entry modification tool while locked ({recHit}).",
-                    BlockedEventKind.TamperAttempt);
+                    ShouldTerminate: true,
+                    Reason: $"Blocked recovery/boot-entry modification tool while locked ({recHit}).",
+                    EventKind: BlockedEventKind.TamperAttempt,
+                    MatchedRule: ProcessRuleId.Tier2ShieldRecoveryEscape,
+                    ShouldRecordInInbox: true,
+                    IsReversibleViaAllow: false,
+                    DeepLinkSection: "Shields",
+                    RuleBadge: "Shield Lock · Recovery");
             }
         }
 
-        // 2. Shields: VPN & Proxy circumvention clients.
         if (config.Shields.BlockVpnAndProxyAppsWhenLocked &&
             (shieldsLocked || config.Dns.Enabled))
         {
@@ -264,13 +372,23 @@ public static class ProcessPolicyEvaluator
             if (vpnHit is not null)
             {
                 return new ProcessEnforcementDecision(
-                    true,
-                    $"Blocked VPN/proxy circumvention client ({vpnHit}).",
-                    BlockedEventKind.TamperAttempt);
+                    ShouldTerminate: true,
+                    Reason: $"Blocked VPN/proxy circumvention client ({vpnHit}).",
+                    EventKind: BlockedEventKind.TamperAttempt,
+                    MatchedRule: ProcessRuleId.Tier2ShieldVpnOrProxy,
+                    ShouldRecordInInbox: true,
+                    IsReversibleViaAllow: false,
+                    DeepLinkSection: "Shields",
+                    RuleBadge: "Shield Lock · VPN/Proxy");
             }
         }
 
-        // 3. Browser Hardening: Single-Browser Mode & Unmanaged Browsers (check Tor/fork path BEFORE allowing Firefox/Chrome).
+        // =========================================================================
+        // TIER 3: Explicit User / Schedule / Browser Blocks
+        // Daily Allowance applies ONLY to distraction rules and NEVER when Tampered.
+        // =========================================================================
+        var isAllowedManaged = IsAuthenticManagedBrowserProcess(proc, config.BrowserHardening.AllowedManagedBrowsers, canonicalTokens);
+
         if (config.BrowserHardening.BlockUnmanagedBrowsers)
         {
             var normalizedPath = (proc.ExecutablePath ?? string.Empty).Replace('/', '\\');
@@ -279,8 +397,14 @@ public static class ProcessPolicyEvaluator
             if (pathIndicatorHit is not null)
             {
                 return new ProcessEnforcementDecision(
-                    true,
-                    $"Blocked unmanaged browser fork detected via path ({pathIndicatorHit.Trim('\\')}).");
+                    ShouldTerminate: true,
+                    Reason: $"Blocked unmanaged browser fork detected via path ({pathIndicatorHit.Trim('\\')}).",
+                    EventKind: BlockedEventKind.ProcessTerminated,
+                    MatchedRule: ProcessRuleId.Tier3ExplicitUnmanagedBrowser,
+                    ShouldRecordInInbox: true,
+                    IsReversibleViaAllow: false,
+                    DeepLinkSection: "BrowserHardening",
+                    RuleBadge: "Unmanaged Browser");
             }
 
             var unmanagedCanonical = config.BrowserHardening.BlockedBrowserNames
@@ -301,44 +425,18 @@ public static class ProcessPolicyEvaluator
             }
 
             var explicitUnmanagedHit = canonicalTokens.FirstOrDefault(unmanagedCanonical.Contains);
-            var isAllowedManaged = IsAuthenticManagedBrowserProcess(proc, config.BrowserHardening.AllowedManagedBrowsers, canonicalTokens);
-
-            // If a process matches an unmanaged browser token (e.g. Tor Browser / Waterfox / Opera), block it even if it also carries firefox/chrome metadata!
-            if (explicitUnmanagedHit is not null && (!isAllowedManaged || !ManagedBrowserTokens.Values.SelectMany(v => v).Contains(explicitUnmanagedHit, StringComparer.OrdinalIgnoreCase)))
+            if (explicitUnmanagedHit is not null &&
+                (!isAllowedManaged || !ManagedBrowserTokens.Values.SelectMany(v => v).Contains(explicitUnmanagedHit, StringComparer.OrdinalIgnoreCase)))
             {
                 return new ProcessEnforcementDecision(
-                    true,
-                    $"Blocked unmanaged browser ({explicitUnmanagedHit}).");
-            }
-
-            if (config.BrowserHardening.AutoDetectHeuristicBrowsers &&
-                proc.HasEmbeddedBrowserEngine &&
-                !isAllowedManaged &&
-                !IsWindowsSystemExecutablePath(proc.ExecutablePath) &&
-                !(config.WebFilter.AutoTrustSafeWindowsApps && IsSafeMicrosoftInboxWebViewApp(proc, canonicalTokens)) &&
-                MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers, isAllowlist: true) is null)
-            {
-                return new ProcessEnforcementDecision(
-                    true,
-                    $"Blocked disguised/embedded Chromium or Gecko browser ({proc.ProcessName}).");
-            }
-        }
-
-        if (config.BrowserHardening.BlockEmbeddedWebViewApps &&
-            (proc.HasWebView2Engine || proc.HasEmbeddedBrowserEngine) &&
-            !IsWindowsSystemExecutablePath(proc.ExecutablePath))
-        {
-            var isAllowedManaged = IsAuthenticManagedBrowserProcess(proc, config.BrowserHardening.AllowedManagedBrowsers, canonicalTokens);
-            var isApproved = MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers, isAllowlist: true) is not null;
-            var isSafeMicrosoftInboxWebView =
-                config.WebFilter.AutoTrustSafeWindowsApps &&
-                IsSafeMicrosoftInboxWebViewApp(proc, canonicalTokens);
-
-            if (!isAllowedManaged && !isApproved && !isSafeMicrosoftInboxWebView)
-            {
-                return new ProcessEnforcementDecision(
-                    true,
-                    $"Blocked embedded WebView app ({proc.ProcessName}).");
+                    ShouldTerminate: true,
+                    Reason: $"Blocked unmanaged browser ({explicitUnmanagedHit}).",
+                    EventKind: BlockedEventKind.ProcessTerminated,
+                    MatchedRule: ProcessRuleId.Tier3ExplicitUnmanagedBrowser,
+                    ShouldRecordInInbox: true,
+                    IsReversibleViaAllow: false,
+                    DeepLinkSection: "BrowserHardening",
+                    RuleBadge: "Unmanaged Browser");
             }
         }
 
@@ -351,25 +449,37 @@ public static class ProcessPolicyEvaluator
                     tokens.Any(canonicalTokens.Contains))
                 {
                     return new ProcessEnforcementDecision(
-                        true,
-                        $"Blocked disallowed managed browser ({kind} not in AllowedManagedBrowsers).");
+                        ShouldTerminate: true,
+                        Reason: $"Blocked disallowed managed browser ({kind} not in AllowedManagedBrowsers).",
+                        EventKind: BlockedEventKind.ProcessTerminated,
+                        MatchedRule: ProcessRuleId.Tier3ExplicitDisallowedManagedBrowser,
+                        ShouldRecordInInbox: true,
+                        IsReversibleViaAllow: false,
+                        DeepLinkSection: "BrowserHardening",
+                        RuleBadge: "Disallowed Browser");
                 }
             }
         }
 
-        // 4. Daily Allowance Exemption (applies ONLY to distraction App Blocker & Smart Quarantine rules — NEVER skips Step 8 signature checks!).
+        var sigStatus = proc.EffectiveSignatureStatus;
         var allowanceActive = config.AppBlocker.IsAllowanceTemporarilyActive(rawCandidates, localNow) &&
-                              proc.AuthenticodeValid != false;
+                              sigStatus != SignatureVerificationStatus.Tampered;
 
         if (!allowanceActive)
         {
-            // 5. App Blocker: 24/7 Always-Blocked executables.
             if (MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.AlwaysBlockedAppIdentifiers) is { } alwaysHit)
             {
-                return new ProcessEnforcementDecision(true, $"Blocked by 24/7 App Blocker ({alwaysHit}).");
+                return new ProcessEnforcementDecision(
+                    ShouldTerminate: true,
+                    Reason: $"Blocked by 24/7 App Blocker ({alwaysHit}).",
+                    EventKind: BlockedEventKind.ProcessTerminated,
+                    MatchedRule: ProcessRuleId.Tier3ExplicitAlwaysBlocked,
+                    ShouldRecordInInbox: true,
+                    IsReversibleViaAllow: false,
+                    DeepLinkSection: "AppBlocker",
+                    RuleBadge: "Always Blocked");
             }
 
-            // 6. Mixed Services (AppAndWeb / AppOnly) — enforced 24/7.
             foreach (var mixed in config.WebFilter.MixedServiceBlocks)
             {
                 if (!mixed.BlocksApp)
@@ -380,11 +490,18 @@ public static class ProcessPolicyEvaluator
                 var serviceTokens = MixedServiceCatalog.GetAppTokens(mixed.Service);
                 if (MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, serviceTokens) is not null)
                 {
-                    return new ProcessEnforcementDecision(true, $"Blocked Mixed Service app ({mixed.Service}).");
+                    return new ProcessEnforcementDecision(
+                        ShouldTerminate: true,
+                        Reason: $"Blocked Mixed Service app ({mixed.Service}).",
+                        EventKind: BlockedEventKind.ProcessTerminated,
+                        MatchedRule: ProcessRuleId.Tier3ExplicitMixedService,
+                        ShouldRecordInInbox: true,
+                        IsReversibleViaAllow: false,
+                        DeepLinkSection: "WebFilter",
+                        RuleBadge: $"Blocked Service · {mixed.Service}");
                 }
             }
 
-            // 7. Focus Mode / Scheduled App Blocker & Category Pack default apps.
             var focusActive = config.AppBlocker.FocusModeEnabled ||
                               config.AppBlocker.IsLocked(localNow) ||
                               (config.AppBlocker.DailySchedule.IsActive(localNow) &&
@@ -394,7 +511,15 @@ public static class ProcessPolicyEvaluator
             {
                 if (MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.BlockedAppIdentifiers) is { } focusHit)
                 {
-                    return new ProcessEnforcementDecision(true, $"Blocked by Focus/Scheduled App Blocker ({focusHit}).");
+                    return new ProcessEnforcementDecision(
+                        ShouldTerminate: true,
+                        Reason: $"Blocked by Focus/Scheduled App Blocker ({focusHit}).",
+                        EventKind: BlockedEventKind.ProcessTerminated,
+                        MatchedRule: ProcessRuleId.Tier3ExplicitFocusOrSchedule,
+                        ShouldRecordInInbox: true,
+                        IsReversibleViaAllow: false,
+                        DeepLinkSection: "FocusSchedules",
+                        RuleBadge: "Focus / Schedule Block");
                 }
 
                 foreach (var pack in config.WebFilter.EnabledCategoryPacks)
@@ -402,48 +527,549 @@ public static class ProcessPolicyEvaluator
                     var packApps = BlocklistCategoryPackCatalog.GetDefaultAppNames(pack);
                     if (packApps.Count > 0 && MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, packApps) is not null)
                     {
-                        return new ProcessEnforcementDecision(true, $"Blocked by Category Pack app rule ({pack}).");
+                        return new ProcessEnforcementDecision(
+                            ShouldTerminate: true,
+                            Reason: $"Blocked by Category Pack app rule ({pack}).",
+                            EventKind: BlockedEventKind.ProcessTerminated,
+                            MatchedRule: ProcessRuleId.Tier3ExplicitCategoryPack,
+                            ShouldRecordInInbox: true,
+                            IsReversibleViaAllow: false,
+                            DeepLinkSection: "WebFilter",
+                            RuleBadge: $"Category Pack · {pack}");
                     }
                 }
             }
         }
 
-        // 8. Anti-tamper signature check: blocks unsigned or tampered user-space executables when enabled (always runs even during Daily Allowance).
-        if (config.AppBlocker.BlockUnsignedOrTamperedApps &&
-            proc.AuthenticodeValid == false &&
-            !IsWindowsSystemExecutablePath(proc.ExecutablePath) &&
-            !(config.WebFilter.AutoTrustSafeWindowsApps && IsSafeMicrosoftInboxWebViewApp(proc, canonicalTokens)) &&
-            !IsTrustedVmOrClipboardAgentPath(proc.ExecutablePath, canonicalTokens) &&
-            MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers, isAllowlist: true) is null)
+        // =========================================================================
+        // TIER 4: SignatureVerificationStatus.Tampered — ALWAYS BLOCK EVERYWHERE
+        // Overrides Tier 5 folder/publisher trust rules, UnsignedScope, Daily Allowance, and Circuit Breaker.
+        // =========================================================================
+        if (sigStatus == SignatureVerificationStatus.Tampered)
         {
             return new ProcessEnforcementDecision(
-                true,
-                $"Blocked unsigned or tampered executable ({proc.ProcessName}).",
-                BlockedEventKind.TamperAttempt);
+                ShouldTerminate: true,
+                Reason: $"Blocked binary with tampered, revoked, or untrusted digital signature ({proc.ProcessName}).",
+                EventKind: BlockedEventKind.TamperAttempt,
+                MatchedRule: ProcessRuleId.Tier4TamperedSignature,
+                ShouldRecordInInbox: true,
+                IsReversibleViaAllow: false,
+                DeepLinkSection: "AppBlocker",
+                RuleBadge: "Tampered Signature");
         }
 
-        // 9. Smart Quarantine (New App Guard): blocks non-OS user-space apps outside approved baseline.
-        if (!allowanceActive &&
-            config.AppBlocker.NewAppGuard != NewAppGuardMode.Off &&
-            !IsWindowsSystemExecutablePath(proc.ExecutablePath) &&
-            !(config.WebFilter.AutoTrustSafeWindowsApps && IsSafeMicrosoftInboxWebViewApp(proc, canonicalTokens)) &&
-            !IsTrustedVmOrClipboardAgentPath(proc.ExecutablePath, canonicalTokens))
+        // =========================================================================
+        // TIER 5: Unified AppTrustRule Allowlist & Unconditional Tier 6 OS/Hardware Safety Wall
+        // Evaluated ONCE ahead of ALL Tier 6 guards (eliminating rule-shadowing traps).
+        // =========================================================================
+        if (IsExemptFromTier6Guards(proc, canonicalTokens, isTrustedVmGuest))
         {
-            var isApproved = MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers, isAllowlist: true) is not null;
-            var isAllowedManagedBrowser = IsAuthenticManagedBrowserProcess(proc, config.BrowserHardening.AllowedManagedBrowsers, canonicalTokens);
+            return new ProcessEnforcementDecision(
+                ShouldTerminate: false,
+                Reason: null,
+                MatchedRule: ProcessRuleId.Tier0OsSafetyWall);
+        }
 
-            if (!isApproved && !isAllowedManagedBrowser)
+        var (tier5AllowsNewApp, tier5AllowsHeuristicAndWebView, tier5AllowsUnsigned) =
+            EvaluateTier5TrustAllowlist(proc, rawCandidates, canonicalTokens, config);
+
+        // =========================================================================
+        // TIER 6: Scoped Integrity & Behavioral Guards
+        // Demoted cleanly to AuditLearning when Tier 1 Circuit Breaker or 90s boot grace is active.
+        // Every block AND every AuditLearning hit routes into the unified Inbox.
+        // =========================================================================
+
+        // 6a. Heuristic Browser Detection
+        if (config.BrowserHardening.BlockUnmanagedBrowsers &&
+            config.BrowserHardening.AutoDetectHeuristicBrowsers &&
+            proc.HasEmbeddedBrowserEngine &&
+            !isAllowedManaged &&
+            !tier5AllowsHeuristicAndWebView)
+        {
+            if (demoteTier6ToAudit)
             {
                 return new ProcessEnforcementDecision(
-                    true,
-                    $"Blocked by Smart Quarantine ({config.AppBlocker.NewAppGuard}): unapproved app {proc.ProcessName}.",
-                    BlockedEventKind.ProcessTerminated,
-                    ShouldQueuePendingApproval: config.AppBlocker.NewAppGuard == NewAppGuardMode.DelayBeforeLaunch);
+                    ShouldTerminate: false,
+                    Reason: $"[Learning / Safe Mode] Would block disguised/embedded Chromium or Gecko browser ({proc.ProcessName}).",
+                    EventKind: BlockedEventKind.ProcessTerminated,
+                    MatchedRule: ProcessRuleId.Tier6HeuristicBrowser,
+                    IsDryRunAudit: true,
+                    ShouldRecordInInbox: true,
+                    IsReversibleViaAllow: true,
+                    RuleBadge: "Would Block · Learning");
+            }
+
+            return new ProcessEnforcementDecision(
+                ShouldTerminate: true,
+                Reason: $"Blocked disguised/embedded Chromium or Gecko browser ({proc.ProcessName}).",
+                EventKind: BlockedEventKind.ProcessTerminated,
+                MatchedRule: ProcessRuleId.Tier6HeuristicBrowser,
+                ShouldRecordInInbox: true,
+                IsReversibleViaAllow: true,
+                RuleBadge: "Heuristic Browser");
+        }
+
+        // 6b. Embedded WebView App Guard
+        if (config.BrowserHardening.BlockEmbeddedWebViewApps &&
+            (proc.HasWebView2Engine || proc.HasEmbeddedBrowserEngine) &&
+            !isAllowedManaged &&
+            !tier5AllowsHeuristicAndWebView)
+        {
+            if (demoteTier6ToAudit)
+            {
+                return new ProcessEnforcementDecision(
+                    ShouldTerminate: false,
+                    Reason: $"[Learning / Safe Mode] Would block embedded WebView app ({proc.ProcessName}).",
+                    EventKind: BlockedEventKind.ProcessTerminated,
+                    MatchedRule: ProcessRuleId.Tier6EmbeddedWebView,
+                    IsDryRunAudit: true,
+                    ShouldRecordInInbox: true,
+                    IsReversibleViaAllow: true,
+                    RuleBadge: "Would Block · Learning");
+            }
+
+            return new ProcessEnforcementDecision(
+                ShouldTerminate: true,
+                Reason: $"Blocked embedded WebView app ({proc.ProcessName}).",
+                EventKind: BlockedEventKind.ProcessTerminated,
+                MatchedRule: ProcessRuleId.Tier6EmbeddedWebView,
+                ShouldRecordInInbox: true,
+                IsReversibleViaAllow: true,
+                RuleBadge: "WebView");
+        }
+
+        // 6c. Scoped Unsigned Executable Guard (NEVER kills IndeterminateIoError; respects UnsignedScope)
+        var effectiveUnsignedMode = config.AppBlocker.EffectiveUnsignedGuardMode;
+        if (effectiveUnsignedMode != GuardEnforcementMode.Off &&
+            sigStatus == SignatureVerificationStatus.Unsigned &&
+            !tier5AllowsUnsigned &&
+            IsInUnsignedEnforcementScope(proc, config.AppBlocker.UnsignedScope))
+        {
+            var unsignedBadge = BuildUnsignedBadge(proc);
+            if (effectiveUnsignedMode == GuardEnforcementMode.AuditLearning || demoteTier6ToAudit)
+            {
+                return new ProcessEnforcementDecision(
+                    ShouldTerminate: false,
+                    Reason: $"[Learning Mode] Would block unsigned executable ({proc.ProcessName}) — {unsignedBadge}.",
+                    EventKind: BlockedEventKind.TamperAttempt,
+                    MatchedRule: ProcessRuleId.Tier6UnsignedInScope,
+                    IsDryRunAudit: true,
+                    ShouldRecordInInbox: true,
+                    IsReversibleViaAllow: true,
+                    RuleBadge: "Would Block · Learning");
+            }
+
+            return new ProcessEnforcementDecision(
+                ShouldTerminate: true,
+                Reason: $"Blocked unsigned executable ({proc.ProcessName}) — {unsignedBadge}.",
+                EventKind: BlockedEventKind.TamperAttempt,
+                MatchedRule: ProcessRuleId.Tier6UnsignedInScope,
+                ShouldRecordInInbox: true,
+                IsReversibleViaAllow: true,
+                RuleBadge: unsignedBadge);
+        }
+
+        // 6d. Smart Quarantine (New App Guard) — respects Daily Allowance & 3-state GuardEnforcementMode
+        var effectiveNewAppMode = config.AppBlocker.EffectiveNewAppGuardEnforcementMode;
+        if (!allowanceActive &&
+            effectiveNewAppMode != GuardEnforcementMode.Off &&
+            !isAllowedManaged &&
+            !tier5AllowsNewApp)
+        {
+            if (effectiveNewAppMode == GuardEnforcementMode.AuditLearning || demoteTier6ToAudit)
+            {
+                return new ProcessEnforcementDecision(
+                    ShouldTerminate: false,
+                    Reason: $"[Learning Mode] Would quarantine unapproved app ({proc.ProcessName}).",
+                    EventKind: BlockedEventKind.ProcessTerminated,
+                    MatchedRule: ProcessRuleId.Tier6NewAppQuarantine,
+                    IsDryRunAudit: true,
+                    ShouldRecordInInbox: true,
+                    IsReversibleViaAllow: true,
+                    RuleBadge: "Would Block · Learning");
+            }
+
+            return new ProcessEnforcementDecision(
+                ShouldTerminate: true,
+                Reason: $"Blocked by Smart Quarantine ({config.AppBlocker.NewAppGuard}): unapproved app {proc.ProcessName}.",
+                EventKind: BlockedEventKind.ProcessTerminated,
+                ShouldQueuePendingApproval: config.AppBlocker.NewAppGuard == NewAppGuardMode.DelayBeforeLaunch,
+                MatchedRule: ProcessRuleId.Tier6NewAppQuarantine,
+                ShouldRecordInInbox: true,
+                IsReversibleViaAllow: true,
+                RuleBadge: "New App");
+        }
+
+        return new ProcessEnforcementDecision(
+            ShouldTerminate: false,
+            Reason: null,
+            MatchedRule: (tier5AllowsNewApp || tier5AllowsHeuristicAndWebView || tier5AllowsUnsigned)
+                ? ProcessRuleId.Tier5UnifiedTrustAllowlist
+                : ProcessRuleId.None);
+    }
+
+    /// <summary>
+    /// Detects if a trusted app or Inbox entry is shadowed by an explicit Tier 3 rule
+    /// (AlwaysBlocked, MixedService, Focus/Schedule, CategoryPack, or Unmanaged/Disallowed Browser),
+    /// so the UI can warn the user clearly that allowing it in Tier 5 will still be overridden by Tier 3.
+    /// </summary>
+    public static string? DetectTier3ShadowingWarning(
+        ProcessInspectionInfo proc,
+        PolicyConfiguration config,
+        DateTimeOffset localNow)
+    {
+        var rawCandidates = proc.CandidateTokens();
+        if (rawCandidates.Count == 0)
+        {
+            return null;
+        }
+
+        var canonicalTokens = rawCandidates
+            .Select(PolicyConfiguration.CanonicalAppToken)
+            .Where(t => !string.IsNullOrEmpty(t))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        if (MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.AlwaysBlockedAppIdentifiers) is { } alwaysHit)
+        {
+            return $"Shadowed by 24/7 Always-Blocked rule ({alwaysHit}). Remove it from Always-Blocked Apps to allow launches.";
+        }
+
+        foreach (var mixed in config.WebFilter.MixedServiceBlocks)
+        {
+            if (mixed.BlocksApp &&
+                MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, MixedServiceCatalog.GetAppTokens(mixed.Service)) is not null)
+            {
+                return $"Shadowed by Mixed Service app block ({mixed.Service}).";
             }
         }
 
-        return new ProcessEnforcementDecision(false, null);
+        if (MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.BlockedAppIdentifiers) is { } focusHit)
+        {
+            return $"Shadowed by Focus / Scheduled App Blocker rule ({focusHit}) while Focus or Daily Schedule is active.";
+        }
+
+        foreach (var pack in config.WebFilter.EnabledCategoryPacks)
+        {
+            var packApps = BlocklistCategoryPackCatalog.GetDefaultAppNames(pack);
+            if (packApps.Count > 0 && MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, packApps) is not null)
+            {
+                return $"Shadowed by Category Pack ({pack}) during Focus / Schedule sessions.";
+            }
+        }
+
+        if (config.BrowserHardening.BlockUnmanagedBrowsers)
+        {
+            var unmanagedCanonical = config.BrowserHardening.BlockedBrowserNames
+                .Select(PolicyConfiguration.CanonicalAppToken)
+                .Where(t => !string.IsNullOrEmpty(t))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var hit = canonicalTokens.FirstOrDefault(unmanagedCanonical.Contains);
+            if (hit is not null && !IsAuthenticManagedBrowserProcess(proc, config.BrowserHardening.AllowedManagedBrowsers, canonicalTokens))
+            {
+                return $"Shadowed by Unmanaged Browser block ({hit}) in Browser Hardening.";
+            }
+        }
+
+        return null;
     }
+
+    public static bool IsInUnsignedEnforcementScope(ProcessInspectionInfo proc, UnsignedEnforcementScope scope)
+    {
+        if (proc.EffectiveSignatureStatus != SignatureVerificationStatus.Unsigned)
+        {
+            return false;
+        }
+
+        var rawPath = proc.ExecutablePath;
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            return scope == UnsignedEnforcementScope.AllNonSystemPaths;
+        }
+
+        var norm = AppGroupKeyBuilder.NormalizePath(rawPath);
+        var isUnc = norm.StartsWith(@"\\", StringComparison.Ordinal);
+
+        // Spoofed protected OS / CoreGuard process names outside their authentic install/OS root are ALWAYS in scope!
+        var procToken = PolicyConfiguration.CanonicalAppToken(proc.ProcessName);
+        if (PolicyConfiguration.IsProtectedFromBlocking(procToken))
+        {
+            return true;
+        }
+
+        if (scope == UnsignedEnforcementScope.AllNonSystemPaths)
+        {
+            return !IsWindowsSystemExecutablePath(norm);
+        }
+
+        // Fixed OS-volume %ProgramFiles%, %ProgramFiles(x86)%, WindowsApps, and DriverStore\FileRepository
+        // are exempt from Unsigned in Tier 1 & Tier 2 (while Tampered is always caught in Tier 4).
+        if (!isUnc &&
+            proc.DriveKind is not (ProcessDriveKind.Removable or ProcessDriveKind.Remote) &&
+            IsFixedOsProgramOrDriverStorePath(norm))
+        {
+            return false;
+        }
+
+        // Tier 1 triggers: MOTW ZoneId >= 3, Removable USB, Network/UNC share, or high-risk dropper locations.
+        if (proc.MotwZoneId >= 3 ||
+            proc.DriveKind is ProcessDriveKind.Removable or ProcessDriveKind.Remote ||
+            isUnc)
+        {
+            return true;
+        }
+
+        if (IsHighRiskDropperPath(norm))
+        {
+            return true;
+        }
+
+        if (scope == UnsignedEnforcementScope.HighRiskMotwAndUserAppData &&
+            IsUserProfileOrAppDataPath(norm))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    public static string BuildUnsignedBadge(ProcessInspectionInfo proc)
+    {
+        if (proc.DriveKind == ProcessDriveKind.Removable)
+        {
+            return "Unsigned on USB Drive";
+        }
+
+        if (proc.DriveKind == ProcessDriveKind.Remote ||
+            (!string.IsNullOrWhiteSpace(proc.ExecutablePath) &&
+             AppGroupKeyBuilder.NormalizePath(proc.ExecutablePath).StartsWith(@"\\", StringComparison.Ordinal)))
+        {
+            return "Unsigned on Network Share";
+        }
+
+        if (!string.IsNullOrWhiteSpace(proc.ExecutablePath))
+        {
+            var norm = AppGroupKeyBuilder.NormalizePath(proc.ExecutablePath);
+            if (norm.Contains(@"\Downloads\", StringComparison.OrdinalIgnoreCase))
+            {
+                return "Unsigned in Downloads";
+            }
+
+            if (norm.Contains(@"\Desktop\", StringComparison.OrdinalIgnoreCase))
+            {
+                return "Unsigned on Desktop";
+            }
+
+            if (norm.Contains(@"\Temp\", StringComparison.OrdinalIgnoreCase))
+            {
+                return "Unsigned in Temp";
+            }
+
+            if (norm.Contains(@"\Users\Public\", StringComparison.OrdinalIgnoreCase))
+            {
+                return "Unsigned in Public Folder";
+            }
+        }
+
+        if (proc.MotwZoneId >= 3)
+        {
+            return "Unsigned (Internet Download)";
+        }
+
+        return "Unsigned Executable";
+    }
+
+    private static (bool AllowsNewApp, bool AllowsHeuristicAndWebView, bool AllowsUnsigned) EvaluateTier5TrustAllowlist(
+        ProcessInspectionInfo proc,
+        IReadOnlyList<string> rawCandidates,
+        HashSet<string> canonicalTokens,
+        PolicyConfiguration config)
+    {
+        var allowsNewApp = false;
+        var allowsHeuristicAndWebView = false;
+        var allowsUnsigned = false;
+
+        // 1. Evaluate structured Tier 5 AppTrustRules in strict deterministic precedence:
+        //    msix: -> folder: -> pubprod: -> binary:<sha256> -> signer:
+        var rules = config.AppBlocker.AppTrustRules;
+        if (rules.Count > 0)
+        {
+            static int ScopeRank(AppTrustScope s) => s switch
+            {
+                AppTrustScope.MsixPackage => 0,
+                AppTrustScope.InstallFolder => 1,
+                AppTrustScope.PublisherAndProduct => 2,
+                AppTrustScope.ExactBinaryHash => 3,
+                AppTrustScope.PublisherGlobal => 4,
+                _ => 5
+            };
+
+            foreach (var rule in rules.OrderBy(r => ScopeRank(r.Scope)))
+            {
+                if (MatchesAppTrustRule(proc, rule))
+                {
+                    allowsNewApp = true;
+                    if (rule.OverridesHeuristicAndWebView) allowsHeuristicAndWebView = true;
+                    if (rule.OverridesUnsigned) allowsUnsigned = true;
+                }
+            }
+        }
+
+        // 2. Evaluate backward-compatible ApprovedAppIdentifiers allowlist entries.
+        if (config.AppBlocker.ApprovedAppIdentifiers.Count > 0 &&
+            MatchesConfiguredApps(proc, rawCandidates, canonicalTokens, config.AppBlocker.ApprovedAppIdentifiers, isAllowlist: true) is not null)
+        {
+            allowsNewApp = true;
+            allowsHeuristicAndWebView = true;
+            allowsUnsigned = true;
+        }
+
+        return (allowsNewApp, allowsHeuristicAndWebView, allowsUnsigned);
+    }
+
+    public static bool MatchesAppTrustRule(ProcessInspectionInfo proc, AppTrustRule rule)
+    {
+        if (string.IsNullOrWhiteSpace(rule.Value))
+        {
+            return false;
+        }
+
+        var canonical = rule.CanonicalKey;
+        switch (rule.Scope)
+        {
+            case AppTrustScope.MsixPackage:
+            {
+                var targetPfn = canonical.StartsWith("msix:", StringComparison.OrdinalIgnoreCase)
+                    ? canonical["msix:".Length..]
+                    : canonical;
+                var procPfn = AppGroupKeyBuilder.TryResolvePackageFamilyName(proc.PackageFamilyName, proc.ExecutablePath);
+                return !string.IsNullOrWhiteSpace(targetPfn) &&
+                       !string.IsNullOrWhiteSpace(procPfn) &&
+                       string.Equals(procPfn, targetPfn, StringComparison.OrdinalIgnoreCase);
+            }
+
+            case AppTrustScope.InstallFolder:
+            {
+                var targetFolder = canonical.StartsWith("folder:", StringComparison.OrdinalIgnoreCase)
+                    ? canonical["folder:".Length..]
+                    : canonical;
+                // Defense-in-depth hard invariant: NEVER honor folder trust on a shared/broad directory.
+                if (string.IsNullOrWhiteSpace(targetFolder) ||
+                    IsSharedOrBroadDirectory(targetFolder) ||
+                    !AppGroupKeyBuilder.IsSafeInstallFolderRuleValue(targetFolder) ||
+                    string.IsNullOrWhiteSpace(proc.ExecutablePath))
+                {
+                    return false;
+                }
+
+                var procPath = AppGroupKeyBuilder.NormalizePath(proc.ExecutablePath);
+                var folderPrefix = targetFolder.TrimEnd('\\') + @"\";
+                return procPath.StartsWith(folderPrefix, StringComparison.OrdinalIgnoreCase);
+            }
+
+            case AppTrustScope.PublisherAndProduct:
+            {
+                if (proc.EffectiveSignatureStatus != SignatureVerificationStatus.Valid)
+                {
+                    return false;
+                }
+
+                var body = canonical.StartsWith("pubprod:", StringComparison.OrdinalIgnoreCase)
+                    ? canonical["pubprod:".Length..]
+                    : canonical;
+                var sep = body.IndexOf('|');
+                if (sep <= 0 || sep >= body.Length - 1)
+                {
+                    return false;
+                }
+
+                var targetSigner = body[..sep].Trim();
+                var targetProduct = body[(sep + 1)..].Trim();
+                var procSigner = AppGroupKeyBuilder.ExtractSignerCommonName(proc.AuthenticodeSigner);
+                var procProduct = proc.ProductName?.Trim();
+                return !string.IsNullOrWhiteSpace(procSigner) &&
+                       !string.IsNullOrWhiteSpace(procProduct) &&
+                       string.Equals(procSigner, targetSigner, StringComparison.OrdinalIgnoreCase) &&
+                       string.Equals(procProduct, targetProduct, StringComparison.OrdinalIgnoreCase);
+            }
+
+            case AppTrustScope.ExactBinaryHash:
+            {
+                var targetHash = canonical.StartsWith("binary:", StringComparison.OrdinalIgnoreCase)
+                    ? canonical["binary:".Length..]
+                    : canonical;
+                if (targetHash.StartsWith("path:", StringComparison.OrdinalIgnoreCase))
+                {
+                    var targetPath = targetHash["path:".Length..];
+                    return !string.IsNullOrWhiteSpace(proc.ExecutablePath) &&
+                           string.Equals(AppGroupKeyBuilder.NormalizePath(proc.ExecutablePath), targetPath, StringComparison.OrdinalIgnoreCase);
+                }
+
+                return !string.IsNullOrWhiteSpace(targetHash) &&
+                       !string.IsNullOrWhiteSpace(proc.Sha256Hash) &&
+                       string.Equals(proc.Sha256Hash.Trim(), targetHash, StringComparison.OrdinalIgnoreCase);
+            }
+
+            case AppTrustScope.PublisherGlobal:
+            {
+                if (proc.EffectiveSignatureStatus != SignatureVerificationStatus.Valid)
+                {
+                    return false;
+                }
+
+                var targetSigner = canonical.StartsWith("signer:", StringComparison.OrdinalIgnoreCase)
+                    ? canonical["signer:".Length..]
+                    : canonical;
+                var procSigner = AppGroupKeyBuilder.ExtractSignerCommonName(proc.AuthenticodeSigner);
+                return !string.IsNullOrWhiteSpace(targetSigner) &&
+                       !string.IsNullOrWhiteSpace(procSigner) &&
+                       (string.Equals(procSigner, targetSigner, StringComparison.OrdinalIgnoreCase) ||
+                        (proc.AuthenticodeSigner?.Contains(targetSigner, StringComparison.OrdinalIgnoreCase) == true));
+            }
+
+            default:
+                return false;
+        }
+    }
+
+    private static bool IsFixedOsProgramOrDriverStorePath(string normalizedPath) =>
+        IsDrivePrefix(normalizedPath, @":\Program Files\") ||
+        IsDrivePrefix(normalizedPath, @":\Program Files (x86)\") ||
+        IsDrivePrefix(normalizedPath, @":\Program Files\WindowsApps\") ||
+        IsDrivePrefix(normalizedPath, @":\Windows\System32\DriverStore\FileRepository\");
+
+    private static bool IsHighRiskDropperPath(string normalizedPath)
+    {
+        if (normalizedPath.Contains(@"\Temp\", StringComparison.OrdinalIgnoreCase) ||
+            normalizedPath.Contains(@"\Users\Public\", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (normalizedPath.Contains(@"\Users\", StringComparison.OrdinalIgnoreCase))
+        {
+            if (normalizedPath.Contains(@"\Downloads\", StringComparison.OrdinalIgnoreCase) ||
+                normalizedPath.Contains(@"\Desktop\", StringComparison.OrdinalIgnoreCase) ||
+                normalizedPath.Contains(@"\AppData\Local\Temp\", StringComparison.OrdinalIgnoreCase) ||
+                normalizedPath.Contains(@"\AppData\LocalLow\", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        // Writable %SystemRoot% drop zones must ALWAYS be treated as high-risk dropper locations.
+        if (IsUnderWindowsDirectory(normalizedPath, out var winRel) &&
+            WritableSystemRootSubdirs.Any(sub => winRel.StartsWith(sub, StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsUserProfileOrAppDataPath(string normalizedPath) =>
+        normalizedPath.Contains(@"\Users\", StringComparison.OrdinalIgnoreCase) ||
+        normalizedPath.Contains(@"\AppData\Local\", StringComparison.OrdinalIgnoreCase) ||
+        normalizedPath.Contains(@"\AppData\Roaming\", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsAuthenticManagedBrowserProcess(
         ProcessInspectionInfo proc,
@@ -458,18 +1084,18 @@ public static class ProcessPolicyEvaluator
             return false;
         }
 
-        if (proc.AuthenticodeValid == false)
+        var sig = proc.EffectiveSignatureStatus;
+        if (sig is SignatureVerificationStatus.Tampered or SignatureVerificationStatus.Unsigned)
         {
             return false;
         }
 
         if (string.IsNullOrWhiteSpace(proc.ExecutablePath))
         {
-            // Unit-test or in-memory stubs without ExecutablePath match token unless tampered.
-            return proc.AuthenticodeValid != false;
+            return sig != SignatureVerificationStatus.Tampered && sig != SignatureVerificationStatus.Unsigned;
         }
 
-        var norm = proc.ExecutablePath.Trim().Replace('/', '\\');
+        var norm = AppGroupKeyBuilder.NormalizePath(proc.ExecutablePath);
         if (norm.Contains(@"\Temp\", StringComparison.OrdinalIgnoreCase) ||
             norm.Contains(@"\Downloads\", StringComparison.OrdinalIgnoreCase) ||
             norm.Contains(@"\Desktop\", StringComparison.OrdinalIgnoreCase) ||
@@ -488,14 +1114,12 @@ public static class ProcessPolicyEvaluator
         }
 
         // Per-user Chrome/Brave/EdgeWebView installs are allowed only if Authenticode verified.
-        return proc.AuthenticodeValid == true;
+        return sig == SignatureVerificationStatus.Valid;
     }
 
     private static bool IsDrivePrefix(string normalizedPath, string suffix)
     {
-        var p = normalizedPath.StartsWith(@"\\?\", StringComparison.Ordinal)
-            ? normalizedPath[4..]
-            : normalizedPath;
+        var p = AppGroupKeyBuilder.NormalizePath(normalizedPath);
         return p.Length > suffix.Length + 1 &&
                char.ToUpperInvariant(p[0]) == OsSystemDriveLetter &&
                p[1] == ':' &&
@@ -509,13 +1133,12 @@ public static class ProcessPolicyEvaluator
             return true;
         }
 
-        var norm = directoryPath.Trim().Replace('/', '\\');
-        if (norm.StartsWith(@"\\?\", StringComparison.Ordinal))
+        var norm = AppGroupKeyBuilder.NormalizePath(directoryPath).TrimEnd('\\');
+        if (norm.StartsWith(@"\\", StringComparison.Ordinal))
         {
-            norm = norm[4..];
+            return true;
         }
 
-        norm = norm.TrimEnd('\\');
         if (norm.Length <= 2 || (norm.Length == 2 && norm[1] == ':'))
         {
             return true;
@@ -528,19 +1151,19 @@ public static class ProcessPolicyEvaluator
         }
 
         if (rel.Equals(@"\Windows", StringComparison.OrdinalIgnoreCase) ||
-            rel.Equals(@"\Windows\System32", StringComparison.OrdinalIgnoreCase) ||
-            rel.Equals(@"\Windows\SysWOW64", StringComparison.OrdinalIgnoreCase) ||
-            rel.Equals(@"\Windows\Temp", StringComparison.OrdinalIgnoreCase) ||
+            rel.StartsWith(@"\Windows\", StringComparison.OrdinalIgnoreCase) ||
             rel.Equals(@"\Temp", StringComparison.OrdinalIgnoreCase) ||
             rel.Equals(@"\Program Files", StringComparison.OrdinalIgnoreCase) ||
             rel.Equals(@"\Program Files (x86)", StringComparison.OrdinalIgnoreCase) ||
             rel.Equals(@"\Program Files\Common Files", StringComparison.OrdinalIgnoreCase) ||
+            rel.StartsWith(@"\Program Files\Common Files\", StringComparison.OrdinalIgnoreCase) ||
             rel.Equals(@"\Program Files (x86)\Common Files", StringComparison.OrdinalIgnoreCase) ||
+            rel.StartsWith(@"\Program Files (x86)\Common Files\", StringComparison.OrdinalIgnoreCase) ||
+            rel.Equals(@"\Program Files\WindowsApps", StringComparison.OrdinalIgnoreCase) ||
             rel.Equals(@"\ProgramData", StringComparison.OrdinalIgnoreCase) ||
             rel.Equals(@"\Users", StringComparison.OrdinalIgnoreCase) ||
             rel.Equals(@"\Users\Public", StringComparison.OrdinalIgnoreCase) ||
-            rel.Equals(@"\Users\Public\Desktop", StringComparison.OrdinalIgnoreCase) ||
-            rel.Equals(@"\Users\Public\Downloads", StringComparison.OrdinalIgnoreCase))
+            rel.StartsWith(@"\Users\Public\", StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
@@ -554,12 +1177,15 @@ public static class ProcessPolicyEvaluator
                 return true; // C:\Users\<user>
             }
 
-            if (parts.Length == 2 &&
-                parts[1] is var sub &&
+            if (parts[1] is var sub &&
                 (sub.Equals("Downloads", StringComparison.OrdinalIgnoreCase) ||
                  sub.Equals("Desktop", StringComparison.OrdinalIgnoreCase) ||
-                 sub.Equals("Documents", StringComparison.OrdinalIgnoreCase) ||
-                 sub.Equals("AppData", StringComparison.OrdinalIgnoreCase)))
+                 sub.Equals("Documents", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+
+            if (parts.Length == 2 && sub.Equals("AppData", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -567,7 +1193,16 @@ public static class ProcessPolicyEvaluator
             if (parts.Length == 3 &&
                 parts[1].Equals("AppData", StringComparison.OrdinalIgnoreCase) &&
                 (parts[2].Equals("Local", StringComparison.OrdinalIgnoreCase) ||
-                 parts[2].Equals("Roaming", StringComparison.OrdinalIgnoreCase)))
+                 parts[2].Equals("Roaming", StringComparison.OrdinalIgnoreCase) ||
+                 parts[2].Equals("LocalLow", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+
+            if (parts.Length >= 4 &&
+                parts[1].Equals("AppData", StringComparison.OrdinalIgnoreCase) &&
+                parts[2].Equals("Local", StringComparison.OrdinalIgnoreCase) &&
+                parts[3].Equals("Temp", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -575,7 +1210,7 @@ public static class ProcessPolicyEvaluator
             if (parts.Length == 4 &&
                 parts[1].Equals("AppData", StringComparison.OrdinalIgnoreCase) &&
                 parts[2].Equals("Local", StringComparison.OrdinalIgnoreCase) &&
-                parts[3].Equals("Temp", StringComparison.OrdinalIgnoreCase))
+                parts[3].Equals("Programs", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -584,7 +1219,7 @@ public static class ProcessPolicyEvaluator
         return false;
     }
 
-    private static bool IsAuthenticallyProtectedProcess(ProcessInspectionInfo proc)
+    private static bool IsAuthenticallyProtectedProcess(ProcessInspectionInfo proc, IReadOnlySet<string> canonicalTokens)
     {
         var procToken = PolicyConfiguration.CanonicalAppToken(proc.ProcessName);
         if (!PolicyConfiguration.IsProtectedFromBlocking(procToken))
@@ -592,33 +1227,108 @@ public static class ProcessPolicyEvaluator
             return false;
         }
 
-        // Never trust bare ProcessName when ExecutablePath is missing unless ProcessId <= 4 (System/Idle)
-        // or no path check applies in unit tests without paths; on Windows user-mode binaries with missing paths
-        // (e.g. >1024 char path spoofed as explorer.exe) must NOT receive blanket immunity.
         if (string.IsNullOrWhiteSpace(proc.ExecutablePath))
         {
             return proc.ProcessId is > 0 and <= 4;
         }
 
+        var norm = AppGroupKeyBuilder.NormalizePath(proc.ExecutablePath);
+
         // CoreGuard's own binaries are ONLY protected inside Program Files\CoreGuard or the running application's install folder.
-        // Never match arbitrary user directories containing "\CoreGuard\" (prevents trivial folder-name spoofing).
         if (procToken.StartsWith("coreguard", StringComparison.OrdinalIgnoreCase))
         {
-            var norm = proc.ExecutablePath.Trim().Replace('/', '\\');
             var appDir = AppContext.BaseDirectory?.Trim().Replace('/', '\\').TrimEnd('\\');
             return IsDrivePrefix(norm, @":\Program Files\CoreGuard\") ||
                    IsDrivePrefix(norm, @":\Program Files (x86)\CoreGuard\") ||
                    (!string.IsNullOrEmpty(appDir) && norm.StartsWith(appDir + @"\", StringComparison.OrdinalIgnoreCase));
         }
 
-        // Windows OS critical binaries (explorer, svchost, lsass, etc.) are ONLY protected inside %SystemRoot% (excluding Temp/Tasks).
-        return IsWindowsSystemExecutablePath(proc.ExecutablePath);
+        // Real Windows Defender binaries under %ProgramData%\Microsoft\Windows Defender\Platform\<ver>\
+        // MUST carry a valid Microsoft Authenticode signature (tampered/unsigned impostors are NOT protected!).
+        if (DefenderExecutableTokens.Contains(procToken) &&
+            IsDrivePrefix(norm, @":\ProgramData\Microsoft\Windows Defender\Platform\"))
+        {
+            return proc.EffectiveSignatureStatus == SignatureVerificationStatus.Valid &&
+                   (string.IsNullOrWhiteSpace(proc.AuthenticodeSigner) || IsMicrosoftSigner(proc.AuthenticodeSigner));
+        }
+
+        // Windows Touch Keyboard / Handwriting Panel (TabTip.exe) under Common Files\microsoft shared\ink\
+        if (procToken.Equals("tabtip", StringComparison.OrdinalIgnoreCase) &&
+            (IsDrivePrefix(norm, @":\Program Files\Common Files\microsoft shared\ink\") ||
+             IsDrivePrefix(norm, @":\Program Files (x86)\Common Files\microsoft shared\ink\")) &&
+            proc.EffectiveSignatureStatus != SignatureVerificationStatus.Tampered)
+        {
+            return true;
+        }
+
+        // Microsoft Office Click-to-Run service under Common Files\Microsoft Shared\ClickToRun\
+        if (procToken.Equals("officeclicktorun", StringComparison.OrdinalIgnoreCase) &&
+            (IsDrivePrefix(norm, @":\Program Files\Common Files\Microsoft Shared\ClickToRun\") ||
+             IsDrivePrefix(norm, @":\Program Files (x86)\Common Files\Microsoft Shared\ClickToRun\")) &&
+            proc.EffectiveSignatureStatus == SignatureVerificationStatus.Valid &&
+            (string.IsNullOrWhiteSpace(proc.AuthenticodeSigner) || IsMicrosoftSigner(proc.AuthenticodeSigner)))
+        {
+            return true;
+        }
+
+        // Windows OS critical binaries (explorer, svchost, lsass, lsaiso, wudfhost, IMEs, accessibility, etc.)
+        // are ONLY protected inside %SystemRoot% (strictly outside all writable %SystemRoot% drop zones).
+        return IsWindowsSystemExecutablePath(norm);
+    }
+
+    /// <summary>
+    /// Unconditional OS, Microsoft inbox, accessibility, VM guest, and signed OEM hardware safety wall for Tier 6 guards.
+    /// Completely decoupled from WebFilter.AutoTrustSafeWindowsApps (which applies strictly to Keyword Scanner).
+    /// </summary>
+    private static bool IsExemptFromTier6Guards(
+        ProcessInspectionInfo proc,
+        IReadOnlySet<string> canonicalTokens,
+        bool isTrustedVmGuest)
+    {
+        if (isTrustedVmGuest)
+        {
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(proc.ExecutablePath))
+        {
+            return false;
+        }
+
+        var norm = AppGroupKeyBuilder.NormalizePath(proc.ExecutablePath);
+
+        // Authentic %SystemRoot% non-writable executables (including System32, SysWOW64, SystemApps, DriverStore).
+        if (IsWindowsSystemExecutablePath(norm))
+        {
+            return true;
+        }
+
+        // Authentic Microsoft Edge WebView2 runtime under Program Files.
+        if (IsAuthenticEdgeWebView2(proc, canonicalTokens))
+        {
+            return true;
+        }
+
+        // Authentic Microsoft inbox / Store / OneDrive apps (decoupled from AutoTrustSafeWindowsApps!).
+        if (IsSafeMicrosoftInboxApp(proc, canonicalTokens, norm))
+        {
+            return true;
+        }
+
+        // Signed OEM GPU / Audio / Touchpad & VM guest helpers under fixed OS Program Files or DriverStore.
+        if (IsSignedOemHardwareOrVmHelper(proc, norm))
+        {
+            return true;
+        }
+
+        return false;
     }
 
     public static bool NeedsSha256Hashing(PolicyConfiguration config) =>
         config.AppBlocker.AlwaysBlockedAppIdentifiers.Any(IsSha256Rule) ||
         config.AppBlocker.BlockedAppIdentifiers.Any(IsSha256Rule) ||
         config.AppBlocker.ApprovedAppIdentifiers.Any(IsSha256Rule) ||
+        config.AppBlocker.AppTrustRules.Any(r => r.Scope == AppTrustScope.ExactBinaryHash) ||
         config.Shields.OsTamperLocks.ExemptShellAndAdminTokens.Any(IsSha256Rule) ||
         config.Shields.OsTamperLocks.CustomBlockedProcessTokens.Any(IsSha256Rule);
 
@@ -690,8 +1400,9 @@ public static class ProcessPolicyEvaluator
             if (trimmed.StartsWith("signer:", StringComparison.OrdinalIgnoreCase))
             {
                 var targetSigner = trimmed["signer:".Length..].Trim();
+                var sigStatus = proc?.EffectiveSignatureStatus ?? SignatureVerificationStatus.Unknown;
                 if (!string.IsNullOrEmpty(targetSigner) &&
-                    proc?.AuthenticodeValid != false &&
+                    sigStatus is not (SignatureVerificationStatus.Tampered or SignatureVerificationStatus.Unsigned) &&
                     !string.IsNullOrWhiteSpace(proc?.AuthenticodeSigner) &&
                     proc.AuthenticodeSigner.Contains(targetSigner, StringComparison.OrdinalIgnoreCase))
                 {
@@ -704,7 +1415,7 @@ public static class ProcessPolicyEvaluator
             if (trimmed.StartsWith("path:", StringComparison.OrdinalIgnoreCase))
             {
                 var pattern = trimmed["path:".Length..].Trim().Replace('/', '\\');
-                var exePath = proc?.ExecutablePath?.Trim().Replace('/', '\\');
+                var exePath = proc?.ExecutablePath is { Length: > 0 } ep ? AppGroupKeyBuilder.NormalizePath(ep) : null;
                 if (!string.IsNullOrEmpty(pattern) &&
                     !string.IsNullOrEmpty(exePath) &&
                     MatchesWildcardPath(exePath, pattern))
@@ -771,11 +1482,12 @@ public static class ProcessPolicyEvaluator
         var hashMatch = !string.IsNullOrEmpty(sha256) &&
                         !string.IsNullOrWhiteSpace(proc?.Sha256Hash) &&
                         string.Equals(proc.Sha256Hash.Trim(), sha256, StringComparison.OrdinalIgnoreCase);
+        var sigStatus = proc?.EffectiveSignatureStatus ?? SignatureVerificationStatus.Unknown;
         var signerMatch = !string.IsNullOrEmpty(signer) &&
-                          proc?.AuthenticodeValid != false &&
+                          sigStatus is not (SignatureVerificationStatus.Tampered or SignatureVerificationStatus.Unsigned) &&
                           !string.IsNullOrWhiteSpace(proc?.AuthenticodeSigner) &&
                           proc.AuthenticodeSigner.Contains(signer, StringComparison.OrdinalIgnoreCase);
-        var exePath = proc?.ExecutablePath?.Trim().Replace('/', '\\');
+        var exePath = proc?.ExecutablePath is { Length: > 0 } ep ? AppGroupKeyBuilder.NormalizePath(ep) : null;
         var pathMatch = !string.IsNullOrEmpty(pathPattern) &&
                         !string.IsNullOrEmpty(exePath) &&
                         MatchesWildcardPath(exePath, pathPattern);
@@ -853,13 +1565,13 @@ public static class ProcessPolicyEvaluator
             return string.Equals(value, pattern, StringComparison.OrdinalIgnoreCase);
         }
 
-        var regexPattern = "^" + System.Text.RegularExpressions.Regex.Escape(pattern)
+        var regexPattern = "^" + Regex.Escape(pattern)
             .Replace("\\*", ".*")
             .Replace("\\?", ".") + "$";
-        return System.Text.RegularExpressions.Regex.IsMatch(
+        return Regex.IsMatch(
             value,
             regexPattern,
-            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     }
 
     private static ProcessEnforcementDecision? EvaluateCommandLineTamper(
@@ -871,16 +1583,20 @@ public static class ProcessPolicyEvaluator
     {
         var cmd = proc.CommandLine?.Trim() ?? string.Empty;
 
-        // Protect Windows Recovery / WinRE advanced boot menu (shutdown /r /o) when Safe Recovery is active.
         if (config.Shields.ProtectRecoveryAndBootEntryWhenLocked &&
             shieldsLocked &&
             canonicalTokens.Contains("shutdown") &&
-            (System.Text.RegularExpressions.Regex.IsMatch(cmd, @"(?:^|\s)[/-]o(?:\s|$)", System.Text.RegularExpressions.RegexOptions.IgnoreCase)))
+            Regex.IsMatch(cmd, @"(?:^|\s)[/-]o(?:\s|$)", RegexOptions.IgnoreCase))
         {
             return new ProcessEnforcementDecision(
-                true,
-                "Blocked WinRE Advanced Startup reboot (shutdown /o) while Safe Recovery is locked.",
-                BlockedEventKind.TamperAttempt);
+                ShouldTerminate: true,
+                Reason: "Blocked WinRE Advanced Startup reboot (shutdown /o) while Safe Recovery is locked.",
+                EventKind: BlockedEventKind.TamperAttempt,
+                MatchedRule: ProcessRuleId.Tier2ShieldRecoveryEscape,
+                ShouldRecordInInbox: true,
+                IsReversibleViaAllow: false,
+                DeepLinkSection: "Shields",
+                RuleBadge: "Shield Lock · Recovery");
         }
 
         var cliLevel = config.Shields.CliSelfProtectionLevel;
@@ -893,9 +1609,14 @@ public static class ProcessPolicyEvaluator
         if (cliLevel == CliSelfProtectionLevel.Strict && shieldsLocked && isStrictLolBin && !isAllowedDevTool)
         {
             return new ProcessEnforcementDecision(
-                true,
-                $"Blocked strict administrative tool ({proc.ProcessName}).",
-                BlockedEventKind.TamperAttempt);
+                ShouldTerminate: true,
+                Reason: $"Blocked strict administrative tool ({proc.ProcessName}).",
+                EventKind: BlockedEventKind.TamperAttempt,
+                MatchedRule: ProcessRuleId.Tier2ShieldCliTamper,
+                ShouldRecordInInbox: true,
+                IsReversibleViaAllow: false,
+                DeepLinkSection: "Shields",
+                RuleBadge: "Shield Lock · Strict CLI");
         }
 
         if (string.IsNullOrEmpty(cmd))
@@ -922,9 +1643,14 @@ public static class ProcessPolicyEvaluator
              lowerCmd.Contains("icacls", StringComparison.Ordinal)))
         {
             return new ProcessEnforcementDecision(
-                true,
-                $"Blocked CLI tamper attempt targeting CoreGuard ({proc.ProcessName}).",
-                BlockedEventKind.TamperAttempt);
+                ShouldTerminate: true,
+                Reason: $"Blocked CLI tamper attempt targeting CoreGuard ({proc.ProcessName}).",
+                EventKind: BlockedEventKind.TamperAttempt,
+                MatchedRule: ProcessRuleId.Tier2ShieldCliTamper,
+                ShouldRecordInInbox: true,
+                IsReversibleViaAllow: false,
+                DeepLinkSection: "Shields",
+                RuleBadge: "Shield Lock · CLI Tamper");
         }
 
         var isW32TmTamper =
@@ -946,9 +1672,14 @@ public static class ProcessPolicyEvaluator
              lowerCmd.Contains("set-date", StringComparison.Ordinal)))
         {
             return new ProcessEnforcementDecision(
-                true,
-                $"Blocked CLI system clock change ({proc.ProcessName}).",
-                BlockedEventKind.TamperAttempt);
+                ShouldTerminate: true,
+                Reason: $"Blocked CLI system clock change ({proc.ProcessName}).",
+                EventKind: BlockedEventKind.TamperAttempt,
+                MatchedRule: ProcessRuleId.Tier2ShieldCliTamper,
+                ShouldRecordInInbox: true,
+                IsReversibleViaAllow: false,
+                DeepLinkSection: "Shields",
+                RuleBadge: "Shield Lock · Clock");
         }
 
         if (config.Shields.ProtectRecoveryAndBootEntryWhenLocked &&
@@ -957,9 +1688,14 @@ public static class ProcessPolicyEvaluator
              lowerCmd.Contains("reagentc", StringComparison.Ordinal)))
         {
             return new ProcessEnforcementDecision(
-                true,
-                $"Blocked CLI boot/recovery modification ({proc.ProcessName}).",
-                BlockedEventKind.TamperAttempt);
+                ShouldTerminate: true,
+                Reason: $"Blocked CLI boot/recovery modification ({proc.ProcessName}).",
+                EventKind: BlockedEventKind.TamperAttempt,
+                MatchedRule: ProcessRuleId.Tier2ShieldRecoveryEscape,
+                ShouldRecordInInbox: true,
+                IsReversibleViaAllow: false,
+                DeepLinkSection: "Shields",
+                RuleBadge: "Shield Lock · Recovery");
         }
 
         if (lowerCmd.Contains("settingspagevisibility", StringComparison.Ordinal) ||
@@ -971,34 +1707,39 @@ public static class ProcessPolicyEvaluator
             (lowerCmd.Contains("netsh", StringComparison.Ordinal) && lowerCmd.Contains("set dns", StringComparison.Ordinal)))
         {
             return new ProcessEnforcementDecision(
-                true,
-                $"Blocked CLI tamper attempt against protected DNS/browser/hosts settings ({proc.ProcessName}).",
-                BlockedEventKind.TamperAttempt);
+                ShouldTerminate: true,
+                Reason: $"Blocked CLI tamper attempt against protected DNS/browser/hosts settings ({proc.ProcessName}).",
+                EventKind: BlockedEventKind.TamperAttempt,
+                MatchedRule: ProcessRuleId.Tier2ShieldCliTamper,
+                ShouldRecordInInbox: true,
+                IsReversibleViaAllow: false,
+                DeepLinkSection: "Shields",
+                RuleBadge: "Shield Lock · CLI Tamper");
         }
 
         if (cliLevel == CliSelfProtectionLevel.Strict &&
             shieldsLocked &&
             !isAllowedDevTool &&
             (canonicalTokens.Contains("powershell") || canonicalTokens.Contains("pwsh")) &&
-            System.Text.RegularExpressions.Regex.IsMatch(lowerCmd, @"(?:^|\s)-(?:e|en|enc|encodedcommand)\b"))
+            Regex.IsMatch(lowerCmd, @"(?:^|\s)-(?:e|en|enc|encodedcommand)\b"))
         {
             return new ProcessEnforcementDecision(
-                true,
-                "Blocked obfuscated encoded PowerShell command in Strict CLI protection.",
-                BlockedEventKind.TamperAttempt);
+                ShouldTerminate: true,
+                Reason: "Blocked obfuscated encoded PowerShell command in Strict CLI protection.",
+                EventKind: BlockedEventKind.TamperAttempt,
+                MatchedRule: ProcessRuleId.Tier2ShieldCliTamper,
+                ShouldRecordInInbox: true,
+                IsReversibleViaAllow: false,
+                DeepLinkSection: "Shields",
+                RuleBadge: "Shield Lock · Strict CLI");
         }
 
         return null;
     }
 
-    private static bool IsWindowsSystemExecutablePath(string? executablePath)
+    private static bool IsUnderWindowsDirectory(string normalizedPath, out string winRelative)
     {
-        if (string.IsNullOrWhiteSpace(executablePath))
-        {
-            return false;
-        }
-
-        var normalized = executablePath.Trim().Replace('/', '\\');
+        winRelative = string.Empty;
         var winDir = OperatingSystem.IsWindows()
             ? (Environment.GetEnvironmentVariable("SystemRoot") ?? Environment.GetFolderPath(Environment.SpecialFolder.Windows))
             : @"C:\Windows";
@@ -1008,27 +1749,41 @@ public static class ProcessPolicyEvaluator
         }
 
         winDir = winDir.TrimEnd('\\');
-        var matchesWinDir = normalized.StartsWith(winDir + @"\", StringComparison.OrdinalIgnoreCase) ||
-                            IsDrivePrefix(normalized, @":\Windows\");
-        if (!matchesWinDir)
+        if (normalizedPath.StartsWith(winDir + @"\", StringComparison.OrdinalIgnoreCase))
+        {
+            winRelative = normalizedPath[winDir.Length..];
+            return true;
+        }
+
+        if (IsDrivePrefix(normalizedPath, @":\Windows\"))
+        {
+            winRelative = normalizedPath[10..]; // after "X:\Windows"
+            return true;
+        }
+
+        return false;
+    }
+
+    public static bool IsWindowsSystemExecutablePath(string? executablePath)
+    {
+        if (string.IsNullOrWhiteSpace(executablePath))
         {
             return false;
         }
 
-        var winRel = normalized.StartsWith(winDir + @"\", StringComparison.OrdinalIgnoreCase)
-            ? normalized[(winDir.Length)..]
-            : normalized[10..]; // after "X:\Windows"
-
-        // World-writable / user-writable folders inside %SystemRoot% must NEVER be trusted as OS system paths.
-        if (winRel.StartsWith(@"\Temp\", StringComparison.OrdinalIgnoreCase) ||
-            winRel.StartsWith(@"\Tasks\", StringComparison.OrdinalIgnoreCase) ||
-            winRel.StartsWith(@"\Tracing\", StringComparison.OrdinalIgnoreCase) ||
-            winRel.StartsWith(@"\Debug\", StringComparison.OrdinalIgnoreCase) ||
-            winRel.StartsWith(@"\System32\Tasks\", StringComparison.OrdinalIgnoreCase) ||
-            winRel.StartsWith(@"\System32\spool\drivers\color\", StringComparison.OrdinalIgnoreCase) ||
-            winRel.StartsWith(@"\Registration\CRMLog\", StringComparison.OrdinalIgnoreCase))
+        var normalized = AppGroupKeyBuilder.NormalizePath(executablePath);
+        if (!IsUnderWindowsDirectory(normalized, out var winRel))
         {
             return false;
+        }
+
+        // World-writable / user-writable folders inside %SystemRoot% must NEVER be trusted as OS system paths.
+        foreach (var writableSubdir in WritableSystemRootSubdirs)
+        {
+            if (winRel.StartsWith(writableSubdir, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
         }
 
         return true;
@@ -1037,34 +1792,28 @@ public static class ProcessPolicyEvaluator
     private static bool IsAuthenticEdgeWebView2(ProcessInspectionInfo proc, IReadOnlySet<string> canonicalTokens)
     {
         if (string.IsNullOrWhiteSpace(proc.ExecutablePath) ||
-            proc.AuthenticodeValid == false ||
+            proc.EffectiveSignatureStatus is SignatureVerificationStatus.Tampered or SignatureVerificationStatus.Unsigned ||
             !canonicalTokens.Contains("msedgewebview2"))
         {
             return false;
         }
 
-        var normalized = proc.ExecutablePath.Trim().Replace('/', '\\');
+        var normalized = AppGroupKeyBuilder.NormalizePath(proc.ExecutablePath);
         return (IsDrivePrefix(normalized, @":\Program Files\Microsoft\") ||
                 IsDrivePrefix(normalized, @":\Program Files (x86)\Microsoft\")) &&
                normalized.Contains(@"\Microsoft\EdgeWebView\", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool IsSafeMicrosoftInboxWebViewApp(
+    private static bool IsMicrosoftSigner(string? signer) =>
+        !string.IsNullOrWhiteSpace(signer) &&
+        (signer.Contains("Microsoft Corporation", StringComparison.OrdinalIgnoreCase) ||
+         signer.Contains("Microsoft Windows", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsSafeMicrosoftInboxApp(
         ProcessInspectionInfo proc,
-        IReadOnlySet<string> canonicalTokens)
+        IReadOnlySet<string> canonicalTokens,
+        string normalized)
     {
-        if (string.IsNullOrWhiteSpace(proc.ExecutablePath))
-        {
-            return false;
-        }
-
-        // Authentic Edge WebView2 runtime under Program Files can carry ProductName = "Microsoft Edge"
-        // (matching ManagedBrowserTokens); exempt it before checking isKnownBrowser so Single-Browser Mode doesn't kill it.
-        if (IsAuthenticEdgeWebView2(proc, canonicalTokens))
-        {
-            return true;
-        }
-
         var isKnownBrowser = ManagedBrowserTokens.Values
             .SelectMany(v => v)
             .Any(canonicalTokens.Contains);
@@ -1073,7 +1822,6 @@ public static class ProcessPolicyEvaluator
             return false;
         }
 
-        var normalized = proc.ExecutablePath.Trim().Replace('/', '\\');
         const string windowsAppsPrefixSuffix = @":\Program Files\WindowsApps\";
         var inWindowsApps = IsDrivePrefix(normalized, windowsAppsPrefixSuffix);
         var inMicrosoftProgramFiles =
@@ -1082,31 +1830,13 @@ public static class ProcessPolicyEvaluator
         var inLocalMicrosoftOneDrive =
             normalized.Contains(@"\AppData\Local\Microsoft\OneDrive\", StringComparison.OrdinalIgnoreCase);
 
-        // Windows 10/11 C:\Windows\SystemApps\ (SearchHost, StartMenuExperienceHost, ShellHost, LockApp, etc.)
-        if (IsWindowsSystemExecutablePath(normalized) &&
-            normalized.Contains(@"\SystemApps\", StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        // Authentic Microsoft Edge WebView2 runtime under Program Files (used by Start Menu, Widgets, Lock Screen, Office)
-        if (inMicrosoftProgramFiles &&
-            normalized.Contains(@"\Microsoft\EdgeWebView\", StringComparison.OrdinalIgnoreCase) &&
-            canonicalTokens.Contains("msedgewebview2") &&
-            proc.AuthenticodeValid != false)
-        {
-            return true;
-        }
-
         if (!inWindowsApps && !inMicrosoftProgramFiles && !inLocalMicrosoftOneDrive)
         {
             return false;
         }
 
-        if (proc.AuthenticodeValid == true &&
-            !string.IsNullOrWhiteSpace(proc.AuthenticodeSigner) &&
-            (proc.AuthenticodeSigner.Contains("Microsoft Corporation", StringComparison.OrdinalIgnoreCase) ||
-             proc.AuthenticodeSigner.Contains("Microsoft Windows", StringComparison.OrdinalIgnoreCase)))
+        if (proc.EffectiveSignatureStatus == SignatureVerificationStatus.Valid &&
+            IsMicrosoftSigner(proc.AuthenticodeSigner))
         {
             if (!inLocalMicrosoftOneDrive ||
                 canonicalTokens.Overlaps(["onedrive", "onedrivesyncservice", "onedrivestandaloneupdater", "filecoauth"]))
@@ -1130,10 +1860,10 @@ public static class ProcessPolicyEvaluator
             var isMicrosoftPackage =
                 familyOrFolder.StartsWith("Microsoft.", StringComparison.OrdinalIgnoreCase) ||
                 familyOrFolder.StartsWith("MicrosoftWindows.", StringComparison.OrdinalIgnoreCase) ||
-                familyOrFolder.StartsWith("MicrosoftCorporationII.", StringComparison.OrdinalIgnoreCase);
-            var hasMicrosoftPublisherHash =
-                familyOrFolder.Contains("_8wekyb3d8bbwe", StringComparison.OrdinalIgnoreCase) ||
-                familyOrFolder.Contains("_cw5n1h2txyewy", StringComparison.OrdinalIgnoreCase);
+                familyOrFolder.StartsWith("MicrosoftCorporationII.", StringComparison.OrdinalIgnoreCase) ||
+                familyOrFolder.StartsWith("Windows.", StringComparison.OrdinalIgnoreCase);
+            var hasMicrosoftPublisherHash = TrustedMicrosoftStorePublisherHashes.Any(h =>
+                familyOrFolder.Contains(h, StringComparison.OrdinalIgnoreCase));
 
             if (isMicrosoftPackage && hasMicrosoftPublisherHash)
             {
@@ -1142,6 +1872,27 @@ public static class ProcessPolicyEvaluator
         }
 
         return false;
+    }
+
+    private static bool IsSignedOemHardwareOrVmHelper(ProcessInspectionInfo proc, string normalized)
+    {
+        if (proc.EffectiveSignatureStatus != SignatureVerificationStatus.Valid ||
+            string.IsNullOrWhiteSpace(proc.AuthenticodeSigner))
+        {
+            return false;
+        }
+
+        var inTrustedInstallRoot =
+            IsDrivePrefix(normalized, @":\Program Files\") ||
+            IsDrivePrefix(normalized, @":\Program Files (x86)\") ||
+            IsDrivePrefix(normalized, @":\Windows\System32\DriverStore\FileRepository\");
+        if (!inTrustedInstallRoot)
+        {
+            return false;
+        }
+
+        return TrustedOemHardwareSigners.Any(s =>
+            proc.AuthenticodeSigner.Contains(s, StringComparison.OrdinalIgnoreCase));
     }
 
     private static bool IsTrustedVmOrClipboardAgentPath(
@@ -1153,26 +1904,25 @@ public static class ProcessPolicyEvaluator
             return false;
         }
 
-        var normalized = executablePath.Trim().Replace('/', '\\');
-        var underAdminProgramFiles =
-            ((IsDrivePrefix(normalized, @":\Program Files\SPICE Guest Tools\") ||
-              IsDrivePrefix(normalized, @":\Program Files (x86)\SPICE Guest Tools\") ||
-              IsDrivePrefix(normalized, @":\Program Files\UTM Guest Tools\") ||
-              IsDrivePrefix(normalized, @":\Program Files (x86)\UTM Guest Tools\")) &&
-             canonicalTokens.Overlaps(["vdagent", "vdservice"])) ||
-            ((IsDrivePrefix(normalized, @":\Program Files\SPICE webdavd\") ||
-              IsDrivePrefix(normalized, @":\Program Files (x86)\SPICE webdavd\")) &&
-             canonicalTokens.Overlaps(["spice-webdavd", "spicewebdavd"])) ||
-            ((IsDrivePrefix(normalized, @":\Program Files\Virtio-Win\") ||
-              IsDrivePrefix(normalized, @":\Program Files\Qemu-ga\")) &&
-             canonicalTokens.Overlaps(["qemu-ga", "qemuga", "vdagent", "vdservice"])) ||
-            (IsDrivePrefix(normalized, @":\Program Files\VMware\VMware Tools\") &&
-             canonicalTokens.Contains("vmtoolsd")) ||
-            (IsDrivePrefix(normalized, @":\Program Files\Oracle\VirtualBox Guest Additions\") &&
-             canonicalTokens.Overlaps(["vboxtray", "vboxservice"])) ||
-            (IsDrivePrefix(normalized, @":\Program Files\Parallels\Parallels Tools\") &&
-             canonicalTokens.Overlaps(["prl_cc", "prl_tools", "prlcc", "prltools"]));
-
-        return underAdminProgramFiles;
+        var normalized = AppGroupKeyBuilder.NormalizePath(executablePath);
+        return ((IsDrivePrefix(normalized, @":\Program Files\SPICE Guest Tools\") ||
+                 IsDrivePrefix(normalized, @":\Program Files (x86)\SPICE Guest Tools\") ||
+                 IsDrivePrefix(normalized, @":\Program Files\UTM Guest Tools\") ||
+                 IsDrivePrefix(normalized, @":\Program Files (x86)\UTM Guest Tools\")) &&
+                canonicalTokens.Overlaps(["vdagent", "vdservice"])) ||
+               ((IsDrivePrefix(normalized, @":\Program Files\SPICE webdavd\") ||
+                 IsDrivePrefix(normalized, @":\Program Files (x86)\SPICE webdavd\")) &&
+                canonicalTokens.Overlaps(["spice-webdavd", "spicewebdavd"])) ||
+               ((IsDrivePrefix(normalized, @":\Program Files\Virtio-Win\") ||
+                 IsDrivePrefix(normalized, @":\Program Files\Qemu-ga\")) &&
+                canonicalTokens.Overlaps(["qemu-ga", "qemuga", "vdagent", "vdservice"])) ||
+               ((IsDrivePrefix(normalized, @":\Program Files\VMware\VMware Tools\") ||
+                 IsDrivePrefix(normalized, @":\Program Files (x86)\VMware\VMware Tools\")) &&
+                canonicalTokens.Overlaps(["vmtoolsd", "vmwareuser", "vmwaretray", "vm3dservice"])) ||
+               (IsDrivePrefix(normalized, @":\Program Files\Oracle\VirtualBox Guest Additions\") &&
+                canonicalTokens.Overlaps(["vboxtray", "vboxservice"])) ||
+               ((IsDrivePrefix(normalized, @":\Program Files\Parallels\Parallels Tools\") ||
+                 IsDrivePrefix(normalized, @":\Program Files (x86)\Parallels\Parallels Tools\")) &&
+                canonicalTokens.Overlaps(["prl_cc", "prl_tools", "prlcc", "prltools", "prl_tools_service", "prltoolsservice"]));
     }
 }

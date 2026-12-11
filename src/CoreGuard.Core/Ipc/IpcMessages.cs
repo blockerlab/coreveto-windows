@@ -1,4 +1,5 @@
 using CoreGuard.Core.Models;
+using CoreGuard.Core.Processes;
 
 namespace CoreGuard.Core.Ipc;
 
@@ -55,7 +56,13 @@ public enum IpcCommandType
     EvaluateUrlWithRemote,
     CheckForUpdates,
     InstallVerifiedUpdate,
-    InstallOfflineVerifiedUpdate
+    InstallOfflineVerifiedUpdate,
+    ApproveInboxApp,
+    DismissInboxApp,
+    RearmBootCircuitBreaker,
+    ScanSystemBaseline,
+    ApplyBaselineTrustRules,
+    RemoveAppTrustRule
 }
 
 public sealed record SubmitGenericChangeDto(
@@ -102,7 +109,33 @@ public sealed record AppBlockerUpdateDto(
     IReadOnlyList<string> BlockedAppIdentifiers,
     IReadOnlyList<string> ApprovedAppIdentifiers,
     bool FocusModeEnabled,
-    bool BlockUnsignedOrTamperedApps = false);
+    bool BlockUnsignedOrTamperedApps = false,
+    GuardEnforcementMode? UnsignedGuardMode = null,
+    UnsignedEnforcementScope? UnsignedScope = null,
+    GuardEnforcementMode? NewAppGuardEnforcementMode = null,
+    AuditLearningWindowPreset? LearningWindowPreset = null,
+    IReadOnlyList<AppTrustRule>? AppTrustRules = null);
+
+public sealed record ApproveInboxAppDto(
+    string GroupKey,
+    AppTrustScope Scope,
+    bool ConfirmedMegaPublisher = false);
+
+public sealed record ApplyBaselineTrustRulesDto(
+    IReadOnlyList<AppTrustRule> Rules,
+    GuardEnforcementMode? TargetUnsignedMode = null,
+    GuardEnforcementMode? TargetNewAppMode = null,
+    NewAppGuardMode? TargetNewAppGuard = null,
+    UnsignedEnforcementScope? TargetUnsignedScope = null,
+    AuditLearningWindowPreset? LearningWindowPreset = null);
+
+public sealed record SystemBaselineScanResultDto(
+    IReadOnlyList<BaselineAppCandidate> Candidates,
+    int ServicesScanned,
+    int MsixScanned,
+    int ProgramFilesScanned,
+    int ScheduledTasksScanned,
+    DateTimeOffset ScannedAtUtc);
 
 public sealed record ShieldsCoreUpdateDto(
     bool ServiceDaclHardeningEnabled,
@@ -184,4 +217,8 @@ public sealed record ServiceStatusSnapshot(
     DateTimeOffset? LastUpdateCheckUtc = null,
     string? UpdateState = null,
     string? UpdateStatusMessage = null,
-    long RemoteKeywordsVersion = 0);
+    long RemoteKeywordsVersion = 0,
+    bool BootCircuitBreakerTripped = false,
+    string? BootCircuitBreakerReason = null,
+    bool BootGraceWindowActive = false,
+    int InboxAppCount = 0);
