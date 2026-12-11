@@ -8,9 +8,12 @@ using Windows.Win32.System.Diagnostics.Etw;
 
 namespace CoreGuard.Service.Processes;
 
+public readonly record struct EtwProcessEvent(int ProcessId, int ParentProcessId, bool IsStart);
+
 /// <summary>
 /// Real-time Session 0 kernel ETW consumer subscribing to Microsoft-Windows-Kernel-Process
-/// ProcessStart events so newly spawned executables are evaluated in &lt;5ms instead of waiting up to 1s.
+/// ProcessStart and ProcessStop events so newly spawned executables are evaluated in &lt;5ms with
+/// exact ParentProcessId captured before short-lived parents exit, and shell crash loops are detected immediately.
 /// Gracefully degrades on unsupported hosts so the 1s Process Enforcer continues undisturbed.
 /// </summary>
 public sealed class EtwProcessStartMonitor : IDisposable
@@ -23,6 +26,7 @@ public sealed class EtwProcessStartMonitor : IDisposable
     private const ulong KeywordProcess = 0x10;
     private const byte TraceLevelInformation = 4;
     private const ushort ProcessStartEventId = 1;
+    private const ushort ProcessStopEventId = 2;
     private const uint EventControlCodeEnableProvider = 1;
 
     private static readonly Guid MicrosoftWindowsKernelProcessProvider = new("22FB2CD6-0E7B-422B-A0C7-2FAD1FD0E716");
@@ -31,7 +35,7 @@ public sealed class EtwProcessStartMonitor : IDisposable
     private static EtwProcessStartMonitor? s_activeInstance;
 
     private readonly ILogger<EtwProcessStartMonitor> _logger;
-    private readonly Channel<int> _newPidChannel = Channel.CreateBounded<int>(new BoundedChannelOptions(4096)
+    private readonly Channel<EtwProcessEvent> _eventChannel = Channel.CreateBounded<EtwProcessEvent>(new BoundedChannelOptions(8192)
     {
         FullMode = BoundedChannelFullMode.DropOldest,
         SingleReader = true,
@@ -50,7 +54,7 @@ public sealed class EtwProcessStartMonitor : IDisposable
     }
 
     public bool IsActive => Volatile.Read(ref _isActive) == 1;
-    public ChannelReader<int> NewProcessIds => _newPidChannel.Reader;
+    public ChannelReader<EtwProcessEvent> ProcessEvents => _eventChannel.Reader;
 
     public void Start(CancellationToken stoppingToken)
     {
@@ -224,7 +228,8 @@ public sealed class EtwProcessStartMonitor : IDisposable
             return;
         }
 
-        if (eventRecord->EventHeader.EventDescriptor.Id != ProcessStartEventId ||
+        var eventId = eventRecord->EventHeader.EventDescriptor.Id;
+        if ((eventId != ProcessStartEventId && eventId != ProcessStopEventId) ||
             eventRecord->UserData is null ||
             eventRecord->UserDataLength < sizeof(uint))
         {
@@ -237,7 +242,24 @@ public sealed class EtwProcessStartMonitor : IDisposable
             return;
         }
 
-        instance._newPidChannel.Writer.TryWrite((int)pid);
+        if (eventId == ProcessStartEventId)
+        {
+            // Microsoft-Windows-Kernel-Process Event ID 1 layout:
+            // offset 0: uint ProcessID, offset 4: ulong CreateTime, offset 12: uint ParentProcessID
+            uint parentPid = eventRecord->UserDataLength >= 16
+                ? *(uint*)((byte*)eventRecord->UserData + 12)
+                : eventRecord->EventHeader.ProcessId;
+            if (parentPid == 0 || parentPid == pid)
+            {
+                parentPid = eventRecord->EventHeader.ProcessId;
+            }
+
+            instance._eventChannel.Writer.TryWrite(new EtwProcessEvent((int)pid, (int)parentPid, IsStart: true));
+        }
+        else
+        {
+            instance._eventChannel.Writer.TryWrite(new EtwProcessEvent((int)pid, 0, IsStart: false));
+        }
     }
 
     private unsafe void StopExistingSessionByName()
@@ -326,7 +348,7 @@ public sealed class EtwProcessStartMonitor : IDisposable
         Volatile.Write(ref _isActive, 0);
         StopSession();
         CloseTraceHandle();
-        _newPidChannel.Writer.TryComplete();
+        _eventChannel.Writer.TryComplete();
         if (ReferenceEquals(s_activeInstance, this))
         {
             s_activeInstance = null;

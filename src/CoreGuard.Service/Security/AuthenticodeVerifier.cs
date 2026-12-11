@@ -1,17 +1,27 @@
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Xml.Linq;
+using CoreGuard.Core.Processes;
 
 namespace CoreGuard.Service.Security;
 
 public sealed record AuthenticodeCheckResult(
-    bool IsValidSignature,
+    SignatureVerificationStatus Status,
     string? SignerSubject,
-    string? ThumbprintSha1);
+    string? ThumbprintSha1,
+    int Win32TrustError = 0,
+    string? VerificationSource = null)
+{
+    public bool IsValidSignature => Status == SignatureVerificationStatus.Valid;
+}
 
 /// <summary>
-/// Native Win32 WinVerifyTrust Authenticode verifier (cache-only URL retrieval, zero network stalls).
-/// Detects unsigned or binary-tampered executables even when PE VersionInfo or SHA-256 blocklists are evaded.
+/// Native Win32 WinVerifyTrust Authenticode, multi-catalog Windows Security Catalog, and real MSIX
+/// AppxSignature.p7x + AppxBlockMap.xml verifier (cache-only URL retrieval, zero network stalls).
+/// Produces a 4-state SignatureVerificationStatus (Valid, Unsigned, Tampered, IndeterminateIoError)
+/// so sharing violations or PPL ACCESS_DENIED never trigger false kills.
 /// </summary>
 public sealed class AuthenticodeVerifier
 {
@@ -24,15 +34,48 @@ public sealed class AuthenticodeVerifier
     private const uint WtdCacheOnlyUrlRetrieval = 0x00001000;
     private const uint WtdRevocationCheckNone = 0x00000010;
 
+    // Common WinVerifyTrust / Win32 HRESULT constants
+    private const int TrustENoSignature = unchecked((int)0x800B0100);
+    private const int TrustESubjectFormUnknown = unchecked((int)0x800B0003);
+    private const int TrustEProviderUnknown = unchecked((int)0x800B0001);
+    private const int TrustEBadDigest = unchecked((int)0x80096010);
+    private const int TrustEExplicitDistrust = unchecked((int)0x800B0111);
+    private const int TrustESubjectNotTrusted = unchecked((int)0x800B0004);
+    private const int TrustEFail = unchecked((int)0x800B010B);
+    private const int TrustECounterSigner = unchecked((int)0x80096003);
+    private const int CertERevoked = unchecked((int)0x800B010C);
+    private const int CertEUntrustedRoot = unchecked((int)0x800B0109);
+    private const int CertEUntrustedTestRoot = unchecked((int)0x800B010D);
+    private const int CertEChaining = unchecked((int)0x800B010A);
+    private const int CertEMalformed = unchecked((int)0x800B0108);
+    private const int CertEWrongUsage = unchecked((int)0x800B0110);
+    private const int CryptESecuritySettings = unchecked((int)0x80092026);
+    private const int DigSigECrypto = unchecked((int)0x800B0008);
+
+    private const int Win32ErrorAccessDenied = 5;
+    private const int Win32ErrorSharingViolation = 32;
+    private const int Win32ErrorLockViolation = 33;
+    private const int HResultAccessDenied = unchecked((int)0x80070005);
+    private const int HResultSharingViolation = unchecked((int)0x80070020);
+    private const int HResultLockViolation = unchecked((int)0x80070021);
+    private const int HResultFileNotFound = unchecked((int)0x80070002);
+    private const int HResultPathNotFound = unchecked((int)0x80070003);
+    private const int CryptEFileError = unchecked((int)0x80092003);
+
+    private const int AppxBlockSizeBytes = 65_536;
+    private const long MaxVerifiableMsixExeBytes = 512L * 1024 * 1024;
+
     private static readonly Guid WintrustActionGenericVerifyV2 = new("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
+    private static readonly byte[] PkcxMagic = [(byte)'P', (byte)'K', (byte)'C', (byte)'X'];
+    private static readonly byte[] Pk7xMagic = [(byte)'P', (byte)'K', (byte)'7', (byte)'X'];
 
-    private readonly ConcurrentDictionary<(string Path, long LastWriteTicks, long FileLength), AuthenticodeCheckResult> _cache = new();
+    private readonly ConcurrentDictionary<(string Path, long LastWriteTicks, long FileLength, string Pfn), AuthenticodeCheckResult> _cache = new();
 
-    public AuthenticodeCheckResult VerifyFile(string executablePath)
+    public AuthenticodeCheckResult VerifyFile(string executablePath, string? packageFamilyName = null)
     {
         if (string.IsNullOrWhiteSpace(executablePath))
         {
-            return new AuthenticodeCheckResult(false, null, null);
+            return new AuthenticodeCheckResult(SignatureVerificationStatus.Unknown, null, null);
         }
 
         try
@@ -41,28 +84,43 @@ public sealed class AuthenticodeVerifier
             var info = new FileInfo(normalizedInput);
             if (!info.Exists)
             {
-                return new AuthenticodeCheckResult(false, null, null);
+                return new AuthenticodeCheckResult(SignatureVerificationStatus.IndeterminateIoError, null, null, HResultFileNotFound, "FileNotFound");
             }
 
             var ioFullPath = NormalizeLongIoPath(info.FullName);
-            var key = (ioFullPath, info.LastWriteTimeUtc.Ticks, info.Length);
+            var pfnKey = packageFamilyName?.Trim() ?? string.Empty;
+            var key = (ioFullPath, info.LastWriteTimeUtc.Ticks, info.Length, pfnKey);
             if (_cache.TryGetValue(key, out var cached))
             {
                 return cached;
             }
 
-            var result = VerifyFileUncached(ioFullPath);
-            if (_cache.Count >= 4096)
+            var result = VerifyFileUncached(ioFullPath, info.FullName, packageFamilyName);
+
+            // NEVER cache transient I/O errors so async retry re-evaluates cleanly once the lock clears.
+            if (result.Status != SignatureVerificationStatus.IndeterminateIoError)
             {
-                _cache.Clear();
+                if (_cache.Count >= 4096)
+                {
+                    _cache.Clear();
+                }
+
+                _cache[key] = result;
             }
 
-            _cache[key] = result;
             return result;
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            return new AuthenticodeCheckResult(SignatureVerificationStatus.IndeterminateIoError, null, null, ex.HResult, "AccessDenied");
+        }
+        catch (IOException ex)
+        {
+            return new AuthenticodeCheckResult(SignatureVerificationStatus.IndeterminateIoError, null, null, ex.HResult, "IoError");
         }
         catch (Exception)
         {
-            return new AuthenticodeCheckResult(false, null, null);
+            return new AuthenticodeCheckResult(SignatureVerificationStatus.IndeterminateIoError, null, null, 0, "UnexpectedError");
         }
     }
 
@@ -71,13 +129,71 @@ public sealed class AuthenticodeVerifier
             ? @"\\?\" + path
             : path;
 
-    private static AuthenticodeCheckResult VerifyFileUncached(string fullPath)
+    private static bool IsIoOrAccessError(int hrOrWin32) =>
+        hrOrWin32 is Win32ErrorAccessDenied or Win32ErrorSharingViolation or Win32ErrorLockViolation
+            or HResultAccessDenied or HResultSharingViolation or HResultLockViolation
+            or HResultFileNotFound or HResultPathNotFound or CryptEFileError;
+
+    private static bool IsTamperedOrUntrustedTrustError(int status) =>
+        status is TrustEBadDigest or TrustEExplicitDistrust or TrustESubjectNotTrusted or TrustEFail
+            or TrustECounterSigner or CertERevoked or CertEUntrustedRoot or CertEUntrustedTestRoot
+            or CertEChaining or CertEMalformed or CertEWrongUsage or CryptESecuritySettings or DigSigECrypto;
+
+    private static AuthenticodeCheckResult VerifyFileUncached(string ioFullPath, string displayFullPath, string? packageFamilyName)
     {
         if (!OperatingSystem.IsWindows())
         {
-            return new AuthenticodeCheckResult(false, null, null);
+            return new AuthenticodeCheckResult(SignatureVerificationStatus.Unknown, null, null);
         }
 
+        // Probe file readability first with FileShare.ReadWrite | FileShare.Delete so sharing violations
+        // or PPL ACCESS_DENIED are cleanly classified as IndeterminateIoError before WinVerifyTrust runs.
+        try
+        {
+            using var probe = new FileStream(ioFullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            return new AuthenticodeCheckResult(SignatureVerificationStatus.IndeterminateIoError, null, null, ex.HResult, "AccessDenied");
+        }
+        catch (IOException ex)
+        {
+            return new AuthenticodeCheckResult(SignatureVerificationStatus.IndeterminateIoError, null, null, ex.HResult, "SharingOrIoError");
+        }
+
+        // 1. Embedded PE Authenticode check via WinVerifyTrust.
+        var peResult = VerifyEmbeddedWinVerifyTrust(ioFullPath, "PE Authenticode");
+        if (peResult.Status is SignatureVerificationStatus.Valid or SignatureVerificationStatus.Tampered or SignatureVerificationStatus.IndeterminateIoError)
+        {
+            return peResult;
+        }
+
+        // 2. Windows Security Catalog fallback (SHA-256 catalogs first, then SHA-1).
+        var sha256Cat = VerifyViaSecurityCatalog(ioFullPath, "SHA256");
+        if (sha256Cat.Status is SignatureVerificationStatus.Valid or SignatureVerificationStatus.Tampered or SignatureVerificationStatus.IndeterminateIoError)
+        {
+            return sha256Cat;
+        }
+
+        var sha1Cat = VerifyViaSecurityCatalog(ioFullPath, null);
+        if (sha1Cat.Status is SignatureVerificationStatus.Valid or SignatureVerificationStatus.Tampered or SignatureVerificationStatus.IndeterminateIoError)
+        {
+            return sha1Cat;
+        }
+
+        // 3. Real MSIX AppxSignature.p7x + AppxBlockMap.xml cryptographic verification
+        //    (strictly inside immutable OS-volume %ProgramFiles%\WindowsApps\<pkg>\).
+        var msixResult = VerifyMsixPackageSignature(displayFullPath, packageFamilyName);
+        if (msixResult is not null)
+        {
+            return msixResult;
+        }
+
+        return new AuthenticodeCheckResult(SignatureVerificationStatus.Unsigned, null, null, TrustENoSignature, "Unsigned");
+    }
+
+    private static AuthenticodeCheckResult VerifyEmbeddedWinVerifyTrust(string ioFullPath, string sourceLabel)
+    {
         var fileInfoPtr = nint.Zero;
         var data = new WINTRUST_DATA();
         var actionGuid = WintrustActionGenericVerifyV2;
@@ -88,7 +204,7 @@ public sealed class AuthenticodeVerifier
             var fileInfo = new WINTRUST_FILE_INFO
             {
                 cbStruct = (uint)Marshal.SizeOf<WINTRUST_FILE_INFO>(),
-                pcwszFilePath = Marshal.StringToCoTaskMemUni(fullPath),
+                pcwszFilePath = Marshal.StringToCoTaskMemUni(ioFullPath),
                 hFile = nint.Zero,
                 pgKnownSubject = nint.Zero
             };
@@ -105,17 +221,45 @@ public sealed class AuthenticodeVerifier
             data.dwProvFlags = WtdRevocationCheckNone | WtdCacheOnlyUrlRetrieval;
 
             var status = WinVerifyTrust(new nint(-1), ref actionGuid, ref data);
+            var lastErr = Marshal.GetLastWin32Error();
             verifiedStateOpen = data.hWVTStateData != nint.Zero;
 
             if (status == 0)
             {
                 var (subject, thumbprint) = ExtractLeafSignerInfo(data.hWVTStateData);
-                return new AuthenticodeCheckResult(true, subject, thumbprint);
+                return new AuthenticodeCheckResult(SignatureVerificationStatus.Valid, subject, thumbprint, 0, sourceLabel);
             }
+
+            if (IsIoOrAccessError(status) || (status == TrustENoSignature && IsIoOrAccessError(lastErr)))
+            {
+                return new AuthenticodeCheckResult(SignatureVerificationStatus.IndeterminateIoError, null, null, status, sourceLabel);
+            }
+
+            if (status is TrustENoSignature or TrustESubjectFormUnknown or TrustEProviderUnknown)
+            {
+                return new AuthenticodeCheckResult(SignatureVerificationStatus.Unsigned, null, null, status, sourceLabel);
+            }
+
+            if (IsTamperedOrUntrustedTrustError(status))
+            {
+                var (subject, thumbprint) = ExtractLeafSignerInfo(data.hWVTStateData);
+                return new AuthenticodeCheckResult(SignatureVerificationStatus.Tampered, subject, thumbprint, status, sourceLabel);
+            }
+
+            // Unknown non-zero trust error with a signature present: conservatively treat non-IO trust failure as Tampered.
+            return new AuthenticodeCheckResult(SignatureVerificationStatus.Tampered, null, null, status, sourceLabel);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            return new AuthenticodeCheckResult(SignatureVerificationStatus.IndeterminateIoError, null, null, ex.HResult, sourceLabel);
+        }
+        catch (IOException ex)
+        {
+            return new AuthenticodeCheckResult(SignatureVerificationStatus.IndeterminateIoError, null, null, ex.HResult, sourceLabel);
         }
         catch (Exception)
         {
-            return new AuthenticodeCheckResult(false, null, null);
+            return new AuthenticodeCheckResult(SignatureVerificationStatus.IndeterminateIoError, null, null, 0, sourceLabel);
         }
         finally
         {
@@ -143,10 +287,185 @@ public sealed class AuthenticodeVerifier
                 Marshal.FreeCoTaskMem(fileInfoPtr);
             }
         }
+    }
 
-        // Fall back to Windows Security Catalog verification (try Win10/11 SHA-256 catalogs first, then SHA-1).
-        var sha256Result = VerifyViaSecurityCatalog(fullPath, "SHA256");
-        return sha256Result.IsValidSignature ? sha256Result : VerifyViaSecurityCatalog(fullPath, null);
+    /// <summary>
+    /// Verifies an MSIX packaged executable strictly inside the immutable OS-volume %ProgramFiles%\WindowsApps\&lt;pkg&gt;\
+    /// by checking:
+    /// 1) Package root containment + PackageFamilyName match (when provided)
+    /// 2) WinVerifyTrust cryptographic validation of AppxSignature.p7x
+    /// 3) SHA-256 of AppxBlockMap.xml present inside signed AppxSignature.p7x (PKCX/PK7X) payload
+    /// 4) Exact file size + every 64 KB SHA-256 block digest in AppxBlockMap.xml matching the executable on disk.
+    /// </summary>
+    private static AuthenticodeCheckResult? VerifyMsixPackageSignature(string executablePath, string? packageFamilyName)
+    {
+        var normExe = AppGroupKeyBuilder.NormalizePath(executablePath);
+        var programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        if (string.IsNullOrWhiteSpace(programFiles))
+        {
+            programFiles = @"C:\Program Files";
+        }
+
+        var windowsAppsRoot = AppGroupKeyBuilder.NormalizePath(Path.Combine(programFiles, "WindowsApps")).TrimEnd('\\') + @"\";
+        if (!normExe.StartsWith(windowsAppsRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var relUnderWindowsApps = normExe[windowsAppsRoot.Length..];
+        var firstSep = relUnderWindowsApps.IndexOf('\\');
+        if (firstSep <= 0 || firstSep >= relUnderWindowsApps.Length - 1)
+        {
+            return null;
+        }
+
+        var packageFolderName = relUnderWindowsApps[..firstSep];
+        var relExePath = relUnderWindowsApps[(firstSep + 1)..];
+        var packageRoot = windowsAppsRoot + packageFolderName;
+
+        // If GetPackageFamilyName supplied a PackageFamilyName, enforce that this package folder matches it.
+        if (!string.IsNullOrWhiteSpace(packageFamilyName))
+        {
+            var derivedPfn = AppGroupKeyBuilder.TryResolvePackageFamilyName(null, normExe);
+            if (!string.IsNullOrWhiteSpace(derivedPfn) &&
+                !string.Equals(derivedPfn, packageFamilyName.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return new AuthenticodeCheckResult(SignatureVerificationStatus.Tampered, null, null, TrustESubjectNotTrusted, "MSIX PackageFamilyName Mismatch");
+            }
+        }
+
+        var p7xPath = Path.Combine(packageRoot, "AppxSignature.p7x");
+        var blockMapPath = Path.Combine(packageRoot, "AppxBlockMap.xml");
+        if (!File.Exists(NormalizeLongIoPath(p7xPath)) || !File.Exists(NormalizeLongIoPath(blockMapPath)))
+        {
+            return null;
+        }
+
+        // 1. Validate AppxSignature.p7x cryptographically via WinVerifyTrust (AppxSip).
+        var p7xCheck = VerifyEmbeddedWinVerifyTrust(NormalizeLongIoPath(p7xPath), "MSIX AppxSignature.p7x");
+        if (p7xCheck.Status != SignatureVerificationStatus.Valid)
+        {
+            return p7xCheck.Status == SignatureVerificationStatus.IndeterminateIoError
+                ? p7xCheck
+                : new AuthenticodeCheckResult(
+                    SignatureVerificationStatus.Tampered,
+                    p7xCheck.SignerSubject,
+                    p7xCheck.ThumbprintSha1,
+                    p7xCheck.Win32TrustError,
+                    "MSIX AppxSignature.p7x Invalid");
+        }
+
+        // 2. Confirm AppxSignature.p7x has PKCX/PK7X header and commits to the exact SHA-256 of AppxBlockMap.xml.
+        try
+        {
+            var p7xBytes = File.ReadAllBytes(NormalizeLongIoPath(p7xPath));
+            var hasValidHeader = p7xBytes.Length > 64 &&
+                (p7xBytes.AsSpan(0, 4).SequenceEqual(PkcxMagic) || p7xBytes.AsSpan(0, 4).SequenceEqual(Pk7xMagic));
+            if (!hasValidHeader)
+            {
+                return new AuthenticodeCheckResult(SignatureVerificationStatus.Tampered, p7xCheck.SignerSubject, p7xCheck.ThumbprintSha1, TrustEBadDigest, "MSIX Invalid P7X Header");
+            }
+
+            var blockMapBytes = File.ReadAllBytes(NormalizeLongIoPath(blockMapPath));
+            var blockMapSha256 = SHA256.HashData(blockMapBytes);
+            if (p7xBytes.AsSpan().IndexOf(blockMapSha256) < 0)
+            {
+                return new AuthenticodeCheckResult(SignatureVerificationStatus.Tampered, p7xCheck.SignerSubject, p7xCheck.ThumbprintSha1, TrustEBadDigest, "MSIX AppxBlockMap Hash Mismatch");
+            }
+
+            // 3. Verify the executable's size and every 64 KB block SHA-256 digest in AppxBlockMap.xml.
+            using var ms = new MemoryStream(blockMapBytes, writable: false);
+            var doc = XDocument.Load(ms);
+            XNamespace bmNs = "http://schemas.microsoft.com/appx/2010/blockmap";
+            var fileElement = doc.Root?
+                .Elements(bmNs + "File")
+                .FirstOrDefault(e => string.Equals(
+                    (e.Attribute("Name")?.Value ?? string.Empty).Replace('/', '\\'),
+                    relExePath,
+                    StringComparison.OrdinalIgnoreCase));
+
+            if (fileElement is null)
+            {
+                // Executable inside package root is NOT covered by the signed AppxBlockMap.xml -> untrusted/dropped!
+                return new AuthenticodeCheckResult(SignatureVerificationStatus.Unsigned, null, null, TrustENoSignature, "MSIX File Missing From BlockMap");
+            }
+
+            var expectedSizeAttr = fileElement.Attribute("Size")?.Value;
+            if (!long.TryParse(expectedSizeAttr, out var expectedSize) || expectedSize < 0 || expectedSize > MaxVerifiableMsixExeBytes)
+            {
+                return new AuthenticodeCheckResult(SignatureVerificationStatus.Tampered, p7xCheck.SignerSubject, p7xCheck.ThumbprintSha1, TrustEBadDigest, "MSIX Invalid BlockMap Size");
+            }
+
+            var expectedBlockHashes = fileElement
+                .Elements(bmNs + "Block")
+                .Select(b => b.Attribute("Hash")?.Value)
+                .ToList();
+
+            using var exeStream = new FileStream(NormalizeLongIoPath(normExe), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (exeStream.Length != expectedSize)
+            {
+                return new AuthenticodeCheckResult(SignatureVerificationStatus.Tampered, p7xCheck.SignerSubject, p7xCheck.ThumbprintSha1, TrustEBadDigest, "MSIX Executable Size Mismatch");
+            }
+
+            var expectedBlockCount = expectedSize == 0 ? 0 : (int)((expectedSize + AppxBlockSizeBytes - 1) / AppxBlockSizeBytes);
+            if (expectedBlockHashes.Count != expectedBlockCount)
+            {
+                return new AuthenticodeCheckResult(SignatureVerificationStatus.Tampered, p7xCheck.SignerSubject, p7xCheck.ThumbprintSha1, TrustEBadDigest, "MSIX Block Count Mismatch");
+            }
+
+            var buffer = new byte[AppxBlockSizeBytes];
+            for (var i = 0; i < expectedBlockHashes.Count; i++)
+            {
+                var expectedHashB64 = expectedBlockHashes[i];
+                if (string.IsNullOrWhiteSpace(expectedHashB64))
+                {
+                    return new AuthenticodeCheckResult(SignatureVerificationStatus.Tampered, p7xCheck.SignerSubject, p7xCheck.ThumbprintSha1, TrustEBadDigest, "MSIX Empty Block Hash");
+                }
+
+                var toRead = (int)Math.Min(AppxBlockSizeBytes, expectedSize - ((long)i * AppxBlockSizeBytes));
+                var totalRead = 0;
+                while (totalRead < toRead)
+                {
+                    var n = exeStream.Read(buffer, totalRead, toRead - totalRead);
+                    if (n <= 0)
+                    {
+                        break;
+                    }
+
+                    totalRead += n;
+                }
+
+                if (totalRead != toRead)
+                {
+                    return new AuthenticodeCheckResult(SignatureVerificationStatus.IndeterminateIoError, null, null, HResultSharingViolation, "MSIX Short Read");
+                }
+
+                var actualBlockHash = Convert.ToBase64String(SHA256.HashData(buffer.AsSpan(0, totalRead)));
+                if (!string.Equals(actualBlockHash, expectedHashB64.Trim(), StringComparison.Ordinal))
+                {
+                    return new AuthenticodeCheckResult(SignatureVerificationStatus.Tampered, p7xCheck.SignerSubject, p7xCheck.ThumbprintSha1, TrustEBadDigest, "MSIX Executable Block Hash Tampered");
+                }
+            }
+
+            return new AuthenticodeCheckResult(
+                SignatureVerificationStatus.Valid,
+                p7xCheck.SignerSubject,
+                p7xCheck.ThumbprintSha1,
+                0,
+                "MSIX AppxSignature.p7x");
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            return new AuthenticodeCheckResult(SignatureVerificationStatus.IndeterminateIoError, null, null, ex.HResult, "MSIX AccessDenied");
+        }
+        catch (IOException ex)
+        {
+            return new AuthenticodeCheckResult(SignatureVerificationStatus.IndeterminateIoError, null, null, ex.HResult, "MSIX IoError");
+        }
+        catch (Exception)
+        {
+            return new AuthenticodeCheckResult(SignatureVerificationStatus.Tampered, p7xCheck.SignerSubject, p7xCheck.ThumbprintSha1, TrustEBadDigest, "MSIX BlockMap Parse Error");
+        }
     }
 
     private static AuthenticodeCheckResult VerifyViaSecurityCatalog(string fullPath, string? hashAlgorithm)
@@ -160,6 +479,8 @@ public sealed class AuthenticodeVerifier
         var data = new WINTRUST_DATA();
         var actionGuid = WintrustActionGenericVerifyV2;
         var verifiedStateOpen = false;
+        var sawBrokenCatalog = false;
+        var lastCatalogTrustError = 0;
 
         try
         {
@@ -168,7 +489,7 @@ public sealed class AuthenticodeVerifier
                 : CryptCATAdminAcquireContext(out hCatAdmin, nint.Zero, 0);
             if (!acquired || hCatAdmin == nint.Zero)
             {
-                return new AuthenticodeCheckResult(false, null, null);
+                return new AuthenticodeCheckResult(SignatureVerificationStatus.Unsigned, null, null);
             }
 
             using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
@@ -184,7 +505,7 @@ public sealed class AuthenticodeVerifier
 
             if (hashSize is 0 or > 128)
             {
-                return new AuthenticodeCheckResult(false, null, null);
+                return new AuthenticodeCheckResult(SignatureVerificationStatus.Unsigned, null, null);
             }
 
             var hashBytes = new byte[hashSize];
@@ -193,7 +514,7 @@ public sealed class AuthenticodeVerifier
                 : CryptCATAdminCalcHashFromFileHandle(fs.SafeFileHandle.DangerousGetHandle(), ref hashSize, hashBytes, 0);
             if (!hashed)
             {
-                return new AuthenticodeCheckResult(false, null, null);
+                return new AuthenticodeCheckResult(SignatureVerificationStatus.Unsigned, null, null);
             }
 
             var memberTag = Convert.ToHexString(hashBytes);
@@ -204,11 +525,12 @@ public sealed class AuthenticodeVerifier
             while (true)
             {
                 hCatInfo = CryptCATAdminEnumCatalogFromHash(hCatAdmin, hashBytes, hashSize, 0, hPrevCatInfo);
-                // CryptCATAdminEnumCatalogFromHash automatically releases hPrevCatInfo when passed in.
                 hPrevCatInfo = hCatInfo;
                 if (hCatInfo == nint.Zero)
                 {
-                    return new AuthenticodeCheckResult(false, null, null);
+                    return sawBrokenCatalog
+                        ? new AuthenticodeCheckResult(SignatureVerificationStatus.Tampered, null, null, lastCatalogTrustError, "Broken Catalog")
+                        : new AuthenticodeCheckResult(SignatureVerificationStatus.Unsigned, null, null);
                 }
 
                 var catalogProps = new CATALOG_INFO { cbStruct = (uint)Marshal.SizeOf<CATALOG_INFO>() };
@@ -254,7 +576,13 @@ public sealed class AuthenticodeVerifier
                 if (status == 0)
                 {
                     var (subject, thumbprint) = ExtractLeafSignerInfo(data.hWVTStateData);
-                    return new AuthenticodeCheckResult(true, subject, thumbprint);
+                    return new AuthenticodeCheckResult(SignatureVerificationStatus.Valid, subject, thumbprint, 0, "Windows Security Catalog");
+                }
+
+                if (IsTamperedOrUntrustedTrustError(status))
+                {
+                    sawBrokenCatalog = true;
+                    lastCatalogTrustError = status;
                 }
 
                 if (verifiedStateOpen)
@@ -272,9 +600,17 @@ public sealed class AuthenticodeVerifier
                 catFilePtr = nint.Zero;
             }
         }
+        catch (UnauthorizedAccessException ex)
+        {
+            return new AuthenticodeCheckResult(SignatureVerificationStatus.IndeterminateIoError, null, null, ex.HResult, "Catalog AccessDenied");
+        }
+        catch (IOException ex)
+        {
+            return new AuthenticodeCheckResult(SignatureVerificationStatus.IndeterminateIoError, null, null, ex.HResult, "Catalog IoError");
+        }
         catch (Exception)
         {
-            return new AuthenticodeCheckResult(false, null, null);
+            return new AuthenticodeCheckResult(SignatureVerificationStatus.IndeterminateIoError, null, null, 0, "Catalog Error");
         }
         finally
         {

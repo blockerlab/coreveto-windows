@@ -13,21 +13,37 @@ namespace CoreGuard.Service.Processes;
 
 public sealed record PendingNewAppCandidate(string Token, string DisplayName, string ExecutablePath);
 
+public sealed record ProcessEnforcementBatchResult(
+    List<BlockedEventRecord> BlockedEvents,
+    List<PendingNewAppCandidate> PendingNewApps,
+    List<BlockedOrQuarantinedAppEntry> InboxEntries,
+    List<int> IoErrorRetryPids,
+    CircuitBreakerTripNotice? CircuitBreakerTrip);
+
 /// <summary>
-/// Scans running Windows processes (via real-time ETW triggers and a 1s sweep), inspects PE VersionInfo metadata,
-/// Authenticode signatures, and loaded browser/WebView modules to defeat renamed/edited-.exe bypasses,
-/// exempts CoreGuard.Service's own helper children, and terminates disallowed process trees.
+/// Scans running Windows processes (via real-time ETW triggers and a 1s sweep), captures ParentProcessId
+/// before short-lived parents exit, inspects PE VersionInfo, 4-state Authenticode/Catalog/MSIX signatures,
+/// Mark-of-the-Web (:Zone.Identifier), volume drive types, and loaded browser/WebView modules,
+/// enforces the unified Tier 0-6 policy with BootHealthCircuitBreaker safety, and routes blocks &amp;
+/// AuditLearning dry-run hits into the unified Inbox.
 /// </summary>
 public sealed class WindowsProcessEnforcer(
     ILogger<WindowsProcessEnforcer> logger,
     AuthenticodeVerifier authenticodeVerifier,
-    ProcessArtifactInspector artifactInspector)
+    ProcessArtifactInspector artifactInspector,
+    ProcessOriginInspector originInspector,
+    BootHealthCircuitBreaker circuitBreaker)
 {
     private sealed record CachedVersionInfo(
         string? FileDescription,
         string? ProductName,
         string? OriginalFilename,
         string? CompanyName);
+
+    private sealed record CachedPidIdentity(
+        string GroupKey,
+        string DisplayName,
+        long CapturedTickMs);
 
     private static readonly ConcurrentDictionary<int, byte> ServiceOwnedChildPids = new();
     private static readonly ConcurrentDictionary<(string Path, DateTime LastWriteUtc), CachedVersionInfo> VersionInfoCache = new();
@@ -36,24 +52,50 @@ public sealed class WindowsProcessEnforcer(
     private const int ErrorInsufficientBuffer = 122;
     private const int MaxCommandLineReadBytes = 32_768;
 
+    private readonly ConcurrentDictionary<int, int> _parentPidByPid = new();
+    private readonly ConcurrentDictionary<int, CachedPidIdentity> _pidIdentityCache = new();
+    private readonly ConcurrentDictionary<int, long> _ioErrorRetriedPids = new();
+    private readonly ConcurrentDictionary<(int Pid, string GroupKey), long> _recentDryRunAuditTick = new();
+
     public static void RegisterServiceOwnedPid(int pid) => ServiceOwnedChildPids[pid] = 1;
     public static void UnregisterServiceOwnedPid(int pid) => ServiceOwnedChildPids.TryRemove(pid, out _);
 
-    public List<BlockedEventRecord> EnforceOnce(
-        PolicyConfiguration config,
-        DateTimeOffset localNow,
-        IReadOnlySet<string>? remoteUnmanagedBrowserTokens = null) =>
-        EnforceOnce(config, localNow, remoteUnmanagedBrowserTokens, out _);
+    public void RecordEtwProcessStart(int pid, int parentPid)
+    {
+        if (pid > 4 && parentPid > 4)
+        {
+            if (_parentPidByPid.Count > 8192)
+            {
+                _parentPidByPid.Clear();
+            }
 
-    public List<BlockedEventRecord> EnforceOnce(
+            _parentPidByPid[pid] = parentPid;
+        }
+    }
+
+    public void RecordEtwProcessStop(int pid)
+    {
+        _parentPidByPid.TryRemove(pid, out _);
+        _ioErrorRetriedPids.TryRemove(pid, out _);
+        circuitBreaker.ObserveProcessExit(pid);
+    }
+
+    public ProcessEnforcementBatchResult EnforceOnce(
         PolicyConfiguration config,
         DateTimeOffset localNow,
         IReadOnlySet<string>? remoteUnmanagedBrowserTokens,
-        out List<PendingNewAppCandidate> pendingNewAppCandidates)
+        bool isCircuitBreakerTrippedPersisted)
     {
         var events = new List<BlockedEventRecord>();
-        pendingNewAppCandidates = [];
+        var pendingNewApps = new List<PendingNewAppCandidate>();
+        var inboxEntries = new List<BlockedOrQuarantinedAppEntry>();
+        var ioErrorRetryPids = new List<int>();
+        CircuitBreakerTripNotice? tripNotice = null;
         var currentPid = Environment.ProcessId;
+        var utcNow = DateTimeOffset.UtcNow;
+        var demoteTier6 = isCircuitBreakerTrippedPersisted || circuitBreaker.ShouldDemoteTier6ToAudit(utcNow);
+
+        PruneEphemeralCachesIfNeeded();
 
         Process[] processes;
         try
@@ -63,7 +105,7 @@ public sealed class WindowsProcessEnforcer(
         catch (Exception ex)
         {
             logger.LogDebug(ex, "Process.GetProcesses failed.");
-            return events;
+            return new ProcessEnforcementBatchResult(events, pendingNewApps, inboxEntries, ioErrorRetryPids, tripNotice);
         }
 
         foreach (var proc in processes)
@@ -81,78 +123,237 @@ public sealed class WindowsProcessEnforcer(
                     proc,
                     config,
                     localNow,
+                    utcNow,
                     remoteUnmanagedBrowserTokens,
+                    demoteTier6,
+                    isRetryAttempt: false,
                     events,
-                    pendingNewAppCandidates);
+                    pendingNewApps,
+                    inboxEntries,
+                    ioErrorRetryPids,
+                    ref tripNotice);
             }
         }
 
-        return events;
+        return new ProcessEnforcementBatchResult(events, pendingNewApps, inboxEntries, ioErrorRetryPids, tripNotice);
     }
 
-    public List<BlockedEventRecord> EnforceSinglePid(
+    public ProcessEnforcementBatchResult EnforceSinglePid(
         int pid,
+        int etwParentPid,
         PolicyConfiguration config,
         DateTimeOffset localNow,
         IReadOnlySet<string>? remoteUnmanagedBrowserTokens,
-        out List<PendingNewAppCandidate> pendingNewAppCandidates)
+        bool isCircuitBreakerTrippedPersisted,
+        bool isRetryAttempt = false)
     {
         var events = new List<BlockedEventRecord>();
-        pendingNewAppCandidates = [];
+        var pendingNewApps = new List<PendingNewAppCandidate>();
+        var inboxEntries = new List<BlockedOrQuarantinedAppEntry>();
+        var ioErrorRetryPids = new List<int>();
+        CircuitBreakerTripNotice? tripNotice = null;
         var currentPid = Environment.ProcessId;
+        var utcNow = DateTimeOffset.UtcNow;
+        var demoteTier6 = isCircuitBreakerTrippedPersisted || circuitBreaker.ShouldDemoteTier6ToAudit(utcNow);
+
+        if (etwParentPid > 4)
+        {
+            RecordEtwProcessStart(pid, etwParentPid);
+        }
+
         if (pid <= 4 || pid == currentPid || ServiceOwnedChildPids.ContainsKey(pid) || IsServiceChildProcess(pid, currentPid))
         {
-            return events;
+            return new ProcessEnforcementBatchResult(events, pendingNewApps, inboxEntries, ioErrorRetryPids, tripNotice);
         }
 
         try
         {
             using var proc = Process.GetProcessById(pid);
+            var shellTrip = circuitBreaker.ObserveProcessStart(pid, proc.ProcessName, utcNow);
+            if (shellTrip is not null)
+            {
+                tripNotice = shellTrip;
+                demoteTier6 = true;
+            }
+
             EvaluateAndEnforceProcess(
                 proc,
                 config,
                 localNow,
+                utcNow,
                 remoteUnmanagedBrowserTokens,
+                demoteTier6,
+                isRetryAttempt,
                 events,
-                pendingNewAppCandidates);
+                pendingNewApps,
+                inboxEntries,
+                ioErrorRetryPids,
+                ref tripNotice);
         }
         catch (Exception)
         {
             // Short-lived process exited before evaluation.
         }
 
-        return events;
+        return new ProcessEnforcementBatchResult(events, pendingNewApps, inboxEntries, ioErrorRetryPids, tripNotice);
     }
 
     private void EvaluateAndEnforceProcess(
         Process proc,
         PolicyConfiguration config,
         DateTimeOffset localNow,
+        DateTimeOffset utcNow,
         IReadOnlySet<string>? remoteUnmanagedBrowserTokens,
+        bool demoteTier6,
+        bool isRetryAttempt,
         List<BlockedEventRecord> events,
-        List<PendingNewAppCandidate> pendingNewAppCandidates)
+        List<PendingNewAppCandidate> pendingNewAppCandidates,
+        List<BlockedOrQuarantinedAppEntry> inboxEntries,
+        List<int> ioErrorRetryPids,
+        ref CircuitBreakerTripNotice? tripNotice)
     {
-        var info = InspectProcess(proc, config);
+        var info = InspectProcess(proc, config, out var lastWriteUtc, out var ioPath, out var sigError, out var sigSource);
         if (info is null)
         {
             return;
         }
 
-        var decision = ProcessPolicyEvaluator.Evaluate(info, config, localNow, remoteUnmanagedBrowserTokens);
+        // Handle IndeterminateIoError: NEVER kill, log diagnostic warning, and schedule at most 1 async retry.
+        if (info.EffectiveSignatureStatus == SignatureVerificationStatus.IndeterminateIoError)
+        {
+            if (!isRetryAttempt && _ioErrorRetriedPids.TryAdd(proc.Id, Environment.TickCount64))
+            {
+                logger.LogWarning(
+                    "Signature verification returned IndeterminateIoError (hr=0x{Hr:X8}, src={Src}) for PID={Pid} ({Name}) at {Path}; sparing process and scheduling 1 async retry.",
+                    sigError, sigSource ?? "unknown", proc.Id, info.ProcessName, info.ExecutablePath ?? "(unknown)");
+                ioErrorRetryPids.Add(proc.Id);
+            }
+            else
+            {
+                logger.LogDebug(
+                    "Signature verification still IndeterminateIoError for PID={Pid} ({Name}); continuing without killing.",
+                    proc.Id, info.ProcessName);
+            }
+        }
+
+        var groupKey = AppGroupKeyBuilder.ComputeGroupKey(info);
+        var displayName = AppGroupKeyBuilder.ResolveFriendlyDisplayName(info);
+        _pidIdentityCache[proc.Id] = new CachedPidIdentity(groupKey, displayName, Environment.TickCount64);
+
+        var decision = ProcessPolicyEvaluator.Evaluate(
+            info,
+            config,
+            localNow,
+            remoteUnmanagedBrowserTokens,
+            tier6DemotedToAudit: demoteTier6);
+
+        if (!decision.ShouldTerminate && !decision.ShouldRecordInInbox)
+        {
+            return;
+        }
+
+        // Enrich SHA-256 on-demand when recording into Inbox or killing so binary:<sha256> grouping is exact.
+        var enrichedInfo = info;
+        if (string.IsNullOrWhiteSpace(enrichedInfo.Sha256Hash) &&
+            !string.IsNullOrWhiteSpace(ioPath) &&
+            !string.IsNullOrWhiteSpace(enrichedInfo.ExecutablePath) &&
+            lastWriteUtc != default)
+        {
+            var computedHash = TryComputeCachedSha256(ioPath, enrichedInfo.ExecutablePath, lastWriteUtc);
+            if (!string.IsNullOrWhiteSpace(computedHash))
+            {
+                enrichedInfo = enrichedInfo with { Sha256Hash = computedHash };
+                groupKey = AppGroupKeyBuilder.ComputeGroupKey(enrichedInfo);
+            }
+        }
+
+        string? parentDisplayName = null;
+        if (enrichedInfo.ParentProcessId is { } parentPid &&
+            _pidIdentityCache.TryGetValue(parentPid, out var parentIdentity))
+        {
+            parentDisplayName = parentIdentity.DisplayName;
+        }
+
+        if (decision.ShouldRecordInInbox)
+        {
+            var shouldEmitInbox = true;
+            if (decision.IsDryRunAudit)
+            {
+                var throttleKey = (proc.Id, groupKey);
+                var nowTick = Environment.TickCount64;
+                if (_recentDryRunAuditTick.TryGetValue(throttleKey, out var prevTick) &&
+                    nowTick - prevTick < 300_000)
+                {
+                    shouldEmitInbox = false;
+                }
+                else
+                {
+                    _recentDryRunAuditTick[throttleKey] = nowTick;
+                }
+            }
+
+            if (shouldEmitInbox)
+            {
+                var signerCn = AppGroupKeyBuilder.ExtractSignerCommonName(enrichedInfo.AuthenticodeSigner);
+                var installRoot = AppGroupKeyBuilder.TryGetDedicatedInstallFolderRoot(enrichedInfo.ExecutablePath);
+                var canTrustFolder = !string.IsNullOrWhiteSpace(installRoot) &&
+                                     AppGroupKeyBuilder.IsSafeInstallFolderRuleValue(installRoot);
+                var shadowWarning = decision.IsReversibleViaAllow
+                    ? ProcessPolicyEvaluator.DetectTier3ShadowingWarning(enrichedInfo, config, localNow)
+                    : null;
+
+                inboxEntries.Add(new BlockedOrQuarantinedAppEntry
+                {
+                    GroupKey = groupKey,
+                    DisplayName = displayName,
+                    MatchedRule = decision.MatchedRule,
+                    RuleBadge = decision.RuleBadge ?? decision.MatchedRule.ToString(),
+                    RuleExplanation = decision.Reason ?? "Matched CoreGuard policy.",
+                    WasDryRunAudit = decision.IsDryRunAudit,
+                    IsReversibleViaAllow = decision.IsReversibleViaAllow,
+                    DeepLinkSection = decision.DeepLinkSection,
+                    SampleExecutablePath = enrichedInfo.ExecutablePath ?? enrichedInfo.ProcessName,
+                    ParentAppGroupKey = enrichedInfo.ParentAppGroupKey,
+                    ParentDisplayName = parentDisplayName,
+                    SignerCn = signerCn,
+                    ProductName = enrichedInfo.ProductName?.Trim(),
+                    PackageFamilyName = AppGroupKeyBuilder.TryResolvePackageFamilyName(enrichedInfo.PackageFamilyName, enrichedInfo.ExecutablePath),
+                    SignatureStatus = enrichedInfo.EffectiveSignatureStatus,
+                    MotwZoneId = enrichedInfo.MotwZoneId,
+                    MotwHostUrl = enrichedInfo.MotwHostUrl,
+                    Sha256Hash = enrichedInfo.Sha256Hash,
+                    HitCount = 1,
+                    FirstSeenUtc = utcNow,
+                    LastSeenUtc = utcNow,
+                    ReadyToAllowAtUtc = utcNow,
+                    CanTrustInstallFolder = canTrustFolder,
+                    InstallFolderRoot = canTrustFolder ? installRoot : null,
+                    RequiresMegaPublisherWarning = AppGroupKeyBuilder.IsMegaPublisher(signerCn),
+                    ShadowedByExplicitRuleWarning = shadowWarning
+                });
+            }
+        }
+
         if (!decision.ShouldTerminate)
         {
+            if (decision.IsDryRunAudit)
+            {
+                logger.LogInformation("AuditLearning dry-run hit PID={Pid} ({Name}) [{GroupKey}]: {Reason}",
+                    proc.Id, enrichedInfo.ProcessName, groupKey, decision.Reason);
+            }
+
             return;
         }
 
         if (decision.ShouldQueuePendingApproval)
         {
-            var token = PolicyConfiguration.CanonicalAppToken(info.ProcessName);
+            var token = PolicyConfiguration.CanonicalAppToken(enrichedInfo.ProcessName);
             if (!string.IsNullOrEmpty(token))
             {
                 pendingNewAppCandidates.Add(new PendingNewAppCandidate(
                     token,
-                    info.ProcessName,
-                    info.ExecutablePath ?? info.ProcessName));
+                    enrichedInfo.ProcessName,
+                    enrichedInfo.ExecutablePath ?? enrichedInfo.ProcessName));
             }
         }
 
@@ -163,20 +364,37 @@ public sealed class WindowsProcessEnforcer(
                 Guid.NewGuid(),
                 localNow,
                 decision.EventKind,
-                info.ProcessName,
+                enrichedInfo.ProcessName,
                 decision.Reason ?? "Terminated by CoreGuard Process Enforcer.");
             events.Add(record);
-            logger.LogInformation("Terminated process tree PID={Pid} ({Name}): {Reason}",
-                proc.Id, info.ProcessName, record.Reason);
+            logger.LogInformation("Terminated process tree PID={Pid} ({Name}) [{Rule}]: {Reason}",
+                proc.Id, enrichedInfo.ProcessName, decision.MatchedRule, record.Reason);
+
+            var killTrip = circuitBreaker.ObserveCoreGuardProcessKill(enrichedInfo, decision);
+            if (killTrip is not null)
+            {
+                tripNotice ??= killTrip;
+            }
         }
         catch (Exception ex)
         {
-            logger.LogDebug(ex, "Could not terminate PID={Pid} ({Name}).", proc.Id, info.ProcessName);
+            logger.LogDebug(ex, "Could not terminate PID={Pid} ({Name}).", proc.Id, enrichedInfo.ProcessName);
         }
     }
 
-    private ProcessInspectionInfo? InspectProcess(Process proc, PolicyConfiguration config)
+    private ProcessInspectionInfo? InspectProcess(
+        Process proc,
+        PolicyConfiguration config,
+        out DateTime lastWriteUtc,
+        out string? ioPath,
+        out int sigTrustError,
+        out string? sigSource)
     {
+        lastWriteUtc = default;
+        ioPath = null;
+        sigTrustError = 0;
+        sigSource = null;
+
         string name;
         try
         {
@@ -187,12 +405,30 @@ public sealed class WindowsProcessEnforcer(
             return null;
         }
 
+        int? parentPid = null;
+        if (_parentPidByPid.TryGetValue(proc.Id, out var cachedParentPid) && cachedParentPid > 4)
+        {
+            parentPid = cachedParentPid;
+        }
+        else if (TryQueryParentProcessId(proc.Id) is { } queriedParent && queriedParent > 4)
+        {
+            parentPid = queriedParent;
+            _parentPidByPid[proc.Id] = queriedParent;
+        }
+
+        string? parentAppGroupKey = null;
+        if (parentPid is { } ppid && _pidIdentityCache.TryGetValue(ppid, out var parentIdent))
+        {
+            parentAppGroupKey = parentIdent.GroupKey;
+        }
+
         string? exePath = null;
         string? fileDesc = null;
         string? productName = null;
         string? origFile = null;
         string? company = null;
         bool? authenticodeValid = null;
+        SignatureVerificationStatus sigStatus = SignatureVerificationStatus.Unknown;
         string? authenticodeSigner = null;
         string? authenticodeThumbprint = null;
         string? packageFamilyName = null;
@@ -200,6 +436,9 @@ public sealed class WindowsProcessEnforcer(
         var hasWebView2 = false;
         string? sha256Hash = null;
         string? commandLine = null;
+        int? motwZoneId = null;
+        string? motwHostUrl = null;
+        var driveKind = ProcessDriveKind.Unknown;
 
         var isWow64 = Environment.Is64BitOperatingSystem && !Environment.Is64BitProcess;
         try
@@ -226,10 +465,10 @@ public sealed class WindowsProcessEnforcer(
         if (!string.IsNullOrWhiteSpace(exePath))
         {
             exePath = TryResolveFinalPath(exePath);
+            driveKind = originInspector.ResolveDriveKind(exePath);
         }
 
-        var ioPath = ToLongFileIoPath(exePath);
-        DateTime lastWrite = default;
+        ioPath = ToLongFileIoPath(exePath);
         var fileExists = false;
         if (!string.IsNullOrEmpty(ioPath))
         {
@@ -238,7 +477,7 @@ public sealed class WindowsProcessEnforcer(
                 fileExists = File.Exists(ioPath);
                 if (fileExists)
                 {
-                    lastWrite = File.GetLastWriteTimeUtc(ioPath);
+                    lastWriteUtc = File.GetLastWriteTimeUtc(ioPath);
                 }
             }
             catch (Exception)
@@ -251,7 +490,7 @@ public sealed class WindowsProcessEnforcer(
         {
             try
             {
-                var cacheKey = (exePath, lastWrite);
+                var cacheKey = (exePath, lastWriteUtc);
                 if (!VersionInfoCache.TryGetValue(cacheKey, out var cached))
                 {
                     if (VersionInfoCache.Count > 4096)
@@ -275,7 +514,8 @@ public sealed class WindowsProcessEnforcer(
             }
         }
 
-        var isNonTempWindows = !string.IsNullOrEmpty(exePath) && IsNonTempWindowsBinary(exePath);
+        var isSystemWindowsBinary = !string.IsNullOrEmpty(exePath) &&
+                                    ProcessPolicyEvaluator.IsWindowsSystemExecutablePath(exePath);
 
         if (ShouldInspectCommandLine(name, origFile, config))
         {
@@ -289,11 +529,17 @@ public sealed class WindowsProcessEnforcer(
             }
         }
 
+        var unsignedActive = config.AppBlocker.EffectiveUnsignedGuardMode != GuardEnforcementMode.Off;
+        var newAppActive = config.AppBlocker.EffectiveNewAppGuardEnforcementMode != GuardEnforcementMode.Off;
+        var webViewOrHeuristicActive =
+            config.BrowserHardening.BlockEmbeddedWebViewApps ||
+            (config.BrowserHardening.BlockUnmanagedBrowsers && config.BrowserHardening.AutoDetectHeuristicBrowsers);
+
         if (fileExists && exePath is not null && ioPath is not null)
         {
-            if (!isNonTempWindows &&
-                (config.BrowserHardening.BlockEmbeddedWebViewApps ||
-                 (config.BrowserHardening.BlockUnmanagedBrowsers && config.BrowserHardening.AutoDetectHeuristicBrowsers)))
+            if (!isSystemWindowsBinary &&
+                (webViewOrHeuristicActive || unsignedActive || newAppActive ||
+                 config.AppBlocker.AppTrustRules.Any(r => r.Scope == AppTrustScope.MsixPackage)))
             {
                 try
                 {
@@ -308,12 +554,19 @@ public sealed class WindowsProcessEnforcer(
                 }
             }
 
+            if (!isSystemWindowsBinary && (unsignedActive || newAppActive))
+            {
+                var motw = originInspector.ReadMarkOfTheWeb(exePath, lastWriteUtc.Ticks);
+                motwZoneId = motw.ZoneId;
+                motwHostUrl = motw.HostUrl;
+            }
+
             var hasSigRule = NeedsSignatureRule(config);
             var needsSignatureCheck =
                 hasSigRule ||
-                (!isNonTempWindows &&
-                 (config.AppBlocker.BlockUnsignedOrTamperedApps ||
-                  config.AppBlocker.NewAppGuard != NewAppGuardMode.Off ||
+                (!isSystemWindowsBinary &&
+                 (unsignedActive ||
+                  newAppActive ||
                   config.BrowserHardening.BlockUnmanagedBrowsers ||
                   config.BrowserHardening.AutoDetectHeuristicBrowsers ||
                   config.BrowserHardening.BlockEmbeddedWebViewApps));
@@ -321,22 +574,30 @@ public sealed class WindowsProcessEnforcer(
             {
                 try
                 {
-                    var sig = authenticodeVerifier.VerifyFile(ioPath);
-                    authenticodeValid = sig.IsValidSignature;
+                    var sig = authenticodeVerifier.VerifyFile(ioPath, packageFamilyName);
+                    sigStatus = sig.Status;
+                    sigTrustError = sig.Win32TrustError;
+                    sigSource = sig.VerificationSource;
+                    authenticodeValid = sig.Status switch
+                    {
+                        SignatureVerificationStatus.Valid => true,
+                        SignatureVerificationStatus.Unsigned or SignatureVerificationStatus.Tampered => false,
+                        _ => null
+                    };
                     authenticodeSigner = sig.SignerSubject;
                     authenticodeThumbprint = sig.ThumbprintSha1;
                 }
                 catch (Exception)
                 {
-                    // Ignore signature check errors.
+                    sigStatus = SignatureVerificationStatus.IndeterminateIoError;
                 }
             }
 
-            if (!isNonTempWindows && ProcessPolicyEvaluator.NeedsSha256Hashing(config))
+            if (!isSystemWindowsBinary && ProcessPolicyEvaluator.NeedsSha256Hashing(config))
             {
                 try
                 {
-                    sha256Hash = TryComputeCachedSha256(ioPath, exePath, lastWrite);
+                    sha256Hash = TryComputeCachedSha256(ioPath, exePath, lastWriteUtc);
                 }
                 catch (Exception)
                 {
@@ -346,21 +607,64 @@ public sealed class WindowsProcessEnforcer(
         }
 
         return new ProcessInspectionInfo(
-            proc.Id,
-            name,
-            exePath,
-            fileDesc,
-            productName,
-            origFile,
-            company,
-            authenticodeValid,
-            authenticodeSigner,
-            authenticodeThumbprint,
-            packageFamilyName,
-            hasBrowserEngine,
-            hasWebView2,
-            sha256Hash,
-            commandLine);
+            ProcessId: proc.Id,
+            ProcessName: name,
+            ExecutablePath: exePath,
+            FileDescription: fileDesc,
+            ProductName: productName,
+            OriginalFileName: origFile,
+            CompanyName: company,
+            AuthenticodeValid: authenticodeValid,
+            AuthenticodeSigner: authenticodeSigner,
+            AuthenticodeThumbprint: authenticodeThumbprint,
+            PackageFamilyName: packageFamilyName,
+            HasEmbeddedBrowserEngine: hasBrowserEngine,
+            HasWebView2Engine: hasWebView2,
+            Sha256Hash: sha256Hash,
+            CommandLine: commandLine,
+            SignatureStatus: sigStatus,
+            ParentProcessId: parentPid,
+            ParentAppGroupKey: parentAppGroupKey,
+            MotwZoneId: motwZoneId,
+            MotwHostUrl: motwHostUrl,
+            DriveKind: driveKind);
+    }
+
+    private void PruneEphemeralCachesIfNeeded()
+    {
+        var nowTick = Environment.TickCount64;
+        if (_pidIdentityCache.Count > 4096)
+        {
+            foreach (var kv in _pidIdentityCache)
+            {
+                if (nowTick - kv.Value.CapturedTickMs > 300_000)
+                {
+                    _pidIdentityCache.TryRemove(kv.Key, out _);
+                }
+            }
+        }
+
+        if (_ioErrorRetriedPids.Count > 1024)
+        {
+            foreach (var kv in _ioErrorRetriedPids)
+            {
+                if (nowTick - kv.Value > 300_000)
+                {
+                    _ioErrorRetriedPids.TryRemove(kv.Key, out _);
+                }
+            }
+        }
+
+        if (_recentDryRunAuditTick.Count > 2048)
+        {
+            foreach (var kv in _recentDryRunAuditTick)
+            {
+                if (nowTick - kv.Value > 300_000)
+                {
+                    _recentDryRunAuditTick.TryRemove(kv.Key, out _);
+                }
+            }
+        }
     }
 
     private static bool NeedsSignatureRule(PolicyConfiguration config)
@@ -375,6 +679,7 @@ public sealed class WindowsProcessEnforcer(
         return HasSigRule(config.AppBlocker.AlwaysBlockedAppIdentifiers) ||
                HasSigRule(config.AppBlocker.BlockedAppIdentifiers) ||
                HasSigRule(config.AppBlocker.ApprovedAppIdentifiers) ||
+               config.AppBlocker.AppTrustRules.Any(r => r.Scope is AppTrustScope.PublisherAndProduct or AppTrustScope.PublisherGlobal) ||
                HasSigRule(config.Shields.OsTamperLocks.ExemptShellAndAdminTokens) ||
                HasSigRule(config.Shields.OsTamperLocks.CustomBlockedProcessTokens);
     }
@@ -427,49 +732,6 @@ public sealed class WindowsProcessEnforcer(
         return @"\\?\" + exePath;
     }
 
-    private static string GetNormalizedWindowsRoot()
-    {
-        var winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-        if (string.IsNullOrWhiteSpace(winDir))
-        {
-            winDir = @"C:\Windows";
-        }
-
-        return winDir.Trim().Replace('/', '\\').TrimEnd('\\') + '\\';
-    }
-
-    private static bool IsNonTempWindowsBinary(string exePath)
-    {
-        var norm = exePath.Trim().Replace('/', '\\');
-        var winRoot = GetNormalizedWindowsRoot();
-        if (!norm.StartsWith(winRoot, StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        var rel = norm[winRoot.Length..];
-        return !rel.StartsWith(@"Temp\", StringComparison.OrdinalIgnoreCase) &&
-               !rel.StartsWith(@"Tasks\", StringComparison.OrdinalIgnoreCase) &&
-               !rel.StartsWith(@"Tracing\", StringComparison.OrdinalIgnoreCase) &&
-               !rel.StartsWith(@"Debug\", StringComparison.OrdinalIgnoreCase) &&
-               !rel.StartsWith(@"System32\Tasks\", StringComparison.OrdinalIgnoreCase) &&
-               !rel.StartsWith(@"System32\spool\drivers\color\", StringComparison.OrdinalIgnoreCase) &&
-               !rel.StartsWith(@"Registration\CRMLog\", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool IsWindowsInboxStoreOrProgramFilesMicrosoft(string exePath)
-    {
-        var norm = exePath.Trim().Replace('/', '\\');
-        var pf = (Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles) is { Length: > 0 } p ? p : @"C:\Program Files")
-            .Trim().Replace('/', '\\').TrimEnd('\\') + '\\';
-        var pf86 = (Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86) is { Length: > 0 } p86 ? p86 : @"C:\Program Files (x86)")
-            .Trim().Replace('/', '\\').TrimEnd('\\') + '\\';
-
-        return norm.StartsWith(pf + @"WindowsApps\", StringComparison.OrdinalIgnoreCase) ||
-               norm.StartsWith(pf + @"Microsoft\", StringComparison.OrdinalIgnoreCase) ||
-               norm.StartsWith(pf86 + @"Microsoft\", StringComparison.OrdinalIgnoreCase);
-    }
-
     private static readonly HashSet<string> CommandLineInspectTargets = new(StringComparer.OrdinalIgnoreCase)
     {
         "cmd", "powershell", "pwsh", "wt", "windowsterminal", "shutdown",
@@ -507,7 +769,7 @@ public sealed class WindowsProcessEnforcer(
         return false;
     }
 
-    private static bool IsServiceChildProcess(int pid, int servicePid)
+    private static int? TryQueryParentProcessId(int pid)
     {
         try
         {
@@ -517,12 +779,13 @@ public sealed class WindowsProcessEnforcer(
                 (uint)pid);
             if (handle is null || handle.IsInvalid)
             {
-                return false;
+                return null;
             }
 
             if (NtQueryInformationProcess(handle.DangerousGetHandle(), 0, out var pbi, Marshal.SizeOf<ProcessBasicInfo>(), out _) == 0)
             {
-                return pbi.InheritedFromUniqueProcessId == (nuint)(uint)servicePid;
+                var ppid = (long)pbi.InheritedFromUniqueProcessId;
+                return ppid is > 0 and <= int.MaxValue ? (int)ppid : null;
             }
         }
         catch
@@ -530,8 +793,11 @@ public sealed class WindowsProcessEnforcer(
             // Ignore errors querying parent PID.
         }
 
-        return false;
+        return null;
     }
+
+    private static bool IsServiceChildProcess(int pid, int servicePid) =>
+        TryQueryParentProcessId(pid) == servicePid;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct ProcessBasicInfo

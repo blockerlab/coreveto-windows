@@ -36,6 +36,8 @@ public sealed class NamedPipeIpcServer(
     RemoteBlocklistSyncManager remoteSyncManager,
     AuthenticodeVerifier authenticodeVerifier,
     EtwProcessStartMonitor etwProcessMonitor,
+    BootHealthCircuitBreaker bootCircuitBreaker,
+    SystemMachineBaselineBuilder baselineBuilder,
     WindowsAppLockerManager appLockerManager,
     WindowsHostsFileManager hostsFileManager,
     HardwareSecurityAuditor hardwareSecurityAuditor,
@@ -534,7 +536,11 @@ public sealed class NamedPipeIpcServer(
                         LastUpdateCheckUtc: updateStatus.LastCheckedUtc,
                         UpdateState: updateStatus.State,
                         UpdateStatusMessage: updateStatus.StatusMessage,
-                        RemoteKeywordsVersion: remoteSnap.KeywordsVersion), cancellationToken);
+                        RemoteKeywordsVersion: remoteSnap.KeywordsVersion,
+                        BootCircuitBreakerTripped: engine.BootCircuitBreaker.IsTripped || bootCircuitBreaker.IsTripped,
+                        BootCircuitBreakerReason: engine.BootCircuitBreaker.TripReason ?? bootCircuitBreaker.TripReason,
+                        BootGraceWindowActive: bootCircuitBreaker.IsBootOrLogonGraceActive(now),
+                        InboxAppCount: engine.Configuration.AppBlocker.BlockedAndQuarantinedApps.Count), cancellationToken);
 
                     return new IpcResponse(
                         request.RequestId,
@@ -572,7 +578,8 @@ public sealed class NamedPipeIpcServer(
                             Stats = engine.Stats,
                             AuditLog = engine.AuditLog,
                             FailedPasscodeAttempts = engine.FailedPasscodeAttempts,
-                            PasscodeLockoutUntil = engine.PasscodeLockoutUntil
+                            PasscodeLockoutUntil = engine.PasscodeLockoutUntil,
+                            BootCircuitBreaker = engine.BootCircuitBreaker
                         };
                         return PolicyEngineJson.SerializeState(appCopy);
                     }, cancellationToken);
@@ -582,6 +589,10 @@ public sealed class NamedPipeIpcServer(
                 case IpcCommandType.AgentHeartbeat:
                 {
                     stateStore.RecordAgentHeartbeat(clientSessionId, now);
+                    if (clientSessionId != 0)
+                    {
+                        bootCircuitBreaker.RecordInteractiveLogonObserved(now);
+                    }
                     return new IpcResponse(request.RequestId, Ok: true, Message: "Heartbeat recorded.");
                 }
 
@@ -1084,6 +1095,79 @@ public sealed class NamedPipeIpcServer(
                         request.RequestId,
                         Ok: dismissed,
                         Message: dismissed ? "Pending app entry dismissed." : "Pending app entry not found.");
+                }
+
+                case IpcCommandType.ApproveInboxApp:
+                {
+                    if (stateStore.PendingOnlineClockVerification)
+                    {
+                        return new IpcResponse(
+                            request.RequestId,
+                            Ok: false,
+                            Message: "System clock changed while offline; briefly connect to internet time (or use Emergency Passcode) before approving.");
+                    }
+
+                    var dto = DeserializePayload<ApproveInboxAppDto>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e =>
+                    {
+                        DefendClockBeforeAction(e, now);
+                        return e.ApproveInboxApp(dto.GroupKey, dto.Scope, now, dto.ConfirmedMegaPublisher);
+                    }, cancellationToken);
+                    if (res.Succeeded) tamperWatcher.RequestImmediateReconcile("IPC ApproveInboxApp");
+                    return new IpcResponse(request.RequestId, Ok: res.Succeeded, Message: res.Message);
+                }
+
+                case IpcCommandType.DismissInboxApp:
+                {
+                    var groupKey = DeserializePayload<string>(request.PayloadJson);
+                    var dismissed = await stateStore.MutateAsync(e => e.DismissInboxApp(groupKey, now), cancellationToken);
+                    return new IpcResponse(
+                        request.RequestId,
+                        Ok: dismissed,
+                        Message: dismissed ? "Inbox app entry dismissed." : "Inbox app entry not found.");
+                }
+
+                case IpcCommandType.RemoveAppTrustRule:
+                {
+                    var ruleKey = DeserializePayload<string>(request.PayloadJson);
+                    var removed = await stateStore.MutateAsync(e => e.RemoveAppTrustRule(ruleKey, now), cancellationToken);
+                    if (removed) tamperWatcher.RequestImmediateReconcile("IPC RemoveAppTrustRule");
+                    return new IpcResponse(
+                        request.RequestId,
+                        Ok: removed,
+                        Message: removed ? "App trust rule revoked." : "App trust rule not found.");
+                }
+
+                case IpcCommandType.RearmBootCircuitBreaker:
+                {
+                    var rearmed = await stateStore.MutateAsync(e => e.RearmBootCircuitBreaker(now), cancellationToken);
+                    bootCircuitBreaker.ClearTrippedState();
+                    if (rearmed) tamperWatcher.RequestImmediateReconcile("IPC RearmBootCircuitBreaker");
+                    return new IpcResponse(
+                        request.RequestId,
+                        Ok: true,
+                        Message: rearmed
+                            ? "Boot Health Circuit Breaker re-armed. Tier 6 guards resumed."
+                            : "Boot Health Circuit Breaker is already armed.");
+                }
+
+                case IpcCommandType.ScanSystemBaseline:
+                {
+                    var cfg = await stateStore.ReadAsync(e => e.Configuration, cancellationToken);
+                    var scanResult = await Task.Run(() => baselineBuilder.ScanBaseline(cfg, cancellationToken), cancellationToken);
+                    return new IpcResponse(
+                        request.RequestId,
+                        Ok: true,
+                        Message: $"Scanned {scanResult.Candidates.Count} grouped app(s) across services, MSIX packages, Program Files, and scheduled tasks.",
+                        PayloadJson: JsonSerializer.Serialize(scanResult, PolicyEngineJson.Options));
+                }
+
+                case IpcCommandType.ApplyBaselineTrustRules:
+                {
+                    var dto = DeserializePayload<ApplyBaselineTrustRulesDto>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e => e.ApplyBaselineTrustRules(dto, now), cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC ApplyBaselineTrustRules");
+                    return BuildChangeResponse(request.RequestId, res);
                 }
 
                 case IpcCommandType.CheckForUpdates:

@@ -47,6 +47,7 @@ public sealed class CoreGuardEnforcementWorker(
     WindowsTimeSyncManager timeSyncManager,
     TamperWatcherService tamperWatcher,
     EtwProcessStartMonitor etwProcessMonitor,
+    BootHealthCircuitBreaker bootCircuitBreaker,
     VerifiedUpdateManager verifiedUpdateManager,
     HttpClient httpClient,
     ILogger<CoreGuardEnforcementWorker> logger) : BackgroundService
@@ -65,6 +66,23 @@ public sealed class CoreGuardEnforcementWorker(
         logger.LogInformation("CoreGuard.Service starting in Session 0.");
 
         await stateStore.InitializeAsync(stoppingToken);
+        var persistedBreaker = await stateStore.MutateAsync(
+            engine =>
+            {
+                var tripped = engine.RecordServiceBootStart(
+                    stateStore.BootSessionId,
+                    DateTimeOffset.UtcNow,
+                    Environment.TickCount64);
+                return (engine.BootCircuitBreaker, tripped);
+            },
+            stoppingToken);
+        bootCircuitBreaker.HydrateFromState(persistedBreaker.BootCircuitBreaker);
+        if (persistedBreaker.tripped)
+        {
+            logger.LogError("BOOT HEALTH CIRCUIT BREAKER TRIPPED on startup: {Reason}",
+                persistedBreaker.BootCircuitBreaker.TripReason);
+        }
+
         verifiedUpdateManager.CleanupStaleStaging();
         _pendingOnlineClockVerification = stateStore.PendingOnlineClockVerification;
         localDnsServer.OnAllowlistIpsChanged = () => tamperWatcher.RequestImmediateReconcile("Allowlist IP resolved", TamperSubsystem.BrowserOrDns);
@@ -333,24 +351,34 @@ public sealed class CoreGuardEnforcementWorker(
     {
         try
         {
-            await foreach (var pid in etwProcessMonitor.NewProcessIds.ReadAllAsync(stoppingToken))
+            await foreach (var evt in etwProcessMonitor.ProcessEvents.ReadAllAsync(stoppingToken))
             {
+                if (!evt.IsStart)
+                {
+                    processEnforcer.RecordEtwProcessStop(evt.ProcessId);
+                    continue;
+                }
+
                 try
                 {
-                    var config = await stateStore.ReadAsync(e => e.Configuration, stoppingToken);
+                    var (config, breakerTripped) = await stateStore.ReadAsync(
+                        e => (e.Configuration, e.BootCircuitBreaker.IsTripped),
+                        stoppingToken);
                     var localNow = DateTimeOffset.Now;
-                    var blockedEvents = processEnforcer.EnforceSinglePid(
-                        pid,
+                    var batch = processEnforcer.EnforceSinglePid(
+                        evt.ProcessId,
+                        evt.ParentProcessId,
                         config,
                         localNow,
                         remoteSyncManager.CurrentSnapshot.UnmanagedBrowserTokens,
-                        out var pendingNewApps);
+                        breakerTripped);
 
-                    await PersistProcessEnforcementResultsAsync(blockedEvents, pendingNewApps, localNow, stoppingToken);
+                    await PersistProcessEnforcementResultsAsync(batch, localNow, stoppingToken);
+                    ScheduleIoErrorRetries(batch.IoErrorRetryPids, stoppingToken);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    logger.LogDebug(ex, "ETW immediate process enforcement failed for PID={Pid}.", pid);
+                    logger.LogDebug(ex, "ETW immediate process enforcement failed for PID={Pid}.", evt.ProcessId);
                 }
             }
         }
@@ -364,18 +392,58 @@ public sealed class CoreGuardEnforcementWorker(
     {
         try
         {
-            var config = await stateStore.ReadAsync(e => e.Configuration, cancellationToken);
-            var blockedEvents = processEnforcer.EnforceOnce(
+            var (config, breakerTripped) = await stateStore.ReadAsync(
+                e => (e.Configuration, e.BootCircuitBreaker.IsTripped),
+                cancellationToken);
+            var batch = processEnforcer.EnforceOnce(
                 config,
                 localNow,
                 remoteSyncManager.CurrentSnapshot.UnmanagedBrowserTokens,
-                out var pendingNewApps);
+                breakerTripped);
 
-            await PersistProcessEnforcementResultsAsync(blockedEvents, pendingNewApps, localNow, cancellationToken);
+            await PersistProcessEnforcementResultsAsync(batch, localNow, cancellationToken);
+            ScheduleIoErrorRetries(batch.IoErrorRetryPids, cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             logger.LogDebug(ex, "1s process enforcement tick failed.");
+        }
+    }
+
+    private void ScheduleIoErrorRetries(List<int> pids, CancellationToken stoppingToken)
+    {
+        if (pids.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var retryPid in pids)
+        {
+            var capturedPid = retryPid;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(500, stoppingToken);
+                    var (config, breakerTripped) = await stateStore.ReadAsync(
+                        e => (e.Configuration, e.BootCircuitBreaker.IsTripped),
+                        stoppingToken);
+                    var localNow = DateTimeOffset.Now;
+                    var retryBatch = processEnforcer.EnforceSinglePid(
+                        capturedPid,
+                        etwParentPid: 0,
+                        config,
+                        localNow,
+                        remoteSyncManager.CurrentSnapshot.UnmanagedBrowserTokens,
+                        breakerTripped,
+                        isRetryAttempt: true);
+                    await PersistProcessEnforcementResultsAsync(retryBatch, localNow, stoppingToken);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    logger.LogDebug(ex, "Async IndeterminateIoError retry failed for PID={Pid}.", capturedPid);
+                }
+            }, stoppingToken);
         }
     }
 
@@ -420,29 +488,48 @@ public sealed class CoreGuardEnforcementWorker(
     }
 
     private async Task PersistProcessEnforcementResultsAsync(
-        List<BlockedEventRecord> blockedEvents,
-        List<PendingNewAppCandidate> pendingNewApps,
+        ProcessEnforcementBatchResult batch,
         DateTimeOffset localNow,
         CancellationToken cancellationToken)
     {
-        if (blockedEvents.Count == 0 && pendingNewApps.Count == 0)
+        if (batch.BlockedEvents.Count == 0 &&
+            batch.PendingNewApps.Count == 0 &&
+            batch.InboxEntries.Count == 0 &&
+            batch.CircuitBreakerTrip is null)
         {
             return;
         }
 
+        var utcNow = DateTimeOffset.UtcNow;
         var changed = false;
         await stateStore.MutateAsync(
             engine =>
             {
-                foreach (var evt in blockedEvents)
+                foreach (var evt in batch.BlockedEvents)
                 {
                     engine.Stats.Record(evt);
                     changed = true;
                 }
 
-                foreach (var candidate in pendingNewApps)
+                foreach (var candidate in batch.PendingNewApps)
                 {
                     if (engine.RecordPendingNewApp(candidate.Token, candidate.DisplayName, candidate.ExecutablePath, localNow))
+                    {
+                        changed = true;
+                    }
+                }
+
+                foreach (var inboxEntry in batch.InboxEntries)
+                {
+                    if (engine.RecordBlockedOrQuarantinedApp(inboxEntry, utcNow))
+                    {
+                        changed = true;
+                    }
+                }
+
+                if (batch.CircuitBreakerTrip is { } trip)
+                {
+                    if (engine.TripBootCircuitBreaker(stateStore.BootSessionId, trip.Reason, trip.OffendingProcesses, utcNow))
                     {
                         changed = true;
                     }

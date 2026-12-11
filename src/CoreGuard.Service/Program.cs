@@ -46,7 +46,10 @@ builder.Services.AddSingleton<IBrowserPolicyWriter, WindowsBrowserPolicyWriter>(
 builder.Services.AddSingleton<WindowsHostsFileManager>();
 builder.Services.AddSingleton<RemoteBlocklistSyncManager>();
 builder.Services.AddSingleton<AuthenticodeVerifier>();
+builder.Services.AddSingleton<ProcessOriginInspector>();
 builder.Services.AddSingleton<ProcessArtifactInspector>();
+builder.Services.AddSingleton<BootHealthCircuitBreaker>();
+builder.Services.AddSingleton<SystemMachineBaselineBuilder>();
 builder.Services.AddSingleton<EtwProcessStartMonitor>();
 builder.Services.AddSingleton<WindowsProcessEnforcer>();
 builder.Services.AddSingleton<WindowsSettingsVisibilityWriter>();
