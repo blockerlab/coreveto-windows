@@ -52,16 +52,31 @@ public sealed class EtwProcessStartMonitor : IDisposable
     public bool IsActive => Volatile.Read(ref _isActive) == 1;
     public ChannelReader<int> NewProcessIds => _newPidChannel.Reader;
 
-    public unsafe void Start(CancellationToken stoppingToken)
+    public void Start(CancellationToken stoppingToken)
     {
         if (!OperatingSystem.IsWindows())
         {
             return;
         }
 
+        s_activeInstance = this;
+        if (!TryStartTraceSession())
+        {
+            // Keep supervisor thread running so ETW can automatically recover with backoff.
+        }
+
+        _consumerThread = new Thread(() => RunConsumerLoop(stoppingToken))
+        {
+            IsBackground = true,
+            Name = "CoreGuard.ETW.ProcessMonitor"
+        };
+        _consumerThread.Start();
+    }
+
+    private unsafe bool TryStartTraceSession()
+    {
         try
         {
-            s_activeInstance = this;
             StopExistingSessionByName();
 
             var props = AllocTraceProperties(SessionName);
@@ -81,8 +96,8 @@ public sealed class EtwProcessStartMonitor : IDisposable
 
                     if (startErr != WIN32_ERROR.ERROR_SUCCESS)
                     {
-                        _logger.LogWarning("ETW StartTrace failed ({Error}); falling back to 1s process loop.", startErr);
-                        return;
+                        _logger.LogWarning("ETW StartTrace failed ({Error}); falling back to 1s process loop until retry.", startErr);
+                        return false;
                     }
 
                     _sessionHandle = sessionHandle;
@@ -106,67 +121,97 @@ public sealed class EtwProcessStartMonitor : IDisposable
 
             if (enableErr != WIN32_ERROR.ERROR_SUCCESS)
             {
-                _logger.LogWarning("ETW EnableTraceEx2 failed ({Error}); falling back to 1s process loop.", enableErr);
+                _logger.LogWarning("ETW EnableTraceEx2 failed ({Error}); falling back to 1s process loop until retry.", enableErr);
                 StopSession();
-                return;
+                return false;
             }
 
-            _consumerThread = new Thread(() => RunConsumerLoop(stoppingToken))
-            {
-                IsBackground = true,
-                Name = "CoreGuard.ETW.ProcessMonitor"
-            };
-            _consumerThread.Start();
-            Volatile.Write(ref _isActive, 1);
-            _logger.LogInformation("Real-time ETW kernel process monitor started.");
+            return true;
         }
         catch (Exception ex)
         {
-            Volatile.Write(ref _isActive, 0);
             _logger.LogWarning(ex, "ETW kernel process monitor failed to initialize; continuing with 1s polling.");
+            return false;
         }
     }
 
     private unsafe void RunConsumerLoop(CancellationToken stoppingToken)
     {
         using var stopReg = stoppingToken.Register(StopSession);
+        var backoffSeconds = new[] { 2, 5, 15, 30 };
+        var failureCount = 0;
+        var hasStartedOnce = false;
+        var handles = stackalloc PROCESSTRACE_HANDLE[1];
 
-        var namePtr = Marshal.StringToCoTaskMemUni(SessionName);
-        try
+        while (!stoppingToken.IsCancellationRequested)
         {
-            var logfile = new EVENT_TRACE_LOGFILEW
+            if (_sessionHandle == 0 && !TryStartTraceSession())
             {
-                LoggerName = new PWSTR((char*)namePtr)
-            };
-            logfile.Anonymous1.ProcessTraceMode = ProcessTraceModeRealTime | ProcessTraceModeEventRecord;
-            logfile.Anonymous2.EventRecordCallback = &OnEventRecord;
+                var delaySec = backoffSeconds[Math.Min(failureCount, backoffSeconds.Length - 1)];
+                failureCount++;
+                if (stoppingToken.WaitHandle.WaitOne(TimeSpan.FromSeconds(delaySec)))
+                {
+                    break;
+                }
 
-            _traceHandle = PInvoke.OpenTrace(ref logfile);
-            if (_traceHandle.Value == InvalidTraceHandleValue)
+                continue;
+            }
+
+            var namePtr = Marshal.StringToCoTaskMemUni(SessionName);
+            try
             {
-                _logger.LogWarning("ETW OpenTrace failed ({Error}).", Marshal.GetLastWin32Error());
+                var logfile = new EVENT_TRACE_LOGFILEW
+                {
+                    LoggerName = new PWSTR((char*)namePtr)
+                };
+                logfile.Anonymous1.ProcessTraceMode = ProcessTraceModeRealTime | ProcessTraceModeEventRecord;
+                logfile.Anonymous2.EventRecordCallback = &OnEventRecord;
+
+                _traceHandle = PInvoke.OpenTrace(ref logfile);
+                if (_traceHandle.Value == InvalidTraceHandleValue)
+                {
+                    _logger.LogWarning("ETW OpenTrace failed ({Error}); scheduling restart.", Marshal.GetLastWin32Error());
+                }
+                else
+                {
+                    Volatile.Write(ref _isActive, 1);
+                    failureCount = 0;
+                    _logger.LogInformation(hasStartedOnce
+                        ? "Real-time ETW kernel process monitor recovered."
+                        : "Real-time ETW kernel process monitor started.");
+                    hasStartedOnce = true;
+
+                    handles[0] = _traceHandle;
+                    var rc = PInvoke.ProcessTrace(handles, 1, null, null);
+                    if (rc != WIN32_ERROR.ERROR_SUCCESS && rc != WIN32_ERROR.ERROR_CANCELLED && !stoppingToken.IsCancellationRequested)
+                    {
+                        _logger.LogWarning("ETW ProcessTrace exited unexpectedly ({Error}); restarting session.", rc);
+                    }
+                }
+            }
+            catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+            {
+                _logger.LogWarning(ex, "ETW ProcessTrace terminated unexpectedly; restarting session.");
+            }
+            finally
+            {
                 Volatile.Write(ref _isActive, 0);
-                return;
+                Marshal.FreeCoTaskMem(namePtr);
+                CloseTraceHandle();
+                StopSession();
             }
 
-            var handles = stackalloc PROCESSTRACE_HANDLE[1];
-            handles[0] = _traceHandle;
-            var rc = PInvoke.ProcessTrace(handles, 1, null, null);
-            if (rc != WIN32_ERROR.ERROR_SUCCESS && rc != WIN32_ERROR.ERROR_CANCELLED && !stoppingToken.IsCancellationRequested)
+            if (stoppingToken.IsCancellationRequested)
             {
-                _logger.LogDebug("ETW ProcessTrace exited with {Error}.", rc);
+                break;
             }
-        }
-        catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
-        {
-            _logger.LogWarning(ex, "ETW ProcessTrace terminated unexpectedly.");
-        }
-        finally
-        {
-            Volatile.Write(ref _isActive, 0);
-            Marshal.FreeCoTaskMem(namePtr);
-            CloseTraceHandle();
-            StopSession();
+
+            var waitSec = backoffSeconds[Math.Min(failureCount, backoffSeconds.Length - 1)];
+            failureCount++;
+            if (stoppingToken.WaitHandle.WaitOne(TimeSpan.FromSeconds(waitSec)))
+            {
+                break;
+            }
         }
     }
 

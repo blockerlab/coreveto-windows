@@ -639,6 +639,8 @@ public sealed class CoreGuardEnforcementWorker(
             var outcome = await timeSyncManager.ReconcileIfDueAsync(autoTimeEnforced, isUninstallAuthorized, cancellationToken);
             if (outcome is { } res && (res.ClockAdjusted || res.Succeeded))
             {
+                _pendingOnlineClockVerification = false;
+                await stateStore.SetPendingOnlineClockVerificationAsync(false, cancellationToken);
                 var postSyncTick = checked((long)PInvoke.GetTickCount64());
                 await stateStore.MutateAsync(engine =>
                 {
@@ -826,7 +828,8 @@ public sealed class CoreGuardEnforcementWorker(
                 highPriorityRemoteDomains: remoteSnapshot.RuleBundle.HighPriorityDomains,
                 customOverrides: config.Dns.CustomOverrides,
                 lockImmutable: config.Shields.LockEnforcementFilesImmutable,
-                isUninstallAuthorized: isUninstallAuthorized), cancellationToken);
+                isUninstallAuthorized: isUninstallAuthorized,
+                dnsEnabled: config.Dns.Enabled), cancellationToken);
         RunIsolated("WindowsSettingsVisibilityWriter", () => settingsVisibilityWriter.Reconcile(config));
 
         RunIsolated("SessionAgentWatchdog", () =>

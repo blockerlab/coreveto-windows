@@ -223,6 +223,11 @@ public sealed class WindowsProcessEnforcer(
             }
         }
 
+        if (!string.IsNullOrWhiteSpace(exePath))
+        {
+            exePath = TryResolveFinalPath(exePath);
+        }
+
         var ioPath = ToLongFileIoPath(exePath);
         DateTime lastWrite = default;
         var fileExists = false;
@@ -272,7 +277,7 @@ public sealed class WindowsProcessEnforcer(
 
         var isNonTempWindows = !string.IsNullOrEmpty(exePath) && IsNonTempWindowsBinary(exePath);
 
-        if (ShouldInspectCommandLine(name, origFile, isNonTempWindows, config))
+        if (ShouldInspectCommandLine(name, origFile, config))
         {
             try
             {
@@ -284,10 +289,11 @@ public sealed class WindowsProcessEnforcer(
             }
         }
 
-        if (fileExists && exePath is not null && ioPath is not null && !isNonTempWindows)
+        if (fileExists && exePath is not null && ioPath is not null)
         {
-            if (config.BrowserHardening.BlockEmbeddedWebViewApps ||
-                (config.BrowserHardening.BlockUnmanagedBrowsers && config.BrowserHardening.AutoDetectHeuristicBrowsers))
+            if (!isNonTempWindows &&
+                (config.BrowserHardening.BlockEmbeddedWebViewApps ||
+                 (config.BrowserHardening.BlockUnmanagedBrowsers && config.BrowserHardening.AutoDetectHeuristicBrowsers)))
             {
                 try
                 {
@@ -302,18 +308,20 @@ public sealed class WindowsProcessEnforcer(
                 }
             }
 
+            var hasSigRule = NeedsSignatureRule(config);
             var needsSignatureCheck =
-                config.AppBlocker.BlockUnsignedOrTamperedApps ||
-                NeedsSignatureRule(config) ||
-                (config.BrowserHardening.BlockEmbeddedWebViewApps &&
-                 config.WebFilter.AutoTrustSafeWindowsApps &&
-                 (hasWebView2 || hasBrowserEngine) &&
-                 IsWindowsInboxStoreOrProgramFilesMicrosoft(exePath));
+                hasSigRule ||
+                (!isNonTempWindows &&
+                 (config.AppBlocker.BlockUnsignedOrTamperedApps ||
+                  config.AppBlocker.NewAppGuard != NewAppGuardMode.Off ||
+                  config.BrowserHardening.BlockUnmanagedBrowsers ||
+                  config.BrowserHardening.AutoDetectHeuristicBrowsers ||
+                  config.BrowserHardening.BlockEmbeddedWebViewApps));
             if (needsSignatureCheck)
             {
                 try
                 {
-                    var sig = authenticodeVerifier.VerifyFile(exePath);
+                    var sig = authenticodeVerifier.VerifyFile(ioPath);
                     authenticodeValid = sig.IsValidSignature;
                     authenticodeSigner = sig.SignerSubject;
                     authenticodeThumbprint = sig.ThumbprintSha1;
@@ -324,7 +332,7 @@ public sealed class WindowsProcessEnforcer(
                 }
             }
 
-            if (ProcessPolicyEvaluator.NeedsSha256Hashing(config))
+            if (!isNonTempWindows && ProcessPolicyEvaluator.NeedsSha256Hashing(config))
             {
                 try
                 {
@@ -357,14 +365,18 @@ public sealed class WindowsProcessEnforcer(
 
     private static bool NeedsSignatureRule(PolicyConfiguration config)
     {
-        static bool HasSigPrefix(IEnumerable<string> items) =>
+        static bool HasSigRule(IEnumerable<string> items) =>
             items.Any(s =>
                 s.StartsWith("signer:", StringComparison.OrdinalIgnoreCase) ||
-                s.StartsWith("thumbprint:", StringComparison.OrdinalIgnoreCase));
+                s.StartsWith("thumbprint:", StringComparison.OrdinalIgnoreCase) ||
+                (s.StartsWith("auto:", StringComparison.OrdinalIgnoreCase) &&
+                 s.Contains("signer=", StringComparison.OrdinalIgnoreCase)));
 
-        return HasSigPrefix(config.AppBlocker.AlwaysBlockedAppIdentifiers) ||
-               HasSigPrefix(config.AppBlocker.BlockedAppIdentifiers) ||
-               HasSigPrefix(config.AppBlocker.ApprovedAppIdentifiers);
+        return HasSigRule(config.AppBlocker.AlwaysBlockedAppIdentifiers) ||
+               HasSigRule(config.AppBlocker.BlockedAppIdentifiers) ||
+               HasSigRule(config.AppBlocker.ApprovedAppIdentifiers) ||
+               HasSigRule(config.Shields.OsTamperLocks.ExemptShellAndAdminTokens) ||
+               HasSigRule(config.Shields.OsTamperLocks.CustomBlockedProcessTokens);
     }
 
     private static string? TryComputeCachedSha256(string ioPath, string exePath, DateTime lastWriteUtc)
@@ -464,13 +476,13 @@ public sealed class WindowsProcessEnforcer(
         "bcdedit", "reagentc", "w32tm", "tzutil", "reg", "sc", "net", "net1",
         "takeown", "icacls", "netsh", "control", "rundll32", "powershell_ise",
         "wmic", "fltmc", "pnputil",
-        "cscript", "wscript", "mshta", "python", "python3", "py", "node", "ruby", "bash", "wsl"
+        "cscript", "wscript", "mshta", "python", "python3", "py", "node", "ruby", "bash", "wsl",
+        "schtasks", "wevtutil", "diskpart"
     };
 
     private static bool ShouldInspectCommandLine(
         string processName,
         string? originalFilename,
-        bool isNonTempWindows,
         PolicyConfiguration config)
     {
         if (!config.HasActiveRestrictions)
@@ -478,9 +490,7 @@ public sealed class WindowsProcessEnforcer(
             return false;
         }
 
-        if (!isNonTempWindows ||
-            config.Shields.CliSelfProtectionLevel != CliSelfProtectionLevel.Balanced ||
-            CommandLineInspectTargets.Contains(processName))
+        if (CommandLineInspectTargets.Contains(processName))
         {
             return true;
         }
@@ -671,5 +681,82 @@ public sealed class WindowsProcessEnforcer(
         }
 
         return null;
+    }
+
+    private const uint FileReadAttributesFlag = 0x0080;
+    private const uint FileFlagBackupSemanticsFlag = 0x02000000;
+    private const uint OpenExistingDisposition = 3;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        nint lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        nint hTemplateFile);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(
+        Microsoft.Win32.SafeHandles.SafeFileHandle hFile,
+        [Out] char[] lpszFilePath,
+        uint cchFilePath,
+        uint dwFlags);
+
+    private static string TryResolveFinalPath(string rawPath)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return rawPath;
+        }
+
+        try
+        {
+            var openPath = ToLongFileIoPath(rawPath) ?? rawPath;
+            using var handle = CreateFileW(
+                openPath,
+                FileReadAttributesFlag,
+                0x00000007, // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+                nint.Zero,
+                OpenExistingDisposition,
+                FileFlagBackupSemanticsFlag,
+                nint.Zero);
+
+            if (handle is null || handle.IsInvalid)
+            {
+                return rawPath;
+            }
+
+            var buf = new char[1024];
+            var len = GetFinalPathNameByHandleW(handle, buf, (uint)buf.Length, 0);
+            if (len > buf.Length)
+            {
+                buf = new char[len];
+                len = GetFinalPathNameByHandleW(handle, buf, (uint)buf.Length, 0);
+            }
+
+            if (len > 0 && len <= buf.Length)
+            {
+                var finalPath = new string(buf, 0, (int)len);
+                if (finalPath.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+                {
+                    return @"\\" + finalPath[8..];
+                }
+
+                if (finalPath.StartsWith(@"\\?\", StringComparison.Ordinal))
+                {
+                    return finalPath[4..];
+                }
+
+                return finalPath;
+            }
+        }
+        catch
+        {
+            // Fall back to queried process path if file handle is inaccessible.
+        }
+
+        return rawPath;
     }
 }

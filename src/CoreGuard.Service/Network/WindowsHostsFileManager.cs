@@ -35,7 +35,8 @@ public sealed partial class WindowsHostsFileManager(ILogger<WindowsHostsFileMana
         IReadOnlySet<string>? highPriorityRemoteDomains = null,
         IReadOnlyList<CustomDnsOverrideRule>? customOverrides = null,
         bool lockImmutable = false,
-        bool isUninstallAuthorized = false)
+        bool isUninstallAuthorized = false,
+        bool dnsEnabled = true)
     {
         await _reconcileGate.WaitAsync(cancellationToken);
         try
@@ -93,6 +94,11 @@ public sealed partial class WindowsHostsFileManager(ILogger<WindowsHostsFileMana
             }
             else
             {
+                var allowFallbackRemoteHostsDump =
+                    webFilter.HostsProtectionEnabled &&
+                    !isUninstallAuthorized &&
+                    (dnsEnabled || localDnsActive || explicitDomains.Count > 0 || (customOverrides?.Count ?? 0) > 0);
+
                 hostsTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var d in explicitDomains)
                 {
@@ -100,8 +106,10 @@ public sealed partial class WindowsHostsFileManager(ILogger<WindowsHostsFileMana
                     hostsTargets.Add(d);
                 }
 
-                // When LocalDnsServer is NOT running, fold high-priority remote domains up to a safe Dnscache cap.
-                if (!localDnsActive && webFilter.HostsProtectionEnabled && !isUninstallAuthorized && hostsTargets.Count < cap)
+                // When LocalDnsServer is temporarily down while DNS Lock / explicit hosts blocking is active,
+                // fold high-priority remote domains up to a safe Dnscache cap. On a fresh install where DNS Lock
+                // is not enabled yet and no explicit hosts/overrides exist, leave hosts untouched.
+                if (allowFallbackRemoteHostsDump && !localDnsActive && hostsTargets.Count < cap)
                 {
                     var exceptionHosts = webFilter.AllowedWebPatterns
                         .Select(WebFilterPolicy.ExtractHost)
@@ -123,7 +131,9 @@ public sealed partial class WindowsHostsFileManager(ILogger<WindowsHostsFileMana
                     }
                 }
 
-                hostsBlockEnabled = webFilter.HostsProtectionEnabled && !isUninstallAuthorized;
+                hostsBlockEnabled = webFilter.HostsProtectionEnabled &&
+                                    !isUninstallAuthorized &&
+                                    (dnsEnabled || localDnsActive || hostsTargets.Count > 0 || (customOverrides?.Count ?? 0) > 0);
             }
 
             var updated = HostsFileFormatter.MergeHostsContent(
@@ -132,7 +142,9 @@ public sealed partial class WindowsHostsFileManager(ILogger<WindowsHostsFileMana
                 enabled: hostsBlockEnabled,
                 staticIpOverrides: isUninstallAuthorized ? null : customOverrides);
 
-            var shouldLockAcl = lockImmutable && !isUninstallAuthorized;
+            var shouldLockAcl = lockImmutable &&
+                                !isUninstallAuthorized &&
+                                (dnsEnabled || localDnsActive || hostsBlockEnabled || (customOverrides?.Count ?? 0) > 0);
 
             if (!string.Equals(existing, updated, StringComparison.Ordinal))
             {

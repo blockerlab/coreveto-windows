@@ -18,6 +18,7 @@ namespace CoreGuard.Service.Browsers;
 public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWriter> logger) : IBrowserPolicyWriter
 {
     private const string ChromePolicyPath = @"SOFTWARE\Policies\Google\Chrome";
+    private const string ChromiumPolicyPath = @"SOFTWARE\Policies\Chromium";
     private const string EdgePolicyPath = @"SOFTWARE\Policies\Microsoft\Edge";
     private const string BravePolicyPath = @"SOFTWARE\Policies\BraveSoftware\Brave";
     private const string FirefoxPolicyPath = @"SOFTWARE\Policies\Mozilla\Firefox";
@@ -36,6 +37,12 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
         "ForceBingSafeSearch",
         "ForceYouTubeRestrict",
         "BuiltInDnsClientEnabled",
+        "QuicAllowed",
+        "EncryptedClientHelloEnabled",
+        "RemoteDebuggingAllowed",
+        "ExtensionDeveloperModeSettings",
+        "BlockExternalExtensions",
+        "DownloadRestrictions",
         "HubsSidebarEnabled",
         "TorDisabled",
         "BraveVPNDisabled",
@@ -63,6 +70,7 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
         ApplyDnsClientHardening(config.Dns, lockRegistryAcls);
 
         ApplyChromiumPolicy(ChromePolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Chrome), lockRegistryAcls);
+        ApplyChromiumPolicy(ChromiumPolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Chrome), lockRegistryAcls);
         ApplyChromiumPolicy(EdgePolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Edge), lockRegistryAcls);
         ApplyChromiumPolicy(BravePolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Brave), lockRegistryAcls);
 
@@ -73,28 +81,51 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
     {
         try
         {
-            var shouldSet = dns.Enabled && dns.DisableSmartMultiHomedNameResolution;
+            var shouldSetSmhnr = dns.Enabled && dns.DisableSmartMultiHomedNameResolution;
+            var shouldDisableOsDoh = dns.Enabled;
+            var anyDesired = shouldSetSmhnr || shouldDisableOsDoh;
             var lm = NativeRegistry.LocalMachine();
             using var existingKey = lm.OpenSubKey(DnsClientPolicyPath, writable: false);
-            var currentVal = existingKey?.GetValue("DisableSmartNameResolution") as int?;
+            var currentSmhnr = existingKey?.GetValue("DisableSmartNameResolution") as int?;
+            var currentDohPolicy = existingKey?.GetValue("DoHPolicy") as int?;
+            var currentAutoDoh = existingKey?.GetValue("EnableAutoDoh") as int?;
 
-            if (shouldSet)
+            if (anyDesired)
             {
-                if (currentVal != 1)
+                var needWrite =
+                    (shouldSetSmhnr && currentSmhnr != 1) ||
+                    (!shouldSetSmhnr && currentSmhnr is not null) ||
+                    (shouldDisableOsDoh && (currentDohPolicy != 1 || currentAutoDoh != 0));
+                if (needWrite)
                 {
                     using var key = lm.CreateSubKey(DnsClientPolicyPath, writable: true);
-                    key.SetValue("DisableSmartNameResolution", 1, RegistryValueKind.DWord);
+                    if (shouldSetSmhnr)
+                    {
+                        if (currentSmhnr != 1) key.SetValue("DisableSmartNameResolution", 1, RegistryValueKind.DWord);
+                    }
+                    else if (currentSmhnr is not null)
+                    {
+                        key.DeleteValue("DisableSmartNameResolution", throwOnMissingValue: false);
+                    }
+
+                    if (shouldDisableOsDoh)
+                    {
+                        if (currentDohPolicy != 1) key.SetValue("DoHPolicy", 1, RegistryValueKind.DWord);
+                        if (currentAutoDoh != 0) key.SetValue("EnableAutoDoh", 0, RegistryValueKind.DWord);
+                    }
                 }
 
                 ReconcileRegistryKeyAcl(DnsClientPolicyPath, lockReadOnlyForNonSystem: lockRegistryAcl);
             }
             else
             {
-                if (currentVal is not null)
+                if (currentSmhnr is not null || currentDohPolicy is not null || currentAutoDoh is not null)
                 {
                     ReconcileRegistryKeyAcl(DnsClientPolicyPath, lockReadOnlyForNonSystem: false);
                     using var key = lm.OpenSubKey(DnsClientPolicyPath, writable: true);
                     key?.DeleteValue("DisableSmartNameResolution", throwOnMissingValue: false);
+                    key?.DeleteValue("DoHPolicy", throwOnMissingValue: false);
+                    key?.DeleteValue("EnableAutoDoh", throwOnMissingValue: false);
                 }
                 else if (!lockRegistryAcl)
                 {
@@ -104,7 +135,7 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "Failed to update HKLM\\{Path}\\DisableSmartNameResolution.", DnsClientPolicyPath);
+            logger.LogWarning(ex, "Failed to update HKLM\\{Path} DNSClient policies.", DnsClientPolicyPath);
         }
     }
 
@@ -160,6 +191,7 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
             WriteIndexedListIfChanged(baseKey, "URLAllowlist", plan.UrlAllowlist);
             WriteIndexedListIfChanged(baseKey, "ImagesAllowedForUrls", plan.ImagesAllowedForUrls);
             WriteIndexedListIfChanged(baseKey, "ExtensionInstallForcelist", plan.ExtensionInstallForcelist);
+            WriteIndexedListIfChanged(baseKey, "ExtensionInstallAllowlist", plan.ExtensionInstallAllowlist ?? []);
             WriteIndexedListIfChanged(baseKey, "ExtensionInstallBlocklist", plan.ExtensionInstallBlocklist);
 
             var hasAnyPolicy = plan.DwordPolicies.Count > 0 ||
@@ -169,6 +201,7 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
                                plan.UrlAllowlist.Count > 0 ||
                                plan.ImagesAllowedForUrls.Count > 0 ||
                                plan.ExtensionInstallForcelist.Count > 0 ||
+                               (plan.ExtensionInstallAllowlist?.Count ?? 0) > 0 ||
                                plan.ExtensionInstallBlocklist.Count > 0;
             ReconcileRegistryKeyAcl(registrySubKeyPath, lockReadOnlyForNonSystem: lockRegistryAcl && hasAnyPolicy);
         }

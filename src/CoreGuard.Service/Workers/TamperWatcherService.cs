@@ -45,6 +45,7 @@ public sealed class TamperWatcherService(ILogger<TamperWatcherService> logger) :
     private static readonly (string KeyPath, TamperSubsystem Subsystem)[] WatchedHklmKeys =
     [
         (@"SOFTWARE\Policies\Google\Chrome", TamperSubsystem.BrowserOrDns),
+        (@"SOFTWARE\Policies\Chromium", TamperSubsystem.BrowserOrDns),
         (@"SOFTWARE\Policies\Microsoft\Edge", TamperSubsystem.BrowserOrDns),
         (@"SOFTWARE\Policies\BraveSoftware\Brave", TamperSubsystem.BrowserOrDns),
         (@"SOFTWARE\Policies\Mozilla\Firefox", TamperSubsystem.BrowserOrDns),

@@ -117,6 +117,7 @@ public sealed record PendingAppApproval
     public required string ExecutablePath { get; init; }
     public DateTimeOffset FirstSeenUtc { get; init; }
     public DateTimeOffset ReadyAtUtc { get; init; }
+    public TimeSpan TentativeForwardShift { get; init; }
 }
 
 public sealed record AppLockerHashRule(
@@ -543,6 +544,7 @@ public sealed record BrowserHardeningPolicy
     public bool DisableDeveloperTools { get; init; }
     public bool TextOnlyNoImagesMode { get; init; }
     public HashSet<string> ForcedExtensions { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> AllowedExtensions { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public bool ForceBrowserDoH { get; init; }
     public bool BlockUnmanagedBrowsers { get; init; }
     public bool AutoDetectHeuristicBrowsers { get; init; }
@@ -566,10 +568,10 @@ public sealed record BrowserHardeningPolicy
     public bool HasActiveRestrictions =>
         ManagedBrowsersEnabled || DisableIncognito || DisableHistoryDeletion ||
         DisableGuestAndProfileCreation || DisableDeveloperTools || TextOnlyNoImagesMode ||
-        ForcedExtensions.Count > 0 || ForceBrowserDoH || BlockUnmanagedBrowsers ||
-        BlockEmbeddedWebViewApps || BlockInternalBrowserEscapeRoutes || BlockInstallerDownloads ||
-        YouTubeMode != YouTubeRestrictionMode.Unrestricted || LockSafeSearchUrlParameters ||
-        BlockUnapprovedExtensions || AllowedManagedBrowsers.Count < 4;
+        ForcedExtensions.Count > 0 || AllowedExtensions.Count > 0 || ForceBrowserDoH || BlockUnmanagedBrowsers ||
+        AutoDetectHeuristicBrowsers || BlockEmbeddedWebViewApps || BlockInternalBrowserEscapeRoutes ||
+        BlockInstallerDownloads || YouTubeMode != YouTubeRestrictionMode.Unrestricted ||
+        LockSafeSearchUrlParameters || BlockUnapprovedExtensions || AllowedManagedBrowsers.Count < 4;
 
     public bool Equals(BrowserHardeningPolicy? other)
     {
@@ -582,6 +584,7 @@ public sealed record BrowserHardeningPolicy
                DisableDeveloperTools == other.DisableDeveloperTools &&
                TextOnlyNoImagesMode == other.TextOnlyNoImagesMode &&
                ForcedExtensions.SetEquals(other.ForcedExtensions) &&
+               AllowedExtensions.SetEquals(other.AllowedExtensions) &&
                ForceBrowserDoH == other.ForceBrowserDoH &&
                BlockUnmanagedBrowsers == other.BlockUnmanagedBrowsers &&
                AutoDetectHeuristicBrowsers == other.AutoDetectHeuristicBrowsers &&

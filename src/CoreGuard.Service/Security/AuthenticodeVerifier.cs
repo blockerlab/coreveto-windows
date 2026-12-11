@@ -37,19 +37,21 @@ public sealed class AuthenticodeVerifier
 
         try
         {
-            var info = new FileInfo(executablePath);
+            var normalizedInput = NormalizeLongIoPath(executablePath);
+            var info = new FileInfo(normalizedInput);
             if (!info.Exists)
             {
                 return new AuthenticodeCheckResult(false, null, null);
             }
 
-            var key = (info.FullName, info.LastWriteTimeUtc.Ticks, info.Length);
+            var ioFullPath = NormalizeLongIoPath(info.FullName);
+            var key = (ioFullPath, info.LastWriteTimeUtc.Ticks, info.Length);
             if (_cache.TryGetValue(key, out var cached))
             {
                 return cached;
             }
 
-            var result = VerifyFileUncached(info.FullName);
+            var result = VerifyFileUncached(ioFullPath);
             if (_cache.Count >= 4096)
             {
                 _cache.Clear();
@@ -63,6 +65,11 @@ public sealed class AuthenticodeVerifier
             return new AuthenticodeCheckResult(false, null, null);
         }
     }
+
+    private static string NormalizeLongIoPath(string path) =>
+        path.Length >= 255 && !path.StartsWith(@"\\?\", StringComparison.Ordinal)
+            ? @"\\?\" + path
+            : path;
 
     private static AuthenticodeCheckResult VerifyFileUncached(string fullPath)
     {
@@ -189,59 +196,81 @@ public sealed class AuthenticodeVerifier
                 return new AuthenticodeCheckResult(false, null, null);
             }
 
-            hCatInfo = CryptCATAdminEnumCatalogFromHash(hCatAdmin, hashBytes, hashSize, 0, nint.Zero);
-            if (hCatInfo == nint.Zero)
-            {
-                return new AuthenticodeCheckResult(false, null, null);
-            }
-
-            var catalogProps = new CATALOG_INFO { cbStruct = (uint)Marshal.SizeOf<CATALOG_INFO>() };
-            if (!CryptCATCatalogInfoFromContext(hCatInfo, ref catalogProps, 0) ||
-                string.IsNullOrWhiteSpace(catalogProps.wszCatalogFile))
-            {
-                return new AuthenticodeCheckResult(false, null, null);
-            }
-
             var memberTag = Convert.ToHexString(hashBytes);
-            memberTagPtr = Marshal.StringToCoTaskMemUni(memberTag);
-            catFilePtr = Marshal.StringToCoTaskMemUni(catalogProps.wszCatalogFile);
             hashPtr = Marshal.AllocCoTaskMem((int)hashSize);
             Marshal.Copy(hashBytes, 0, hashPtr, (int)hashSize);
 
-            var wci = new WINTRUST_CATALOG_INFO
+            var hPrevCatInfo = nint.Zero;
+            while (true)
             {
-                cbStruct = (uint)Marshal.SizeOf<WINTRUST_CATALOG_INFO>(),
-                dwCatalogVersion = 0,
-                pcwszCatalogFilePath = catFilePtr,
-                pcwszMemberTag = memberTagPtr,
-                pcwszMemberFilePath = nint.Zero,
-                hMemberFile = fs.SafeFileHandle.DangerousGetHandle(),
-                pbCalculatedFileHash = hashPtr,
-                cbCalculatedFileHash = hashSize,
-                pcCatalogContext = nint.Zero,
-                hCatAdmin = hCatAdmin
-            };
+                hCatInfo = CryptCATAdminEnumCatalogFromHash(hCatAdmin, hashBytes, hashSize, 0, hPrevCatInfo);
+                // CryptCATAdminEnumCatalogFromHash automatically releases hPrevCatInfo when passed in.
+                hPrevCatInfo = hCatInfo;
+                if (hCatInfo == nint.Zero)
+                {
+                    return new AuthenticodeCheckResult(false, null, null);
+                }
 
-            catInfoPtr = Marshal.AllocCoTaskMem(Marshal.SizeOf<WINTRUST_CATALOG_INFO>());
-            Marshal.StructureToPtr(wci, catInfoPtr, fDeleteOld: false);
+                var catalogProps = new CATALOG_INFO { cbStruct = (uint)Marshal.SizeOf<CATALOG_INFO>() };
+                if (!CryptCATCatalogInfoFromContext(hCatInfo, ref catalogProps, 0) ||
+                    string.IsNullOrWhiteSpace(catalogProps.wszCatalogFile))
+                {
+                    continue;
+                }
 
-            data.cbStruct = (uint)Marshal.SizeOf<WINTRUST_DATA>();
-            data.dwUIChoice = WtdUiNone;
-            data.fdwRevocationChecks = WtdRevokeNone;
-            data.dwUnionChoice = WtdChoiceCatalog;
-            data.pFile = catInfoPtr;
-            data.dwStateAction = WtdStateActionVerify;
-            data.dwProvFlags = WtdRevocationCheckNone | WtdCacheOnlyUrlRetrieval;
+                memberTagPtr = Marshal.StringToCoTaskMemUni(memberTag);
+                catFilePtr = Marshal.StringToCoTaskMemUni(catalogProps.wszCatalogFile);
 
-            var status = WinVerifyTrust(new nint(-1), ref actionGuid, ref data);
-            verifiedStateOpen = data.hWVTStateData != nint.Zero;
-            if (status != 0)
-            {
-                return new AuthenticodeCheckResult(false, null, null);
+                var wci = new WINTRUST_CATALOG_INFO
+                {
+                    cbStruct = (uint)Marshal.SizeOf<WINTRUST_CATALOG_INFO>(),
+                    dwCatalogVersion = 0,
+                    pcwszCatalogFilePath = catFilePtr,
+                    pcwszMemberTag = memberTagPtr,
+                    pcwszMemberFilePath = nint.Zero,
+                    hMemberFile = fs.SafeFileHandle.DangerousGetHandle(),
+                    pbCalculatedFileHash = hashPtr,
+                    cbCalculatedFileHash = hashSize,
+                    pcCatalogContext = nint.Zero,
+                    hCatAdmin = hCatAdmin
+                };
+
+                catInfoPtr = Marshal.AllocCoTaskMem(Marshal.SizeOf<WINTRUST_CATALOG_INFO>());
+                Marshal.StructureToPtr(wci, catInfoPtr, fDeleteOld: false);
+
+                data = new WINTRUST_DATA
+                {
+                    cbStruct = (uint)Marshal.SizeOf<WINTRUST_DATA>(),
+                    dwUIChoice = WtdUiNone,
+                    fdwRevocationChecks = WtdRevokeNone,
+                    dwUnionChoice = WtdChoiceCatalog,
+                    pFile = catInfoPtr,
+                    dwStateAction = WtdStateActionVerify,
+                    dwProvFlags = WtdRevocationCheckNone | WtdCacheOnlyUrlRetrieval
+                };
+
+                var status = WinVerifyTrust(new nint(-1), ref actionGuid, ref data);
+                verifiedStateOpen = data.hWVTStateData != nint.Zero;
+                if (status == 0)
+                {
+                    var (subject, thumbprint) = ExtractLeafSignerInfo(data.hWVTStateData);
+                    return new AuthenticodeCheckResult(true, subject, thumbprint);
+                }
+
+                if (verifiedStateOpen)
+                {
+                    data.dwStateAction = WtdStateActionClose;
+                    WinVerifyTrust(new nint(-1), ref actionGuid, ref data);
+                    verifiedStateOpen = false;
+                }
+
+                Marshal.FreeCoTaskMem(catInfoPtr);
+                catInfoPtr = nint.Zero;
+                Marshal.FreeCoTaskMem(memberTagPtr);
+                memberTagPtr = nint.Zero;
+                Marshal.FreeCoTaskMem(catFilePtr);
+                catFilePtr = nint.Zero;
             }
-
-            var (subject, thumbprint) = ExtractLeafSignerInfo(data.hWVTStateData);
-            return new AuthenticodeCheckResult(true, subject, thumbprint);
         }
         catch (Exception)
         {

@@ -1,4 +1,7 @@
+using System.Buffers.Binary;
+using System.Net;
 using System.Net.Security;
+using System.Net.Sockets;
 using System.Security.Cryptography.X509Certificates;
 
 namespace CoreGuard.Core.Security;
@@ -83,7 +86,75 @@ public static class OnlineClockVerifier
             }
         }
 
+        // Fallback to pinned bootstrap anycast NTP IPs (UDP 123) when AllowlistOnly or Blackout
+        // blocks DNS resolution of HTTPS clock probe hostnames, preventing an offline clock deadlock.
+        if (samples.Count < 2)
+        {
+            var sntpSamples = await ProbeSntpFallbackAsync(cancellationToken);
+            foreach (var dt in sntpSamples)
+            {
+                samples.Add(dt);
+            }
+        }
+
         return EvaluateSamples(samples, localWallUtc);
+    }
+
+    private static readonly string[] PinnedSntpServers =
+    [
+        "162.159.200.1",  // Cloudflare time.cloudflare.com
+        "216.239.35.0",   // Google time1.google.com
+        "216.239.35.4"    // Google time2.google.com
+    ];
+
+    private static readonly DateTimeOffset NtpEpoch = new(1900, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+    private static async Task<IReadOnlyList<DateTimeOffset>> ProbeSntpFallbackAsync(CancellationToken cancellationToken)
+    {
+        var tasks = PinnedSntpServers.Select(ip => TryQuerySntpAsync(ip, cancellationToken));
+        var results = await Task.WhenAll(tasks);
+        return results.Where(r => r.HasValue).Select(r => r!.Value).ToList();
+    }
+
+    private static async Task<DateTimeOffset?> TryQuerySntpAsync(string ipAddress, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var udp = new UdpClient();
+            var request = new byte[48];
+            request[0] = 0x23; // LI = 0, VN = 4, Mode = 3 (client)
+
+            var endpoint = new IPEndPoint(IPAddress.Parse(ipAddress), 123);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(3));
+
+            await udp.SendAsync(request, endpoint, timeoutCts.Token);
+            var receive = await udp.ReceiveAsync(timeoutCts.Token);
+            if (receive.Buffer.Length < 48)
+            {
+                return null;
+            }
+
+            var mode = receive.Buffer[0] & 0x07;
+            if (mode is not (4 or 5))
+            {
+                return null;
+            }
+
+            var seconds = BinaryPrimitives.ReadUInt32BigEndian(receive.Buffer.AsSpan(40, 4));
+            var fraction = BinaryPrimitives.ReadUInt32BigEndian(receive.Buffer.AsSpan(44, 4));
+            if (seconds < 0x8000_0000u)
+            {
+                return null;
+            }
+
+            var millis = (double)fraction * 1000.0 / uint.MaxValue;
+            return NtpEpoch.AddSeconds(seconds).AddMilliseconds(millis);
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
     }
 
     private static HttpClient CreateClockSkewTolerantHttpsClient()

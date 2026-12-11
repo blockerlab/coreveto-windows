@@ -16,7 +16,8 @@ public sealed record MonotonicClockAnchor(
     DateTimeOffset HighestObservedUtc,
     TimeSpan TentativeLockedUntilShift = default,
     TimeSpan TentativePasscodeLockoutShift = default,
-    bool PendingOnlineClockVerification = false);
+    bool PendingOnlineClockVerification = false,
+    TimeSpan UnverifiedCrossRebootForwardDrift = default);
 
 public sealed record ClockTamperEvaluation(
     bool TamperDetected,

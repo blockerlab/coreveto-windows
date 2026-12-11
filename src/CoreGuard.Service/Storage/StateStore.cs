@@ -81,6 +81,7 @@ public sealed class StateStore(ILogger<StateStore> logger)
 
                     var generated = $"kboot-{Guid.NewGuid():N}";
                     key.SetValue("BootSessionId", generated, RegistryValueKind.String);
+                    TryHardenVolatileBootKeyAcl(key);
                     return generated;
                 }
             }
@@ -93,6 +94,51 @@ public sealed class StateStore(ILogger<StateStore> logger)
         var bootUtc = DateTimeOffset.UtcNow - TimeSpan.FromMilliseconds(Environment.TickCount64);
         var roundedSeconds = bootUtc.ToUnixTimeSeconds() / 30 * 30;
         return $"boot-{roundedSeconds}";
+    }
+
+    private static void TryHardenVolatileBootKeyAcl(RegistryKey key)
+    {
+        try
+        {
+            var sec = key.GetAccessControl();
+            var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            var adminSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            try { sec.SetOwner(systemSid); } catch { /* Best-effort owner lock */ }
+            sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            foreach (RegistryAccessRule existing in sec.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+            {
+                sec.RemoveAccessRule(existing);
+            }
+
+            sec.AddAccessRule(new RegistryAccessRule(
+                systemSid,
+                RegistryRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+            sec.AddAccessRule(new RegistryAccessRule(
+                adminSid,
+                RegistryRights.ReadKey,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+            key.SetAccessControl(sec);
+        }
+        catch
+        {
+            // Best-effort ACL lock on HKLM\SOFTWARE\CoreGuard\RuntimeBoot.
+        }
+    }
+
+    private volatile HashSet<string> _demotedAdminSidsCache = new(StringComparer.OrdinalIgnoreCase);
+
+    public bool IsDemotedAdminUserSid(string? sid) =>
+        !string.IsNullOrWhiteSpace(sid) && _demotedAdminSidsCache.Contains(sid);
+
+    private void RefreshEngineCaches()
+    {
+        _pendingOnlineClockVerification = _engine.ClockAnchor?.PendingOnlineClockVerification ?? false;
+        _demotedAdminSidsCache = new HashSet<string>(_engine.DemotedAdminUserSids, StringComparer.OrdinalIgnoreCase);
     }
     public DateTimeOffset? LastAgentHeartbeatUtc
     {
@@ -133,7 +179,7 @@ public sealed class StateStore(ILogger<StateStore> logger)
                 {
                     var json = await File.ReadAllTextAsync(StateFilePath, cancellationToken);
                     _engine = PolicyEngineJson.DeserializeState(json);
-                    _pendingOnlineClockVerification = _engine.ClockAnchor?.PendingOnlineClockVerification ?? false;
+                    RefreshEngineCaches();
                     logger.LogInformation("Loaded CoreGuard state ({PendingCount} pending change(s), {AuditCount} audit entries).",
                         _engine.PendingChanges.Count, _engine.AuditLog.Count);
                     return;
@@ -150,7 +196,7 @@ public sealed class StateStore(ILogger<StateStore> logger)
                         {
                             var bakJson = await File.ReadAllTextAsync(BackupStateFilePath, cancellationToken);
                             _engine = PolicyEngineJson.DeserializeState(bakJson);
-                            _pendingOnlineClockVerification = _engine.ClockAnchor?.PendingOnlineClockVerification ?? false;
+                            RefreshEngineCaches();
                             await PersistLockedAsync(CancellationToken.None);
                             logger.LogWarning("Recovered CoreGuard state from {BakPath} ({PendingCount} pending change(s)).",
                                 BackupStateFilePath, _engine.PendingChanges.Count);
@@ -163,7 +209,7 @@ public sealed class StateStore(ILogger<StateStore> logger)
                     }
 
                     _engine = PolicyEngine.CreateRecommendedInitialState();
-                    _pendingOnlineClockVerification = false;
+                    RefreshEngineCaches();
                     await PersistLockedAsync(CancellationToken.None);
                 }
             }
@@ -386,6 +432,7 @@ public sealed class StateStore(ILogger<StateStore> logger)
         }
 
         TryHardenFileAcl(StateFilePath);
+        RefreshEngineCaches();
     }
 
     public void UnlockDataDirectoryForUninstall()

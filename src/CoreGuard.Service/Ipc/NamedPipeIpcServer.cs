@@ -360,8 +360,12 @@ public sealed class NamedPipeIpcServer(
                 var isSystem = identity.User?.Equals(systemSid) == true;
                 var isAdmin = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
                 var installedInProgramFiles = IsInstalledUnderProgramFiles(normalizedExe);
+                var isDemotedAdmin = stateStore.IsDemotedAdminUserSid(identity.User?.Value);
 
-                if (role == ClientRole.App && !isSystem && !isAdmin && !(clientSessionId != 0 && installedInProgramFiles))
+                if (role == ClientRole.App &&
+                    !isSystem &&
+                    !isAdmin &&
+                    !(clientSessionId != 0 && (installedInProgramFiles || isDemotedAdmin)))
                 {
                     rejectReason = $"Client token is not privileged or in an interactive Program Files session (Session={clientSessionId}).";
                     return false;
@@ -375,13 +379,24 @@ public sealed class NamedPipeIpcServer(
             }
 
             var serviceExePath = Environment.ProcessPath;
-            if (!string.IsNullOrWhiteSpace(serviceExePath) && authenticodeVerifier.VerifyFile(serviceExePath).IsValidSignature)
+            if (!string.IsNullOrWhiteSpace(serviceExePath))
             {
-                var clientAuth = authenticodeVerifier.VerifyFile(normalizedExe);
-                if (!clientAuth.IsValidSignature)
+                var serviceAuth = authenticodeVerifier.VerifyFile(serviceExePath);
+                if (serviceAuth.IsValidSignature)
                 {
-                    rejectReason = $"Signed service requires valid Authenticode signature on IPC client ({normalizedExe}).";
-                    return false;
+                    var clientAuth = authenticodeVerifier.VerifyFile(normalizedExe);
+                    if (!clientAuth.IsValidSignature)
+                    {
+                        rejectReason = $"Signed service requires valid Authenticode signature on IPC client ({normalizedExe}).";
+                        return false;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(serviceAuth.ThumbprintSha1) &&
+                        !string.Equals(clientAuth.ThumbprintSha1, serviceAuth.ThumbprintSha1, StringComparison.OrdinalIgnoreCase))
+                    {
+                        rejectReason = $"IPC client signing certificate thumbprint mismatch on ({normalizedExe}).";
+                        return false;
+                    }
                 }
             }
 
@@ -1042,6 +1057,14 @@ public sealed class NamedPipeIpcServer(
 
                 case IpcCommandType.ApprovePendingNewApp:
                 {
+                    if (stateStore.PendingOnlineClockVerification)
+                    {
+                        return new IpcResponse(
+                            request.RequestId,
+                            Ok: false,
+                            Message: "System clock changed while offline; briefly connect to internet time (or use Emergency Passcode) before approving.");
+                    }
+
                     var token = DeserializePayload<string>(request.PayloadJson);
                     var res = await stateStore.MutateAsync(e =>
                     {

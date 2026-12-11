@@ -522,6 +522,7 @@ public sealed class PolicyEngine
         var normalized = next with
         {
             ForcedExtensions = CleanStringSet(next.ForcedExtensions),
+            AllowedExtensions = CleanStringSet(next.AllowedExtensions),
             BlockedBrowserNames = CleanStringSet(next.BlockedBrowserNames),
             AllowedManagedBrowsers = new HashSet<ManagedBrowserKind>(next.AllowedManagedBrowsers)
         };
@@ -550,6 +551,8 @@ public sealed class PolicyEngine
             (current.ProtectForcedExtensionSettingsOnDisk && !normalized.ProtectForcedExtensionSettingsOnDisk) ||
             normalized.YouTubeMode < current.YouTubeMode ||
             current.ForcedExtensions.Any(e => !normalized.ForcedExtensions.Contains(e)) ||
+            ((current.BlockUnapprovedExtensions || current.ManagedBrowsersEnabled) &&
+             normalized.AllowedExtensions.Any(e => !current.AllowedExtensions.Contains(e))) ||
             (browserRestrictionsActive && normalized.AllowedManagedBrowsers.Any(b => !current.AllowedManagedBrowsers.Contains(b))) ||
             (current.BlockUnmanagedBrowsers && current.BlockedBrowserNames.Any(b => !normalized.BlockedBrowserNames.Contains(b)));
 
@@ -755,11 +758,14 @@ public sealed class PolicyEngine
             Configuration.BrowserHardening.BlockEmbeddedWebViewApps ||
             Configuration.BrowserHardening.AutoDetectHeuristicBrowsers;
 
-        var isLoosening =
+        var criticalLoosening =
             dto.NewAppGuard < current.NewAppGuard ||
             (current.BlockUnsignedOrTamperedApps && !dto.BlockUnsignedOrTamperedApps) ||
+            current.AlwaysBlockedAppIdentifiers.Any(a => !nextAlways.Contains(a));
+
+        var isLoosening =
+            criticalLoosening ||
             (current.FocusModeEnabled && !dto.FocusModeEnabled) ||
-            current.AlwaysBlockedAppIdentifiers.Any(a => !nextAlways.Contains(a)) ||
             current.BlockedAppIdentifiers.Any(a => !nextBlocked.Contains(a)) ||
             (allowlistEnforced && nextApproved.Any(a => !current.ApprovedAppIdentifiers.Contains(a)));
 
@@ -798,10 +804,11 @@ public sealed class PolicyEngine
         }
 
         var mergedAppDto = MergeCompositeLoosening("appBlocker.rules", currentDto, normalizedDto, MergeAppBlockerDelta);
+        var severity = criticalLoosening ? PolicyChangeSeverity.Critical : PolicyChangeSeverity.Standard;
         return QueuePending(
             "appBlocker.rules",
             "Relax App Blocker / Smart Quarantine rules",
-            PolicyChangeSeverity.Standard,
+            severity,
             JsonSerializer.Serialize(mergedAppDto, PolicyEngineJson.Options),
             now);
     }
@@ -1251,7 +1258,11 @@ public sealed class PolicyEngine
             return false;
         }
 
-        var delay = Cooldown.EffectiveDelay(PolicyChangeSeverity.Standard);
+        // Enforce a meaningful Smart Quarantine delay (default 15m via CriticalMinimumDelay when StandardDelay == 0).
+        var baseQuarantineDelay = Cooldown.StandardDelay > TimeSpan.Zero
+            ? Cooldown.StandardDelay
+            : Cooldown.CriticalMinimumDelay;
+        var delay = baseQuarantineDelay < TimeSpan.Zero ? TimeSpan.Zero : baseQuarantineDelay;
         if (Configuration.AppBlocker.LockedUntil is { } lockedUntil && lockedUntil > now)
         {
             var lockRemaining = lockedUntil - now;
@@ -1925,22 +1936,71 @@ public sealed class PolicyEngine
             Track(SetFirewallMode(incomingDns.FirewallMode, now));
         }
 
-        // Preserve non-toggle RemoteLists settings (feed selections / sync interval).
-        var mergedRemote = Configuration.RemoteLists with
+        // Apply tightenings on RemoteLists immediately, and queue any loosenings behind Critical cooldown.
+        var curRemote = Configuration.RemoteLists;
+        var incRemote = incomingCfg.RemoteLists;
+        var remoteTightened =
+            (!curRemote.AutoSyncEnabled && incRemote.AutoSyncEnabled) ||
+            incRemote.AutoSyncIntervalHours < curRemote.AutoSyncIntervalHours ||
+            (!curRemote.SyncAdultFeeds && incRemote.SyncAdultFeeds) ||
+            (!curRemote.SyncProxyFeeds && incRemote.SyncProxyFeeds) ||
+            (!curRemote.SyncAiNsfwFeeds && incRemote.SyncAiNsfwFeeds) ||
+            (!curRemote.SyncAnonViewerFeeds && incRemote.SyncAnonViewerFeeds) ||
+            incRemote.SearchEngineFeedMode > curRemote.SearchEngineFeedMode ||
+            (!curRemote.SyncUnmanagedProxyBrowsers && incRemote.SyncUnmanagedProxyBrowsers) ||
+            (!curRemote.SyncHageziDohBypassIps && incRemote.SyncHageziDohBypassIps);
+        var remoteLoosened =
+            (curRemote.AutoSyncEnabled && !incRemote.AutoSyncEnabled) ||
+            incRemote.AutoSyncIntervalHours > curRemote.AutoSyncIntervalHours ||
+            (curRemote.SyncAdultFeeds && !incRemote.SyncAdultFeeds) ||
+            (curRemote.SyncProxyFeeds && !incRemote.SyncProxyFeeds) ||
+            (curRemote.SyncAiNsfwFeeds && !incRemote.SyncAiNsfwFeeds) ||
+            (curRemote.SyncAnonViewerFeeds && !incRemote.SyncAnonViewerFeeds) ||
+            incRemote.SearchEngineFeedMode < curRemote.SearchEngineFeedMode ||
+            (curRemote.SyncUnmanagedProxyBrowsers && !incRemote.SyncUnmanagedProxyBrowsers) ||
+            (curRemote.SyncHageziDohBypassIps && !incRemote.SyncHageziDohBypassIps);
+
+        if (remoteTightened || (!remoteLoosened && incRemote != curRemote))
         {
-            AutoSyncEnabled = incomingCfg.RemoteLists.AutoSyncEnabled,
-            AutoSyncIntervalHours = incomingCfg.RemoteLists.AutoSyncIntervalHours,
-            SyncAdultFeeds = incomingCfg.RemoteLists.SyncAdultFeeds,
-            SyncProxyFeeds = incomingCfg.RemoteLists.SyncProxyFeeds,
-            SyncAiNsfwFeeds = incomingCfg.RemoteLists.SyncAiNsfwFeeds,
-            SyncAnonViewerFeeds = incomingCfg.RemoteLists.SyncAnonViewerFeeds,
-            SearchEngineFeedMode = incomingCfg.RemoteLists.SearchEngineFeedMode,
-            SyncUnmanagedProxyBrowsers = incomingCfg.RemoteLists.SyncUnmanagedProxyBrowsers,
-            SyncHageziDohBypassIps = incomingCfg.RemoteLists.SyncHageziDohBypassIps
-        };
-        if (mergedRemote != Configuration.RemoteLists)
+            var tightenedRemote = curRemote with
+            {
+                AutoSyncEnabled = curRemote.AutoSyncEnabled || incRemote.AutoSyncEnabled,
+                AutoSyncIntervalHours = Math.Min(curRemote.AutoSyncIntervalHours, Math.Max(1, incRemote.AutoSyncIntervalHours)),
+                SyncAdultFeeds = curRemote.SyncAdultFeeds || incRemote.SyncAdultFeeds,
+                SyncProxyFeeds = curRemote.SyncProxyFeeds || incRemote.SyncProxyFeeds,
+                SyncAiNsfwFeeds = curRemote.SyncAiNsfwFeeds || incRemote.SyncAiNsfwFeeds,
+                SyncAnonViewerFeeds = curRemote.SyncAnonViewerFeeds || incRemote.SyncAnonViewerFeeds,
+                SearchEngineFeedMode = incRemote.SearchEngineFeedMode > curRemote.SearchEngineFeedMode ? incRemote.SearchEngineFeedMode : curRemote.SearchEngineFeedMode,
+                SyncUnmanagedProxyBrowsers = curRemote.SyncUnmanagedProxyBrowsers || incRemote.SyncUnmanagedProxyBrowsers,
+                SyncHageziDohBypassIps = curRemote.SyncHageziDohBypassIps || incRemote.SyncHageziDohBypassIps
+            };
+            if (tightenedRemote != curRemote)
+            {
+                Configuration = Configuration with { RemoteLists = tightenedRemote };
+                applied++;
+            }
+        }
+
+        if (remoteLoosened)
         {
-            Configuration = Configuration with { RemoteLists = mergedRemote };
+            var targetRemote = Configuration.RemoteLists with
+            {
+                AutoSyncEnabled = incRemote.AutoSyncEnabled,
+                AutoSyncIntervalHours = incRemote.AutoSyncIntervalHours,
+                SyncAdultFeeds = incRemote.SyncAdultFeeds,
+                SyncProxyFeeds = incRemote.SyncProxyFeeds,
+                SyncAiNsfwFeeds = incRemote.SyncAiNsfwFeeds,
+                SyncAnonViewerFeeds = incRemote.SyncAnonViewerFeeds,
+                SearchEngineFeedMode = incRemote.SearchEngineFeedMode,
+                SyncUnmanagedProxyBrowsers = incRemote.SyncUnmanagedProxyBrowsers,
+                SyncHageziDohBypassIps = incRemote.SyncHageziDohBypassIps
+            };
+            Track(QueuePending(
+                "backup.remoteLists",
+                "Relax remote blocklist feed settings from backup import",
+                PolicyChangeSeverity.Critical,
+                JsonSerializer.Serialize(targetRemote, PolicyEngineJson.Options),
+                now));
         }
 
         if (incomingCfg.Shields.DemoteAdminWhileLocked != Configuration.Shields.DemoteAdminWhileLocked)
@@ -1972,7 +2032,7 @@ public sealed class PolicyEngine
             Track(QueuePending(
                 "backup.webFilter.removeDomains",
                 $"Remove {removedDomains.Count} blocked domain(s) from backup import",
-                PolicyChangeSeverity.Standard,
+                PolicyChangeSeverity.Critical,
                 JsonSerializer.Serialize(removedDomains, PolicyEngineJson.Options),
                 now));
         }
@@ -2151,6 +2211,25 @@ public sealed class PolicyEngine
     /// </summary>
     public ClockTamperEvaluation DefendClockTamper(SystemBootClockReading reading)
     {
+        if (Configuration.AppBlocker.PendingNewAppApprovals.Any(a => a.TentativeForwardShift > TimeSpan.Zero))
+        {
+            Configuration = Configuration with
+            {
+                AppBlocker = Configuration.AppBlocker with
+                {
+                    PendingNewAppApprovals = Configuration.AppBlocker.PendingNewAppApprovals
+                        .Select(a => a.TentativeForwardShift > TimeSpan.Zero
+                            ? a with
+                            {
+                                ReadyAtUtc = SafeShiftDateTimeOffset(a.ReadyAtUtc, -a.TentativeForwardShift),
+                                TentativeForwardShift = TimeSpan.Zero
+                            }
+                            : a)
+                        .ToList()
+                }
+            };
+        }
+
         if (ClockAnchor is null)
         {
             ClockAnchor = new MonotonicClockAnchor(
@@ -2172,7 +2251,13 @@ public sealed class PolicyEngine
             reading.TickCount64Milliseconds < ClockAnchor.TickCount64Milliseconds)
         {
             var suspiciousBackward = reading.WallClockUtc < ClockAnchor.HighestObservedUtc - ClockSkewThreshold;
-            var suspiciousLargeForward = reading.WallClockUtc > ClockAnchor.HighestObservedUtc + TimeSpan.FromMinutes(5);
+            var crossRebootJump = reading.WallClockUtc > ClockAnchor.HighestObservedUtc
+                ? reading.WallClockUtc - ClockAnchor.HighestObservedUtc
+                : TimeSpan.Zero;
+            var cumulativeCrossRebootForward = ClockAnchor.UnverifiedCrossRebootForwardDrift + crossRebootJump;
+            var suspiciousLargeForward =
+                crossRebootJump > TimeSpan.FromMinutes(5) ||
+                cumulativeCrossRebootForward > TimeSpan.FromMinutes(5);
             var nextPendingOnline = pendingOnline || suspiciousBackward || suspiciousLargeForward;
             var anchorHighWater = nextPendingOnline
                 ? ClockAnchor.HighestObservedUtc
@@ -2185,7 +2270,8 @@ public sealed class PolicyEngine
                 anchorHighWater,
                 ClockAnchor.TentativeLockedUntilShift,
                 ClockAnchor.TentativePasscodeLockoutShift,
-                nextPendingOnline);
+                nextPendingOnline,
+                cumulativeCrossRebootForward);
 
             if (suspiciousBackward)
             {
@@ -2216,7 +2302,8 @@ public sealed class PolicyEngine
                 highestObserved,
                 ClockAnchor.TentativeLockedUntilShift,
                 ClockAnchor.TentativePasscodeLockoutShift,
-                pendingOnline);
+                pendingOnline,
+                ClockAnchor.UnverifiedCrossRebootForwardDrift);
             return new ClockTamperEvaluation(false, TimeSpan.Zero, pendingOnline);
         }
 
@@ -2231,7 +2318,8 @@ public sealed class PolicyEngine
                 ClockAnchor.HighestObservedUtc,
                 ClockAnchor.TentativeLockedUntilShift,
                 ClockAnchor.TentativePasscodeLockoutShift,
-                pendingOnline);
+                pendingOnline,
+                ClockAnchor.UnverifiedCrossRebootForwardDrift);
             return new ClockTamperEvaluation(false, TimeSpan.Zero, pendingOnline);
         }
 
@@ -2262,7 +2350,11 @@ public sealed class PolicyEngine
         if (isForwardSkew && Configuration.AppBlocker.PendingNewAppApprovals.Count > 0)
         {
             var shiftedApprovals = Configuration.AppBlocker.PendingNewAppApprovals
-                .Select(a => a with { ReadyAtUtc = SafeShiftDateTimeOffset(a.ReadyAtUtc, skew) })
+                .Select(a => a with
+                {
+                    ReadyAtUtc = SafeShiftDateTimeOffset(a.ReadyAtUtc, skew),
+                    TentativeForwardShift = a.TentativeForwardShift + skew
+                })
                 .ToList();
             Configuration = Configuration with
             {
@@ -2326,7 +2418,8 @@ public sealed class PolicyEngine
             nextPending ? ClockAnchor.HighestObservedUtc : highestObserved,
             tentativeLockedShift,
             tentativePasscodeShift,
-            nextPending);
+            nextPending,
+            ClockAnchor.UnverifiedCrossRebootForwardDrift);
 
         AppendAudit(
             reading.WallClockUtc,
@@ -2402,7 +2495,15 @@ public sealed class PolicyEngine
             nextAppBlocker = nextAppBlocker with
             {
                 PendingNewAppApprovals = nextAppBlocker.PendingNewAppApprovals
-                    .Select(a => a with { ReadyAtUtc = SafeShiftDateTimeOffset(a.ReadyAtUtc, localAhead) })
+                    .Select(a =>
+                    {
+                        var extra = localAhead - a.TentativeForwardShift;
+                        return a with
+                        {
+                            ReadyAtUtc = extra > TimeSpan.Zero ? SafeShiftDateTimeOffset(a.ReadyAtUtc, extra) : a.ReadyAtUtc,
+                            TentativeForwardShift = TimeSpan.Zero
+                        };
+                    })
                     .ToList()
             };
         }
@@ -2476,7 +2577,11 @@ public sealed class PolicyEngine
                 nextAb = nextAb with
                 {
                     PendingNewAppApprovals = nextAb.PendingNewAppApprovals
-                        .Select(a => a with { ReadyAtUtc = SafeShiftDateTimeOffset(a.ReadyAtUtc, delta) })
+                        .Select(a => a with
+                        {
+                            ReadyAtUtc = SafeShiftDateTimeOffset(a.ReadyAtUtc, delta),
+                            TentativeForwardShift = TimeSpan.Zero
+                        })
                         .ToList()
                 };
             }
@@ -2522,6 +2627,25 @@ public sealed class PolicyEngine
         for (var i = 0; i < PendingChanges.Count; i++)
         {
             PendingChanges[i] = PendingChanges[i].RollbackTentativeShift();
+        }
+
+        if (Configuration.AppBlocker.PendingNewAppApprovals.Any(a => a.TentativeForwardShift > TimeSpan.Zero))
+        {
+            Configuration = Configuration with
+            {
+                AppBlocker = Configuration.AppBlocker with
+                {
+                    PendingNewAppApprovals = Configuration.AppBlocker.PendingNewAppApprovals
+                        .Select(a => a.TentativeForwardShift > TimeSpan.Zero
+                            ? a with
+                            {
+                                ReadyAtUtc = SafeShiftDateTimeOffset(a.ReadyAtUtc, -a.TentativeForwardShift),
+                                TentativeForwardShift = TimeSpan.Zero
+                            }
+                            : a)
+                        .ToList()
+                }
+            };
         }
 
         if (ClockAnchor is null)
@@ -2912,6 +3036,13 @@ public sealed class PolicyEngine
                 }
                 break;
 
+            case "backup.remoteLists":
+                if (JsonSerializer.Deserialize<RemoteBlocklistsPolicy>(pending.PayloadJson, PolicyEngineJson.Options) is { } targetRemoteLists)
+                {
+                    Configuration = Configuration with { RemoteLists = targetRemoteLists };
+                }
+                break;
+
             case "backup.webFilter.removeDomains":
                 if (JsonSerializer.Deserialize<List<string>>(pending.PayloadJson, PolicyEngineJson.Options) is { } toRemove)
                 {
@@ -3145,6 +3276,7 @@ public sealed class PolicyEngine
             DisableDeveloperTools = PickDelta(prev.DisableDeveloperTools, next.DisableDeveloperTools, pending.DisableDeveloperTools),
             TextOnlyNoImagesMode = PickDelta(prev.TextOnlyNoImagesMode, next.TextOnlyNoImagesMode, pending.TextOnlyNoImagesMode),
             ForcedExtensions = MergeSetDelta(prev.ForcedExtensions, next.ForcedExtensions, pending.ForcedExtensions, StringComparer.OrdinalIgnoreCase),
+            AllowedExtensions = MergeSetDelta(prev.AllowedExtensions, next.AllowedExtensions, pending.AllowedExtensions, StringComparer.OrdinalIgnoreCase),
             ForceBrowserDoH = PickDelta(prev.ForceBrowserDoH, next.ForceBrowserDoH, pending.ForceBrowserDoH),
             BlockUnmanagedBrowsers = PickDelta(prev.BlockUnmanagedBrowsers, next.BlockUnmanagedBrowsers, pending.BlockUnmanagedBrowsers),
             AutoDetectHeuristicBrowsers = PickDelta(prev.AutoDetectHeuristicBrowsers, next.AutoDetectHeuristicBrowsers, pending.AutoDetectHeuristicBrowsers),

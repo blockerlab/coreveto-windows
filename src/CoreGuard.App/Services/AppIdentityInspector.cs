@@ -473,13 +473,22 @@ public static class AppIdentityInspector
 
     private static string BuildAutoSmartToken(AppExecutableIdentity identity)
     {
-        var parts = new List<string>(4);
+        var parts = new List<string>(5);
         if (!string.IsNullOrWhiteSpace(identity.SignerCommonName))
         {
             var signer = SanitizeAutoPart(identity.SignerCommonName);
             if (!string.IsNullOrEmpty(signer))
             {
                 parts.Add($"signer={signer}");
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(identity.ProductName))
+        {
+            var prod = SanitizeAutoPart(identity.ProductName);
+            if (!string.IsNullOrEmpty(prod))
+            {
+                parts.Add($"product={prod}");
             }
         }
 
@@ -491,10 +500,21 @@ public static class AppIdentityInspector
         var dir = Path.GetDirectoryName(identity.ExecutablePath)?.TrimEnd('\\');
         if (!string.IsNullOrWhiteSpace(dir))
         {
-            var safeDir = SanitizeAutoPart(dir);
-            if (!string.IsNullOrEmpty(safeDir))
+            if (CoreGuard.Core.Processes.ProcessPolicyEvaluator.IsSharedOrBroadDirectory(dir))
             {
-                parts.Add($"path={safeDir}\\*");
+                var safeFull = SanitizeAutoPart(identity.ExecutablePath);
+                if (!string.IsNullOrEmpty(safeFull))
+                {
+                    parts.Add($"path={safeFull}");
+                }
+            }
+            else
+            {
+                var safeDir = SanitizeAutoPart(dir);
+                if (!string.IsNullOrEmpty(safeDir))
+                {
+                    parts.Add($"path={safeDir}\\*");
+                }
             }
         }
 

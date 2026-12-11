@@ -11,7 +11,8 @@ public sealed record ChromiumPolicyPlan(
     IReadOnlyList<string> ImagesAllowedForUrls,
     IReadOnlyList<string> ExtensionInstallForcelist,
     IReadOnlyList<string> ExtensionInstallBlocklist,
-    string? ExtensionSettingsJson);
+    string? ExtensionSettingsJson,
+    IReadOnlyList<string>? ExtensionInstallAllowlist = null);
 
 /// <summary>
 /// Builds deterministic, spec-compliant Windows Enterprise Policy plans for Chromium (Chrome/Edge/Brave)
@@ -27,18 +28,28 @@ public static class BrowserPolicyPayloadBuilder
         "chrome://policy",
         "chrome://settings/security",
         "chrome://settings/reset",
+        "chrome://settings/clearBrowserData",
+        "chrome://settings/system",
         "chrome://net-internals",
+        "chrome://inspect",
+        "chrome://dino",
         "edge://extensions",
         "edge://flags",
         "edge://policy",
         "edge://settings/privacy",
         "edge://settings/reset",
+        "edge://settings/clearBrowserData",
+        "edge://settings/system",
+        "edge://inspect",
+        "edge://surf",
         "brave://extensions",
         "brave://flags",
         "brave://policy",
         "brave://tor",
         "brave://settings/security",
-        "brave://settings/reset"
+        "brave://settings/reset",
+        "brave://settings/clearBrowserData",
+        "brave://settings/shields"
     ];
 
     private static readonly string[] InstallerBlockPatterns =
@@ -60,17 +71,34 @@ public static class BrowserPolicyPayloadBuilder
         var dwords = new Dictionary<string, int>(StringComparer.Ordinal);
         var strings = new Dictionary<string, string>(StringComparer.Ordinal);
 
+        var enforceQuicAndEchOff =
+            config.Dns.Enabled ||
+            bh.ForceBrowserDoH ||
+            config.Dns.BlockQuicAndDohBypassIps ||
+            config.Dns.FirewallMode >= FirewallMode.StrictAntiBypass;
+
         if (!bh.ManagedBrowsersEnabled)
         {
-            // Even if managed browser UI hardening is off, disable browser-level external DoH bypass
-            // whenever CoreGuard Loopback DNS is active so Chrome/Edge/Brave cannot silently route around 127.0.0.1.
+            // Even if managed browser UI hardening is off, honor DNS Lock off-switch OR ForceBrowserDoH template
+            // so browser DoH behavior matches UI toggles and cannot silently bypass loopback DNS.
             if (config.Dns.Enabled)
             {
                 strings["DnsOverHttpsMode"] = "off";
                 dwords["BuiltInDnsClientEnabled"] = 0;
             }
+            else if (bh.ForceBrowserDoH && !string.IsNullOrWhiteSpace(config.Dns.Provider.ServerUrl))
+            {
+                strings["DnsOverHttpsMode"] = "secure";
+                strings["DnsOverHttpsTemplates"] = config.Dns.Provider.ServerUrl;
+            }
 
-            return new ChromiumPolicyPlan(dwords, strings, [], [], [], [], [], null);
+            if (enforceQuicAndEchOff)
+            {
+                dwords["QuicAllowed"] = 0;
+                dwords["EncryptedClientHelloEnabled"] = 0;
+            }
+
+            return new ChromiumPolicyPlan(dwords, strings, [], [], [], [], [], null, []);
         }
 
         if (bh.DisableIncognito)
@@ -128,6 +156,28 @@ public static class BrowserPolicyPayloadBuilder
         {
             strings["DnsOverHttpsMode"] = "secure";
             strings["DnsOverHttpsTemplates"] = config.Dns.Provider.ServerUrl;
+        }
+
+        if (enforceQuicAndEchOff)
+        {
+            dwords["QuicAllowed"] = 0;
+            dwords["EncryptedClientHelloEnabled"] = 0;
+        }
+
+        if (bh.BlockInternalBrowserEscapeRoutes)
+        {
+            dwords["RemoteDebuggingAllowed"] = 0;
+        }
+
+        if (bh.BlockUnapprovedExtensions)
+        {
+            dwords["ExtensionDeveloperModeSettings"] = 1; // Disallow developer mode extensions
+            dwords["BlockExternalExtensions"] = 1;
+        }
+
+        if (bh.BlockInstallerDownloads)
+        {
+            dwords["DownloadRestrictions"] = 1; // Block dangerous / malicious downloads
         }
 
         if (browserKind == ManagedBrowserKind.Brave)
@@ -210,32 +260,46 @@ public static class BrowserPolicyPayloadBuilder
                 .ToList()
             : [];
 
-        // Forced extensions: only official Store-hosted extensions work on non-domain-joined Windows PCs.
+        // Forced & Allowed extensions: only official Store-hosted extensions (or bare Store IDs defaulting to Chrome Web Store)
+        // work on non-domain-joined Windows PCs.
         var forcelist = new List<string>();
+        var allowlistExts = new List<string>();
         var extensionSettings = new Dictionary<string, object>(StringComparer.Ordinal);
         var seenExt = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        void AddForcedChromiumExt(string id, string updateUrl)
-        {
-            if (!BrowserExtensionParser.IsValidChromiumExtensionId(id) || !seenExt.Add(id))
-            {
-                return;
-            }
-
-            forcelist.Add($"{id};{updateUrl}");
-            extensionSettings[id] = new
-            {
-                installation_mode = "force_installed",
-                update_url = updateUrl
-            };
-        }
-
-        foreach (var raw in bh.ForcedExtensions)
+        void AddChromiumExtensionEntries(string raw, bool forceInstall)
         {
             var parsed = BrowserExtensionParser.Parse(raw);
             if (parsed is null)
             {
-                continue;
+                return;
+            }
+
+            void Emit(string id, string updateUrl)
+            {
+                if (!BrowserExtensionParser.IsValidChromiumExtensionId(id) || !seenExt.Add(id))
+                {
+                    return;
+                }
+
+                if (forceInstall)
+                {
+                    forcelist.Add($"{id};{updateUrl}");
+                    extensionSettings[id] = new
+                    {
+                        installation_mode = "force_installed",
+                        update_url = updateUrl
+                    };
+                }
+                else
+                {
+                    allowlistExts.Add(id);
+                    extensionSettings[id] = new
+                    {
+                        installation_mode = "allowed",
+                        update_url = updateUrl
+                    };
+                }
             }
 
             if (parsed.Store == ExtensionStoreKind.BuiltInPreset)
@@ -246,51 +310,71 @@ public static class BrowserPolicyPayloadBuilder
                 switch (parsed.FriendlyName)
                 {
                     case "uBlock Origin Lite":
-                        AddForcedChromiumExt("ddkjiahejlhfcafbddmgiahcphecmpfh", BrowserExtensionParser.ChromeUpdateUrl);
+                        Emit("ddkjiahejlhfcafbddmgiahcphecmpfh", BrowserExtensionParser.ChromeUpdateUrl);
                         break;
                     case "uBlock Origin":
                         // Chrome deprecated MV2 uBlock Origin; map Chrome to uBlock Origin Lite automatically.
                         if (browserKind == ManagedBrowserKind.Chrome)
                         {
-                            AddForcedChromiumExt("ddkjiahejlhfcafbddmgiahcphecmpfh", BrowserExtensionParser.ChromeUpdateUrl);
+                            Emit("ddkjiahejlhfcafbddmgiahcphecmpfh", BrowserExtensionParser.ChromeUpdateUrl);
                         }
                         else if (browserKind == ManagedBrowserKind.Edge)
                         {
-                            AddForcedChromiumExt("odfafepnkmbhccpbejgmiehpchacaeak", BrowserExtensionParser.EdgeUpdateUrl);
+                            Emit("odfafepnkmbhccpbejgmiehpchacaeak", BrowserExtensionParser.EdgeUpdateUrl);
                         }
                         else
                         {
-                            AddForcedChromiumExt("cjpalhdlnbpafiamejdnhcphjbkeiagm", BrowserExtensionParser.ChromeUpdateUrl);
+                            Emit("cjpalhdlnbpafiamejdnhcphjbkeiagm", BrowserExtensionParser.ChromeUpdateUrl);
                         }
                         break;
                     case "Plucky Lite":
                         if (browserKind == ManagedBrowserKind.Edge)
                         {
-                            AddForcedChromiumExt("mbiehjpcjnckjbpegnahbjgeddpmeigj", BrowserExtensionParser.EdgeUpdateUrl);
+                            Emit("mbiehjpcjnckjbpegnahbjgeddpmeigj", BrowserExtensionParser.EdgeUpdateUrl);
                         }
                         break;
                     case "AdGuard AdBlocker":
-                        AddForcedChromiumExt(
+                        Emit(
                             browserKind == ManagedBrowserKind.Edge
                                 ? "pdffkfellgipmhklpdmokmckkkfcopbh"
                                 : "bgnkhhnnamicmpeenaelnjfhikgbkllg",
                             chromiumUpdateUrl);
                         break;
                     case "BlockSite":
-                        AddForcedChromiumExt("eiimnmioipafcokbfikbljfdeojpcgbh", BrowserExtensionParser.ChromeUpdateUrl);
+                        Emit("eiimnmioipafcokbfikbljfdeojpcgbh", BrowserExtensionParser.ChromeUpdateUrl);
                         break;
                     case "Blocksi AI Web Filter":
-                        AddForcedChromiumExt("celjchjgliegnlalhjegfcaacphgdkij", BrowserExtensionParser.ChromeUpdateUrl);
+                        Emit("celjchjgliegnlalhjegfcaacphgdkij", BrowserExtensionParser.ChromeUpdateUrl);
                         break;
                 }
             }
-            else if (parsed.ExtensionId is { } extId &&
-                     parsed.UpdateUrl is { } updateUrl &&
-                     (parsed.Store == ExtensionStoreKind.ChromeWebStore ||
-                      (parsed.Store == ExtensionStoreKind.EdgeAddons && browserKind == ManagedBrowserKind.Edge)))
+            else if (parsed.ExtensionId is { } extId)
             {
-                AddForcedChromiumExt(extId, updateUrl);
+                if (parsed.UpdateUrl is { } updateUrl &&
+                    (parsed.Store == ExtensionStoreKind.ChromeWebStore ||
+                     (parsed.Store == ExtensionStoreKind.EdgeAddons && browserKind == ManagedBrowserKind.Edge)))
+                {
+                    Emit(extId, updateUrl);
+                }
+                else if (parsed.Store == ExtensionStoreKind.Custom &&
+                         parsed.UpdateUrl is null &&
+                         BrowserExtensionParser.IsValidChromiumExtensionId(extId))
+                {
+                    // Bare 32-char Chromium extension IDs default to Chrome Web Store update_url;
+                    // off-store Custom entries with an explicit non-Store .crx URL remain rejected.
+                    Emit(extId, BrowserExtensionParser.ChromeUpdateUrl);
+                }
             }
+        }
+
+        foreach (var raw in bh.ForcedExtensions)
+        {
+            AddChromiumExtensionEntries(raw, forceInstall: true);
+        }
+
+        foreach (var raw in bh.AllowedExtensions)
+        {
+            AddChromiumExtensionEntries(raw, forceInstall: false);
         }
 
         var extBlocklist = bh.BlockUnapprovedExtensions ? (IReadOnlyList<string>)["*"] : [];
@@ -311,7 +395,8 @@ public static class BrowserPolicyPayloadBuilder
             imagesAllowed,
             forcelist,
             extBlocklist,
-            extSettingsJson);
+            extSettingsJson,
+            allowlistExts);
     }
 
     public static string BuildFirefoxPoliciesJson(PolicyConfiguration config)
@@ -320,18 +405,19 @@ public static class BrowserPolicyPayloadBuilder
         var wf = config.WebFilter;
         var policies = new Dictionary<string, object>(StringComparer.Ordinal);
 
-        // Enforce DNSOverHTTPS regardless of ManagedBrowsersEnabled so Firefox cannot bypass Loopback DNS.
+        // Enforce DNSOverHTTPS regardless of ManagedBrowsersEnabled so Firefox honors CoreGuard DNS Lock or DoH template.
         if (config.Dns.Enabled)
         {
             policies["DNSOverHTTPS"] = new { Enabled = false, Locked = true };
         }
-        else if (bh.ManagedBrowsersEnabled && bh.ForceBrowserDoH && !string.IsNullOrWhiteSpace(config.Dns.Provider.ServerUrl))
+        else if (bh.ForceBrowserDoH && !string.IsNullOrWhiteSpace(config.Dns.Provider.ServerUrl))
         {
             policies["DNSOverHTTPS"] = new
             {
                 Enabled = true,
                 ProviderURL = config.Dns.Provider.ServerUrl,
-                Locked = true
+                Locked = true,
+                Fallback = false
             };
         }
 
@@ -347,6 +433,13 @@ public static class BrowserPolicyPayloadBuilder
                 policies["BlockAboutConfig"] = true;
                 policies["BlockAboutProfiles"] = true;
                 policies["BlockAboutAddons"] = bh.BlockUnapprovedExtensions;
+            }
+
+            if (bh.BlockUnapprovedExtensions || bh.BlockInternalBrowserEscapeRoutes)
+            {
+                policies["DisableSafeMode"] = true;
+                policies["DisableProfileRefresh"] = true;
+                policies["DisableProfileImport"] = true;
             }
 
             if (bh.DisableDeveloperTools)
@@ -452,6 +545,31 @@ public static class BrowserPolicyPayloadBuilder
                             installation_mode = "force_installed"
                         };
                     }
+                }
+            }
+
+            foreach (var rawAllow in bh.AllowedExtensions)
+            {
+                var parsed = BrowserExtensionParser.Parse(rawAllow);
+                if (parsed is null)
+                {
+                    continue;
+                }
+
+                string? allowGeckoId = parsed.Store switch
+                {
+                    ExtensionStoreKind.BuiltInPreset when parsed.FriendlyName is "uBlock Origin" or "uBlock Origin Lite" => "uBlock0@raymondhill.net",
+                    ExtensionStoreKind.BuiltInPreset when parsed.FriendlyName == "AdGuard AdBlocker" => "adguardadblocker@adguard.com",
+                    ExtensionStoreKind.FirefoxAddons when parsed.ExtensionId is { } g && (g.Contains('@') || (g.StartsWith('{') && g.EndsWith('}'))) => g,
+                    _ => null
+                };
+
+                if (!string.IsNullOrEmpty(allowGeckoId) && !extSettings.ContainsKey(allowGeckoId))
+                {
+                    extSettings[allowGeckoId] = new
+                    {
+                        installation_mode = "allowed"
+                    };
                 }
             }
 

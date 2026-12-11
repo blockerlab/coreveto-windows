@@ -28,7 +28,7 @@ public static class AppLockerPolicyBuilder
 
     private static readonly string[] BuiltInUnmanagedBrowserExeNames =
     [
-        "opera.exe", "launcher.exe", "vivaldi.exe", "tor.exe", "duckduckgo.exe",
+        "opera.exe", "vivaldi.exe", "tor.exe", "duckduckgo.exe",
         "librewolf.exe", "mullvadbrowser.exe", "waterfox.exe", "floorp.exe",
         "thorium.exe", "zen.exe", "arc.exe", "maxthon.exe", "slimjet.exe"
     ];
@@ -88,17 +88,18 @@ public static class AppLockerPolicyBuilder
                 @"%PROGRAMFILES(X86)%\*"));
         }
 
-        exeCollection.Add(CreatePathRule(
-            "coreguard-allow-builtin-admins",
-            $"{RuleNamePrefix}Allow Administrators fallback",
-            "BUILTIN\\Administrators",
-            CoreGuardConstants.BuiltinAdministratorsSid,
-            "Allow",
-            "*"));
-
-        // If NOT quarantining user directories, allow user-space executables by default so only DENY rules block targets.
+        // If NOT quarantining user directories, allow Administrators & Everyone by default so only DENY rules block targets.
+        // When QuarantineUserDirectories is active, omit the global Allow * for Administrators so quarantine applies cleanly to admin accounts too.
         if (!opts.QuarantineUserDirectories)
         {
+            exeCollection.Add(CreatePathRule(
+                "coreguard-allow-builtin-admins",
+                $"{RuleNamePrefix}Allow Administrators fallback",
+                "BUILTIN\\Administrators",
+                CoreGuardConstants.BuiltinAdministratorsSid,
+                "Allow",
+                "*"));
+
             exeCollection.Add(CreatePathRule(
                 "coreguard-allow-all-users-default",
                 $"{RuleNamePrefix}Allow All Executables (Blocklist Mode)",
@@ -215,7 +216,9 @@ public static class AppLockerPolicyBuilder
                             "Deny",
                             signer));
                     }
-                    else if (!string.IsNullOrEmpty(path))
+                    else if (!string.IsNullOrEmpty(path) &&
+                             !(path.EndsWith(@"\*", StringComparison.Ordinal) &&
+                               CoreGuard.Core.Processes.ProcessPolicyEvaluator.IsSharedOrBroadDirectory(path[..^2])))
                     {
                         exeCollection.Add(CreatePathRule(
                             $"deny-auto-path:{path}",
@@ -355,15 +358,16 @@ public static class AppLockerPolicyBuilder
                 "Allow",
                 @"%PROGRAMFILES(X86)%\*"));
         }
-        scriptCollection.Add(CreatePathRule(
-            "coreguard-script-allow-admins",
-            $"{RuleNamePrefix}Allow Administrators Scripts",
-            "BUILTIN\\Administrators",
-            CoreGuardConstants.BuiltinAdministratorsSid,
-            "Allow",
-            "*"));
         if (!opts.QuarantineUserDirectories)
         {
+            scriptCollection.Add(CreatePathRule(
+                "coreguard-script-allow-admins",
+                $"{RuleNamePrefix}Allow Administrators Scripts",
+                "BUILTIN\\Administrators",
+                CoreGuardConstants.BuiltinAdministratorsSid,
+                "Allow",
+                "*"));
+
             scriptCollection.Add(CreatePathRule(
                 "coreguard-script-allow-all",
                 $"{RuleNamePrefix}Allow Scripts (Blocklist Mode)",
@@ -416,15 +420,16 @@ public static class AppLockerPolicyBuilder
             "S-1-1-0",
             "Allow",
             @"%WINDIR%\Installer\*"));
-        msiCollection.Add(CreatePathRule(
-            "coreguard-msi-allow-admins",
-            $"{RuleNamePrefix}Allow Administrators Installers",
-            "BUILTIN\\Administrators",
-            CoreGuardConstants.BuiltinAdministratorsSid,
-            "Allow",
-            "*"));
         if (!opts.QuarantineUserDirectories)
         {
+            msiCollection.Add(CreatePathRule(
+                "coreguard-msi-allow-admins",
+                $"{RuleNamePrefix}Allow Administrators Installers",
+                "BUILTIN\\Administrators",
+                CoreGuardConstants.BuiltinAdministratorsSid,
+                "Allow",
+                "*"));
+
             msiCollection.Add(CreatePathRule(
                 "coreguard-msi-allow-all",
                 $"{RuleNamePrefix}Allow Installers (Blocklist Mode)",
