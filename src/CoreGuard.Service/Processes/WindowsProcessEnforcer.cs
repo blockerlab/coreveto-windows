@@ -760,20 +760,10 @@ public sealed class WindowsProcessEnforcer(
         }
     }
 
-    private static string? ToLongFileIoPath(string? exePath)
-    {
-        if (string.IsNullOrWhiteSpace(exePath))
-        {
-            return null;
-        }
-
-        if (exePath.Length < 255 || exePath.StartsWith(@"\\?\", StringComparison.Ordinal))
-        {
-            return exePath;
-        }
-
-        return @"\\?\" + exePath;
-    }
+    private static string? ToLongFileIoPath(string? exePath) =>
+        string.IsNullOrWhiteSpace(exePath)
+            ? null
+            : AppGroupKeyBuilder.ToExtendedLengthIoPath(exePath);
 
     private static readonly HashSet<string> CommandLineInspectTargets = new(StringComparer.OrdinalIgnoreCase)
     {

@@ -417,9 +417,7 @@ public sealed class SystemMachineBaselineBuilder(
     {
         try
         {
-            var ioPath = exePath.StartsWith(@"\\?\", StringComparison.Ordinal)
-                ? exePath
-                : (exePath.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + exePath[2..] : @"\\?\" + exePath);
+            var ioPath = AppGroupKeyBuilder.ToExtendedLengthIoPath(exePath, minLength: 0);
             using var fs = new FileStream(ioPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             if (fs.Length > 256L * 1024 * 1024)
             {

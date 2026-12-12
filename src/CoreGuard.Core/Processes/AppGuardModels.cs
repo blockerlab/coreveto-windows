@@ -635,6 +635,53 @@ public static partial class AppGroupKeyBuilder
         return norm;
     }
 
+    /// <summary>
+    /// Converts a rooted Windows drive path (C:\...) or UNC path (\\server\share\...) into its
+    /// Win32 extended-length form (\\?\C:\... or \\?\UNC\server\share\...) when its length meets
+    /// <paramref name="minLength"/>. Never double-prefixes \\?\ or \\.\ paths and never corrupts
+    /// UNC paths into \\?\\\server\share\... or relative paths into \\?\relative.
+    /// </summary>
+    public static string ToExtendedLengthIoPath(string path, int minLength = 255)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            return path;
+        }
+
+        if (path.StartsWith(@"\\?\", StringComparison.Ordinal) ||
+            path.StartsWith(@"\\.\", StringComparison.Ordinal))
+        {
+            return path;
+        }
+
+        if (path.Length < minLength)
+        {
+            return path;
+        }
+
+        var normalized = path.Replace('/', '\\');
+        if (normalized.StartsWith(@"\\?\", StringComparison.Ordinal) ||
+            normalized.StartsWith(@"\\.\", StringComparison.Ordinal))
+        {
+            return normalized;
+        }
+
+        if (normalized.StartsWith(@"\\", StringComparison.Ordinal) && normalized.Length > 2)
+        {
+            return @"\\?\UNC\" + normalized[2..];
+        }
+
+        if (normalized.Length >= 3 &&
+            char.IsAsciiLetter(normalized[0]) &&
+            normalized[1] == ':' &&
+            normalized[2] == '\\')
+        {
+            return @"\\?\" + normalized;
+        }
+
+        return path;
+    }
+
     private static string? CollapseWhitespace(string? value)
     {
         if (string.IsNullOrWhiteSpace(value))

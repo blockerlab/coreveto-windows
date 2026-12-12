@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Formats.Asn1;
 using System.Security.Cryptography;
 using System.Text;
@@ -1116,5 +1117,144 @@ public sealed class Phase2RedesignTests
         magic.CopyTo(output, 0);
         der.CopyTo(output, magic.Length);
         return output;
+    }
+
+    [Fact]
+    public void KernelProcessEtwPayloadParser_HandlesWin10V0To2_AndWin11V3To4_ParentPidOffsets_Fallbacks_AndStopEvents()
+    {
+        // 1. Event ID 1 Versions 0-2 (Windows 10 layout):
+        //    offset 0: ProcessID (4), offset 4: CreateTime (8), offset 12: ParentProcessID (4)
+        foreach (byte version in new byte[] { 0, 1, 2 })
+        {
+            var payload = new byte[20];
+            BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(0, 4), 4240);          // ProcessID
+            BinaryPrimitives.WriteUInt64LittleEndian(payload.AsSpan(4, 8), 0x01DB1234ABCD0000); // CreateTime
+            BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(12, 4), 1884);         // ParentProcessID
+            BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(16, 4), 1);            // SessionID
+
+            Assert.True(KernelProcessEtwPayloadParser.TryParseEvent(
+                KernelProcessEtwPayloadParser.ProcessStartEventId,
+                version,
+                payload,
+                headerProcessId: 9999,
+                out var pid,
+                out var parentPid,
+                out var isStart));
+            Assert.True(isStart);
+            Assert.Equal(4240u, pid);
+            Assert.Equal(1884u, parentPid);
+        }
+
+        // 2. Event ID 1 Versions 3-4 (Windows 11 layout):
+        //    offset 0: ProcessID (4), offset 4: ProcessSequenceNumber (8),
+        //    offset 12: CreateTime (8), offset 20: ParentProcessID (4)
+        foreach (byte version in new byte[] { 3, 4 })
+        {
+            var payload = new byte[32];
+            BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(0, 4), 8120);          // ProcessID
+            BinaryPrimitives.WriteUInt64LittleEndian(payload.AsSpan(4, 8), 0x0000000000001234); // ProcessSequenceNumber
+            BinaryPrimitives.WriteUInt64LittleEndian(payload.AsSpan(12, 8), 0x01DB5555CAFEBABE); // CreateTime (non-zero at offset 12!)
+            BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(20, 4), 3104);         // ParentProcessID
+            BinaryPrimitives.WriteUInt64LittleEndian(payload.AsSpan(24, 8), 0x0000000000000999); // ParentProcessSequenceNumber
+
+            Assert.True(KernelProcessEtwPayloadParser.TryParseEvent(
+                KernelProcessEtwPayloadParser.ProcessStartEventId,
+                version,
+                payload,
+                headerProcessId: 7777,
+                out var pid,
+                out var parentPid,
+                out var isStart));
+            Assert.True(isStart);
+            Assert.Equal(8120u, pid);
+            Assert.Equal(3104u, parentPid);
+            Assert.NotEqual(0xCAFEBABEu, parentPid);
+        }
+
+        // 3. Truncated payloads fall back cleanly to headerProcessId without throwing.
+        var truncatedV3 = new byte[20]; // < 24 required for v3+
+        BinaryPrimitives.WriteUInt32LittleEndian(truncatedV3.AsSpan(0, 4), 5000);
+        BinaryPrimitives.WriteUInt32LittleEndian(truncatedV3.AsSpan(12, 4), 0xDEADBEEF);
+        Assert.True(KernelProcessEtwPayloadParser.TryParseEvent(1, 3, truncatedV3, headerProcessId: 1200, out var tPid, out var tParent, out var tStart));
+        Assert.True(tStart);
+        Assert.Equal(5000u, tPid);
+        Assert.Equal(1200u, tParent);
+
+        var truncatedV2 = new byte[12]; // < 16 required for v0-2
+        BinaryPrimitives.WriteUInt32LittleEndian(truncatedV2.AsSpan(0, 4), 5004);
+        Assert.True(KernelProcessEtwPayloadParser.TryParseEvent(1, 2, truncatedV2, headerProcessId: 1204, out var t2Pid, out var t2Parent, out _));
+        Assert.Equal(5004u, t2Pid);
+        Assert.Equal(1204u, t2Parent);
+
+        // 4. parentPid == 0 or parentPid == pid falls back to headerProcessId; never emits self-parent loop.
+        var zeroParentV4 = new byte[24];
+        BinaryPrimitives.WriteUInt32LittleEndian(zeroParentV4.AsSpan(0, 4), 6000);
+        BinaryPrimitives.WriteUInt32LittleEndian(zeroParentV4.AsSpan(20, 4), 0);
+        Assert.True(KernelProcessEtwPayloadParser.TryParseEvent(1, 4, zeroParentV4, headerProcessId: 2400, out _, out var fbParent, out _));
+        Assert.Equal(2400u, fbParent);
+
+        var selfParentV4 = new byte[24];
+        BinaryPrimitives.WriteUInt32LittleEndian(selfParentV4.AsSpan(0, 4), 6004);
+        BinaryPrimitives.WriteUInt32LittleEndian(selfParentV4.AsSpan(20, 4), 6004);
+        Assert.True(KernelProcessEtwPayloadParser.TryParseEvent(1, 4, selfParentV4, headerProcessId: 6004, out _, out var noSelfParent, out _));
+        Assert.Equal(0u, noSelfParent);
+
+        // 5. Event ID 2 (ProcessStop) across versions 0-2 and invalid inputs.
+        foreach (byte version in new byte[] { 0, 1, 2 })
+        {
+            var stopPayload = new byte[16];
+            BinaryPrimitives.WriteUInt32LittleEndian(stopPayload.AsSpan(0, 4), 9100);
+            Assert.True(KernelProcessEtwPayloadParser.TryParseEvent(
+                KernelProcessEtwPayloadParser.ProcessStopEventId,
+                version,
+                stopPayload,
+                headerProcessId: 9100,
+                out var sPid,
+                out var sParent,
+                out var sIsStart));
+            Assert.False(sIsStart);
+            Assert.Equal(9100u, sPid);
+            Assert.Equal(0u, sParent);
+        }
+
+        Assert.False(KernelProcessEtwPayloadParser.TryParseEvent(1, 4, new byte[3], 100, out _, out _, out _));
+        Assert.False(KernelProcessEtwPayloadParser.TryParseEvent(3, 0, new byte[24], 100, out _, out _, out _));
+    }
+
+    [Fact]
+    public void ToExtendedLengthIoPath_HandlesLongUncAndDrivePaths_WithoutCorruptingUncOrDevicePaths()
+    {
+        var deepSegment = new string('a', 240);
+
+        // 1. Long UNC path converts to \\?\UNC\server\share\... (NEVER \\?\\\server\...) and round-trips via NormalizePath.
+        var longUnc = $@"\\fileserver\share\{deepSegment}\app.exe";
+        Assert.True(longUnc.Length >= 255);
+        var extUnc = AppGroupKeyBuilder.ToExtendedLengthIoPath(longUnc);
+        Assert.Equal($@"\\?\UNC\fileserver\share\{deepSegment}\app.exe", extUnc);
+        Assert.False(extUnc.StartsWith(@"\\?\\\", StringComparison.Ordinal));
+        Assert.Equal(longUnc, AppGroupKeyBuilder.NormalizePath(extUnc));
+
+        // 2. Forward-slash long UNC path also converts cleanly.
+        var slashUnc = $"//fileserver/share/{deepSegment}/app.exe";
+        Assert.Equal($@"\\?\UNC\fileserver\share\{deepSegment}\app.exe", AppGroupKeyBuilder.ToExtendedLengthIoPath(slashUnc));
+
+        // 3. Short UNC path stays unchanged at default minLength=255, and converts to \\?\UNC\ at minLength=0.
+        var shortUnc = @"\\fileserver\share\app.exe";
+        Assert.Equal(shortUnc, AppGroupKeyBuilder.ToExtendedLengthIoPath(shortUnc));
+        Assert.Equal(@"\\?\UNC\fileserver\share\app.exe", AppGroupKeyBuilder.ToExtendedLengthIoPath(shortUnc, minLength: 0));
+
+        // 4. Long drive path converts to \\?\C:\... and round-trips via NormalizePath.
+        var longDrive = $@"C:\Users\Alice\Downloads\{deepSegment}\app.exe";
+        var extDrive = AppGroupKeyBuilder.ToExtendedLengthIoPath(longDrive);
+        Assert.Equal($@"\\?\C:\Users\Alice\Downloads\{deepSegment}\app.exe", extDrive);
+        Assert.Equal(longDrive, AppGroupKeyBuilder.NormalizePath(extDrive));
+
+        // 5. Already-prefixed \\?\ / \\?\UNC\ / \\.\ device paths and relative paths are NEVER corrupted.
+        Assert.Equal(extUnc, AppGroupKeyBuilder.ToExtendedLengthIoPath(extUnc, minLength: 0));
+        Assert.Equal(extDrive, AppGroupKeyBuilder.ToExtendedLengthIoPath(extDrive, minLength: 0));
+        var devicePath = $@"\\.\pipe\{deepSegment}";
+        Assert.Equal(devicePath, AppGroupKeyBuilder.ToExtendedLengthIoPath(devicePath, minLength: 0));
+        var relativePath = $@"subdir\{deepSegment}\app.exe";
+        Assert.Equal(relativePath, AppGroupKeyBuilder.ToExtendedLengthIoPath(relativePath, minLength: 0));
     }
 }

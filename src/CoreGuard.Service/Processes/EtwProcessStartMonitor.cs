@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading.Channels;
+using CoreGuard.Core.Processes;
 using Microsoft.Extensions.Logging;
 using Windows.Win32;
 using Windows.Win32.Foundation;
@@ -25,8 +26,6 @@ public sealed class EtwProcessStartMonitor : IDisposable
     private const uint ProcessTraceModeEventRecord = 0x10000000;
     private const ulong KeywordProcess = 0x10;
     private const byte TraceLevelInformation = 4;
-    private const ushort ProcessStartEventId = 1;
-    private const ushort ProcessStopEventId = 2;
     private const uint EventControlCodeEnableProvider = 1;
 
     private static readonly Guid MicrosoftWindowsKernelProcessProvider = new("22FB2CD6-0E7B-422B-A0C7-2FAD1FD0E716");
@@ -223,43 +222,35 @@ public sealed class EtwProcessStartMonitor : IDisposable
     private static unsafe void OnEventRecord(EVENT_RECORD* eventRecord)
     {
         var instance = s_activeInstance;
-        if (instance is null || eventRecord is null)
-        {
-            return;
-        }
-
-        var eventId = eventRecord->EventHeader.EventDescriptor.Id;
-        if ((eventId != ProcessStartEventId && eventId != ProcessStopEventId) ||
+        if (instance is null ||
+            eventRecord is null ||
             eventRecord->UserData is null ||
             eventRecord->UserDataLength < sizeof(uint))
         {
             return;
         }
 
-        var pid = *(uint*)eventRecord->UserData;
-        if (pid <= 4 || pid == (uint)Environment.ProcessId)
+        var descriptor = eventRecord->EventHeader.EventDescriptor;
+        var userData = new ReadOnlySpan<byte>(eventRecord->UserData, eventRecord->UserDataLength);
+        if (!KernelProcessEtwPayloadParser.TryParseEvent(
+                descriptor.Id,
+                descriptor.Version,
+                userData,
+                eventRecord->EventHeader.ProcessId,
+                out var pid,
+                out var parentPid,
+                out var isStart))
         {
             return;
         }
 
-        if (eventId == ProcessStartEventId)
+        if (pid <= 4 || pid == (uint)Environment.ProcessId || pid > int.MaxValue)
         {
-            // Microsoft-Windows-Kernel-Process Event ID 1 layout:
-            // offset 0: uint ProcessID, offset 4: ulong CreateTime, offset 12: uint ParentProcessID
-            uint parentPid = eventRecord->UserDataLength >= 16
-                ? *(uint*)((byte*)eventRecord->UserData + 12)
-                : eventRecord->EventHeader.ProcessId;
-            if (parentPid == 0 || parentPid == pid)
-            {
-                parentPid = eventRecord->EventHeader.ProcessId;
-            }
+            return;
+        }
 
-            instance._eventChannel.Writer.TryWrite(new EtwProcessEvent((int)pid, (int)parentPid, IsStart: true));
-        }
-        else
-        {
-            instance._eventChannel.Writer.TryWrite(new EtwProcessEvent((int)pid, 0, IsStart: false));
-        }
+        var safeParentPid = isStart && parentPid <= int.MaxValue ? (int)parentPid : 0;
+        instance._eventChannel.Writer.TryWrite(new EtwProcessEvent((int)pid, safeParentPid, IsStart: isStart));
     }
 
     private unsafe void StopExistingSessionByName()

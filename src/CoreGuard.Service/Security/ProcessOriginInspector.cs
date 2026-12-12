@@ -221,21 +221,8 @@ public sealed class ProcessOriginInspector
         return new MotwInfo(zoneId, hostUrl);
     }
 
-    private static string BuildZoneIdentifierAdsPath(string normalizedPath)
-    {
-        var basePath = normalizedPath;
-        if (basePath.StartsWith(@"\\", StringComparison.Ordinal) &&
-            !basePath.StartsWith(@"\\?\", StringComparison.Ordinal))
-        {
-            basePath = @"\\?\UNC\" + basePath[2..];
-        }
-        else if (!basePath.StartsWith(@"\\?\", StringComparison.Ordinal))
-        {
-            basePath = @"\\?\" + basePath;
-        }
-
-        return basePath + ":Zone.Identifier";
-    }
+    private static string BuildZoneIdentifierAdsPath(string normalizedPath) =>
+        AppGroupKeyBuilder.ToExtendedLengthIoPath(normalizedPath, minLength: 0) + ":Zone.Identifier";
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateFileW(

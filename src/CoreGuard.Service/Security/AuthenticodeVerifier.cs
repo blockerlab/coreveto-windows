@@ -118,9 +118,7 @@ public sealed class AuthenticodeVerifier
     }
 
     private static string NormalizeLongIoPath(string path) =>
-        path.Length >= 255 && !path.StartsWith(@"\\?\", StringComparison.Ordinal)
-            ? @"\\?\" + path
-            : path;
+        AppGroupKeyBuilder.ToExtendedLengthIoPath(path);
 
     private static bool IsIoOrAccessError(int hrOrWin32) =>
         hrOrWin32 is Win32ErrorAccessDenied or Win32ErrorSharingViolation or Win32ErrorLockViolation
