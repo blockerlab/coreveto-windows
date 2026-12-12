@@ -120,19 +120,24 @@ public sealed class BootHealthCircuitBreaker(ILogger<BootHealthCircuitBreaker> l
             return null;
         }
 
-        _trackedShellPids[pid] = trimmedName;
+        var isNewPid = _trackedShellPids.TryAdd(pid, trimmedName);
         if (_trackedShellPids.Count > 256)
         {
             _trackedShellPids.Clear();
             _trackedShellPids[pid] = trimmedName;
         }
 
+        if (!isNewPid)
+        {
+            return null;
+        }
+
         lock (_sync)
         {
-            if (trimmedName.Equals("explorer", StringComparison.OrdinalIgnoreCase) && _firstInteractiveLogonUtc is null)
+            if (CriticalRespawnProcesses.Contains(trimmedName) && _firstInteractiveLogonUtc is null)
             {
                 _firstInteractiveLogonUtc = nowUtc;
-                logger.LogInformation("BootHealthCircuitBreaker observed first interactive logon (explorer.exe PID={Pid}); 90s Tier 6 logon grace active.", pid);
+                logger.LogInformation("BootHealthCircuitBreaker observed first interactive logon ({Process}.exe PID={Pid}); 90s Tier 6 logon grace active.", trimmedName, pid);
             }
 
             if (!CriticalRespawnProcesses.Contains(trimmedName))

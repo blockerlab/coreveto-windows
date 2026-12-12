@@ -773,13 +773,14 @@ public sealed class PolicyEngine
             ? GuardEnforcementMode.Off
             : (dto.NewAppGuardEnforcementMode ??
                (currentNewAppMode != GuardEnforcementMode.Off ? currentNewAppMode : GuardEnforcementMode.Enforce));
+        var nextNewAppGuard = nextNewAppMode == GuardEnforcementMode.Off
+            ? NewAppGuardMode.Off
+            : dto.NewAppGuard;
 
         var nextLearningPreset = dto.LearningWindowPreset ?? current.LearningWindowPreset;
         var nextTrustRules = dto.AppTrustRules is null
             ? current.AppTrustRules.ToList()
             : SanitizeAppTrustRules(dto.AppTrustRules, now);
-
-        var isTurningOnNewAppGuard = currentNewAppMode == GuardEnforcementMode.Off && nextNewAppMode != GuardEnforcementMode.Off;
 
         var currentTrustByKey = current.AppTrustRules
             .GroupBy(r => r.CanonicalKey, StringComparer.OrdinalIgnoreCase)
@@ -808,23 +809,33 @@ public sealed class PolicyEngine
             return false;
         });
 
+        // Legacy ApprovedAppIdentifiers unconditionally override Unsigned and WebView/Heuristic at Tier 5,
+        // so adding new legacy allowlist entries is ALWAYS a loosening whenever ANY Tier 6 guard is already enforcing.
+        // (Scoped baseline seeding uses AppTrustRules via ApplyBaselineTrustRules instead.)
         var legacyAllowlistEnforced =
             existingNewAppEnforcing ||
-            ((existingUnsignedEnforcing || existingWebViewOrHeuristicEnforcing) && !isTurningOnNewAppGuard);
+            existingUnsignedEnforcing ||
+            existingWebViewOrHeuristicEnforcing;
+
+        var addedLegacyApproved = nextApproved.Any(a => !current.ApprovedAppIdentifiers.Contains(a));
+        var criticalTrustLoosening =
+            (existingNewAppEnforcing || existingUnsignedEnforcing) &&
+            (addedLegacyApproved || trustRulesLoosened);
 
         var criticalLoosening =
-            dto.NewAppGuard < current.NewAppGuard ||
+            nextNewAppGuard < current.NewAppGuard ||
             nextNewAppMode < currentNewAppMode ||
             nextUnsignedMode < currentUnsignedMode ||
             (currentUnsignedMode != GuardEnforcementMode.Off && nextUnsignedScope < current.UnsignedScope) ||
             (current.BlockUnsignedOrTamperedApps && !nextBlockUnsignedBool) ||
-            current.AlwaysBlockedAppIdentifiers.Any(a => !nextAlways.Contains(a));
+            current.AlwaysBlockedAppIdentifiers.Any(a => !nextAlways.Contains(a)) ||
+            criticalTrustLoosening;
 
         var isLoosening =
             criticalLoosening ||
             (current.FocusModeEnabled && !dto.FocusModeEnabled) ||
             current.BlockedAppIdentifiers.Any(a => !nextBlocked.Contains(a)) ||
-            (legacyAllowlistEnforced && nextApproved.Any(a => !current.ApprovedAppIdentifiers.Contains(a))) ||
+            (legacyAllowlistEnforced && addedLegacyApproved) ||
             trustRulesLoosened;
 
         var currentDto = new Ipc.AppBlockerUpdateDto(
@@ -840,7 +851,7 @@ public sealed class PolicyEngine
             current.LearningWindowPreset,
             current.AppTrustRules.ToList());
         var normalizedDto = new Ipc.AppBlockerUpdateDto(
-            dto.NewAppGuard,
+            nextNewAppGuard,
             [.. nextAlways],
             [.. nextBlocked],
             [.. nextApproved],
@@ -863,7 +874,7 @@ public sealed class PolicyEngine
             {
                 AppBlocker = current with
                 {
-                    NewAppGuard = dto.NewAppGuard,
+                    NewAppGuard = nextNewAppGuard,
                     BlockUnsignedOrTamperedApps = nextBlockUnsignedBool,
                     UnsignedGuardMode = nextUnsignedMode,
                     UnsignedScope = nextUnsignedScope,
@@ -880,7 +891,7 @@ public sealed class PolicyEngine
             };
             RebaseOrCancelCompositePending("appBlocker.rules", currentDto, normalizedDto, MergeAppBlockerDelta, AreAppBlockerDtosEqual, now);
             AppendAudit(now, AuditActionKind.AppliedImmediately,
-                $"Updated App Blocker (NewAppGuard={dto.NewAppGuard}/{nextNewAppMode}, Unsigned={nextUnsignedMode}/{nextUnsignedScope})");
+                $"Updated App Blocker (NewAppGuard={nextNewAppGuard}/{nextNewAppMode}, Unsigned={nextUnsignedMode}/{nextUnsignedScope})");
             return new ChangeSubmissionResult(true, null, "App Blocker settings applied immediately.");
         }
 
@@ -1588,9 +1599,40 @@ public sealed class PolicyEngine
         return true;
     }
 
+    private TimeSpan ComputeSmartQuarantineDelay()
+    {
+        var defaultFloor = TimeSpan.FromMinutes(15);
+        var standard = Cooldown.StandardDelay < TimeSpan.Zero ? TimeSpan.Zero : Cooldown.StandardDelay;
+        if (standard == TimeSpan.Zero)
+        {
+            var critical = Cooldown.CriticalMinimumDelay < TimeSpan.Zero ? TimeSpan.Zero : Cooldown.CriticalMinimumDelay;
+            return critical > defaultFloor ? critical : defaultFloor;
+        }
+
+        return standard > defaultFloor ? standard : defaultFloor;
+    }
+
+    private bool IsMatchedGuardConfiguredForZeroDelayLearning(ProcessRuleId matchedRule)
+    {
+        if (BootCircuitBreaker?.IsTripped == true)
+        {
+            return true;
+        }
+
+        return matchedRule switch
+        {
+            ProcessRuleId.Tier6UnsignedInScope =>
+                Configuration.AppBlocker.EffectiveUnsignedGuardMode == GuardEnforcementMode.AuditLearning,
+            ProcessRuleId.Tier6NewAppQuarantine =>
+                Configuration.AppBlocker.EffectiveNewAppGuardEnforcementMode == GuardEnforcementMode.AuditLearning,
+            _ => false
+        };
+    }
+
     /// <summary>
     /// Records or updates a grouped Blocked &amp; Quarantined App Inbox entry (both active blocks and AuditLearning dry-run hits).
-    /// Deduplicates by deterministic GroupKey, aggregates helper executable paths, and never shortens ReadyToAllowAtUtc.
+    /// Deduplicates by deterministic GroupKey, aggregates helper executable paths, preserves the original cooldown deadline
+    /// across repeat hits (never resetting the 15m timer on background retries), and enforces cooldown on boot-grace hits when Enforced.
     /// </summary>
     public bool RecordBlockedOrQuarantinedApp(BlockedOrQuarantinedAppEntry incoming, DateTimeOffset now)
     {
@@ -1600,18 +1642,18 @@ public sealed class PolicyEngine
         }
 
         var groupKey = incoming.GroupKey.Trim();
-        var baseQuarantineDelay = Cooldown.StandardDelay > TimeSpan.Zero
-            ? Cooldown.StandardDelay
-            : Cooldown.CriticalMinimumDelay;
-        var delay = incoming.WasDryRunAudit
-            ? TimeSpan.Zero
-            : (baseQuarantineDelay < TimeSpan.Zero ? TimeSpan.Zero : baseQuarantineDelay);
+        var baseQuarantineDelay = ComputeSmartQuarantineDelay();
+        var allowZeroDelay = incoming.WasDryRunAudit && IsMatchedGuardConfiguredForZeroDelayLearning(incoming.MatchedRule);
+        var delay = allowZeroDelay ? TimeSpan.Zero : baseQuarantineDelay;
 
-        if (!incoming.WasDryRunAudit &&
-            Configuration.AppBlocker.LockedUntil is { } lockedUntil &&
-            lockedUntil > now)
+        DateTimeOffset? activeLockUntil = !allowZeroDelay &&
+                                          Configuration.AppBlocker.LockedUntil is { } lockedUntil &&
+                                          lockedUntil > now
+            ? lockedUntil
+            : null;
+        if (activeLockUntil is { } lockEnd)
         {
-            var lockRemaining = lockedUntil - now;
+            var lockRemaining = lockEnd - now;
             if (lockRemaining > delay)
             {
                 delay = lockRemaining;
@@ -1644,10 +1686,23 @@ public sealed class PolicyEngine
                 AddHelper(h);
             }
 
-            // Never shorten ReadyToAllowAtUtc once an enforced block timer has started.
-            var nextReadyAt = existing.WasDryRunAudit && !incoming.WasDryRunAudit
-                ? candidateReadyAt
-                : (existing.ReadyToAllowAtUtc > candidateReadyAt ? existing.ReadyToAllowAtUtc : candidateReadyAt);
+            // Preserve the original cooldown deadline on repeat hits so background retries never reset the timer forever.
+            // Transitioning from zero-delay Learning Mode into an active enforced block starts the cooldown once;
+            // an active Commitment Lock extending beyond the deadline still pushes ReadyToAllowAtUtc out.
+            DateTimeOffset nextReadyAt;
+            var wasZeroDelayEntry = existing.WasDryRunAudit && existing.ReadyToAllowAtUtc <= existing.FirstSeenUtc;
+            if (wasZeroDelayEntry && !allowZeroDelay)
+            {
+                nextReadyAt = candidateReadyAt;
+            }
+            else
+            {
+                nextReadyAt = existing.ReadyToAllowAtUtc;
+                if (activeLockUntil is { } lockDeadline && lockDeadline > nextReadyAt)
+                {
+                    nextReadyAt = lockDeadline;
+                }
+            }
 
             list[existingIdx] = existing with
             {
@@ -1674,7 +1729,7 @@ public sealed class PolicyEngine
                 CanTrustInstallFolder = existing.CanTrustInstallFolder || incoming.CanTrustInstallFolder,
                 InstallFolderRoot = existing.InstallFolderRoot ?? incoming.InstallFolderRoot,
                 RequiresMegaPublisherWarning = existing.RequiresMegaPublisherWarning || incoming.RequiresMegaPublisherWarning,
-                ShadowedByExplicitRuleWarning = incoming.ShadowedByExplicitRuleWarning ?? existing.ShadowedByExplicitRuleWarning
+                ShadowedByExplicitRuleWarning = incoming.ShadowedByExplicitRuleWarning
             };
         }
         else
@@ -1749,15 +1804,20 @@ public sealed class PolicyEngine
             return (false, $"This block ({entry.RuleBadge}) is controlled by {entry.DeepLinkSection ?? "policy rules"} and cannot be overridden via Allow App.");
         }
 
-        var anyEnforcingGuard =
-            Configuration.AppBlocker.EffectiveNewAppGuardEnforcementMode == GuardEnforcementMode.Enforce ||
-            Configuration.AppBlocker.EffectiveUnsignedGuardMode == GuardEnforcementMode.Enforce ||
+        var existingUnsignedEnforcing =
+            Configuration.AppBlocker.EffectiveUnsignedGuardMode == GuardEnforcementMode.Enforce;
+        var existingWebViewOrHeuristicEnforcing =
             Configuration.BrowserHardening.BlockEmbeddedWebViewApps ||
             Configuration.BrowserHardening.AutoDetectHeuristicBrowsers;
+        var anyEnforcingGuard =
+            Configuration.AppBlocker.EffectiveNewAppGuardEnforcementMode == GuardEnforcementMode.Enforce ||
+            existingUnsignedEnforcing ||
+            existingWebViewOrHeuristicEnforcing;
 
-        if (!entry.WasDryRunAudit || anyEnforcingGuard)
+        if (!entry.WasDryRunAudit || anyEnforcingGuard || entry.ReadyToAllowAtUtc > now)
         {
-            if (Configuration.AppBlocker.IsLocked(now))
+            if (Configuration.AppBlocker.IsLocked(now) &&
+                (!entry.WasDryRunAudit || BootCircuitBreaker?.IsTripped != true))
             {
                 return (false, $"Cannot approve apps while Commitment Lock is active until {Configuration.AppBlocker.LockedUntil!.Value.ToLocalTime():g}.");
             }
@@ -1820,14 +1880,23 @@ public sealed class PolicyEngine
                 return (false, "Unsupported trust scope.");
         }
 
+        // If approving a zero-cooldown Learning Mode hit while OTHER Tier 6 guards are already enforcing
+        // and the full quarantine cooldown has not elapsed, scope overrides so already-enforcing guards are never bypassed.
+        var cooldownElapsed = now >= entry.FirstSeenUtc + ComputeSmartQuarantineDelay();
+        var isZeroCooldownLearningApproval = entry.WasDryRunAudit && !cooldownElapsed;
+        var breakerRecoveryForUnsigned = BootCircuitBreaker?.IsTripped == true &&
+                                         entry.MatchedRule == ProcessRuleId.Tier6UnsignedInScope;
+        var breakerRecoveryForWebView = BootCircuitBreaker?.IsTripped == true &&
+                                        entry.MatchedRule is ProcessRuleId.Tier6HeuristicBrowser or ProcessRuleId.Tier6EmbeddedWebView;
+
         var rule = new AppTrustRule
         {
             Scope = scope,
             Value = ruleValue,
             DisplayName = entry.DisplayName,
             ApprovedAtUtc = now,
-            OverridesHeuristicAndWebView = true,
-            OverridesUnsigned = true
+            OverridesHeuristicAndWebView = !isZeroCooldownLearningApproval || !existingWebViewOrHeuristicEnforcing || breakerRecoveryForWebView,
+            OverridesUnsigned = !isZeroCooldownLearningApproval || !existingUnsignedEnforcing || breakerRecoveryForUnsigned
         };
 
         var nextRules = Configuration.AppBlocker.AppTrustRules
@@ -3619,12 +3688,15 @@ public sealed class PolicyEngine
                     var appliedNewAppMode = appDto.NewAppGuard == NewAppGuardMode.Off
                         ? GuardEnforcementMode.Off
                         : (appDto.NewAppGuardEnforcementMode ?? GuardEnforcementMode.Enforce);
+                    var appliedNewAppGuard = appliedNewAppMode == GuardEnforcementMode.Off
+                        ? NewAppGuardMode.Off
+                        : appDto.NewAppGuard;
                     var appliedPreset = appDto.LearningWindowPreset ?? curAbApply.LearningWindowPreset;
                     Configuration = Configuration with
                     {
                         AppBlocker = curAbApply with
                         {
-                            NewAppGuard = appDto.NewAppGuard,
+                            NewAppGuard = appliedNewAppGuard,
                             BlockUnsignedOrTamperedApps = appliedUnsignedMode != GuardEnforcementMode.Off,
                             UnsignedGuardMode = appliedUnsignedMode,
                             UnsignedScope = appDto.UnsignedScope ?? curAbApply.UnsignedScope,
@@ -4137,8 +4209,11 @@ public sealed class PolicyEngine
         CleanStringSet(a.AlwaysBlockedAppIdentifiers).SetEquals(CleanStringSet(b.AlwaysBlockedAppIdentifiers)) &&
         CleanStringSet(a.BlockedAppIdentifiers).SetEquals(CleanStringSet(b.BlockedAppIdentifiers)) &&
         CleanStringSet(a.ApprovedAppIdentifiers).SetEquals(CleanStringSet(b.ApprovedAppIdentifiers)) &&
-        (a.AppTrustRules ?? []).Select(r => r.CanonicalKey).ToHashSet(StringComparer.OrdinalIgnoreCase)
-            .SetEquals((b.AppTrustRules ?? []).Select(r => r.CanonicalKey));
+        (a.AppTrustRules ?? [])
+            .Select(r => (r.CanonicalKey.ToLowerInvariant(), r.OverridesHeuristicAndWebView, r.OverridesUnsigned))
+            .ToHashSet()
+            .SetEquals((b.AppTrustRules ?? [])
+                .Select(r => (r.CanonicalKey.ToLowerInvariant(), r.OverridesHeuristicAndWebView, r.OverridesUnsigned)));
 
     private static Ipc.ShieldsCoreUpdateDto MergeShieldsCoreDelta(
         Ipc.ShieldsCoreUpdateDto prev,

@@ -1,4 +1,7 @@
+using System.Formats.Asn1;
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using CoreGuard.Core.Models;
 
 namespace CoreGuard.Core.Processes;
@@ -495,11 +498,17 @@ public static partial class AppGroupKeyBuilder
         }
 
         string candidateRoot;
-        if (segments.Length >= 3 &&
-            MultiAppVendorFolders.Contains(firstDir) &&
-            !GenericExecutableSubfolders.Contains(segments[1]) &&
-            !segments[1].StartsWith("app-", StringComparison.OrdinalIgnoreCase))
+        if (MultiAppVendorFolders.Contains(firstDir))
         {
+            // Hard invariant: never collapse a multi-app mega-vendor root (e.g. C:\Program Files\Google
+            // or C:\Program Files\Microsoft) into a single folder: trust rule. Require a real 2nd app segment.
+            if (segments.Length < 3 ||
+                GenericExecutableSubfolders.Contains(segments[1]) ||
+                segments[1].StartsWith("app-", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
             candidateRoot = $@"{baseRoot}\{firstDir}\{segments[1]}";
         }
         else
@@ -634,5 +643,304 @@ public static partial class AppGroupKeyBuilder
         }
 
         return string.Join(' ', value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+    }
+}
+
+public enum MsixBlockMapVerificationOutcome
+{
+    Valid = 0,
+    FileMissingFromBlockMap = 1,
+    Tampered = 2,
+    IoError = 3
+}
+
+/// <summary>
+/// Cross-platform cryptographic parser for MSIX AppxSignature.p7x signed SpcIndirectDataContent (APPX/AXBM)
+/// and AppxBlockMap.xml 64 KB block verification supporting SHA-256, SHA-384, and SHA-512.
+/// </summary>
+public static class MsixSignatureContentInspector
+{
+    private const string SignedDataOid = "1.2.840.113549.1.7.2";
+    private const string SpcIndirectDataOid = "1.3.6.1.4.1.311.2.1.4";
+    private const string Sha256Oid = "2.16.840.1.101.3.4.2.1";
+    private const string Sha384Oid = "2.16.840.1.101.3.4.2.2";
+    private const string Sha512Oid = "2.16.840.1.101.3.4.2.3";
+
+    public const int AppxBlockSizeBytes = 65_536;
+    public const long MaxVerifiableMsixExeBytes = 512L * 1024 * 1024;
+
+    private static readonly byte[] PkcxMagic = [(byte)'P', (byte)'K', (byte)'C', (byte)'X'];
+    private static readonly byte[] Pk7xMagic = [(byte)'P', (byte)'K', (byte)'7', (byte)'X'];
+    private static readonly byte[] AppxMagic = [(byte)'A', (byte)'P', (byte)'P', (byte)'X'];
+    private static readonly byte[] AxbmTag = [(byte)'A', (byte)'X', (byte)'B', (byte)'M'];
+
+    /// <summary>
+    /// Strictly parses a WinVerifyTrust-validated AppxSignature.p7x (PK7X/PKCX + BER/DER PKCS#7 SignedData)
+    /// and extracts the cryptographically signed AXBM (AppxBlockMap.xml) digest and its HashAlgorithmName
+    /// directly from SpcIndirectDataContent.messageDigest.
+    /// </summary>
+    public static bool TryExtractSignedBlockMapDigest(
+        ReadOnlyMemory<byte> p7xBytes,
+        out byte[] expectedBlockMapDigest,
+        out HashAlgorithmName hashAlgorithm)
+    {
+        expectedBlockMapDigest = [];
+        hashAlgorithm = HashAlgorithmName.SHA256;
+
+        var span = p7xBytes.Span;
+        if (span.Length <= 64 ||
+            (!span[..4].SequenceEqual(Pk7xMagic) && !span[..4].SequenceEqual(PkcxMagic)))
+        {
+            return false;
+        }
+
+        try
+        {
+            var reader = new AsnReader(p7xBytes[4..], AsnEncodingRules.BER);
+            var contentInfo = reader.ReadSequence();
+            var contentType = contentInfo.ReadObjectIdentifier();
+            if (!string.Equals(contentType, SignedDataOid, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            var signedDataExplicit = contentInfo.ReadSequence(new Asn1Tag(TagClass.ContextSpecific, 0, isConstructed: true));
+            var signedData = signedDataExplicit.ReadSequence();
+            _ = signedData.ReadInteger(); // version
+            _ = signedData.ReadSetOf();   // digestAlgorithms
+
+            var encapContentInfo = signedData.ReadSequence();
+            var eContentType = encapContentInfo.ReadObjectIdentifier();
+            if (!string.Equals(eContentType, SpcIndirectDataOid, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            if (!encapContentInfo.HasData)
+            {
+                return false;
+            }
+
+            var eContentExplicit = encapContentInfo.ReadSequence(new Asn1Tag(TagClass.ContextSpecific, 0, isConstructed: true));
+            AsnReader spcIndirect;
+            var nextTag = eContentExplicit.PeekTag();
+            if (nextTag.TagClass == TagClass.Universal && nextTag.TagValue == (int)UniversalTagNumber.OctetString)
+            {
+                var wrappedBytes = eContentExplicit.ReadOctetString();
+                var innerReader = new AsnReader(wrappedBytes, AsnEncodingRules.BER);
+                spcIndirect = innerReader.ReadSequence();
+            }
+            else
+            {
+                spcIndirect = eContentExplicit.ReadSequence();
+            }
+
+            _ = spcIndirect.ReadSequence(); // SpcAttributeTypeAndOptionalValue (data)
+            var digestInfo = spcIndirect.ReadSequence();
+            var digestAlgSeq = digestInfo.ReadSequence();
+            var digestAlgOid = digestAlgSeq.ReadObjectIdentifier();
+            var digestBytes = digestInfo.ReadOctetString();
+
+            int expectedHashLen;
+            switch (digestAlgOid)
+            {
+                case Sha256Oid:
+                    hashAlgorithm = HashAlgorithmName.SHA256;
+                    expectedHashLen = 32;
+                    break;
+                case Sha384Oid:
+                    hashAlgorithm = HashAlgorithmName.SHA384;
+                    expectedHashLen = 48;
+                    break;
+                case Sha512Oid:
+                    hashAlgorithm = HashAlgorithmName.SHA512;
+                    expectedHashLen = 64;
+                    break;
+                default:
+                    return false;
+            }
+
+            if (digestBytes.Length < 4 + 4 + expectedHashLen ||
+                !digestBytes.AsSpan(0, 4).SequenceEqual(AppxMagic))
+            {
+                return false;
+            }
+
+            var entryLen = 4 + expectedHashLen;
+            if ((digestBytes.Length - 4) % entryLen != 0)
+            {
+                return false;
+            }
+
+            for (var offset = 4; offset + entryLen <= digestBytes.Length; offset += entryLen)
+            {
+                if (digestBytes.AsSpan(offset, 4).SequenceEqual(AxbmTag))
+                {
+                    expectedBlockMapDigest = digestBytes.AsSpan(offset + 4, expectedHashLen).ToArray();
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        catch (AsnContentException)
+        {
+            return false;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    public static byte[] ComputeHash(ReadOnlySpan<byte> data, HashAlgorithmName algorithm)
+    {
+        if (algorithm == HashAlgorithmName.SHA256) return SHA256.HashData(data);
+        if (algorithm == HashAlgorithmName.SHA384) return SHA384.HashData(data);
+        if (algorithm == HashAlgorithmName.SHA512) return SHA512.HashData(data);
+        throw new NotSupportedException($"Unsupported MSIX hash algorithm: {algorithm}");
+    }
+
+    public static bool TryResolveBlockMapHashAlgorithm(string? hashMethodUri, out HashAlgorithmName algorithm)
+    {
+        var uri = hashMethodUri?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(uri) ||
+            uri.Equals("http://www.w3.org/2001/04/xmlenc#sha256", StringComparison.OrdinalIgnoreCase))
+        {
+            algorithm = HashAlgorithmName.SHA256;
+            return true;
+        }
+
+        if (uri.Equals("http://www.w3.org/2001/04/xmldsig-more#sha384", StringComparison.OrdinalIgnoreCase))
+        {
+            algorithm = HashAlgorithmName.SHA384;
+            return true;
+        }
+
+        if (uri.Equals("http://www.w3.org/2001/04/xmlenc#sha512", StringComparison.OrdinalIgnoreCase))
+        {
+            algorithm = HashAlgorithmName.SHA512;
+            return true;
+        }
+
+        algorithm = default;
+        return false;
+    }
+
+    public static (MsixBlockMapVerificationOutcome Outcome, string Detail) VerifyExecutableAgainstBlockMap(
+        ReadOnlyMemory<byte> p7xBytes,
+        ReadOnlyMemory<byte> blockMapBytes,
+        string relativeExePath,
+        Stream executableStream)
+    {
+        if (!TryExtractSignedBlockMapDigest(p7xBytes, out var expectedBlockMapDigest, out var p7xHashAlg))
+        {
+            return (MsixBlockMapVerificationOutcome.Tampered, "MSIX Signed AXBM Digest Missing or Malformed");
+        }
+
+        var actualBlockMapDigest = ComputeHash(blockMapBytes.Span, p7xHashAlg);
+        if (!CryptographicOperations.FixedTimeEquals(actualBlockMapDigest, expectedBlockMapDigest))
+        {
+            return (MsixBlockMapVerificationOutcome.Tampered, "MSIX AppxBlockMap Hash Mismatch");
+        }
+
+        XDocument doc;
+        try
+        {
+            using var ms = new MemoryStream(blockMapBytes.ToArray(), writable: false);
+            doc = XDocument.Load(ms);
+        }
+        catch
+        {
+            return (MsixBlockMapVerificationOutcome.Tampered, "MSIX BlockMap Parse Error");
+        }
+
+        var hashMethodAttr = doc.Root?.Attribute("HashMethod")?.Value;
+        if (!TryResolveBlockMapHashAlgorithm(hashMethodAttr, out var blockHashAlg))
+        {
+            return (MsixBlockMapVerificationOutcome.Tampered, "MSIX Unsupported BlockMap HashMethod");
+        }
+
+        XNamespace bmNs = "http://schemas.microsoft.com/appx/2010/blockmap";
+        var normalizedRel = relativeExePath.Replace('/', '\\');
+        var fileElement = doc.Root?
+            .Elements(bmNs + "File")
+            .FirstOrDefault(e => string.Equals(
+                (e.Attribute("Name")?.Value ?? string.Empty).Replace('/', '\\'),
+                normalizedRel,
+                StringComparison.OrdinalIgnoreCase));
+
+        if (fileElement is null)
+        {
+            return (MsixBlockMapVerificationOutcome.FileMissingFromBlockMap, "MSIX File Missing From BlockMap");
+        }
+
+        var expectedSizeAttr = fileElement.Attribute("Size")?.Value;
+        if (!long.TryParse(expectedSizeAttr, out var expectedSize) || expectedSize < 0 || expectedSize > MaxVerifiableMsixExeBytes)
+        {
+            return (MsixBlockMapVerificationOutcome.Tampered, "MSIX Invalid BlockMap Size");
+        }
+
+        var expectedBlockHashes = fileElement
+            .Elements(bmNs + "Block")
+            .Select(b => b.Attribute("Hash")?.Value)
+            .ToList();
+
+        if (executableStream.Length != expectedSize)
+        {
+            return (MsixBlockMapVerificationOutcome.Tampered, "MSIX Executable Size Mismatch");
+        }
+
+        var expectedBlockCount = expectedSize == 0 ? 0 : (int)((expectedSize + AppxBlockSizeBytes - 1) / AppxBlockSizeBytes);
+        if (expectedBlockHashes.Count != expectedBlockCount)
+        {
+            return (MsixBlockMapVerificationOutcome.Tampered, "MSIX Block Count Mismatch");
+        }
+
+        var buffer = new byte[AppxBlockSizeBytes];
+        for (var i = 0; i < expectedBlockHashes.Count; i++)
+        {
+            var expectedHashB64 = expectedBlockHashes[i];
+            if (string.IsNullOrWhiteSpace(expectedHashB64))
+            {
+                return (MsixBlockMapVerificationOutcome.Tampered, "MSIX Empty Block Hash");
+            }
+
+            byte[] expectedHashBytes;
+            try
+            {
+                expectedHashBytes = Convert.FromBase64String(expectedHashB64.Trim());
+            }
+            catch
+            {
+                return (MsixBlockMapVerificationOutcome.Tampered, "MSIX Malformed Block Hash");
+            }
+
+            var toRead = (int)Math.Min(AppxBlockSizeBytes, expectedSize - ((long)i * AppxBlockSizeBytes));
+            var totalRead = 0;
+            while (totalRead < toRead)
+            {
+                var n = executableStream.Read(buffer, totalRead, toRead - totalRead);
+                if (n <= 0)
+                {
+                    break;
+                }
+
+                totalRead += n;
+            }
+
+            if (totalRead != toRead)
+            {
+                return (MsixBlockMapVerificationOutcome.IoError, "MSIX Short Read");
+            }
+
+            var actualBlockHash = ComputeHash(buffer.AsSpan(0, totalRead), blockHashAlg);
+            if (!CryptographicOperations.FixedTimeEquals(actualBlockHash, expectedHashBytes))
+            {
+                return (MsixBlockMapVerificationOutcome.Tampered, "MSIX Executable Block Hash Tampered");
+            }
+        }
+
+        return (MsixBlockMapVerificationOutcome.Valid, "MSIX AppxSignature.p7x");
     }
 }

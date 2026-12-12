@@ -2595,11 +2595,26 @@
                                                                     </TextBlock.Style>
                                                                 </TextBlock>
                                                             </Border>
-                                                            <TextBlock FontWeight="SemiBold" FontSize="13.5" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap">
-                                                                <Run Text="{Binding DisplayName, Mode=OneWay}" />
-                                                                <Run Text="  ·  " Foreground="{StaticResource CoreGuardTextSecondary}" />
-                                                                <Run Text="{Binding HitCountText, Mode=OneWay}" Foreground="{StaticResource CoreGuardTextSecondary}" FontSize="11.5" />
-                                                            </TextBlock>
+                                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                <Grid Width="26" Height="26" Margin="0,0,8,0" VerticalAlignment="Center">
+                                                                    <Border Background="#1B2230" BorderBrush="{StaticResource CoreGuardBorderBrush}" BorderThickness="1" CornerRadius="5" />
+                                                                    <Image Source="{Binding AppIcon, Mode=OneWay}"
+                                                                           Width="20" Height="20"
+                                                                           RenderOptions.BitmapScalingMode="HighQuality"
+                                                                           Visibility="{Binding HasAppIcon, Converter={StaticResource BoolToVis}}"
+                                                                           HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                                    <ui:SymbolIcon Symbol="Apps24"
+                                                                                   FontSize="15"
+                                                                                   Foreground="{StaticResource CoreGuardAccentBrush}"
+                                                                                   Visibility="{Binding HasNoAppIcon, Converter={StaticResource BoolToVis}}"
+                                                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                                </Grid>
+                                                                <TextBlock FontWeight="SemiBold" FontSize="13.5" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" VerticalAlignment="Center">
+                                                                    <Run Text="{Binding DisplayName, Mode=OneWay}" />
+                                                                    <Run Text="  ·  " Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                                                    <Run Text="{Binding HitCountText, Mode=OneWay}" Foreground="{StaticResource CoreGuardTextSecondary}" FontSize="11.5" />
+                                                                </TextBlock>
+                                                            </StackPanel>
                                                         </DockPanel>
 
                                                         <WrapPanel Margin="0,0,0,3">
@@ -2622,6 +2637,7 @@
                                                         </Border>
 
                                                         <Expander Header="{Binding HelpersHeaderText, Mode=OneWay}"
+                                                                  IsExpanded="{Binding IsHelpersExpanded, Mode=TwoWay}"
                                                                   Visibility="{Binding HasHelperExecutables, Converter={StaticResource BoolToVis}}"
                                                                   Margin="0,4,0,2">
                                                             <ItemsControl ItemsSource="{Binding HelperExecutablePaths}" Margin="8,4,0,2">
@@ -2638,32 +2654,32 @@
                                                                        Appearance="Primary"
                                                                        IsEnabled="{Binding IsReadyToAllow, Mode=OneWay}"
                                                                        Visibility="{Binding IsReversibleViaAllow, Converter={StaticResource BoolToVis}}"
-                                                                       Command="{Binding DataContext.AllowInboxAppCommand, RelativeSource={RelativeSource AncestorType=TabItem}}"
+                                                                       Command="{Binding DataContext.AllowInboxAppCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                                                        CommandParameter="{Binding}"
                                                                        Margin="0,0,6,4" />
                                                             <ui:Button Content="Trust Install Folder"
                                                                        Appearance="Secondary"
                                                                        IsEnabled="{Binding IsReadyToAllow, Mode=OneWay}"
                                                                        Visibility="{Binding CanTrustInstallFolder, Converter={StaticResource BoolToVis}}"
-                                                                       Command="{Binding DataContext.TrustInboxInstallFolderCommand, RelativeSource={RelativeSource AncestorType=TabItem}}"
+                                                                       Command="{Binding DataContext.TrustInboxInstallFolderCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                                                        CommandParameter="{Binding}"
                                                                        Margin="0,0,6,4" />
                                                             <ui:Button Content="Trust Publisher"
                                                                        Appearance="Secondary"
                                                                        IsEnabled="{Binding IsReadyToAllow, Mode=OneWay}"
                                                                        Visibility="{Binding CanTrustPublisher, Converter={StaticResource BoolToVis}}"
-                                                                       Command="{Binding DataContext.TrustInboxPublisherCommand, RelativeSource={RelativeSource AncestorType=TabItem}}"
+                                                                       Command="{Binding DataContext.TrustInboxPublisherCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                                                        CommandParameter="{Binding}"
                                                                        Margin="0,0,6,4" />
                                                             <ui:Button Content="{Binding DeepLinkButtonLabel, Mode=OneWay}"
                                                                        Appearance="Secondary"
                                                                        Visibility="{Binding IsNonAllowableRule, Converter={StaticResource BoolToVis}}"
-                                                                       Command="{Binding DataContext.OpenInboxRuleSectionCommand, RelativeSource={RelativeSource AncestorType=TabItem}}"
+                                                                       Command="{Binding DataContext.OpenInboxRuleSectionCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                                                        CommandParameter="{Binding}"
                                                                        Margin="0,0,6,4" />
                                                             <ui:Button Content="Keep Blocked / Dismiss"
                                                                        Appearance="Secondary"
-                                                                       Command="{Binding DataContext.DismissInboxAppCommand, RelativeSource={RelativeSource AncestorType=TabItem}}"
+                                                                       Command="{Binding DataContext.DismissInboxAppCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                                                        CommandParameter="{Binding}"
                                                                        Margin="0,0,6,4" />
                                                         </WrapPanel>
@@ -2702,7 +2718,7 @@
                                                         <ui:Button DockPanel.Dock="Right"
                                                                    Content="Revoke"
                                                                    Appearance="Secondary"
-                                                                   Command="{Binding DataContext.RemoveAppTrustRuleCommand, RelativeSource={RelativeSource AncestorType=TabItem}}"
+                                                                   Command="{Binding DataContext.RemoveAppTrustRuleCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                                                    CommandParameter="{Binding}"
                                                                    VerticalAlignment="Center"
                                                                    Margin="8,0,0,0" />

@@ -164,17 +164,21 @@ public static class ProcessPolicyEvaluator
         "mozilla", "nvidia", "intel", "advanced micro devices", "oracle", "jetbrains"
     };
 
-    private static readonly string[] TrustedOemHardwareSigners =
+    private static readonly string[] TrustedOemHardwareSignerCnPrefixes =
     [
         "NVIDIA Corporation",
         "Advanced Micro Devices",
-        "AMD",
+        "AMD Inc",
         "Intel Corporation",
         "Intel(R)",
         "Qualcomm",
         "Realtek Semiconductor",
         "Synaptics",
-        "ELAN Microelectronics",
+        "ELAN Microelectronics"
+    ];
+
+    private static readonly string[] TrustedVmDriverStoreSignerCnPrefixes =
+    [
         "Parallels International",
         "Parallels, Inc",
         "VMware, Inc",
@@ -576,8 +580,16 @@ public static class ProcessPolicyEvaluator
         // =========================================================================
         // TIER 6: Scoped Integrity & Behavioral Guards
         // Demoted cleanly to AuditLearning when Tier 1 Circuit Breaker or 90s boot grace is active.
+        // IndeterminateIoError (PPL ACCESS_DENIED, sharing violation, AV lock) MUST NEVER KILL.
         // Every block AND every AuditLearning hit routes into the unified Inbox.
         // =========================================================================
+        if (sigStatus == SignatureVerificationStatus.IndeterminateIoError)
+        {
+            return new ProcessEnforcementDecision(
+                ShouldTerminate: false,
+                Reason: null,
+                MatchedRule: ProcessRuleId.None);
+        }
 
         // 6a. Heuristic Browser Detection
         if (config.BrowserHardening.BlockUnmanagedBrowsers &&
@@ -1153,6 +1165,7 @@ public static class ProcessPolicyEvaluator
         if (rel.Equals(@"\Windows", StringComparison.OrdinalIgnoreCase) ||
             rel.StartsWith(@"\Windows\", StringComparison.OrdinalIgnoreCase) ||
             rel.Equals(@"\Temp", StringComparison.OrdinalIgnoreCase) ||
+            rel.StartsWith(@"\Temp\", StringComparison.OrdinalIgnoreCase) ||
             rel.Equals(@"\Program Files", StringComparison.OrdinalIgnoreCase) ||
             rel.Equals(@"\Program Files (x86)", StringComparison.OrdinalIgnoreCase) ||
             rel.Equals(@"\Program Files\Common Files", StringComparison.OrdinalIgnoreCase) ||
@@ -1181,6 +1194,15 @@ public static class ProcessPolicyEvaluator
                 (sub.Equals("Downloads", StringComparison.OrdinalIgnoreCase) ||
                  sub.Equals("Desktop", StringComparison.OrdinalIgnoreCase) ||
                  sub.Equals("Documents", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+
+            if (parts.Length >= 3 &&
+                parts[1].StartsWith("OneDrive", StringComparison.OrdinalIgnoreCase) &&
+                (parts[2].Equals("Downloads", StringComparison.OrdinalIgnoreCase) ||
+                 parts[2].Equals("Desktop", StringComparison.OrdinalIgnoreCase) ||
+                 parts[2].Equals("Documents", StringComparison.OrdinalIgnoreCase)))
             {
                 return true;
             }
@@ -1863,7 +1885,7 @@ public static class ProcessPolicyEvaluator
                 familyOrFolder.StartsWith("MicrosoftCorporationII.", StringComparison.OrdinalIgnoreCase) ||
                 familyOrFolder.StartsWith("Windows.", StringComparison.OrdinalIgnoreCase);
             var hasMicrosoftPublisherHash = TrustedMicrosoftStorePublisherHashes.Any(h =>
-                familyOrFolder.Contains(h, StringComparison.OrdinalIgnoreCase));
+                familyOrFolder.EndsWith(h, StringComparison.OrdinalIgnoreCase));
 
             if (isMicrosoftPackage && hasMicrosoftPublisherHash)
             {
@@ -1882,17 +1904,34 @@ public static class ProcessPolicyEvaluator
             return false;
         }
 
-        var inTrustedInstallRoot =
-            IsDrivePrefix(normalized, @":\Program Files\") ||
-            IsDrivePrefix(normalized, @":\Program Files (x86)\") ||
-            IsDrivePrefix(normalized, @":\Windows\System32\DriverStore\FileRepository\");
-        if (!inTrustedInstallRoot)
+        var signerCn = AppGroupKeyBuilder.ExtractSignerCommonName(proc.AuthenticodeSigner);
+        if (string.IsNullOrWhiteSpace(signerCn))
         {
             return false;
         }
 
-        return TrustedOemHardwareSigners.Any(s =>
-            proc.AuthenticodeSigner.Contains(s, StringComparison.OrdinalIgnoreCase));
+        var inDriverStore = IsDrivePrefix(normalized, @":\Windows\System32\DriverStore\FileRepository\");
+        if (inDriverStore)
+        {
+            return TrustedOemHardwareSignerCnPrefixes.Any(s =>
+                       signerCn.StartsWith(s, StringComparison.OrdinalIgnoreCase)) ||
+                   TrustedVmDriverStoreSignerCnPrefixes.Any(s =>
+                       signerCn.StartsWith(s, StringComparison.OrdinalIgnoreCase));
+        }
+
+        var inTrustedProgramFiles =
+            IsDrivePrefix(normalized, @":\Program Files\") ||
+            IsDrivePrefix(normalized, @":\Program Files (x86)\");
+        if (!inTrustedProgramFiles)
+        {
+            return false;
+        }
+
+        // Only match OEM GPU/Audio/Touchpad hardware signers strictly by extracted Common Name prefix
+        // (never arbitrary DN substrings like "AMD" in L=Camden, and never blanket VM hypervisor vendors
+        // like Oracle/VMware/Broadcom outside their DriverStore or Guest Tools paths).
+        return TrustedOemHardwareSignerCnPrefixes.Any(s =>
+            signerCn.StartsWith(s, StringComparison.OrdinalIgnoreCase));
     }
 
     private static bool IsTrustedVmOrClipboardAgentPath(

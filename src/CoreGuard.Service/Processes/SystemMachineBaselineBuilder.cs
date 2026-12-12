@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Xml.Linq;
 using CoreGuard.Core.Ipc;
 using CoreGuard.Core.Models;
@@ -97,6 +98,12 @@ public sealed class SystemMachineBaselineBuilder(
             }
 
             var sig = authenticodeVerifier.VerifyFile(exePath, pfn);
+            if (sig.Status == SignatureVerificationStatus.Tampered)
+            {
+                // Never recommend trusting a cryptographically tampered, revoked, or untrusted-signature binary.
+                return;
+            }
+
             var signerCn = AppGroupKeyBuilder.ExtractSignerCommonName(sig.SignerSubject);
             var procName = Path.GetFileNameWithoutExtension(exePath);
 
@@ -112,6 +119,16 @@ public sealed class SystemMachineBaselineBuilder(
                 SignatureStatus: sig.Status);
 
             var groupKey = AppGroupKeyBuilder.ComputeGroupKey(probeInfo);
+            if (groupKey.StartsWith("binary:", StringComparison.OrdinalIgnoreCase))
+            {
+                var computedSha256 = TryComputeSha256(exePath);
+                if (!string.IsNullOrWhiteSpace(computedSha256))
+                {
+                    probeInfo = probeInfo with { Sha256Hash = computedSha256 };
+                    groupKey = AppGroupKeyBuilder.ComputeGroupKey(probeInfo);
+                }
+            }
+
             if (byGroupKey.ContainsKey(groupKey))
             {
                 return;
@@ -126,6 +143,7 @@ public sealed class SystemMachineBaselineBuilder(
             }.CanonicalKey;
 
             var alreadyTrusted = existingTrustKeys.Contains(canonicalKey) ||
+                currentConfig.AppBlocker.AppTrustRules.Any(r => ProcessPolicyEvaluator.MatchesAppTrustRule(probeInfo, r)) ||
                 currentConfig.AppBlocker.ApprovedAppIdentifiers.Any(a =>
                     a.Contains(exePath, StringComparison.OrdinalIgnoreCase));
 
@@ -386,8 +404,35 @@ public sealed class SystemMachineBaselineBuilder(
             return (AppTrustScope.PublisherAndProduct, $"{signerCn}|{info.ProductName.Trim()}");
         }
 
+        if (!string.IsNullOrWhiteSpace(info.Sha256Hash))
+        {
+            return (AppTrustScope.ExactBinaryHash, info.Sha256Hash.Trim().ToLowerInvariant());
+        }
+
         var path = info.ExecutablePath is { Length: > 0 } ep ? AppGroupKeyBuilder.NormalizePath(ep).ToLowerInvariant() : string.Empty;
         return (AppTrustScope.ExactBinaryHash, $"path:{path}");
+    }
+
+    private static string? TryComputeSha256(string exePath)
+    {
+        try
+        {
+            var ioPath = exePath.StartsWith(@"\\?\", StringComparison.Ordinal)
+                ? exePath
+                : (exePath.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + exePath[2..] : @"\\?\" + exePath);
+            using var fs = new FileStream(ioPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (fs.Length > 256L * 1024 * 1024)
+            {
+                return null;
+            }
+
+            using var sha = SHA256.Create();
+            return Convert.ToHexString(sha.ComputeHash(fs)).ToLowerInvariant();
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static string? ExtractExecutablePathFromCommand(string raw)

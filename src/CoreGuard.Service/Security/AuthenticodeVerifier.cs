@@ -1,8 +1,6 @@
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
-using System.Xml.Linq;
 using CoreGuard.Core.Processes;
 
 namespace CoreGuard.Service.Security;
@@ -62,12 +60,7 @@ public sealed class AuthenticodeVerifier
     private const int HResultPathNotFound = unchecked((int)0x80070003);
     private const int CryptEFileError = unchecked((int)0x80092003);
 
-    private const int AppxBlockSizeBytes = 65_536;
-    private const long MaxVerifiableMsixExeBytes = 512L * 1024 * 1024;
-
     private static readonly Guid WintrustActionGenericVerifyV2 = new("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
-    private static readonly byte[] PkcxMagic = [(byte)'P', (byte)'K', (byte)'C', (byte)'X'];
-    private static readonly byte[] Pk7xMagic = [(byte)'P', (byte)'K', (byte)'7', (byte)'X'];
 
     private readonly ConcurrentDictionary<(string Path, long LastWriteTicks, long FileLength, string Pfn), AuthenticodeCheckResult> _cache = new();
 
@@ -355,104 +348,47 @@ public sealed class AuthenticodeVerifier
                     "MSIX AppxSignature.p7x Invalid");
         }
 
-        // 2. Confirm AppxSignature.p7x has PKCX/PK7X header and commits to the exact SHA-256 of AppxBlockMap.xml.
+        // 2. Strictly parse PK7X/PKCX signed SpcIndirectDataContent (APPX/AXBM) and verify
+        //    AppxBlockMap.xml + every 64 KB executable block using the declared SHA-256/384/512 HashMethod.
         try
         {
             var p7xBytes = File.ReadAllBytes(NormalizeLongIoPath(p7xPath));
-            var hasValidHeader = p7xBytes.Length > 64 &&
-                (p7xBytes.AsSpan(0, 4).SequenceEqual(PkcxMagic) || p7xBytes.AsSpan(0, 4).SequenceEqual(Pk7xMagic));
-            if (!hasValidHeader)
-            {
-                return new AuthenticodeCheckResult(SignatureVerificationStatus.Tampered, p7xCheck.SignerSubject, p7xCheck.ThumbprintSha1, TrustEBadDigest, "MSIX Invalid P7X Header");
-            }
-
             var blockMapBytes = File.ReadAllBytes(NormalizeLongIoPath(blockMapPath));
-            var blockMapSha256 = SHA256.HashData(blockMapBytes);
-            if (p7xBytes.AsSpan().IndexOf(blockMapSha256) < 0)
-            {
-                return new AuthenticodeCheckResult(SignatureVerificationStatus.Tampered, p7xCheck.SignerSubject, p7xCheck.ThumbprintSha1, TrustEBadDigest, "MSIX AppxBlockMap Hash Mismatch");
-            }
-
-            // 3. Verify the executable's size and every 64 KB block SHA-256 digest in AppxBlockMap.xml.
-            using var ms = new MemoryStream(blockMapBytes, writable: false);
-            var doc = XDocument.Load(ms);
-            XNamespace bmNs = "http://schemas.microsoft.com/appx/2010/blockmap";
-            var fileElement = doc.Root?
-                .Elements(bmNs + "File")
-                .FirstOrDefault(e => string.Equals(
-                    (e.Attribute("Name")?.Value ?? string.Empty).Replace('/', '\\'),
-                    relExePath,
-                    StringComparison.OrdinalIgnoreCase));
-
-            if (fileElement is null)
-            {
-                // Executable inside package root is NOT covered by the signed AppxBlockMap.xml -> untrusted/dropped!
-                return new AuthenticodeCheckResult(SignatureVerificationStatus.Unsigned, null, null, TrustENoSignature, "MSIX File Missing From BlockMap");
-            }
-
-            var expectedSizeAttr = fileElement.Attribute("Size")?.Value;
-            if (!long.TryParse(expectedSizeAttr, out var expectedSize) || expectedSize < 0 || expectedSize > MaxVerifiableMsixExeBytes)
-            {
-                return new AuthenticodeCheckResult(SignatureVerificationStatus.Tampered, p7xCheck.SignerSubject, p7xCheck.ThumbprintSha1, TrustEBadDigest, "MSIX Invalid BlockMap Size");
-            }
-
-            var expectedBlockHashes = fileElement
-                .Elements(bmNs + "Block")
-                .Select(b => b.Attribute("Hash")?.Value)
-                .ToList();
-
             using var exeStream = new FileStream(NormalizeLongIoPath(normExe), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            if (exeStream.Length != expectedSize)
+
+            var (outcome, detail) = MsixSignatureContentInspector.VerifyExecutableAgainstBlockMap(
+                p7xBytes,
+                blockMapBytes,
+                relExePath,
+                exeStream);
+
+            return outcome switch
             {
-                return new AuthenticodeCheckResult(SignatureVerificationStatus.Tampered, p7xCheck.SignerSubject, p7xCheck.ThumbprintSha1, TrustEBadDigest, "MSIX Executable Size Mismatch");
-            }
-
-            var expectedBlockCount = expectedSize == 0 ? 0 : (int)((expectedSize + AppxBlockSizeBytes - 1) / AppxBlockSizeBytes);
-            if (expectedBlockHashes.Count != expectedBlockCount)
-            {
-                return new AuthenticodeCheckResult(SignatureVerificationStatus.Tampered, p7xCheck.SignerSubject, p7xCheck.ThumbprintSha1, TrustEBadDigest, "MSIX Block Count Mismatch");
-            }
-
-            var buffer = new byte[AppxBlockSizeBytes];
-            for (var i = 0; i < expectedBlockHashes.Count; i++)
-            {
-                var expectedHashB64 = expectedBlockHashes[i];
-                if (string.IsNullOrWhiteSpace(expectedHashB64))
-                {
-                    return new AuthenticodeCheckResult(SignatureVerificationStatus.Tampered, p7xCheck.SignerSubject, p7xCheck.ThumbprintSha1, TrustEBadDigest, "MSIX Empty Block Hash");
-                }
-
-                var toRead = (int)Math.Min(AppxBlockSizeBytes, expectedSize - ((long)i * AppxBlockSizeBytes));
-                var totalRead = 0;
-                while (totalRead < toRead)
-                {
-                    var n = exeStream.Read(buffer, totalRead, toRead - totalRead);
-                    if (n <= 0)
-                    {
-                        break;
-                    }
-
-                    totalRead += n;
-                }
-
-                if (totalRead != toRead)
-                {
-                    return new AuthenticodeCheckResult(SignatureVerificationStatus.IndeterminateIoError, null, null, HResultSharingViolation, "MSIX Short Read");
-                }
-
-                var actualBlockHash = Convert.ToBase64String(SHA256.HashData(buffer.AsSpan(0, totalRead)));
-                if (!string.Equals(actualBlockHash, expectedHashB64.Trim(), StringComparison.Ordinal))
-                {
-                    return new AuthenticodeCheckResult(SignatureVerificationStatus.Tampered, p7xCheck.SignerSubject, p7xCheck.ThumbprintSha1, TrustEBadDigest, "MSIX Executable Block Hash Tampered");
-                }
-            }
-
-            return new AuthenticodeCheckResult(
-                SignatureVerificationStatus.Valid,
-                p7xCheck.SignerSubject,
-                p7xCheck.ThumbprintSha1,
-                0,
-                "MSIX AppxSignature.p7x");
+                MsixBlockMapVerificationOutcome.Valid => new AuthenticodeCheckResult(
+                    SignatureVerificationStatus.Valid,
+                    p7xCheck.SignerSubject,
+                    p7xCheck.ThumbprintSha1,
+                    0,
+                    detail),
+                MsixBlockMapVerificationOutcome.FileMissingFromBlockMap => new AuthenticodeCheckResult(
+                    SignatureVerificationStatus.Unsigned,
+                    null,
+                    null,
+                    TrustENoSignature,
+                    detail),
+                MsixBlockMapVerificationOutcome.IoError => new AuthenticodeCheckResult(
+                    SignatureVerificationStatus.IndeterminateIoError,
+                    null,
+                    null,
+                    HResultSharingViolation,
+                    detail),
+                _ => new AuthenticodeCheckResult(
+                    SignatureVerificationStatus.Tampered,
+                    p7xCheck.SignerSubject,
+                    p7xCheck.ThumbprintSha1,
+                    TrustEBadDigest,
+                    detail)
+            };
         }
         catch (UnauthorizedAccessException ex)
         {

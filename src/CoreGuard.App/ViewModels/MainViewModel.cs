@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -6,6 +7,10 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using CoreGuard.App.Services;
@@ -107,7 +112,12 @@ public sealed partial class PendingAppApprovalDisplayItem : ObservableObject
 
 public sealed partial class InboxAppDisplayItem : ObservableObject
 {
-    public BlockedOrQuarantinedAppEntry Entry { get; }
+    private static readonly ConcurrentDictionary<string, ImageSource?> IconCache = new(StringComparer.OrdinalIgnoreCase);
+
+    public BlockedOrQuarantinedAppEntry Entry { get; private set; }
+    public ImageSource? AppIcon { get; private set; }
+    public bool HasAppIcon => AppIcon is not null;
+    public bool HasNoAppIcon => AppIcon is null;
     public string GroupKey => Entry.GroupKey;
     public string DisplayName => Entry.DisplayName;
     public string RuleBadge => string.IsNullOrWhiteSpace(Entry.RuleBadge) ? Entry.MatchedRule.ToString() : Entry.RuleBadge;
@@ -210,9 +220,32 @@ public sealed partial class InboxAppDisplayItem : ObservableObject
     [ObservableProperty]
     private bool _isReadyToAllow;
 
+    [ObservableProperty]
+    private bool _isHelpersExpanded;
+
     public InboxAppDisplayItem(BlockedOrQuarantinedAppEntry entry, DateTimeOffset nowUtc)
     {
         Entry = entry;
+        AppIcon = TryExtractAssociatedAppIcon(entry.SampleExecutablePath);
+        UpdateCountdown(nowUtc);
+    }
+
+    public void UpdateFrom(BlockedOrQuarantinedAppEntry next, DateTimeOffset nowUtc)
+    {
+        var pathChanged = !string.Equals(Entry.SampleExecutablePath, next.SampleExecutablePath, StringComparison.OrdinalIgnoreCase);
+        var entryChanged = !Entry.Equals(next);
+        Entry = next;
+        if (pathChanged)
+        {
+            AppIcon = TryExtractAssociatedAppIcon(next.SampleExecutablePath);
+        }
+
+        if (entryChanged)
+        {
+            // Refresh computed card properties in-place without replacing the item (preserves open Expander state).
+            OnPropertyChanged(string.Empty);
+        }
+
         UpdateCountdown(nowUtc);
     }
 
@@ -232,26 +265,67 @@ public sealed partial class InboxAppDisplayItem : ObservableObject
             return;
         }
 
-        if (WasDryRunAudit)
-        {
-            CountdownText = "Learning Mode · Ready to allow";
-            IsReadyToAllow = true;
-            return;
-        }
-
         var rem = Entry.ReadyToAllowAtUtc - nowUtc;
-        if (rem <= TimeSpan.Zero)
+        if (rem > TimeSpan.Zero)
         {
-            CountdownText = "Cooldown elapsed · Ready to allow";
-            IsReadyToAllow = true;
+            var totalSecs = Math.Max(1, (int)Math.Ceiling(rem.TotalSeconds));
+            var mins = totalSecs / 60;
+            var secs = totalSecs % 60;
+            CountdownText = WasDryRunAudit
+                ? $"Boot Grace · Cooldown wait {mins}m {secs:D2}s"
+                : $"Cooldown: wait {mins}m {secs:D2}s";
+            IsReadyToAllow = false;
             return;
         }
 
-        var totalSecs = Math.Max(1, (int)Math.Ceiling(rem.TotalSeconds));
-        var mins = totalSecs / 60;
-        var secs = totalSecs % 60;
-        CountdownText = $"Cooldown: wait {mins}m {secs:D2}s";
-        IsReadyToAllow = false;
+        CountdownText = WasDryRunAudit
+            ? "Learning Mode · Ready to allow"
+            : "Cooldown elapsed · Ready to allow";
+        IsReadyToAllow = true;
+    }
+
+    private static ImageSource? TryExtractAssociatedAppIcon(string? executablePath)
+    {
+        if (string.IsNullOrWhiteSpace(executablePath))
+        {
+            return null;
+        }
+
+        var norm = AppGroupKeyBuilder.NormalizePath(executablePath);
+        if (IconCache.TryGetValue(norm, out var cached))
+        {
+            return cached;
+        }
+
+        ImageSource? extracted = null;
+        try
+        {
+            if (File.Exists(norm))
+            {
+                using var icon = System.Drawing.Icon.ExtractAssociatedIcon(norm);
+                if (icon is not null)
+                {
+                    var bmp = Imaging.CreateBitmapSourceFromHIcon(
+                        icon.Handle,
+                        Int32Rect.Empty,
+                        BitmapSizeOptions.FromWidthAndHeight(32, 32));
+                    bmp.Freeze();
+                    extracted = bmp;
+                }
+            }
+        }
+        catch
+        {
+            extracted = null;
+        }
+
+        if (IconCache.Count >= 256)
+        {
+            IconCache.Clear();
+        }
+
+        IconCache[norm] = extracted;
+        return extracted;
     }
 
     public override bool Equals(object? obj) =>
@@ -1174,9 +1248,37 @@ public sealed partial class MainViewModel : ObservableObject
     private string _extensionParsePreview = "Paste a Chrome Web Store URL, Edge Add-ons URL, Firefox Add-ons URL, extension ID, or use a quick preset below.";
 
     // App Blocker & Schedules (Tabs 7 & 8)
+    private bool _isSyncingNewAppControls;
+    private string? _pendingInboxHighlightTarget;
+
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(NewAppGuardDescription))]
     private NewAppGuardMode _selectedNewAppGuard = NewAppGuardMode.Off;
+
+    partial void OnSelectedNewAppGuardChanged(NewAppGuardMode value)
+    {
+        if (_isHydratingSnapshot || _isSyncingNewAppControls)
+        {
+            return;
+        }
+
+        _isSyncingNewAppControls = true;
+        try
+        {
+            if (value == NewAppGuardMode.Off)
+            {
+                SelectedNewAppEnforcementMode = GuardEnforcementMode.Off;
+            }
+            else if (SelectedNewAppEnforcementMode == GuardEnforcementMode.Off)
+            {
+                SelectedNewAppEnforcementMode = GuardEnforcementMode.AuditLearning;
+            }
+        }
+        finally
+        {
+            _isSyncingNewAppControls = false;
+        }
+    }
 
     public string NewAppGuardDescription => SelectedNewAppGuard switch
     {
@@ -1288,6 +1390,31 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(NewAppEnforcementModeDescription))]
     private GuardEnforcementMode _selectedNewAppEnforcementMode = GuardEnforcementMode.Off;
+
+    partial void OnSelectedNewAppEnforcementModeChanged(GuardEnforcementMode value)
+    {
+        if (_isHydratingSnapshot || _isSyncingNewAppControls)
+        {
+            return;
+        }
+
+        _isSyncingNewAppControls = true;
+        try
+        {
+            if (value == GuardEnforcementMode.Off)
+            {
+                SelectedNewAppGuard = NewAppGuardMode.Off;
+            }
+            else if (SelectedNewAppGuard == NewAppGuardMode.Off)
+            {
+                SelectedNewAppGuard = NewAppGuardMode.DelayBeforeLaunch;
+            }
+        }
+        finally
+        {
+            _isSyncingNewAppControls = false;
+        }
+    }
 
     public string NewAppEnforcementModeDescription => SelectedNewAppEnforcementMode switch
     {
@@ -3061,20 +3188,10 @@ public sealed partial class MainViewModel : ObservableObject
     {
         var curAb = _localPolicy.Configuration.AppBlocker;
         var nextUnsignedMode = SelectedUnsignedGuardMode;
-        var nextNewAppGuard = SelectedNewAppGuard;
         var nextNewAppMode = SelectedNewAppEnforcementMode;
-
-        // If user switched NewAppGuard away from Off while enforcement mode is still Off, default safely to AuditLearning!
-        if (nextNewAppGuard != NewAppGuardMode.Off && nextNewAppMode == GuardEnforcementMode.Off)
-        {
-            nextNewAppMode = GuardEnforcementMode.AuditLearning;
-            SelectedNewAppEnforcementMode = GuardEnforcementMode.AuditLearning;
-        }
-        else if (nextNewAppGuard == NewAppGuardMode.Off && nextNewAppMode != GuardEnforcementMode.Off)
-        {
-            nextNewAppGuard = NewAppGuardMode.DelayBeforeLaunch;
-            SelectedNewAppGuard = NewAppGuardMode.DelayBeforeLaunch;
-        }
+        var nextNewAppGuard = nextNewAppMode == GuardEnforcementMode.Off
+            ? NewAppGuardMode.Off
+            : (SelectedNewAppGuard == NewAppGuardMode.Off ? NewAppGuardMode.DelayBeforeLaunch : SelectedNewAppGuard);
 
         if (nextUnsignedMode == GuardEnforcementMode.Enforce &&
             curAb.EffectiveUnsignedGuardMode == GuardEnforcementMode.Off &&
@@ -3277,20 +3394,29 @@ public sealed partial class MainViewModel : ObservableObject
     public void SelectInboxAppByTarget(string? target)
     {
         SelectedTabIndex = 7;
-        if (string.IsNullOrWhiteSpace(target) || BlockedAndQuarantinedApps.Count == 0)
+        if (string.IsNullOrWhiteSpace(target))
         {
             return;
         }
 
-        var match = BlockedAndQuarantinedApps.FirstOrDefault(a =>
-            a.DisplayName.Contains(target, StringComparison.OrdinalIgnoreCase) ||
-            a.SampleExecutablePath.Contains(target, StringComparison.OrdinalIgnoreCase) ||
-            a.GroupKey.Contains(target, StringComparison.OrdinalIgnoreCase));
+        var match = FindInboxAppByTarget(target);
         if (match is not null)
         {
             SelectedInboxApp = match;
+            _pendingInboxHighlightTarget = null;
+            return;
         }
+
+        // Toast clicked before the 5s refresh cycle pulled the new Inbox item — trigger an immediate refresh and select on arrival.
+        _pendingInboxHighlightTarget = target.Trim();
+        _ = RefreshInternalAsync(isAutoRefresh: true, CancellationToken.None);
     }
+
+    private InboxAppDisplayItem? FindInboxAppByTarget(string target) =>
+        BlockedAndQuarantinedApps.FirstOrDefault(a =>
+            a.DisplayName.Contains(target, StringComparison.OrdinalIgnoreCase) ||
+            a.SampleExecutablePath.Contains(target, StringComparison.OrdinalIgnoreCase) ||
+            a.GroupKey.Contains(target, StringComparison.OrdinalIgnoreCase));
 
     [RelayCommand]
     private Task RemoveAppTrustRuleAsync(AppTrustRuleDisplayItem? item, CancellationToken cancellationToken)
@@ -4364,14 +4490,19 @@ public sealed partial class MainViewModel : ObservableObject
                 string.Equals(p.Token, selectedPendingAppToken, StringComparison.OrdinalIgnoreCase));
         }
 
-        // Sync unified Blocked & Quarantined Apps Inbox and Active Tier 5 AppTrustRules.
+        // Sync unified Blocked & Quarantined Apps Inbox in-place (preserving open Helper Expanders & selection).
         var selectedInboxKey = SelectedInboxApp?.GroupKey;
-        var inboxDisplay = ab.BlockedAndQuarantinedApps
+        var orderedInbox = ab.BlockedAndQuarantinedApps
             .OrderByDescending(e => e.LastSeenUtc)
-            .Select(e => new InboxAppDisplayItem(e, nowUtc))
             .ToList();
-        SyncCollection(BlockedAndQuarantinedApps, inboxDisplay, e => e.GroupKey, StringComparer.OrdinalIgnoreCase);
-        if (selectedInboxKey is not null)
+        SyncInboxCollectionInPlace(orderedInbox, nowUtc);
+        if (!string.IsNullOrWhiteSpace(_pendingInboxHighlightTarget) &&
+            FindInboxAppByTarget(_pendingInboxHighlightTarget) is { } pendingMatch)
+        {
+            SelectedInboxApp = pendingMatch;
+            _pendingInboxHighlightTarget = null;
+        }
+        else if (selectedInboxKey is not null)
         {
             SelectedInboxApp = BlockedAndQuarantinedApps.FirstOrDefault(e =>
                 string.Equals(e.GroupKey, selectedInboxKey, StringComparison.OrdinalIgnoreCase));
@@ -5169,6 +5300,42 @@ public sealed partial class MainViewModel : ObservableObject
         var items = SplitRulesSmart(existing);
         items.Add(token);
         return JoinRuleLines(items);
+    }
+
+    private void SyncInboxCollectionInPlace(IList<BlockedOrQuarantinedAppEntry> orderedEntries, DateTimeOffset nowUtc)
+    {
+        var existingByKey = new Dictionary<string, InboxAppDisplayItem>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in BlockedAndQuarantinedApps)
+        {
+            existingByKey[item.GroupKey] = item;
+        }
+
+        var nextKeys = orderedEntries.Select(e => e.GroupKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        for (var i = BlockedAndQuarantinedApps.Count - 1; i >= 0; i--)
+        {
+            if (!nextKeys.Contains(BlockedAndQuarantinedApps[i].GroupKey))
+            {
+                BlockedAndQuarantinedApps.RemoveAt(i);
+            }
+        }
+
+        for (var targetIdx = 0; targetIdx < orderedEntries.Count; targetIdx++)
+        {
+            var entry = orderedEntries[targetIdx];
+            if (existingByKey.TryGetValue(entry.GroupKey, out var existing))
+            {
+                existing.UpdateFrom(entry, nowUtc);
+                var currentIdx = BlockedAndQuarantinedApps.IndexOf(existing);
+                if (currentIdx >= 0 && currentIdx != targetIdx)
+                {
+                    BlockedAndQuarantinedApps.Move(currentIdx, targetIdx);
+                }
+            }
+            else
+            {
+                BlockedAndQuarantinedApps.Insert(targetIdx, new InboxAppDisplayItem(entry, nowUtc));
+            }
+        }
     }
 
     private static void SyncCollection<T, TKey>(

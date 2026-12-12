@@ -1164,8 +1164,20 @@ public sealed class NamedPipeIpcServer(
 
                 case IpcCommandType.ApplyBaselineTrustRules:
                 {
+                    if (stateStore.PendingOnlineClockVerification)
+                    {
+                        return new IpcResponse(
+                            request.RequestId,
+                            Ok: false,
+                            Message: "System clock changed while offline; briefly connect to internet time (or use Emergency Passcode) before applying baseline trust rules.");
+                    }
+
                     var dto = DeserializePayload<ApplyBaselineTrustRulesDto>(request.PayloadJson);
-                    var res = await stateStore.MutateAsync(e => e.ApplyBaselineTrustRules(dto, now), cancellationToken);
+                    var res = await stateStore.MutateAsync(e =>
+                    {
+                        DefendClockBeforeAction(e, now);
+                        return e.ApplyBaselineTrustRules(dto, now);
+                    }, cancellationToken);
                     if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC ApplyBaselineTrustRules");
                     return BuildChangeResponse(request.RequestId, res);
                 }

@@ -1,3 +1,6 @@
+using System.Formats.Asn1;
+using System.Security.Cryptography;
+using System.Text;
 using CoreGuard.Core.Engine;
 using CoreGuard.Core.Ipc;
 using CoreGuard.Core.Models;
@@ -764,5 +767,354 @@ public sealed class Phase2RedesignTests
         Assert.False(storedDl.CanTrustInstallFolder);
         Assert.False(engine.ApproveInboxApp("binary:dl0001", AppTrustScope.InstallFolder, afterCooldown.AddHours(1)).Succeeded);
         Assert.True(engine.ApproveInboxApp("binary:dl0001", AppTrustScope.ExactBinaryHash, afterCooldown.AddHours(1)).Succeeded);
+    }
+
+    [Fact]
+    public void IndeterminateIoError_NeverKilledByAnyTier6Guard_IncludingSmartQuarantineWebViewAndHeuristic()
+    {
+        var maxStrictConfig = new PolicyConfiguration
+        {
+            BrowserHardening = new BrowserHardeningPolicy
+            {
+                BlockUnmanagedBrowsers = true,
+                AutoDetectHeuristicBrowsers = true,
+                BlockEmbeddedWebViewApps = true
+            },
+            AppBlocker = new AppBlockerPolicy
+            {
+                UnsignedGuardMode = GuardEnforcementMode.Enforce,
+                UnsignedScope = UnsignedEnforcementScope.AllNonSystemPaths,
+                BlockUnsignedOrTamperedApps = true,
+                NewAppGuard = NewAppGuardMode.LockCompletely,
+                NewAppGuardEnforcementMode = GuardEnforcementMode.Enforce
+            }
+        };
+
+        var avLockedProc = new ProcessInspectionInfo(
+            801,
+            "avlocked",
+            @"C:\Users\Alice\Downloads\avlocked.exe",
+            HasEmbeddedBrowserEngine: true,
+            HasWebView2Engine: true,
+            SignatureStatus: SignatureVerificationStatus.IndeterminateIoError,
+            MotwZoneId: 3,
+            DriveKind: ProcessDriveKind.Removable);
+
+        var decision = ProcessPolicyEvaluator.Evaluate(avLockedProc, maxStrictConfig, BaseTime);
+        Assert.False(decision.ShouldTerminate);
+        Assert.Equal(ProcessRuleId.None, decision.MatchedRule);
+    }
+
+    [Fact]
+    public void HardenedInvariants_MegaVendorRootRejected_OemSignerNotBypassedByDnSubstringOrVmHost()
+    {
+        // 1. Hard invariant: bare mega-vendor folders (e.g. C:\Program Files\Google\tool.exe) NEVER become folder: trust roots!
+        var megaVendorPaths = new[]
+        {
+            @"C:\Program Files\Google\tool.exe",
+            @"C:\Program Files\Microsoft\tool.exe",
+            @"C:\Program Files\Adobe\bin\tool.exe",
+            @"C:\Program Files\Valve\app-1.0\tool.exe",
+            @"C:\Temp\subdir\tool.exe",
+            @"C:\Users\Alice\OneDrive\Desktop\tool.exe",
+            @"C:\Users\Alice\OneDrive\Downloads\tool.exe"
+        };
+        foreach (var path in megaVendorPaths)
+        {
+            Assert.Null(AppGroupKeyBuilder.TryGetDedicatedInstallFolderRoot(path));
+        }
+
+        Assert.False(AppGroupKeyBuilder.IsSafeInstallFolderRuleValue(@"C:\Program Files\Google"));
+        Assert.False(AppGroupKeyBuilder.IsSafeInstallFolderRuleValue(@"C:\Program Files\Microsoft"));
+        Assert.False(AppGroupKeyBuilder.IsSafeInstallFolderRuleValue(@"C:\Temp\subdir"));
+        Assert.False(AppGroupKeyBuilder.IsSafeInstallFolderRuleValue(@"C:\Users\Alice\OneDrive\Desktop"));
+        // Dedicated 2-segment app root under a mega-vendor IS still allowed:
+        Assert.Equal(@"C:\Program Files\Google\Chrome", AppGroupKeyBuilder.TryGetDedicatedInstallFolderRoot(@"C:\Program Files\Google\Chrome\Application\chrome.exe"));
+
+        // 2. OEM signer check must NOT match bare "AMD" inside X.509 DN locality (L=Camden) or blanket-exempt Oracle/VMware apps in Program Files!
+        var quarantineConfig = new PolicyConfiguration
+        {
+            AppBlocker = new AppBlockerPolicy
+            {
+                NewAppGuard = NewAppGuardMode.LockCompletely,
+                NewAppGuardEnforcementMode = GuardEnforcementMode.Enforce
+            }
+        };
+
+        var camdenSpoof = new ProcessInspectionInfo(
+            810,
+            "ShadyTool",
+            @"C:\Program Files\ShadyTool\ShadyTool.exe",
+            AuthenticodeSigner: "CN=Shady Software LLC, L=Camden, ST=NJ, C=US",
+            SignatureStatus: SignatureVerificationStatus.Valid);
+        Assert.True(ProcessPolicyEvaluator.Evaluate(camdenSpoof, quarantineConfig, BaseTime).ShouldTerminate);
+
+        var oracleNonGuestApp = new ProcessInspectionInfo(
+            811,
+            "VirtualBox",
+            @"C:\Program Files\Oracle\VirtualBox\VirtualBox.exe",
+            AuthenticodeSigner: "CN=Oracle Corporation, O=Oracle Corporation",
+            SignatureStatus: SignatureVerificationStatus.Valid);
+        Assert.True(ProcessPolicyEvaluator.Evaluate(oracleNonGuestApp, quarantineConfig, BaseTime).ShouldTerminate);
+
+        // Real AMD / NVIDIA OEM hardware helpers in Program Files & VM driver in DriverStore ARE still spared:
+        var realAmd = new ProcessInspectionInfo(
+            812,
+            "RadeonSoftware",
+            @"C:\Program Files\AMD\CNext\RadeonSoftware.exe",
+            AuthenticodeSigner: "CN=Advanced Micro Devices, Inc., O=Advanced Micro Devices, Inc.",
+            SignatureStatus: SignatureVerificationStatus.Valid);
+        Assert.False(ProcessPolicyEvaluator.Evaluate(realAmd, quarantineConfig, BaseTime).ShouldTerminate);
+
+        var realVmDriver = new ProcessInspectionInfo(
+            813,
+            "vm3dhelper",
+            @"C:\Windows\System32\DriverStore\FileRepository\vm3d.inf_amd64_1\vm3dhelper.exe",
+            AuthenticodeSigner: "CN=VMware, Inc., O=VMware, Inc.",
+            SignatureStatus: SignatureVerificationStatus.Valid);
+        Assert.False(ProcessPolicyEvaluator.Evaluate(realVmDriver, quarantineConfig, BaseTime).ShouldTerminate);
+    }
+
+    [Fact]
+    public void PolicyEngine_CooldownIntegrity_RepeatHitsNeverResetTimer_BootGraceCannotBypass_AndTurningOffNormalizes()
+    {
+        // 1. Smart Quarantine delay uses max(15m, StandardDelay) even when StandardDelay is 5m,
+        //    and repeat hits from background retries NEVER push ReadyToAllowAtUtc forward!
+        var engine = new PolicyEngine
+        {
+            Cooldown = new CooldownSettings
+            {
+                StandardDelay = TimeSpan.FromMinutes(5),
+                CriticalMinimumDelay = TimeSpan.FromMinutes(15)
+            }
+        };
+        Assert.True(engine.SetAppBlocker(
+            new AppBlockerUpdateDto(
+                NewAppGuard: NewAppGuardMode.DelayBeforeLaunch,
+                AlwaysBlockedAppIdentifiers: [],
+                BlockedAppIdentifiers: [],
+                ApprovedAppIdentifiers: [],
+                FocusModeEnabled: false,
+                BlockUnsignedOrTamperedApps: true,
+                UnsignedGuardMode: GuardEnforcementMode.Enforce,
+                UnsignedScope: UnsignedEnforcementScope.HighRiskAndMotwOnly,
+                NewAppGuardEnforcementMode: GuardEnforcementMode.Enforce),
+            BaseTime).AppliedImmediately);
+
+        var entry = new BlockedOrQuarantinedAppEntry
+        {
+            GroupKey = @"folder:C:\Program Files\RetryApp",
+            DisplayName = "RetryApp",
+            MatchedRule = ProcessRuleId.Tier6NewAppQuarantine,
+            RuleBadge = "New App",
+            RuleExplanation = "Blocked by Smart Quarantine",
+            WasDryRunAudit = false,
+            IsReversibleViaAllow = true,
+            SampleExecutablePath = @"C:\Program Files\RetryApp\RetryApp.exe",
+            ShadowedByExplicitRuleWarning = "Shadowed temporarily"
+        };
+        Assert.True(engine.RecordBlockedOrQuarantinedApp(entry, BaseTime));
+        var firstStored = engine.Configuration.AppBlocker.BlockedAndQuarantinedApps.Single();
+        Assert.Equal(BaseTime.AddMinutes(15), firstStored.ReadyToAllowAtUtc);
+
+        // Repeat hits at +5m and +10m must NOT reset the deadline (stays BaseTime + 15m!) and cleared shadow warning updates!
+        Assert.True(engine.RecordBlockedOrQuarantinedApp(entry with { ShadowedByExplicitRuleWarning = null }, BaseTime.AddMinutes(5)));
+        Assert.True(engine.RecordBlockedOrQuarantinedApp(entry with { ShadowedByExplicitRuleWarning = null }, BaseTime.AddMinutes(10)));
+        var afterRetries = engine.Configuration.AppBlocker.BlockedAndQuarantinedApps.Single();
+        Assert.Equal(BaseTime.AddMinutes(15), afterRetries.ReadyToAllowAtUtc);
+        Assert.Equal(3, afterRetries.HitCount);
+        Assert.Null(afterRetries.ShadowedByExplicitRuleWarning);
+
+        // 2. Boot-grace dry-run hit while NewAppGuard policy is Enforce STILL requires 15m cooldown (cannot reboot to bypass!).
+        var bootGraceEntry = entry with
+        {
+            GroupKey = @"folder:C:\Program Files\BootBypassApp",
+            DisplayName = "BootBypassApp",
+            WasDryRunAudit = true,
+            SampleExecutablePath = @"C:\Program Files\BootBypassApp\BootBypassApp.exe"
+        };
+        Assert.True(engine.RecordBlockedOrQuarantinedApp(bootGraceEntry, BaseTime.AddMinutes(20)));
+        var storedBootGrace = engine.Configuration.AppBlocker.BlockedAndQuarantinedApps.Single(e => e.DisplayName == "BootBypassApp");
+        Assert.Equal(BaseTime.AddMinutes(35), storedBootGrace.ReadyToAllowAtUtc);
+        Assert.False(engine.ApproveInboxApp(storedBootGrace.GroupKey, AppTrustScope.InstallFolder, BaseTime.AddMinutes(21)).Succeeded);
+
+        // 3. Turning NewAppGuardEnforcementMode = Off MUST normalize NewAppGuard = Off (never resurrecting as Enforce on deserialize!)
+        var offEngine = new PolicyEngine { Cooldown = new CooldownSettings { StandardDelay = TimeSpan.Zero, CriticalMinimumDelay = TimeSpan.Zero } };
+        Assert.True(offEngine.SetAppBlocker(
+            new AppBlockerUpdateDto(NewAppGuardMode.DelayBeforeLaunch, [], [], [], false, NewAppGuardEnforcementMode: GuardEnforcementMode.AuditLearning),
+            BaseTime).AppliedImmediately);
+        Assert.True(offEngine.SetAppBlocker(
+            new AppBlockerUpdateDto(NewAppGuardMode.DelayBeforeLaunch, [], [], [], false, NewAppGuardEnforcementMode: GuardEnforcementMode.Off),
+            BaseTime.AddMinutes(1)).AppliedImmediately);
+        Assert.Equal(NewAppGuardMode.Off, offEngine.Configuration.AppBlocker.NewAppGuard);
+        Assert.Equal(GuardEnforcementMode.Off, offEngine.Configuration.AppBlocker.NewAppGuardEnforcementMode);
+        var roundTripOff = PolicyEngineJson.DeserializeState(PolicyEngineJson.SerializeState(offEngine));
+        Assert.Equal(GuardEnforcementMode.Off, roundTripOff.Configuration.AppBlocker.EffectiveNewAppGuardEnforcementMode);
+
+        // 4. Turning NewAppGuard ON while BlockUnsigned is already Enforce CANNOT smuggle legacy ApprovedAppIdentifiers with 0 cooldown!
+        var smuggleEngine = new PolicyEngine();
+        Assert.True(smuggleEngine.SetAppBlocker(
+            new AppBlockerUpdateDto(NewAppGuardMode.Off, [], [], [], false, BlockUnsignedOrTamperedApps: true, UnsignedGuardMode: GuardEnforcementMode.Enforce),
+            BaseTime).AppliedImmediately);
+        var smuggleRes = smuggleEngine.SetAppBlocker(
+            new AppBlockerUpdateDto(NewAppGuardMode.DelayBeforeLaunch, [], [], ["evilunsigned"], false, BlockUnsignedOrTamperedApps: true, UnsignedGuardMode: GuardEnforcementMode.Enforce, NewAppGuardEnforcementMode: GuardEnforcementMode.AuditLearning),
+            BaseTime.AddMinutes(1));
+        Assert.False(smuggleRes.AppliedImmediately);
+
+        // 5. Approving a 0-cooldown Learning Mode NewAppGuard hit while BlockUnsigned is already Enforce scopes OverridesUnsigned = false!
+        Assert.True(smuggleEngine.SetAppBlocker(
+            new AppBlockerUpdateDto(NewAppGuardMode.DelayBeforeLaunch, [], [], [], false, BlockUnsignedOrTamperedApps: true, UnsignedGuardMode: GuardEnforcementMode.Enforce, NewAppGuardEnforcementMode: GuardEnforcementMode.AuditLearning),
+            BaseTime.AddMinutes(2)).AppliedImmediately);
+        var learningNewApp = new BlockedOrQuarantinedAppEntry
+        {
+            GroupKey = @"folder:C:\Program Files\LearnApp",
+            DisplayName = "LearnApp",
+            MatchedRule = ProcessRuleId.Tier6NewAppQuarantine,
+            RuleBadge = "Would Block · Learning",
+            RuleExplanation = "Learning hit",
+            WasDryRunAudit = true,
+            IsReversibleViaAllow = true,
+            SampleExecutablePath = @"C:\Program Files\LearnApp\LearnApp.exe",
+            CanTrustInstallFolder = true,
+            InstallFolderRoot = @"C:\Program Files\LearnApp"
+        };
+        Assert.True(smuggleEngine.RecordBlockedOrQuarantinedApp(learningNewApp, BaseTime.AddMinutes(3)));
+        var approved = smuggleEngine.ApproveInboxApp(learningNewApp.GroupKey, AppTrustScope.InstallFolder, BaseTime.AddMinutes(4));
+        Assert.True(approved.Succeeded);
+        var scopedRule = Assert.Single(smuggleEngine.Configuration.AppBlocker.AppTrustRules);
+        Assert.False(scopedRule.OverridesUnsigned);
+    }
+
+    [Fact]
+    public void MsixSignatureContentInspector_ParsesSignedSpcIndirectDataAxbm_SupportsSha256Sha384Sha512_AndDefeatsUnauthenticatedDigestSpoof()
+    {
+        var exeBytes = new byte[70_000];
+        for (var i = 0; i < exeBytes.Length; i++)
+        {
+            exeBytes[i] = (byte)((i * 31) & 0xFF);
+        }
+
+        // Verify SHA-256, SHA-384, and SHA-512 BlockMaps & PKCX/PK7X signed SpcIndirectDataContent blobs!
+        var algorithms = new (HashAlgorithmName Alg, string Oid, string HashMethodUri, byte[] Magic)[]
+        {
+            (HashAlgorithmName.SHA256, "2.16.840.1.101.3.4.2.1", "http://www.w3.org/2001/04/xmlenc#sha256", Encoding.ASCII.GetBytes("PKCX")),
+            (HashAlgorithmName.SHA384, "2.16.840.1.101.3.4.2.2", "http://www.w3.org/2001/04/xmldsig-more#sha384", Encoding.ASCII.GetBytes("PK7X")),
+            (HashAlgorithmName.SHA512, "2.16.840.1.101.3.4.2.3", "http://www.w3.org/2001/04/xmlenc#sha512", Encoding.ASCII.GetBytes("PKCX"))
+        };
+
+        foreach (var (alg, oid, hashMethodUri, magic) in algorithms)
+        {
+            var b0 = Convert.ToBase64String(MsixSignatureContentInspector.ComputeHash(exeBytes.AsSpan(0, 65_536), alg));
+            var b1 = Convert.ToBase64String(MsixSignatureContentInspector.ComputeHash(exeBytes.AsSpan(65_536), alg));
+            var blockMapXml =
+                $"<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
+                $"<BlockMap xmlns=\"http://schemas.microsoft.com/appx/2010/blockmap\" HashMethod=\"{hashMethodUri}\">" +
+                $"<File Name=\"App\\MyStoreApp.exe\" Size=\"{exeBytes.Length}\" LfhSize=\"42\">" +
+                $"<Block Hash=\"{b0}\" /><Block Hash=\"{b1}\" />" +
+                $"</File></BlockMap>";
+            var blockMapBytes = Encoding.UTF8.GetBytes(blockMapXml);
+            var blockMapHash = MsixSignatureContentInspector.ComputeHash(blockMapBytes, alg);
+            var p7xBytes = BuildSyntheticAppxP7x(magic, oid, blockMapHash);
+
+            using var validStream = new MemoryStream(exeBytes, writable: false);
+            var (okOutcome, _) = MsixSignatureContentInspector.VerifyExecutableAgainstBlockMap(
+                p7xBytes, blockMapBytes, @"App\MyStoreApp.exe", validStream);
+            Assert.Equal(MsixBlockMapVerificationOutcome.Valid, okOutcome);
+
+            // 1-byte flip in executable MUST be caught as Tampered!
+            var tamperedExe = (byte[])exeBytes.Clone();
+            tamperedExe[66_000] ^= 0x01;
+            using var tamperedStream = new MemoryStream(tamperedExe, writable: false);
+            var (tampOutcome, _) = MsixSignatureContentInspector.VerifyExecutableAgainstBlockMap(
+                p7xBytes, blockMapBytes, @"App\MyStoreApp.exe", tamperedStream);
+            Assert.Equal(MsixBlockMapVerificationOutcome.Tampered, tampOutcome);
+
+            // Unlisted file dropped inside package root MUST return FileMissingFromBlockMap (Unsigned)!
+            using var unlistedStream = new MemoryStream(exeBytes, writable: false);
+            var (missingOutcome, _) = MsixSignatureContentInspector.VerifyExecutableAgainstBlockMap(
+                p7xBytes, blockMapBytes, @"App\DroppedRogue.exe", unlistedStream);
+            Assert.Equal(MsixBlockMapVerificationOutcome.FileMissingFromBlockMap, missingOutcome);
+        }
+
+        // Security test: placing the real BlockMap hash OUTSIDE signed SpcIndirectDataContent (trailing unauthenticated bytes)
+        // while signed AXBM contains a different hash MUST be rejected as Tampered (defeats naive raw-byte IndexOf)!
+        var fakeSignedHash = new byte[32];
+        var realBlockMapBytes = Encoding.UTF8.GetBytes(
+            $"<BlockMap xmlns=\"http://schemas.microsoft.com/appx/2010/blockmap\" HashMethod=\"http://www.w3.org/2001/04/xmlenc#sha256\">" +
+            $"<File Name=\"a.exe\" Size=\"1\"><Block Hash=\"{Convert.ToBase64String(SHA256.HashData([0x41]))}\" /></File></BlockMap>");
+        var realBlockMapHash = SHA256.HashData(realBlockMapBytes);
+        var p7xWithUnauthTrailingHash = BuildSyntheticAppxP7x(Encoding.ASCII.GetBytes("PKCX"), "2.16.840.1.101.3.4.2.1", fakeSignedHash)
+            .Concat(realBlockMapHash)
+            .ToArray();
+        using var oneByteStream = new MemoryStream([0x41], writable: false);
+        var (spoofOutcome, _) = MsixSignatureContentInspector.VerifyExecutableAgainstBlockMap(
+            p7xWithUnauthTrailingHash, realBlockMapBytes, "a.exe", oneByteStream);
+        Assert.Equal(MsixBlockMapVerificationOutcome.Tampered, spoofOutcome);
+    }
+
+    private static byte[] BuildSyntheticAppxP7x(byte[] magic, string hashOid, byte[] blockMapDigest)
+    {
+        var zeros = new byte[blockMapDigest.Length];
+        using var appxBlob = new MemoryStream();
+        appxBlob.Write("APPX"u8);
+        appxBlob.Write("AXPC"u8); appxBlob.Write(zeros);
+        appxBlob.Write("AXCD"u8); appxBlob.Write(zeros);
+        appxBlob.Write("AXCT"u8); appxBlob.Write(zeros);
+        appxBlob.Write("AXBM"u8); appxBlob.Write(blockMapDigest);
+
+        var writer = new AsnWriter(AsnEncodingRules.DER);
+        using (writer.PushSequence()) // ContentInfo
+        {
+            writer.WriteObjectIdentifier("1.2.840.113549.1.7.2"); // signedData
+            using (writer.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 0, isConstructed: true)))
+            {
+                using (writer.PushSequence()) // SignedData
+                {
+                    writer.WriteInteger(1);
+                    using (writer.PushSetOf()) // digestAlgorithms
+                    {
+                        using (writer.PushSequence())
+                        {
+                            writer.WriteObjectIdentifier(hashOid);
+                            writer.WriteNull();
+                        }
+                    }
+
+                    using (writer.PushSequence()) // EncapsulatedContentInfo
+                    {
+                        writer.WriteObjectIdentifier("1.3.6.1.4.1.311.2.1.4"); // SPC_INDIRECT_DATA_OBJID
+                        using (writer.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 0, isConstructed: true)))
+                        {
+                            using (writer.PushSequence()) // SpcIndirectDataContent
+                            {
+                                using (writer.PushSequence()) // SpcAttributeTypeAndOptionalValue
+                                {
+                                    writer.WriteObjectIdentifier("1.3.6.1.4.1.311.2.1.30");
+                                }
+
+                                using (writer.PushSequence()) // DigestInfo
+                                {
+                                    using (writer.PushSequence())
+                                    {
+                                        writer.WriteObjectIdentifier(hashOid);
+                                        writer.WriteNull();
+                                    }
+
+                                    writer.WriteOctetString(appxBlob.ToArray());
+                                }
+                            }
+                        }
+                    }
+
+                    using (writer.PushSetOf()) { } // signerInfos
+                }
+            }
+        }
+
+        var der = writer.Encode();
+        var output = new byte[magic.Length + der.Length];
+        magic.CopyTo(output, 0);
+        der.CopyTo(output, magic.Length);
+        return output;
     }
 }

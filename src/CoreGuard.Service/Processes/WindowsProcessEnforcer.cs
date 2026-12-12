@@ -169,11 +169,14 @@ public sealed class WindowsProcessEnforcer(
         try
         {
             using var proc = Process.GetProcessById(pid);
-            var shellTrip = circuitBreaker.ObserveProcessStart(pid, proc.ProcessName, utcNow);
-            if (shellTrip is not null)
+            if (!isRetryAttempt)
             {
-                tripNotice = shellTrip;
-                demoteTier6 = true;
+                var shellTrip = circuitBreaker.ObserveProcessStart(pid, proc.ProcessName, utcNow);
+                if (shellTrip is not null)
+                {
+                    tripNotice = shellTrip;
+                    demoteTier6 = true;
+                }
             }
 
             EvaluateAndEnforceProcess(
@@ -264,6 +267,7 @@ public sealed class WindowsProcessEnforcer(
             {
                 enrichedInfo = enrichedInfo with { Sha256Hash = computedHash };
                 groupKey = AppGroupKeyBuilder.ComputeGroupKey(enrichedInfo);
+                _pidIdentityCache[proc.Id] = new CachedPidIdentity(groupKey, displayName, Environment.TickCount64);
             }
         }
 
@@ -417,9 +421,17 @@ public sealed class WindowsProcessEnforcer(
         }
 
         string? parentAppGroupKey = null;
-        if (parentPid is { } ppid && _pidIdentityCache.TryGetValue(ppid, out var parentIdent))
+        if (parentPid is { } ppid)
         {
-            parentAppGroupKey = parentIdent.GroupKey;
+            if (!_pidIdentityCache.TryGetValue(ppid, out var parentIdent))
+            {
+                parentIdent = TryResolveRunningParentIdentity(ppid);
+            }
+
+            if (parentIdent is not null)
+            {
+                parentAppGroupKey = parentIdent.GroupKey;
+            }
         }
 
         string? exePath = null;
@@ -628,6 +640,37 @@ public sealed class WindowsProcessEnforcer(
             MotwZoneId: motwZoneId,
             MotwHostUrl: motwHostUrl,
             DriveKind: driveKind);
+    }
+
+    private CachedPidIdentity? TryResolveRunningParentIdentity(int parentPid)
+    {
+        try
+        {
+            var rawPath = TryQueryProcessImagePath(parentPid);
+            if (string.IsNullOrWhiteSpace(rawPath))
+            {
+                return null;
+            }
+
+            var resolvedPath = TryResolveFinalPath(rawPath);
+            var parentName = Path.GetFileNameWithoutExtension(resolvedPath);
+            if (string.IsNullOrWhiteSpace(parentName))
+            {
+                return null;
+            }
+
+            var probe = new ProcessInspectionInfo(parentPid, parentName, resolvedPath);
+            var ident = new CachedPidIdentity(
+                AppGroupKeyBuilder.ComputeGroupKey(probe),
+                AppGroupKeyBuilder.ResolveFriendlyDisplayName(probe),
+                Environment.TickCount64);
+            _pidIdentityCache[parentPid] = ident;
+            return ident;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private void PruneEphemeralCachesIfNeeded()
