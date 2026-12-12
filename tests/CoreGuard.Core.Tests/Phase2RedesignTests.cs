@@ -1257,4 +1257,230 @@ public sealed class Phase2RedesignTests
         var relativePath = $@"subdir\{deepSegment}\app.exe";
         Assert.Equal(relativePath, AppGroupKeyBuilder.ToExtendedLengthIoPath(relativePath, minLength: 0));
     }
+
+    [Fact]
+    public void DefendClockTamper_RetainsPendingNewAppShiftAcrossTicks_AndShiftsBootGraceInboxCooldowns()
+    {
+        var t0 = new DateTimeOffset(2026, 12, 12, 12, 0, 0, TimeSpan.Zero);
+        var engine = new PolicyEngine
+        {
+            Cooldown = new CooldownSettings
+            {
+                StandardDelay = TimeSpan.Zero,
+                CriticalMinimumDelay = TimeSpan.FromMinutes(15)
+            }
+        };
+
+        engine.SetAppBlocker(new AppBlockerUpdateDto(
+            NewAppGuard: NewAppGuardMode.DelayBeforeLaunch,
+            AlwaysBlockedAppIdentifiers: [],
+            BlockedAppIdentifiers: [],
+            ApprovedAppIdentifiers: [],
+            FocusModeEnabled: false,
+            BlockUnsignedOrTamperedApps: false,
+            UnsignedGuardMode: GuardEnforcementMode.Off,
+            UnsignedScope: UnsignedEnforcementScope.HighRiskAndMotwOnly,
+            NewAppGuardEnforcementMode: GuardEnforcementMode.Enforce), t0);
+
+        // Seed both a legacy PendingNewAppApproval AND a 90s boot-grace Inbox entry (WasDryRunAudit = true while Enforce).
+        Assert.True(engine.RecordPendingNewApp("gameclient", "GameClient", @"C:\Games\GameClient.exe", t0));
+        Assert.True(engine.RecordBlockedOrQuarantinedApp(new BlockedOrQuarantinedAppEntry
+        {
+            GroupKey = "binary:bootgrace111",
+            DisplayName = "BootGraceApp",
+            MatchedRule = ProcessRuleId.Tier6NewAppQuarantine,
+            RuleBadge = "Would Block · Learning",
+            RuleExplanation = "[Learning / Safe Mode] Boot grace dry-run hit",
+            WasDryRunAudit = true,
+            IsReversibleViaAllow = true,
+            SampleExecutablePath = @"C:\Games\BootGraceApp.exe",
+            SignatureStatus = SignatureVerificationStatus.Valid,
+            Sha256Hash = "bootgrace111"
+        }, t0));
+
+        var legacyBefore = engine.Configuration.AppBlocker.PendingNewAppApprovals.Single();
+        var inboxBefore = engine.Configuration.AppBlocker.BlockedAndQuarantinedApps.Single();
+        Assert.Equal(t0.AddMinutes(15), legacyBefore.ReadyAtUtc);
+        Assert.Equal(t0.AddMinutes(15), inboxBefore.ReadyToAllowAtUtc);
+
+        // Establish monotonic clock anchor at T0.
+        var initEval = engine.DefendClockTamper(new SystemBootClockReading("boot-1", 10_000, t0));
+        Assert.False(initEval.TamperDetected);
+
+        // Offline forward clock jump (+20m wall clock while monotonic only advanced 5s).
+        var jumpedWall = t0.AddMinutes(20).AddSeconds(5);
+        var jumpEval = engine.DefendClockTamper(new SystemBootClockReading("boot-1", 15_000, jumpedWall));
+        Assert.True(jumpEval.TamperDetected);
+
+        var legacyAfterJump = engine.Configuration.AppBlocker.PendingNewAppApprovals.Single();
+        var inboxAfterJump = engine.Configuration.AppBlocker.BlockedAndQuarantinedApps.Single();
+        Assert.Equal(t0.AddMinutes(35), legacyAfterJump.ReadyAtUtc);
+        Assert.Equal(TimeSpan.FromMinutes(20), legacyAfterJump.TentativeForwardShift);
+        Assert.Equal(t0.AddMinutes(35), inboxAfterJump.ReadyToAllowAtUtc);
+        Assert.Equal(TimeSpan.FromMinutes(20), inboxAfterJump.TentativeForwardShift);
+
+        // CRITICAL REGRESSION: a second normal tick 15s later (still offline!) MUST NOT roll back PendingNewAppApprovals!
+        var nextTickWall = jumpedWall.AddSeconds(15);
+        var tick2Eval = engine.DefendClockTamper(new SystemBootClockReading("boot-1", 30_000, nextTickWall));
+        Assert.False(tick2Eval.TamperDetected);
+
+        var legacyAfterTick2 = engine.Configuration.AppBlocker.PendingNewAppApprovals.Single();
+        var inboxAfterTick2 = engine.Configuration.AppBlocker.BlockedAndQuarantinedApps.Single();
+        Assert.Equal(t0.AddMinutes(35), legacyAfterTick2.ReadyAtUtc);
+        Assert.Equal(TimeSpan.FromMinutes(20), legacyAfterTick2.TentativeForwardShift);
+        Assert.Equal(t0.AddMinutes(35), inboxAfterTick2.ReadyToAllowAtUtc);
+        Assert.Equal(TimeSpan.FromMinutes(20), inboxAfterTick2.TentativeForwardShift);
+
+        // Approving either entry at jumpedWall + 15s MUST still fail because the forward clock jump was neutralized!
+        Assert.False(engine.ApprovePendingNewApp("gameclient", nextTickWall).Succeeded);
+        Assert.False(engine.ApproveInboxApp("binary:bootgrace111", AppTrustScope.ExactBinaryHash, nextTickWall).Succeeded);
+
+        // Once online consensus proves real UTC matched nextTickWall (e.g., VM suspend/resume), BOTH roll back cleanly.
+        Assert.False(engine.ReconcileOnlineClockConsensus(nextTickWall, nextTickWall, 30_000, "boot-1"));
+        Assert.Equal(t0.AddMinutes(15), engine.Configuration.AppBlocker.PendingNewAppApprovals.Single().ReadyAtUtc);
+        Assert.Equal(TimeSpan.Zero, engine.Configuration.AppBlocker.PendingNewAppApprovals.Single().TentativeForwardShift);
+        Assert.Equal(t0.AddMinutes(15), engine.Configuration.AppBlocker.BlockedAndQuarantinedApps.Single().ReadyToAllowAtUtc);
+        Assert.Equal(TimeSpan.Zero, engine.Configuration.AppBlocker.BlockedAndQuarantinedApps.Single().TentativeForwardShift);
+    }
+
+    [Fact]
+    public void PromotingGuardFromAuditLearningToEnforce_RebasesStaleLearningEntries_PreventingCooldownBypassAndBrokenAllow()
+    {
+        var t0 = new DateTimeOffset(2026, 12, 12, 14, 0, 0, TimeSpan.Zero);
+        var engine = new PolicyEngine
+        {
+            Cooldown = new CooldownSettings
+            {
+                StandardDelay = TimeSpan.Zero,
+                CriticalMinimumDelay = TimeSpan.FromMinutes(15)
+            }
+        };
+
+        // 1. Start BOTH Smart Quarantine and Block Unsigned in AuditLearning.
+        var enableLearn = engine.SetAppBlocker(new AppBlockerUpdateDto(
+            NewAppGuard: NewAppGuardMode.DelayBeforeLaunch,
+            AlwaysBlockedAppIdentifiers: [],
+            BlockedAppIdentifiers: [],
+            ApprovedAppIdentifiers: [],
+            FocusModeEnabled: false,
+            BlockUnsignedOrTamperedApps: true,
+            UnsignedGuardMode: GuardEnforcementMode.AuditLearning,
+            UnsignedScope: UnsignedEnforcementScope.HighRiskAndMotwOnly,
+            NewAppGuardEnforcementMode: GuardEnforcementMode.AuditLearning), t0);
+        Assert.True(enableLearn.AppliedImmediately);
+
+        // Record two dry-run Learning hits (zero delay while in Learning Mode).
+        Assert.True(engine.RecordBlockedOrQuarantinedApp(new BlockedOrQuarantinedAppEntry
+        {
+            GroupKey = "binary:signedgame",
+            DisplayName = "SignedGame",
+            MatchedRule = ProcessRuleId.Tier6NewAppQuarantine,
+            RuleBadge = "Would Block · Learning",
+            RuleExplanation = "[Learning Mode] Would quarantine SignedGame",
+            WasDryRunAudit = true,
+            IsReversibleViaAllow = true,
+            SampleExecutablePath = @"C:\Games\SignedGame.exe",
+            SignatureStatus = SignatureVerificationStatus.Valid,
+            Sha256Hash = "signedgame"
+        }, t0));
+        Assert.True(engine.RecordBlockedOrQuarantinedApp(new BlockedOrQuarantinedAppEntry
+        {
+            GroupKey = "binary:unsignedtool",
+            DisplayName = "UnsignedTool",
+            MatchedRule = ProcessRuleId.Tier6UnsignedInScope,
+            RuleBadge = "Would Block · Learning",
+            RuleExplanation = "[Learning Mode] Would block unsigned tool",
+            WasDryRunAudit = true,
+            IsReversibleViaAllow = true,
+            SampleExecutablePath = @"C:\Users\Alice\Downloads\UnsignedTool.exe",
+            SignatureStatus = SignatureVerificationStatus.Unsigned,
+            Sha256Hash = "unsignedtool"
+        }, t0));
+
+        // 2. Promote BOTH guards to Enforce at T0 + 1m without approving those entries first.
+        var tPromote = t0.AddMinutes(1);
+        var promote = engine.SetAppBlocker(new AppBlockerUpdateDto(
+            NewAppGuard: NewAppGuardMode.DelayBeforeLaunch,
+            AlwaysBlockedAppIdentifiers: [],
+            BlockedAppIdentifiers: [],
+            ApprovedAppIdentifiers: [],
+            FocusModeEnabled: false,
+            BlockUnsignedOrTamperedApps: true,
+            UnsignedGuardMode: GuardEnforcementMode.Enforce,
+            UnsignedScope: UnsignedEnforcementScope.HighRiskAndMotwOnly,
+            NewAppGuardEnforcementMode: GuardEnforcementMode.Enforce), tPromote);
+        Assert.True(promote.AppliedImmediately);
+
+        // Both stale Learning entries MUST now carry a 15m cooldown starting from tPromote (T0 + 16m).
+        foreach (var entry in engine.Configuration.AppBlocker.BlockedAndQuarantinedApps)
+        {
+            Assert.False(entry.WasDryRunAudit);
+            Assert.Equal(tPromote.AddMinutes(15), entry.ReadyToAllowAtUtc);
+        }
+
+        // Approving at T0 + 2m MUST fail cooldown (no bypass, and no silently-broken OverridesUnsigned=false rule!).
+        Assert.False(engine.ApproveInboxApp("binary:signedgame", AppTrustScope.ExactBinaryHash, t0.AddMinutes(2)).Succeeded);
+        Assert.False(engine.ApproveInboxApp("binary:unsignedtool", AppTrustScope.ExactBinaryHash, t0.AddMinutes(2)).Succeeded);
+
+        // After cooldown elapses (T0 + 17m), approving UnsignedTool MUST succeed WITH OverridesUnsigned = true!
+        var allowUnsigned = engine.ApproveInboxApp("binary:unsignedtool", AppTrustScope.ExactBinaryHash, t0.AddMinutes(17));
+        Assert.True(allowUnsigned.Succeeded);
+        var rule = engine.Configuration.AppBlocker.AppTrustRules.Single(r => r.CanonicalKey == "binary:unsignedtool");
+        Assert.True(rule.OverridesUnsigned);
+
+        var evalAfterAllow = ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(
+                1001, "UnsignedTool", @"C:\Users\Alice\Downloads\UnsignedTool.exe",
+                Sha256Hash: "unsignedtool",
+                SignatureStatus: SignatureVerificationStatus.Unsigned),
+            engine.Configuration,
+            t0.AddMinutes(17));
+        Assert.False(evalAfterAllow.ShouldTerminate);
+        Assert.Equal(ProcessRuleId.Tier5UnifiedTrustAllowlist, evalAfterAllow.MatchedRule);
+    }
+
+    [Fact]
+    public void GenericProductNameWithTrademarkSymbols_AndPublisherGlobalExactCnMatch_PreventWildcardTrust()
+    {
+        // 1. "Microsoft® Windows® Operating System" is generic -> never creates wildcard pubprod: group key or display name.
+        Assert.True(AppGroupKeyBuilder.IsGenericProductName("Microsoft® Windows® Operating System"));
+        Assert.True(AppGroupKeyBuilder.IsGenericProductName("Microsoft™ Windows (R) Operating System"));
+        Assert.False(AppGroupKeyBuilder.IsGenericProductName("Visual Studio Code"));
+
+        var winMediaPlayer = new ProcessInspectionInfo(
+            2001, "wmplayer", @"C:\Program Files\Windows Media Player\wmplayer.exe",
+            FileDescription: "Windows Media Player",
+            ProductName: "Microsoft® Windows® Operating System",
+            AuthenticodeSigner: "CN=Microsoft Windows, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+            Sha256Hash: "deadbeef1234",
+            SignatureStatus: SignatureVerificationStatus.Valid);
+        Assert.Equal("Windows Media Player", AppGroupKeyBuilder.ResolveFriendlyDisplayName(winMediaPlayer));
+
+        var genericOutsidePf = new ProcessInspectionInfo(
+            2002, "customtool", @"C:\Tools\customtool.exe",
+            ProductName: "Microsoft® Windows® Operating System",
+            AuthenticodeSigner: "CN=Microsoft Windows, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+            Sha256Hash: "abcd1234",
+            SignatureStatus: SignatureVerificationStatus.Valid);
+        Assert.Equal("binary:abcd1234", AppGroupKeyBuilder.ComputeGroupKey(genericOutsidePf));
+
+        // 2. PublisherGlobal MUST match CN (or exact full DN), NEVER arbitrary substrings in L=/O=/OU= fields.
+        var pubRule = new AppTrustRule
+        {
+            Scope = AppTrustScope.PublisherGlobal,
+            Value = "Camden",
+            DisplayName = "Camden Software"
+        };
+        var spoofedLocality = new ProcessInspectionInfo(
+            2003, "evil", @"C:\Users\Alice\Downloads\evil.exe",
+            AuthenticodeSigner: "CN=Unrelated Malware Inc., L=Camden, S=New Jersey, C=US",
+            SignatureStatus: SignatureVerificationStatus.Valid);
+        Assert.False(ProcessPolicyEvaluator.MatchesAppTrustRule(spoofedLocality, pubRule));
+
+        var exactCnMatch = new ProcessInspectionInfo(
+            2004, "legit", @"C:\Users\Alice\Downloads\legit.exe",
+            AuthenticodeSigner: "CN=Camden, O=Camden Software LLC, C=US",
+            SignatureStatus: SignatureVerificationStatus.Valid);
+        Assert.True(ProcessPolicyEvaluator.MatchesAppTrustRule(exactCnMatch, pubRule));
+    }
 }

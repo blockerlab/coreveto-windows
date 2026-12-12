@@ -869,6 +869,14 @@ public sealed class PolicyEngine
                 currentUnsignedMode, nextUnsignedMode, current.UnsignedLearningEndsUtc, nextLearningPreset, now);
             var nextNewAppLearningEnds = ComputeLearningEndUtc(
                 currentNewAppMode, nextNewAppMode, current.NewAppLearningEndsUtc, nextLearningPreset, now);
+            var nextInbox = RebaseInboxEntriesOnEnforcePromotion(
+                current.BlockedAndQuarantinedApps,
+                currentUnsignedMode,
+                nextUnsignedMode,
+                currentNewAppMode,
+                nextNewAppMode,
+                current.LockedUntil,
+                now);
 
             Configuration = Configuration with
             {
@@ -886,6 +894,7 @@ public sealed class PolicyEngine
                     BlockedAppIdentifiers = nextBlocked,
                     ApprovedAppIdentifiers = nextApproved,
                     AppTrustRules = nextTrustRules,
+                    BlockedAndQuarantinedApps = nextInbox,
                     FocusModeEnabled = dto.FocusModeEnabled
                 }
             };
@@ -969,6 +978,64 @@ public sealed class PolicyEngine
                 AppTrustRules: mergedRules),
             now);
     }
+
+    private List<BlockedOrQuarantinedAppEntry> RebaseInboxEntriesOnEnforcePromotion(
+        IReadOnlyList<BlockedOrQuarantinedAppEntry> currentInbox,
+        GuardEnforcementMode prevUnsigned,
+        GuardEnforcementMode nextUnsigned,
+        GuardEnforcementMode prevNewApp,
+        GuardEnforcementMode nextNewApp,
+        DateTimeOffset? lockedUntil,
+        DateTimeOffset now)
+    {
+        var promotedUnsigned = prevUnsigned != GuardEnforcementMode.Enforce && nextUnsigned == GuardEnforcementMode.Enforce;
+        var promotedNewApp = prevNewApp != GuardEnforcementMode.Enforce && nextNewApp == GuardEnforcementMode.Enforce;
+        if ((!promotedUnsigned && !promotedNewApp) || currentInbox.Count == 0 || BootCircuitBreaker?.IsTripped == true)
+        {
+            return currentInbox is List<BlockedOrQuarantinedAppEntry> list ? list : currentInbox.ToList();
+        }
+
+        var delay = ComputeSmartQuarantineDelay();
+        var promotedDeadline = now + delay;
+        if (lockedUntil is { } lockEnd && lockEnd > promotedDeadline)
+        {
+            promotedDeadline = lockEnd;
+        }
+
+        var updated = new List<BlockedOrQuarantinedAppEntry>(currentInbox.Count);
+        foreach (var entry in currentInbox)
+        {
+            var matchesPromoted =
+                (promotedUnsigned && entry.MatchedRule == ProcessRuleId.Tier6UnsignedInScope) ||
+                (promotedNewApp && entry.MatchedRule == ProcessRuleId.Tier6NewAppQuarantine);
+            if (matchesPromoted && entry.WasDryRunAudit)
+            {
+                var nextReady = entry.ReadyToAllowAtUtc > promotedDeadline
+                    ? entry.ReadyToAllowAtUtc
+                    : promotedDeadline;
+                var nextBadge = string.Equals(entry.RuleBadge, "Would Block · Learning", StringComparison.OrdinalIgnoreCase)
+                    ? (entry.MatchedRule == ProcessRuleId.Tier6UnsignedInScope ? "Unsigned Executable" : "New App")
+                    : entry.RuleBadge;
+                updated.Add(entry with
+                {
+                    WasDryRunAudit = false,
+                    ReadyToAllowAtUtc = nextReady,
+                    RuleBadge = nextBadge
+                });
+            }
+            else
+            {
+                updated.Add(entry);
+            }
+        }
+
+        return updated;
+    }
+
+    private static bool HasActiveInboxCooldown(BlockedOrQuarantinedAppEntry entry) =>
+        !entry.WasDryRunAudit ||
+        entry.ReadyToAllowAtUtc > entry.FirstSeenUtc ||
+        entry.TentativeForwardShift > TimeSpan.Zero;
 
     private static DateTimeOffset? ComputeLearningEndUtc(
         GuardEnforcementMode prevMode,
@@ -1809,23 +1876,27 @@ public sealed class PolicyEngine
         var existingWebViewOrHeuristicEnforcing =
             Configuration.BrowserHardening.BlockEmbeddedWebViewApps ||
             Configuration.BrowserHardening.AutoDetectHeuristicBrowsers;
-        var anyEnforcingGuard =
-            Configuration.AppBlocker.EffectiveNewAppGuardEnforcementMode == GuardEnforcementMode.Enforce ||
-            existingUnsignedEnforcing ||
-            existingWebViewOrHeuristicEnforcing;
+        var guardAllowsZeroDelay = entry.WasDryRunAudit &&
+                                   IsMatchedGuardConfiguredForZeroDelayLearning(entry.MatchedRule);
 
-        if (!entry.WasDryRunAudit || anyEnforcingGuard || entry.ReadyToAllowAtUtc > now)
+        if (!guardAllowsZeroDelay)
         {
-            if (Configuration.AppBlocker.IsLocked(now) &&
-                (!entry.WasDryRunAudit || BootCircuitBreaker?.IsTripped != true))
+            if (Configuration.AppBlocker.IsLocked(now))
             {
                 return (false, $"Cannot approve apps while Commitment Lock is active until {Configuration.AppBlocker.LockedUntil!.Value.ToLocalTime():g}.");
             }
 
-            if (entry.ReadyToAllowAtUtc > now)
+            var effectiveReadyAt = entry.ReadyToAllowAtUtc > entry.FirstSeenUtc
+                ? entry.ReadyToAllowAtUtc
+                : entry.FirstSeenUtc + ComputeSmartQuarantineDelay();
+            if (effectiveReadyAt > now)
             {
-                return (false, $"Approval cooldown has not elapsed yet (ready at {entry.ReadyToAllowAtUtc.ToLocalTime():g}).");
+                return (false, $"Approval cooldown has not elapsed yet (ready at {effectiveReadyAt.ToLocalTime():g}).");
             }
+        }
+        else if (entry.ReadyToAllowAtUtc > now)
+        {
+            return (false, $"Approval cooldown has not elapsed yet (ready at {entry.ReadyToAllowAtUtc.ToLocalTime():g}).");
         }
 
         string? ruleValue;
@@ -1850,9 +1921,10 @@ public sealed class PolicyEngine
             case AppTrustScope.PublisherAndProduct:
                 if (entry.SignatureStatus != SignatureVerificationStatus.Valid ||
                     string.IsNullOrWhiteSpace(entry.SignerCn) ||
-                    string.IsNullOrWhiteSpace(entry.ProductName))
+                    string.IsNullOrWhiteSpace(entry.ProductName) ||
+                    AppGroupKeyBuilder.IsGenericProductName(entry.ProductName))
                 {
-                    return (false, "Publisher + Product trust requires a valid digital signature and PE ProductName.");
+                    return (false, "Publisher + Product trust requires a valid digital signature and a specific (non-generic) PE ProductName.");
                 }
                 ruleValue = $"{entry.SignerCn.Trim()}|{entry.ProductName.Trim()}";
                 break;
@@ -1883,7 +1955,7 @@ public sealed class PolicyEngine
         // If approving a zero-cooldown Learning Mode hit while OTHER Tier 6 guards are already enforcing
         // and the full quarantine cooldown has not elapsed, scope overrides so already-enforcing guards are never bypassed.
         var cooldownElapsed = now >= entry.FirstSeenUtc + ComputeSmartQuarantineDelay();
-        var isZeroCooldownLearningApproval = entry.WasDryRunAudit && !cooldownElapsed;
+        var isZeroCooldownLearningApproval = guardAllowsZeroDelay && !cooldownElapsed;
         var breakerRecoveryForUnsigned = BootCircuitBreaker?.IsTripped == true &&
                                          entry.MatchedRule == ProcessRuleId.Tier6UnsignedInScope;
         var breakerRecoveryForWebView = BootCircuitBreaker?.IsTripped == true &&
@@ -2934,25 +3006,6 @@ public sealed class PolicyEngine
     /// </summary>
     public ClockTamperEvaluation DefendClockTamper(SystemBootClockReading reading)
     {
-        if (Configuration.AppBlocker.PendingNewAppApprovals.Any(a => a.TentativeForwardShift > TimeSpan.Zero))
-        {
-            Configuration = Configuration with
-            {
-                AppBlocker = Configuration.AppBlocker with
-                {
-                    PendingNewAppApprovals = Configuration.AppBlocker.PendingNewAppApprovals
-                        .Select(a => a.TentativeForwardShift > TimeSpan.Zero
-                            ? a with
-                            {
-                                ReadyAtUtc = SafeShiftDateTimeOffset(a.ReadyAtUtc, -a.TentativeForwardShift),
-                                TentativeForwardShift = TimeSpan.Zero
-                            }
-                            : a)
-                        .ToList()
-                }
-            };
-        }
-
         if (ClockAnchor is null)
         {
             ClockAnchor = new MonotonicClockAnchor(
@@ -3085,10 +3138,10 @@ public sealed class PolicyEngine
             };
         }
 
-        if (isForwardSkew && Configuration.AppBlocker.BlockedAndQuarantinedApps.Any(e => !e.WasDryRunAudit))
+        if (isForwardSkew && Configuration.AppBlocker.BlockedAndQuarantinedApps.Any(HasActiveInboxCooldown))
         {
             var shiftedInbox = Configuration.AppBlocker.BlockedAndQuarantinedApps
-                .Select(e => e.WasDryRunAudit
+                .Select(e => !HasActiveInboxCooldown(e)
                     ? e
                     : e with
                     {
@@ -3248,14 +3301,14 @@ public sealed class PolicyEngine
             };
         }
 
-        if (nextAppBlocker.BlockedAndQuarantinedApps.Any(e => !e.WasDryRunAudit))
+        if (nextAppBlocker.BlockedAndQuarantinedApps.Any(HasActiveInboxCooldown))
         {
             nextAppBlocker = nextAppBlocker with
             {
                 BlockedAndQuarantinedApps = nextAppBlocker.BlockedAndQuarantinedApps
                     .Select(e =>
                     {
-                        if (e.WasDryRunAudit) return e with { TentativeForwardShift = TimeSpan.Zero };
+                        if (!HasActiveInboxCooldown(e)) return e with { TentativeForwardShift = TimeSpan.Zero };
                         var extra = localAhead - e.TentativeForwardShift;
                         return e with
                         {
@@ -3345,12 +3398,12 @@ public sealed class PolicyEngine
                 };
             }
 
-            if (nextAb.BlockedAndQuarantinedApps.Any(e => !e.WasDryRunAudit))
+            if (nextAb.BlockedAndQuarantinedApps.Any(HasActiveInboxCooldown))
             {
                 nextAb = nextAb with
                 {
                     BlockedAndQuarantinedApps = nextAb.BlockedAndQuarantinedApps
-                        .Select(e => e.WasDryRunAudit
+                        .Select(e => !HasActiveInboxCooldown(e)
                             ? e with { TentativeForwardShift = TimeSpan.Zero }
                             : e with
                             {
@@ -3692,6 +3745,14 @@ public sealed class PolicyEngine
                         ? NewAppGuardMode.Off
                         : appDto.NewAppGuard;
                     var appliedPreset = appDto.LearningWindowPreset ?? curAbApply.LearningWindowPreset;
+                    var appliedInbox = RebaseInboxEntriesOnEnforcePromotion(
+                        curAbApply.BlockedAndQuarantinedApps,
+                        curAbApply.EffectiveUnsignedGuardMode,
+                        appliedUnsignedMode,
+                        curAbApply.EffectiveNewAppGuardEnforcementMode,
+                        appliedNewAppMode,
+                        curAbApply.LockedUntil,
+                        now);
                     Configuration = Configuration with
                     {
                         AppBlocker = curAbApply with
@@ -3712,6 +3773,7 @@ public sealed class PolicyEngine
                             AppTrustRules = appDto.AppTrustRules is null
                                 ? curAbApply.AppTrustRules
                                 : SanitizeAppTrustRules(appDto.AppTrustRules, now),
+                            BlockedAndQuarantinedApps = appliedInbox,
                             FocusModeEnabled = appDto.FocusModeEnabled
                         }
                     };

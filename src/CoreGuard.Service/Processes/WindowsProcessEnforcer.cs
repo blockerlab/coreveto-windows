@@ -108,6 +108,14 @@ public sealed class WindowsProcessEnforcer(
             return new ProcessEnforcementBatchResult(events, pendingNewApps, inboxEntries, ioErrorRetryPids, tripNotice);
         }
 
+        var livePids = new HashSet<int>(processes.Length);
+        foreach (var p in processes)
+        {
+            livePids.Add(p.Id);
+        }
+
+        circuitBreaker.PruneExitedTrackedShells(livePids);
+
         foreach (var proc in processes)
         {
             using (proc)
@@ -117,6 +125,20 @@ public sealed class WindowsProcessEnforcer(
                     IsServiceChildProcess(proc.Id, currentPid))
                 {
                     continue;
+                }
+
+                try
+                {
+                    var shellTrip = circuitBreaker.ObserveProcessStart(proc.Id, proc.ProcessName, utcNow);
+                    if (shellTrip is not null)
+                    {
+                        tripNotice ??= shellTrip;
+                        demoteTier6 = true;
+                    }
+                }
+                catch
+                {
+                    // Process exited during snapshot iteration.
                 }
 
                 EvaluateAndEnforceProcess(
@@ -935,7 +957,7 @@ public sealed class WindowsProcessEnforcer(
         }
     }
 
-    private static string? TryQueryProcessImagePath(int pid)
+    internal static string? TryQueryProcessImagePath(int pid)
     {
         try
         {

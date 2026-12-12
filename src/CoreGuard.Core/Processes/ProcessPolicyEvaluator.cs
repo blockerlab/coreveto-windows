@@ -1029,13 +1029,15 @@ public static class ProcessPolicyEvaluator
                 }
 
                 var targetSigner = canonical.StartsWith("signer:", StringComparison.OrdinalIgnoreCase)
-                    ? canonical["signer:".Length..]
-                    : canonical;
+                    ? canonical["signer:".Length..].Trim()
+                    : canonical.Trim();
+                var targetCn = AppGroupKeyBuilder.ExtractSignerCommonName(targetSigner);
                 var procSigner = AppGroupKeyBuilder.ExtractSignerCommonName(proc.AuthenticodeSigner);
                 return !string.IsNullOrWhiteSpace(targetSigner) &&
                        !string.IsNullOrWhiteSpace(procSigner) &&
-                       (string.Equals(procSigner, targetSigner, StringComparison.OrdinalIgnoreCase) ||
-                        (proc.AuthenticodeSigner?.Contains(targetSigner, StringComparison.OrdinalIgnoreCase) == true));
+                       ((!string.IsNullOrWhiteSpace(targetCn) &&
+                         string.Equals(procSigner, targetCn, StringComparison.OrdinalIgnoreCase)) ||
+                        string.Equals(proc.AuthenticodeSigner?.Trim(), targetSigner, StringComparison.OrdinalIgnoreCase));
             }
 
             default:

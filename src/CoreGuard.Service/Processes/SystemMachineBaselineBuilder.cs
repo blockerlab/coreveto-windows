@@ -65,7 +65,8 @@ public sealed class SystemMachineBaselineBuilder(
                 return;
             }
 
-            if (!File.Exists(exePath))
+            var ioPath = AppGroupKeyBuilder.ToExtendedLengthIoPath(exePath);
+            if (!File.Exists(ioPath))
             {
                 return;
             }
@@ -88,7 +89,7 @@ public sealed class SystemMachineBaselineBuilder(
             string? fileDesc = null;
             try
             {
-                var vi = FileVersionInfo.GetVersionInfo(exePath);
+                var vi = FileVersionInfo.GetVersionInfo(ioPath);
                 productName = vi.ProductName;
                 fileDesc = vi.FileDescription;
             }
@@ -209,7 +210,7 @@ public sealed class SystemMachineBaselineBuilder(
 
                     try
                     {
-                        var path = proc.MainModule?.FileName;
+                        var path = WindowsProcessEnforcer.TryQueryProcessImagePath(proc.Id) ?? proc.MainModule?.FileName;
                         if (!string.IsNullOrWhiteSpace(path))
                         {
                             TryAddExecutable(path, "Running Process");

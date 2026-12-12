@@ -458,7 +458,7 @@ public sealed class AuthenticodeVerifier
             var hPrevCatInfo = nint.Zero;
             while (true)
             {
-                hCatInfo = CryptCATAdminEnumCatalogFromHash(hCatAdmin, hashBytes, hashSize, 0, hPrevCatInfo);
+                hCatInfo = CryptCATAdminEnumCatalogFromHash(hCatAdmin, hashBytes, hashSize, 0, ref hPrevCatInfo);
                 hPrevCatInfo = hCatInfo;
                 if (hCatInfo == nint.Zero)
                 {
@@ -683,7 +683,7 @@ public sealed class AuthenticodeVerifier
         [In] byte[] pbHash,
         uint cbHash,
         uint dwFlags,
-        nint phPrevCatInfo);
+        ref nint phPrevCatInfo);
 
     [DllImport("wintrust.dll", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

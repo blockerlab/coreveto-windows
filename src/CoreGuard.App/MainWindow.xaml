@@ -2460,7 +2460,17 @@
                                         </StackPanel>
                                     </UniformGrid>
                                     <TextBlock Text="{Binding NewAppEnforcementModeDescription}" Style="{StaticResource CoreGuardFieldHintStyle}" />
-                                    <TextBlock Text="{Binding NewAppGuardDescription}" Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,10" />
+                                    <TextBlock Text="{Binding NewAppGuardDescription}" Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,6" />
+                                    <Border Visibility="{Binding HasLearningWindowStatus, Converter={StaticResource BoolToVis}}"
+                                            Background="#1A2740"
+                                            BorderBrush="{StaticResource CoreGuardAccentBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="6"
+                                            Padding="10,6"
+                                            Margin="0,0,0,10">
+                                        <TextBlock Text="{Binding LearningWindowStatusText}"
+                                                   Foreground="#93C5FD" FontSize="11.5" TextWrapping="Wrap" />
+                                    </Border>
 
                                     <TextBlock Text="Always-Blocked Apps (comma-separated auto:/signer:/sha256:/path: or names)" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,4" />
                                     <ui:TextBox PlaceholderText="signer:Discord Inc., discord, steam" Text="{Binding AlwaysBlockedAppsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,4" />

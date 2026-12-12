@@ -107,6 +107,22 @@ public sealed class BootHealthCircuitBreaker(ILogger<BootHealthCircuitBreaker> l
     public bool ShouldDemoteTier6ToAudit(DateTimeOffset nowUtc) =>
         _isTripped || IsBootOrLogonGraceActive(nowUtc);
 
+    public void PruneExitedTrackedShells(IReadOnlySet<int> livePids)
+    {
+        if (_trackedShellPids.IsEmpty)
+        {
+            return;
+        }
+
+        foreach (var kv in _trackedShellPids)
+        {
+            if (!livePids.Contains(kv.Key))
+            {
+                ObserveProcessExit(kv.Key);
+            }
+        }
+    }
+
     public CircuitBreakerTripNotice? ObserveProcessStart(int pid, string? processName, DateTimeOffset nowUtc)
     {
         if (string.IsNullOrWhiteSpace(processName))
@@ -120,20 +136,43 @@ public sealed class BootHealthCircuitBreaker(ILogger<BootHealthCircuitBreaker> l
             return null;
         }
 
-        var isNewPid = _trackedShellPids.TryAdd(pid, trimmedName);
-        if (_trackedShellPids.Count > 256)
-        {
-            _trackedShellPids.Clear();
-            _trackedShellPids[pid] = trimmedName;
-        }
-
-        if (!isNewPid)
-        {
-            return null;
-        }
-
         lock (_sync)
         {
+            if (_trackedShellPids.ContainsKey(pid))
+            {
+                return null;
+            }
+
+            if (CriticalRespawnProcesses.Contains(trimmedName))
+            {
+                // Prune any previously tracked PID of the same shell process that has already exited
+                // (handles out-of-order ETW ProcessStart/ProcessStop or non-ETW polling).
+                foreach (var kv in _trackedShellPids)
+                {
+                    if (kv.Key != pid &&
+                        kv.Value.Equals(trimmedName, StringComparison.OrdinalIgnoreCase) &&
+                        !IsProcessStillAlive(kv.Key))
+                    {
+                        if (_trackedShellPids.TryRemove(kv.Key, out var exitedName))
+                        {
+                            RecordWatchedShellExitLocked(exitedName);
+                        }
+                    }
+                }
+            }
+
+            var hasOtherLiveInstance = CriticalRespawnProcesses.Contains(trimmedName) &&
+                _trackedShellPids.Any(kv =>
+                    kv.Key != pid &&
+                    kv.Value.Equals(trimmedName, StringComparison.OrdinalIgnoreCase));
+
+            if (_trackedShellPids.Count > 256)
+            {
+                _trackedShellPids.Clear();
+            }
+
+            _trackedShellPids[pid] = trimmedName;
+
             if (CriticalRespawnProcesses.Contains(trimmedName) && _firstInteractiveLogonUtc is null)
             {
                 _firstInteractiveLogonUtc = nowUtc;
@@ -141,6 +180,13 @@ public sealed class BootHealthCircuitBreaker(ILogger<BootHealthCircuitBreaker> l
             }
 
             if (!CriticalRespawnProcesses.Contains(trimmedName))
+            {
+                return null;
+            }
+
+            // Launching a secondary explorer.exe window (e.g. `explorer.exe C:\Folder`) while the
+            // primary desktop shell explorer.exe stays alive is NOT a shell crash-respawn.
+            if (hasOtherLiveInstance)
             {
                 return null;
             }
@@ -181,12 +227,35 @@ public sealed class BootHealthCircuitBreaker(ILogger<BootHealthCircuitBreaker> l
         {
             lock (_sync)
             {
-                _recentWatchedShellExits.Add($"{name}.exe");
-                if (_recentWatchedShellExits.Count > 12)
-                {
-                    _recentWatchedShellExits.RemoveRange(0, _recentWatchedShellExits.Count - 12);
-                }
+                RecordWatchedShellExitLocked(name);
             }
+        }
+    }
+
+    private void RecordWatchedShellExitLocked(string name)
+    {
+        _recentWatchedShellExits.Add($"{name}.exe");
+        if (_recentWatchedShellExits.Count > 12)
+        {
+            _recentWatchedShellExits.RemoveRange(0, _recentWatchedShellExits.Count - 12);
+        }
+    }
+
+    private static bool IsProcessStillAlive(int pid)
+    {
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            return !p.HasExited;
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+        catch
+        {
+            // Access denied / protected process -> conservatively treat as alive.
+            return true;
         }
     }
 

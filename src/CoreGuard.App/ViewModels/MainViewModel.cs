@@ -165,7 +165,8 @@ public sealed partial class InboxAppDisplayItem : ObservableObject
 
             if (Entry.SignatureStatus == SignatureVerificationStatus.Valid &&
                 !string.IsNullOrWhiteSpace(Entry.SignerCn) &&
-                !string.IsNullOrWhiteSpace(Entry.ProductName))
+                !string.IsNullOrWhiteSpace(Entry.ProductName) &&
+                !AppGroupKeyBuilder.IsGenericProductName(Entry.ProductName))
             {
                 return AppTrustScope.PublisherAndProduct;
             }
@@ -1426,6 +1427,12 @@ public sealed partial class MainViewModel : ObservableObject
 
     [ObservableProperty]
     private AuditLearningWindowPreset _selectedLearningWindowPreset = AuditLearningWindowPreset.Hours24;
+
+    [ObservableProperty]
+    private string _learningWindowStatusText = string.Empty;
+
+    [ObservableProperty]
+    private bool _hasLearningWindowStatus;
 
     [ObservableProperty]
     private InboxAppDisplayItem? _selectedInboxApp;
@@ -4517,6 +4524,9 @@ public sealed partial class MainViewModel : ObservableObject
                 ? $"{InboxAppCount} app(s) in Blocked & Quarantined Inbox ({learningHits} dry-run learning hit(s) ready to review)"
                 : $"{InboxAppCount} app(s) in Blocked & Quarantined Inbox");
 
+        LearningWindowStatusText = FormatLearningWindowStatus(ab, nowUtc);
+        HasLearningWindowStatus = !string.IsNullOrWhiteSpace(LearningWindowStatusText);
+
         var trustDisplay = ab.AppTrustRules
             .OrderBy(r => r.DisplayName, StringComparer.OrdinalIgnoreCase)
             .Select(r => new AppTrustRuleDisplayItem(r))
@@ -5300,6 +5310,35 @@ public sealed partial class MainViewModel : ObservableObject
         var items = SplitRulesSmart(existing);
         items.Add(token);
         return JoinRuleLines(items);
+    }
+
+    private static string FormatLearningWindowStatus(AppBlockerPolicy ab, DateTimeOffset nowUtc)
+    {
+        var parts = new List<string>(2);
+        static string Describe(string label, GuardEnforcementMode mode, DateTimeOffset? endsUtc, AuditLearningWindowPreset preset, DateTimeOffset now)
+        {
+            if (mode != GuardEnforcementMode.AuditLearning) return string.Empty;
+            if (preset == AuditLearningWindowPreset.Manual || endsUtc is null)
+            {
+                return $"{label}: Manual Learning Mode (zero kills until you switch to Enforce)";
+            }
+
+            var rem = endsUtc.Value - now;
+            if (rem <= TimeSpan.Zero)
+            {
+                return $"{label}: Learning window complete — review Inbox and switch to Enforce when ready";
+            }
+
+            return rem.TotalHours >= 1
+                ? $"{label}: Learning Mode (~{(int)Math.Ceiling(rem.TotalHours)}h remaining; ends {endsUtc.Value.ToLocalTime():g})"
+                : $"{label}: Learning Mode (~{Math.Max(1, (int)Math.Ceiling(rem.TotalMinutes))}m remaining)";
+        }
+
+        var uText = Describe("Unsigned Guard", ab.EffectiveUnsignedGuardMode, ab.UnsignedLearningEndsUtc, ab.LearningWindowPreset, nowUtc);
+        if (!string.IsNullOrEmpty(uText)) parts.Add(uText);
+        var nText = Describe("Smart Quarantine", ab.EffectiveNewAppGuardEnforcementMode, ab.NewAppLearningEndsUtc, ab.LearningWindowPreset, nowUtc);
+        if (!string.IsNullOrEmpty(nText)) parts.Add(nText);
+        return string.Join("  |  ", parts);
     }
 
     private void SyncInboxCollectionInPlace(IList<BlockedOrQuarantinedAppEntry> orderedEntries, DateTimeOffset nowUtc)

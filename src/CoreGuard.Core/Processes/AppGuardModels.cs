@@ -152,16 +152,8 @@ public sealed record AppTrustRule
         return t;
     }
 
-    private static string NormalizeFolderValue(string value)
-    {
-        var t = NormalizeRawValue(value, "folder:").Replace('/', '\\').TrimEnd('\\');
-        if (t.StartsWith(@"\\?\", StringComparison.Ordinal))
-        {
-            t = t[4..];
-        }
-
-        return t;
-    }
+    private static string NormalizeFolderValue(string value) =>
+        AppGroupKeyBuilder.NormalizePath(NormalizeRawValue(value, "folder:")).TrimEnd('\\');
 }
 
 /// <summary>
@@ -322,8 +314,27 @@ public static partial class AppGroupKeyBuilder
     private static readonly HashSet<string> GenericProductNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "application", "installer", "setup", "updater", "launcher", "helper", "service",
-        "windows", "microsoft windows operating system", "todo: <product name>"
+        "windows", "microsoft windows", "windows operating system",
+        "microsoft windows operating system", "todo: <product name>"
     };
+
+    public static bool IsGenericProductName(string? value)
+    {
+        var collapsed = CollapseWhitespace(value);
+        if (string.IsNullOrWhiteSpace(collapsed))
+        {
+            return true;
+        }
+
+        var cleaned = collapsed
+            .Replace("®", string.Empty, StringComparison.Ordinal)
+            .Replace("™", string.Empty, StringComparison.Ordinal)
+            .Replace("©", string.Empty, StringComparison.Ordinal)
+            .Replace("(R)", string.Empty, StringComparison.OrdinalIgnoreCase)
+            .Replace("(TM)", string.Empty, StringComparison.OrdinalIgnoreCase);
+        cleaned = CollapseWhitespace(cleaned);
+        return string.IsNullOrWhiteSpace(cleaned) || GenericProductNames.Contains(cleaned);
+    }
 
     [GeneratedRegex(@"(?:^|,)\s*CN\s*=\s*(?:""([^""]+)""|([^,]+))", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SignerCnRegex();
@@ -559,7 +570,7 @@ public static partial class AppGroupKeyBuilder
         if (proc.EffectiveSignatureStatus == SignatureVerificationStatus.Valid &&
             !string.IsNullOrWhiteSpace(signerCn) &&
             !string.IsNullOrWhiteSpace(productName) &&
-            !GenericProductNames.Contains(productName))
+            !IsGenericProductName(productName))
         {
             return $"pubprod:{signerCn}|{productName}";
         }
@@ -595,13 +606,13 @@ public static partial class AppGroupKeyBuilder
         }
 
         var product = CollapseWhitespace(proc.ProductName);
-        if (!string.IsNullOrWhiteSpace(product) && !GenericProductNames.Contains(product))
+        if (!string.IsNullOrWhiteSpace(product) && !IsGenericProductName(product))
         {
             return product;
         }
 
         var desc = CollapseWhitespace(proc.FileDescription);
-        if (!string.IsNullOrWhiteSpace(desc) && !GenericProductNames.Contains(desc))
+        if (!string.IsNullOrWhiteSpace(desc) && !IsGenericProductName(desc))
         {
             return desc;
         }

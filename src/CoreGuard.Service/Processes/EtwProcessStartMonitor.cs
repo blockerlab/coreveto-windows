@@ -230,6 +230,11 @@ public sealed class EtwProcessStartMonitor : IDisposable
             return;
         }
 
+        if (eventRecord->EventHeader.ProviderId != MicrosoftWindowsKernelProcessProvider)
+        {
+            return;
+        }
+
         var descriptor = eventRecord->EventHeader.EventDescriptor;
         var userData = new ReadOnlySpan<byte>(eventRecord->UserData, eventRecord->UserDataLength);
         if (!KernelProcessEtwPayloadParser.TryParseEvent(
