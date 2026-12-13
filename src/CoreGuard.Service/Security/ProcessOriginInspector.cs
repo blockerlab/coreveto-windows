@@ -26,10 +26,11 @@ public sealed class ProcessOriginInspector
     private const uint DriveCdRom = 5;
 
     private const int MaxZoneIdentifierBytes = 4096;
+    private const long MotwCacheTtlMs = 30_000;
 
     private static readonly char OsDriveLetter = ResolveOsDriveLetter();
 
-    private readonly ConcurrentDictionary<(string Path, long LastWriteTicks), MotwInfo> _motwCache = new();
+    private readonly ConcurrentDictionary<(string Path, long LastWriteTicks), (MotwInfo Info, long TickMs)> _motwCache = new();
     private readonly ConcurrentDictionary<string, (ProcessDriveKind Kind, long TickMs)> _driveCache = new(StringComparer.OrdinalIgnoreCase);
 
     private static char ResolveOsDriveLetter()
@@ -52,9 +53,10 @@ public sealed class ProcessOriginInspector
 
         var normalized = AppGroupKeyBuilder.NormalizePath(executablePath);
         var key = (normalized, lastWriteTicks);
-        if (_motwCache.TryGetValue(key, out var cached))
+        var nowMs = Environment.TickCount64;
+        if (_motwCache.TryGetValue(key, out var cached) && nowMs - cached.TickMs < MotwCacheTtlMs)
         {
-            return cached;
+            return cached.Info;
         }
 
         var info = ReadMarkOfTheWebUncached(normalized);
@@ -63,7 +65,7 @@ public sealed class ProcessOriginInspector
             _motwCache.Clear();
         }
 
-        _motwCache[key] = info;
+        _motwCache[key] = (info, nowMs);
         return info;
     }
 

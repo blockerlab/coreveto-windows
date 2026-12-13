@@ -330,9 +330,11 @@ public sealed partial class InboxAppDisplayItem : ObservableObject
     }
 
     public override bool Equals(object? obj) =>
-        obj is InboxAppDisplayItem other && Entry.Equals(other.Entry);
+        obj is InboxAppDisplayItem other &&
+        string.Equals(GroupKey, other.GroupKey, StringComparison.OrdinalIgnoreCase);
 
-    public override int GetHashCode() => Entry.GetHashCode();
+    public override int GetHashCode() =>
+        StringComparer.OrdinalIgnoreCase.GetHashCode(GroupKey);
 }
 
 public sealed partial class BaselineCandidateDisplayItem : ObservableObject
