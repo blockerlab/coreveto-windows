@@ -34,6 +34,10 @@ public sealed class EnumDisplayNameConverter : IValueConverter
         KeywordBlockingScope.BrowsersAndApps => "Browsers & Desktop Apps (Recommended)",
         KeywordBlockingScope.BrowsersAndWindowContent => "Browsers, Apps & Visible Window Content",
 
+        AppProtectionMode.Off => "Off (Explicit Blocks & Shields Only)",
+        AppProtectionMode.SmartProtection => "Smart Protection (Recommended)",
+        AppProtectionMode.StrictLockdown => "Strict Lockdown (Approved Apps Only)",
+
         NewAppGuardMode.Off => "Off (Allow Unblocked Apps Immediately)",
         NewAppGuardMode.DelayBeforeLaunch => "Quarantine & Approve New Apps (Recommended)",
         NewAppGuardMode.LockCompletely => "Block All Unknown New Apps Immediately",

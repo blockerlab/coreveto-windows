@@ -13,6 +13,16 @@ using Microsoft.Win32.SafeHandles;
 namespace CoreGuard.Service.Storage;
 
 /// <summary>
+/// Immutable lock-free policy snapshot read by the 4-8 ETW process enforcement worker pool
+/// with zero SemaphoreSlim contention on the hot path.
+/// </summary>
+public sealed record PolicySnapshot(
+    PolicyConfiguration Configuration,
+    bool BootCircuitBreakerTripped,
+    bool IsUninstallAuthorized,
+    long Version);
+
+/// <summary>
 /// Thread-safe, atomic state.json persistence store in C:\ProgramData\CoreGuard
 /// with write-through fsync, .bak recovery fallback, and SYSTEM-only write NTFS ACLs.
 /// </summary>
@@ -131,6 +141,10 @@ public sealed class StateStore(ILogger<StateStore> logger)
     }
 
     private volatile HashSet<string> _demotedAdminSidsCache = new(StringComparer.OrdinalIgnoreCase);
+    private long _snapshotVersion;
+    private volatile PolicySnapshot _currentSnapshot = new(new PolicyConfiguration(), false, false, 0);
+
+    public PolicySnapshot CurrentSnapshot => _currentSnapshot;
 
     public bool IsDemotedAdminUserSid(string? sid) =>
         !string.IsNullOrWhiteSpace(sid) && _demotedAdminSidsCache.Contains(sid);
@@ -139,6 +153,24 @@ public sealed class StateStore(ILogger<StateStore> logger)
     {
         _pendingOnlineClockVerification = _engine.ClockAnchor?.PendingOnlineClockVerification ?? false;
         _demotedAdminSidsCache = new HashSet<string>(_engine.DemotedAdminUserSids, StringComparer.OrdinalIgnoreCase);
+        var nextVer = Interlocked.Increment(ref _snapshotVersion);
+        // Deep-clone Configuration via PolicyEngineJson so the 4-8 lock-free ETW enforcement workers
+        // read a 100% detached, normalized snapshot that can never observe in-place list mutations or torn reads.
+        PolicyConfiguration detachedConfig;
+        try
+        {
+            detachedConfig = PolicyEngineJson.DeserializeState(PolicyEngineJson.SerializeState(_engine)).Configuration;
+        }
+        catch
+        {
+            detachedConfig = _engine.Configuration;
+        }
+
+        _currentSnapshot = new PolicySnapshot(
+            detachedConfig,
+            _engine.BootCircuitBreaker?.IsTripped == true,
+            _engine.IsUninstallAuthorized,
+            nextVer);
     }
     public DateTimeOffset? LastAgentHeartbeatUtc
     {
@@ -287,12 +319,16 @@ public sealed class StateStore(ILogger<StateStore> logger)
                     Volatile.Write(ref _statsDirty, 0);
                     Interlocked.Exchange(ref _lastStatsFlushTicks, DateTimeOffset.UtcNow.UtcTicks);
                 }
+                else
+                {
+                    RefreshEngineCaches();
+                }
             }
             catch
             {
                 // Roll back in-memory state if mutator or disk persistence failed so RAM and disk never diverge.
                 _engine = PolicyEngineJson.DeserializeState(preMutationSnapshot);
-                _pendingOnlineClockVerification = _engine.ClockAnchor?.PendingOnlineClockVerification ?? false;
+                RefreshEngineCaches();
                 throw;
             }
 

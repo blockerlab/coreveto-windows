@@ -48,6 +48,7 @@ public sealed class CoreGuardEnforcementWorker(
     TamperWatcherService tamperWatcher,
     EtwProcessStartMonitor etwProcessMonitor,
     BootHealthCircuitBreaker bootCircuitBreaker,
+    NtfsUsnOriginTracker usnOriginTracker,
     VerifiedUpdateManager verifiedUpdateManager,
     HttpClient httpClient,
     ILogger<CoreGuardEnforcementWorker> logger) : BackgroundService
@@ -55,8 +56,12 @@ public sealed class CoreGuardEnforcementWorker(
     private static readonly TimeSpan FastLoopInterval = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan ReconcileInterval = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan ClockAnchorPersistInterval = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan StrictAutoLearnPersistInterval = TimeSpan.FromMinutes(5);
     private DateTimeOffset _lastOnlineClockCheckUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastClockAnchorPersistUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastStrictAutoLearnTickUtc = DateTimeOffset.UtcNow;
+    private DateTimeOffset _lastStrictAutoLearnPersistUtc = DateTimeOffset.MinValue;
+    private long _bufferedStrictAutoLearnSeconds;
     private bool _pendingOnlineClockVerification;
     private bool _watchdogDeletedForUninstall;
     private readonly ConcurrentDictionary<string, DateTimeOffset> _recentDnsBlockLogUtc = new(StringComparer.OrdinalIgnoreCase);
@@ -92,13 +97,17 @@ public sealed class CoreGuardEnforcementWorker(
         // so strict WFP port-53 blocks never cause boot-time DNS deadlocks.
         await EnsureLocalDnsStartedEarlyAsync(stoppingToken);
 
+        // Initialize Hybrid MFT-USN pre-baseline tracker in background so Smart Protection works day-1
+        // without blocking Session 0 service startup.
+        _ = Task.Run(() => EnsureUsnOriginTrackerInitializedAsync(stoppingToken), stoppingToken);
+
         tamperWatcher.Start(stoppingToken);
         etwProcessMonitor.Start(stoppingToken);
         NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
 
         var ipcTask = ipcServer.RunAsync(stoppingToken);
         var processLoopTask = RunProcessLoopAsync(stoppingToken);
-        var etwConsumerTask = RunEtwProcessConsumerAsync(stoppingToken);
+        var etwConsumerTask = RunEtwProcessWorkerPoolAsync(stoppingToken);
         var reconcileLoopTask = RunReconcileLoopAsync(stoppingToken);
 
         try
@@ -112,7 +121,21 @@ public sealed class CoreGuardEnforcementWorker(
         finally
         {
             NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
+            RunIsolated("NtfsUsnOriginTracker(FlushOnShutdown)", usnOriginTracker.FlushPersistedIndex);
         }
+
+        await RunIsolatedAsync("StrictAutoLearn(FlushOnShutdown)", async () =>
+        {
+            var buffered = Interlocked.Exchange(ref _bufferedStrictAutoLearnSeconds, 0);
+            if (buffered > 0)
+            {
+                var utcNow = DateTimeOffset.UtcNow;
+                await stateStore.MutateAsync(
+                    engine => engine.AdvanceStrictAutoLearn(utcNow, buffered, !bootCircuitBreaker.IsTripped && !engine.BootCircuitBreaker.IsTripped),
+                    res => res.Updated || res.PromotedNow,
+                    CancellationToken.None);
+            }
+        }, CancellationToken.None);
 
         await RunIsolatedAsync("StateStore(FlushStatsOnShutdown)",
             () => stateStore.FlushPendingStatsAsync(CancellationToken.None),
@@ -347,7 +370,45 @@ public sealed class CoreGuardEnforcementWorker(
         }
     }
 
-    private async Task RunEtwProcessConsumerAsync(CancellationToken stoppingToken)
+    private async Task EnsureUsnOriginTrackerInitializedAsync(CancellationToken stoppingToken)
+    {
+        try
+        {
+            var snap = stateStore.CurrentSnapshot;
+            var newWatermarks = usnOriginTracker.EnsureInitialized(snap.Configuration.AppBlocker.VolumeWatermarks);
+            if (newWatermarks.Count > 0)
+            {
+                var nowUtc = DateTimeOffset.UtcNow;
+                await stateStore.MutateAsync(
+                    engine => engine.RecordVolumeWatermarks(newWatermarks, nowUtc),
+                    changed => changed,
+                    stoppingToken);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "Hybrid MFT-USN tracker initialization encountered an error; will retry in reconcile loop.");
+        }
+    }
+
+    /// <summary>
+    /// Runs a 4-8 concurrent ETW process enforcement worker pool reading lock-free PolicySnapshot
+    /// so parallel child spawns never serialize behind StateStore._gate or slow Authenticode checks.
+    /// </summary>
+    private async Task RunEtwProcessWorkerPoolAsync(CancellationToken stoppingToken)
+    {
+        var workerCount = Math.Clamp(Environment.ProcessorCount, 4, 8);
+        logger.LogInformation("Starting {WorkerCount}-worker ETW process enforcement pool (lock-free PolicySnapshot).", workerCount);
+        var workers = new Task[workerCount];
+        for (var i = 0; i < workerCount; i++)
+        {
+            workers[i] = RunSingleEtwWorkerAsync(stoppingToken);
+        }
+
+        await Task.WhenAll(workers);
+    }
+
+    private async Task RunSingleEtwWorkerAsync(CancellationToken stoppingToken)
     {
         try
         {
@@ -361,17 +422,16 @@ public sealed class CoreGuardEnforcementWorker(
 
                 try
                 {
-                    var (config, breakerTripped) = await stateStore.ReadAsync(
-                        e => (e.Configuration, e.BootCircuitBreaker.IsTripped),
-                        stoppingToken);
+                    // Lock-free PolicySnapshot read on the hot path (zero SemaphoreSlim contention!).
+                    var snap = stateStore.CurrentSnapshot;
                     var localNow = DateTimeOffset.Now;
                     var batch = processEnforcer.EnforceSinglePid(
                         evt.ProcessId,
                         evt.ParentProcessId,
-                        config,
+                        snap.Configuration,
                         localNow,
                         remoteSyncManager.CurrentSnapshot.UnmanagedBrowserTokens,
-                        breakerTripped);
+                        snap.BootCircuitBreakerTripped);
 
                     await PersistProcessEnforcementResultsAsync(batch, localNow, stoppingToken);
                     ScheduleIoErrorRetries(batch.IoErrorRetryPids, stoppingToken);
@@ -392,14 +452,12 @@ public sealed class CoreGuardEnforcementWorker(
     {
         try
         {
-            var (config, breakerTripped) = await stateStore.ReadAsync(
-                e => (e.Configuration, e.BootCircuitBreaker.IsTripped),
-                cancellationToken);
+            var snap = stateStore.CurrentSnapshot;
             var batch = processEnforcer.EnforceOnce(
-                config,
+                snap.Configuration,
                 localNow,
                 remoteSyncManager.CurrentSnapshot.UnmanagedBrowserTokens,
-                breakerTripped);
+                snap.BootCircuitBreakerTripped);
 
             await PersistProcessEnforcementResultsAsync(batch, localNow, cancellationToken);
             ScheduleIoErrorRetries(batch.IoErrorRetryPids, cancellationToken);
@@ -425,17 +483,15 @@ public sealed class CoreGuardEnforcementWorker(
                 try
                 {
                     await Task.Delay(500, stoppingToken);
-                    var (config, breakerTripped) = await stateStore.ReadAsync(
-                        e => (e.Configuration, e.BootCircuitBreaker.IsTripped),
-                        stoppingToken);
+                    var snap = stateStore.CurrentSnapshot;
                     var localNow = DateTimeOffset.Now;
                     var retryBatch = processEnforcer.EnforceSinglePid(
                         capturedPid,
                         etwParentPid: 0,
-                        config,
+                        snap.Configuration,
                         localNow,
                         remoteSyncManager.CurrentSnapshot.UnmanagedBrowserTokens,
-                        breakerTripped,
+                        snap.BootCircuitBreakerTripped,
                         isRetryAttempt: true);
                     await PersistProcessEnforcementResultsAsync(retryBatch, localNow, stoppingToken);
                 }
@@ -492,10 +548,14 @@ public sealed class CoreGuardEnforcementWorker(
         DateTimeOffset localNow,
         CancellationToken cancellationToken)
     {
+        var hasAutoRules = batch.AutoDiscoveredRules is { Count: > 0 };
+        var hasStrictLearnRules = batch.StrictAutoLearnRules is { Count: > 0 };
         if (batch.BlockedEvents.Count == 0 &&
             batch.PendingNewApps.Count == 0 &&
             batch.InboxEntries.Count == 0 &&
-            batch.CircuitBreakerTrip is null)
+            batch.CircuitBreakerTrip is null &&
+            !hasAutoRules &&
+            !hasStrictLearnRules)
         {
             return;
         }
@@ -522,6 +582,22 @@ public sealed class CoreGuardEnforcementWorker(
                 foreach (var inboxEntry in batch.InboxEntries)
                 {
                     if (engine.RecordBlockedOrQuarantinedApp(inboxEntry, utcNow))
+                    {
+                        changed = true;
+                    }
+                }
+
+                if (hasAutoRules && batch.AutoDiscoveredRules is not null)
+                {
+                    if (engine.RegisterScopedAutoDiscoveredRules(batch.AutoDiscoveredRules, utcNow, "Scoped Installer Inheritance") > 0)
+                    {
+                        changed = true;
+                    }
+                }
+
+                if (hasStrictLearnRules && batch.StrictAutoLearnRules is not null)
+                {
+                    if (engine.RegisterScopedAutoDiscoveredRules(batch.StrictAutoLearnRules, utcNow, "Strict Lockdown Auto-Learn", isStrictAutoLearnPreBaseline: true) > 0)
                     {
                         changed = true;
                     }
@@ -714,6 +790,82 @@ public sealed class CoreGuardEnforcementWorker(
                     cancellationToken);
             }, cancellationToken);
         }
+
+        // Reconcile expired Hardened Install Window (FSCTL_READ_USN_JOURNAL delta auto-registration)
+        // and advance Strict Lockdown Auto-Learn interactive desktop timer.
+        await RunIsolatedAsync("ReconcileInstallWindowAndStrictAutoLearn", async () =>
+        {
+            var utcNow = DateTimeOffset.UtcNow;
+
+            if (!usnOriginTracker.IsInitialized &&
+                config.AppBlocker.EffectiveProtectionMode != CoreGuard.Core.Processes.AppProtectionMode.Off)
+            {
+                await EnsureUsnOriginTrackerInitializedAsync(cancellationToken);
+            }
+
+            if (config.AppBlocker.ActiveInstallWindow.ActiveUntilUtc is { } winUntil && utcNow >= winUntil)
+            {
+                var (ended, startUsns) = await stateStore.MutateAsync(
+                    engine => engine.EndInstallWindowEarly(utcNow),
+                    res => res.Ended,
+                    cancellationToken);
+                if (ended && startUsns.Count > 0)
+                {
+                    var newRules = await Task.Run(() => usnOriginTracker.CollectInstallWindowNewAppRules(startUsns, utcNow), cancellationToken);
+                    if (newRules.Count > 0)
+                    {
+                        await stateStore.MutateAsync(
+                            engine => engine.RegisterScopedAutoDiscoveredRules(newRules, utcNow, "Install New App Window"),
+                            added => added > 0,
+                            cancellationToken);
+                    }
+                }
+            }
+
+            var elapsedSec = (long)Math.Clamp((utcNow - _lastStrictAutoLearnTickUtc).TotalSeconds, 0, 120);
+            _lastStrictAutoLearnTickUtc = utcNow;
+            if (config.AppBlocker.EffectiveProtectionMode == CoreGuard.Core.Processes.AppProtectionMode.StrictLockdown &&
+                config.AppBlocker.StrictAutoLearn.IsActive &&
+                !config.AppBlocker.StrictAutoLearn.IsPromotedToFullStrict)
+            {
+                if (stateStore.IsAgentConnected(utcNow) && elapsedSec > 0)
+                {
+                    Interlocked.Add(ref _bufferedStrictAutoLearnSeconds, elapsedSec);
+                }
+
+                var autoLearn = config.AppBlocker.StrictAutoLearn;
+                var projectedActive = autoLearn.ActiveInteractiveSeconds + Interlocked.Read(ref _bufferedStrictAutoLearnSeconds);
+                var startedAt = autoLearn.StartedAtUtc ?? utcNow;
+                var lastNewAt = autoLearn.LastNewPreBaselineAppSeenUtc ?? startedAt;
+                var readyToPromote =
+                    (utcNow - startedAt >= TimeSpan.FromDays(7)) ||
+                    (utcNow - startedAt >= TimeSpan.FromHours(48) &&
+                     projectedActive >= 8 * 3600 &&
+                     utcNow - lastNewAt >= TimeSpan.FromHours(6));
+                var dueForPersist =
+                    autoLearn.StartedAtUtc is null ||
+                    readyToPromote ||
+                    (Interlocked.Read(ref _bufferedStrictAutoLearnSeconds) > 0 &&
+                     utcNow - _lastStrictAutoLearnPersistUtc >= StrictAutoLearnPersistInterval);
+
+                if (dueForPersist)
+                {
+                    var deltaToFlush = Interlocked.Exchange(ref _bufferedStrictAutoLearnSeconds, 0);
+                    _lastStrictAutoLearnPersistUtc = utcNow;
+                    await stateStore.MutateAsync(
+                        engine => engine.AdvanceStrictAutoLearn(
+                            utcNow,
+                            deltaToFlush,
+                            !bootCircuitBreaker.IsTripped && !engine.BootCircuitBreaker.IsTripped),
+                        res => res.Updated || res.PromotedNow,
+                        cancellationToken);
+                }
+            }
+            else
+            {
+                Interlocked.Exchange(ref _bufferedStrictAutoLearnSeconds, 0);
+            }
+        }, cancellationToken);
 
         var autoTimeEnforced = config.Shields.SystemTimeAndAuthProtectionEnabled ||
                                (config.Shields.ProtectSensitiveSettingsPanesWhenLocked &&

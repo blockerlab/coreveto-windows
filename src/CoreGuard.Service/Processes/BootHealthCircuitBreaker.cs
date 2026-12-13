@@ -123,7 +123,13 @@ public sealed class BootHealthCircuitBreaker(ILogger<BootHealthCircuitBreaker> l
         }
     }
 
-    public CircuitBreakerTripNotice? ObserveProcessStart(int pid, string? processName, DateTimeOffset nowUtc)
+    public CircuitBreakerTripNotice? ObserveProcessStart(
+        int pid,
+        string? processName,
+        DateTimeOffset nowUtc,
+        string? executablePath = null,
+        SignatureVerificationStatus? signatureStatus = null,
+        string? signerSubject = null)
     {
         if (string.IsNullOrWhiteSpace(processName))
         {
@@ -132,6 +138,14 @@ public sealed class BootHealthCircuitBreaker(ILogger<BootHealthCircuitBreaker> l
 
         var trimmedName = Path.GetFileNameWithoutExtension(processName.Trim());
         if (!WatchedShellProcessNames.Contains(trimmedName))
+        {
+            return null;
+        }
+
+        // Anti-spoof verification: watched Windows shell processes MUST originate from canonical OS-drive %SystemRoot%
+        // (outside writable drop zones) or canonical %ProgramFiles%\WindowsApps, and if signature status was verified,
+        // MUST be a valid Microsoft-signed binary. Never let C:\Users\...\explorer.exe trip the breaker!
+        if (!IsAuthenticOsShellOrInboxBinary(executablePath, signatureStatus, signerSubject))
         {
             return null;
         }
@@ -259,10 +273,38 @@ public sealed class BootHealthCircuitBreaker(ILogger<BootHealthCircuitBreaker> l
         }
     }
 
+    private static bool IsAuthenticOsShellOrInboxBinary(
+        string? executablePath,
+        SignatureVerificationStatus? signatureStatus,
+        string? signerSubject)
+    {
+        if (string.IsNullOrWhiteSpace(executablePath))
+        {
+            return false;
+        }
+
+        var norm = AppGroupKeyBuilder.NormalizePath(executablePath);
+        var inCanonicalOsRoot =
+            ProcessPolicyEvaluator.IsWindowsSystemExecutablePath(norm) ||
+            ProcessPolicyEvaluator.IsCanonicalWindowsAppsPath(norm);
+        if (!inCanonicalOsRoot)
+        {
+            return false;
+        }
+
+        if (signatureStatus is not SignatureVerificationStatus.Valid)
+        {
+            return false;
+        }
+
+        return ProcessPolicyEvaluator.IsMicrosoftSigner(signerSubject);
+    }
+
     /// <summary>
-    /// Called immediately after CoreGuard terminates a process. If CoreGuard itself ever kills a
-    /// SystemApps or WindowsApps binary (or any watched Windows shell process), trip immediately into
-    /// Softened Safe Mode so a misconfiguration can never brick Windows shell/logon.
+    /// Called immediately after CoreGuard terminates a process. If CoreGuard itself ever kills an authentic,
+    /// Microsoft-signed SystemApps, WindowsApps, or watched Windows shell binary from the canonical OS drive,
+    /// trip immediately into Softened Safe Mode so a misconfiguration can never brick Windows shell/logon.
+    /// Spoofed paths or non-Microsoft/unsigned/tampered binaries NEVER trip the circuit breaker.
     /// </summary>
     public CircuitBreakerTripNotice? ObserveCoreGuardProcessKill(ProcessInspectionInfo killedProc, ProcessEnforcementDecision decision)
     {
@@ -282,14 +324,28 @@ public sealed class BootHealthCircuitBreaker(ILogger<BootHealthCircuitBreaker> l
             return null;
         }
 
-        var path = killedProc.ExecutablePath is { Length: > 0 } ep ? AppGroupKeyBuilder.NormalizePath(ep) : string.Empty;
-        var procToken = Path.GetFileNameWithoutExtension(killedProc.ProcessName ?? string.Empty);
-        var isSystemOrWindowsApp =
-            path.Contains(@"\Windows\SystemApps\", StringComparison.OrdinalIgnoreCase) ||
-            path.Contains(@"\Program Files\WindowsApps\", StringComparison.OrdinalIgnoreCase) ||
-            WatchedShellProcessNames.Contains(procToken);
+        if (killedProc.PathResolutionFailed || string.IsNullOrWhiteSpace(killedProc.ExecutablePath))
+        {
+            return null;
+        }
 
-        if (!isSystemOrWindowsApp)
+        var path = AppGroupKeyBuilder.NormalizePath(killedProc.ExecutablePath);
+        var procToken = Path.GetFileNameWithoutExtension(killedProc.ProcessName ?? string.Empty);
+
+        // Must be verified valid Microsoft signature AND on canonical OS-drive %SystemRoot% / %ProgramFiles%\WindowsApps!
+        if (killedProc.EffectiveSignatureStatus != SignatureVerificationStatus.Valid ||
+            !ProcessPolicyEvaluator.IsMicrosoftSigner(killedProc.AuthenticodeSigner))
+        {
+            return null;
+        }
+
+        var isCanonicalSystemApp =
+            ProcessPolicyEvaluator.IsWindowsSystemExecutablePath(path) &&
+            (path.Contains(@"\SystemApps\", StringComparison.OrdinalIgnoreCase) ||
+             WatchedShellProcessNames.Contains(procToken));
+        var isCanonicalWindowsApp = ProcessPolicyEvaluator.IsCanonicalWindowsAppsPath(path);
+
+        if (!isCanonicalSystemApp && !isCanonicalWindowsApp)
         {
             return null;
         }
@@ -300,7 +356,7 @@ public sealed class BootHealthCircuitBreaker(ILogger<BootHealthCircuitBreaker> l
             _isTripped = true;
             _tripReason = reason;
             logger.LogError("BOOT HEALTH CIRCUIT BREAKER TRIPPED: {Reason}", reason);
-            return new CircuitBreakerTripNotice(reason, [string.IsNullOrWhiteSpace(path) ? (killedProc.ProcessName ?? "unknown") : path]);
+            return new CircuitBreakerTripNotice(reason, [path]);
         }
     }
 }

@@ -120,13 +120,20 @@ public sealed class SystemMachineBaselineBuilder(
                 SignatureStatus: sig.Status);
 
             var groupKey = AppGroupKeyBuilder.ComputeGroupKey(probeInfo);
-            if (groupKey.StartsWith("binary:", StringComparison.OrdinalIgnoreCase))
+            var folderCandidateUserWritableUnsigned =
+                groupKey.StartsWith("folder:", StringComparison.OrdinalIgnoreCase) &&
+                sig.Status != SignatureVerificationStatus.Valid &&
+                AppGroupKeyBuilder.IsUserWritableInstallFolder(groupKey["folder:".Length..]);
+
+            if (groupKey.StartsWith("binary:", StringComparison.OrdinalIgnoreCase) || folderCandidateUserWritableUnsigned)
             {
                 var computedSha256 = TryComputeSha256(exePath);
                 if (!string.IsNullOrWhiteSpace(computedSha256))
                 {
                     probeInfo = probeInfo with { Sha256Hash = computedSha256 };
-                    groupKey = AppGroupKeyBuilder.ComputeGroupKey(probeInfo);
+                    groupKey = folderCandidateUserWritableUnsigned
+                        ? $"binary:{computedSha256}"
+                        : AppGroupKeyBuilder.ComputeGroupKey(probeInfo);
                 }
             }
 
@@ -135,12 +142,19 @@ public sealed class SystemMachineBaselineBuilder(
                 return;
             }
 
-            var (scope, value) = DeriveSuggestedTrustRule(groupKey, probeInfo, signerCn, pfn);
+            var derived = DeriveSuggestedTrustRule(groupKey, probeInfo, signerCn, pfn);
+            if (derived is null)
+            {
+                return;
+            }
+
+            var (scope, value) = derived.Value;
             var canonicalKey = new AppTrustRule
             {
                 Scope = scope,
                 Value = value,
-                DisplayName = procName
+                DisplayName = procName,
+                PinnedSignerCn = scope == AppTrustScope.InstallFolder && sig.Status == SignatureVerificationStatus.Valid ? signerCn : null
             }.CanonicalKey;
 
             var alreadyTrusted = existingTrustKeys.Contains(canonicalKey) ||
@@ -378,7 +392,7 @@ public sealed class SystemMachineBaselineBuilder(
             ScannedAtUtc: DateTimeOffset.UtcNow);
     }
 
-    private static (AppTrustScope Scope, string Value) DeriveSuggestedTrustRule(
+    private static (AppTrustScope Scope, string Value)? DeriveSuggestedTrustRule(
         string groupKey,
         ProcessInspectionInfo info,
         string? signerCn,
@@ -392,7 +406,9 @@ public sealed class SystemMachineBaselineBuilder(
         if (groupKey.StartsWith("folder:", StringComparison.OrdinalIgnoreCase))
         {
             var folder = groupKey["folder:".Length..];
-            if (AppGroupKeyBuilder.IsSafeInstallFolderRuleValue(folder))
+            if (AppGroupKeyBuilder.IsSafeInstallFolderRuleValue(folder) &&
+                !(info.EffectiveSignatureStatus != SignatureVerificationStatus.Valid &&
+                  AppGroupKeyBuilder.IsUserWritableInstallFolder(folder)))
             {
                 return (AppTrustScope.InstallFolder, folder);
             }
@@ -405,13 +421,14 @@ public sealed class SystemMachineBaselineBuilder(
             return (AppTrustScope.PublisherAndProduct, $"{signerCn}|{info.ProductName.Trim()}");
         }
 
-        if (!string.IsNullOrWhiteSpace(info.Sha256Hash))
+        if (!string.IsNullOrWhiteSpace(info.Sha256Hash) &&
+            AppGroupKeyBuilder.IsValidExactBinaryHashValue(info.Sha256Hash))
         {
             return (AppTrustScope.ExactBinaryHash, info.Sha256Hash.Trim().ToLowerInvariant());
         }
 
-        var path = info.ExecutablePath is { Length: > 0 } ep ? AppGroupKeyBuilder.NormalizePath(ep).ToLowerInvariant() : string.Empty;
-        return (AppTrustScope.ExactBinaryHash, $"path:{path}");
+        // Never fall back to binary:path: — fail closed when cryptographic identity cannot be computed.
+        return null;
     }
 
     private static string? TryComputeSha256(string exePath)

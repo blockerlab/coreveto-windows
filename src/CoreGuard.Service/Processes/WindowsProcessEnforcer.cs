@@ -18,21 +18,25 @@ public sealed record ProcessEnforcementBatchResult(
     List<PendingNewAppCandidate> PendingNewApps,
     List<BlockedOrQuarantinedAppEntry> InboxEntries,
     List<int> IoErrorRetryPids,
-    CircuitBreakerTripNotice? CircuitBreakerTrip);
+    CircuitBreakerTripNotice? CircuitBreakerTrip,
+    List<AppTrustRule>? AutoDiscoveredRules = null,
+    List<AppTrustRule>? StrictAutoLearnRules = null);
 
 /// <summary>
 /// Scans running Windows processes (via real-time ETW triggers and a 1s sweep), captures ParentProcessId
 /// before short-lived parents exit, inspects PE VersionInfo, 4-state Authenticode/Catalog/MSIX signatures,
-/// Mark-of-the-Web (:Zone.Identifier), volume drive types, and loaded browser/WebView modules,
-/// enforces the unified Tier 0-6 policy with BootHealthCircuitBreaker safety, and routes blocks &amp;
-/// AuditLearning dry-run hits into the unified Inbox.
+/// Mark-of-the-Web (:Zone.Identifier), Hybrid MFT-USN pre-baseline identity, WoW64-aware PEB CommandLine +
+/// CurrentDirectory, Safe Self-Update, Scoped Installer Inheritance, Hardened Install Window, bounded
+/// NtSuspendProcess on unknown post-watermark binaries, and side-by-side DLL sideloads.
 /// </summary>
 public sealed class WindowsProcessEnforcer(
     ILogger<WindowsProcessEnforcer> logger,
     AuthenticodeVerifier authenticodeVerifier,
     ProcessArtifactInspector artifactInspector,
     ProcessOriginInspector originInspector,
-    BootHealthCircuitBreaker circuitBreaker)
+    BootHealthCircuitBreaker circuitBreaker,
+    NtfsUsnOriginTracker usnOriginTracker,
+    ScopedInstallerTracker scopedInstallerTracker)
 {
     private sealed record CachedVersionInfo(
         string? FileDescription,
@@ -43,19 +47,43 @@ public sealed class WindowsProcessEnforcer(
     private sealed record CachedPidIdentity(
         string GroupKey,
         string DisplayName,
+        string? ExecutablePath,
+        string? SignerCn,
+        string? ProductName,
+        bool IsTrustedSignedApp,
         long CapturedTickMs);
+
+    private readonly record struct FinalPathResolution(
+        string Path,
+        bool PathResolutionFailed,
+        NtfsFileIdentity? FileIdentity,
+        bool HasExternalHardlink,
+        IReadOnlyList<string>? HardlinkPaths);
+
+    private readonly record struct PebProcessParameters(
+        string? CommandLine,
+        string? CurrentDirectory);
 
     private static readonly ConcurrentDictionary<int, byte> ServiceOwnedChildPids = new();
     private static readonly ConcurrentDictionary<(string Path, DateTime LastWriteUtc), CachedVersionInfo> VersionInfoCache = new();
     private static readonly ConcurrentDictionary<(string Path, DateTime LastWriteUtc, long Length), string> Sha256Cache = new();
     private const long MaxHashableFileBytes = 250L * 1024 * 1024;
+    private const int ErrorAccessDenied = 5;
+    private const int ErrorSharingViolation = 32;
+    private const int ErrorLockViolation = 33;
     private const int ErrorInsufficientBuffer = 122;
     private const int MaxCommandLineReadBytes = 32_768;
+    private const int ProcessBasicInformationClass = 0;
+    private const int ProcessWow64InformationClass = 26;
+    private const int MaxBoundedSuspendTimeoutMs = 500;
 
     private readonly ConcurrentDictionary<int, int> _parentPidByPid = new();
-    private readonly ConcurrentDictionary<int, CachedPidIdentity> _pidIdentityCache = new();
+    private readonly ConcurrentDictionary<int, long> _liveCreateTimeTicksByPid = new();
+    private readonly ConcurrentDictionary<int, (long CreateTimeTicks, long ExitedFileTimeUtc, long ExitedTickMs)> _recentExitedCreateTimeByPid = new();
+    private readonly ConcurrentDictionary<(int Pid, long CreateTimeTicks), CachedPidIdentity> _pidIdentityCache = new();
     private readonly ConcurrentDictionary<int, long> _ioErrorRetriedPids = new();
     private readonly ConcurrentDictionary<(int Pid, string GroupKey), long> _recentDryRunAuditTick = new();
+    private readonly ConcurrentDictionary<string, byte> _autoLearnedRuleKeys = new(StringComparer.OrdinalIgnoreCase);
 
     public static void RegisterServiceOwnedPid(int pid) => ServiceOwnedChildPids[pid] = 1;
     public static void UnregisterServiceOwnedPid(int pid) => ServiceOwnedChildPids.TryRemove(pid, out _);
@@ -77,6 +105,14 @@ public sealed class WindowsProcessEnforcer(
     {
         _parentPidByPid.TryRemove(pid, out _);
         _ioErrorRetriedPids.TryRemove(pid, out _);
+        if (_liveCreateTimeTicksByPid.TryRemove(pid, out var createTicks))
+        {
+            _pidIdentityCache.TryRemove((pid, createTicks), out _);
+            var nowUtc = DateTimeOffset.UtcNow;
+            _recentExitedCreateTimeByPid[pid] = (createTicks, nowUtc.ToFileTime(), Environment.TickCount64);
+            scopedInstallerTracker.RecordProcessStop(pid, createTicks, nowUtc);
+        }
+
         circuitBreaker.ObserveProcessExit(pid);
     }
 
@@ -90,6 +126,8 @@ public sealed class WindowsProcessEnforcer(
         var pendingNewApps = new List<PendingNewAppCandidate>();
         var inboxEntries = new List<BlockedOrQuarantinedAppEntry>();
         var ioErrorRetryPids = new List<int>();
+        var autoDiscoveredRules = new List<AppTrustRule>();
+        var strictAutoLearnRules = new List<AppTrustRule>();
         CircuitBreakerTripNotice? tripNotice = null;
         var currentPid = Environment.ProcessId;
         var utcNow = DateTimeOffset.UtcNow;
@@ -105,7 +143,7 @@ public sealed class WindowsProcessEnforcer(
         catch (Exception ex)
         {
             logger.LogDebug(ex, "Process.GetProcesses failed.");
-            return new ProcessEnforcementBatchResult(events, pendingNewApps, inboxEntries, ioErrorRetryPids, tripNotice);
+            return new ProcessEnforcementBatchResult(events, pendingNewApps, inboxEntries, ioErrorRetryPids, tripNotice, autoDiscoveredRules, strictAutoLearnRules);
         }
 
         var livePids = new HashSet<int>(processes.Length);
@@ -127,37 +165,26 @@ public sealed class WindowsProcessEnforcer(
                     continue;
                 }
 
-                try
-                {
-                    var shellTrip = circuitBreaker.ObserveProcessStart(proc.Id, proc.ProcessName, utcNow);
-                    if (shellTrip is not null)
-                    {
-                        tripNotice ??= shellTrip;
-                        demoteTier6 = true;
-                    }
-                }
-                catch
-                {
-                    // Process exited during snapshot iteration.
-                }
-
                 EvaluateAndEnforceProcess(
                     proc,
                     config,
                     localNow,
                     utcNow,
                     remoteUnmanagedBrowserTokens,
-                    demoteTier6,
+                    ref demoteTier6,
                     isRetryAttempt: false,
+                    allowBoundedSuspend: false,
                     events,
                     pendingNewApps,
                     inboxEntries,
                     ioErrorRetryPids,
+                    autoDiscoveredRules,
+                    strictAutoLearnRules,
                     ref tripNotice);
             }
         }
 
-        return new ProcessEnforcementBatchResult(events, pendingNewApps, inboxEntries, ioErrorRetryPids, tripNotice);
+        return new ProcessEnforcementBatchResult(events, pendingNewApps, inboxEntries, ioErrorRetryPids, tripNotice, autoDiscoveredRules, strictAutoLearnRules);
     }
 
     public ProcessEnforcementBatchResult EnforceSinglePid(
@@ -173,6 +200,8 @@ public sealed class WindowsProcessEnforcer(
         var pendingNewApps = new List<PendingNewAppCandidate>();
         var inboxEntries = new List<BlockedOrQuarantinedAppEntry>();
         var ioErrorRetryPids = new List<int>();
+        var autoDiscoveredRules = new List<AppTrustRule>();
+        var strictAutoLearnRules = new List<AppTrustRule>();
         CircuitBreakerTripNotice? tripNotice = null;
         var currentPid = Environment.ProcessId;
         var utcNow = DateTimeOffset.UtcNow;
@@ -185,34 +214,27 @@ public sealed class WindowsProcessEnforcer(
 
         if (pid <= 4 || pid == currentPid || ServiceOwnedChildPids.ContainsKey(pid) || IsServiceChildProcess(pid, currentPid))
         {
-            return new ProcessEnforcementBatchResult(events, pendingNewApps, inboxEntries, ioErrorRetryPids, tripNotice);
+            return new ProcessEnforcementBatchResult(events, pendingNewApps, inboxEntries, ioErrorRetryPids, tripNotice, autoDiscoveredRules, strictAutoLearnRules);
         }
 
         try
         {
             using var proc = Process.GetProcessById(pid);
-            if (!isRetryAttempt)
-            {
-                var shellTrip = circuitBreaker.ObserveProcessStart(pid, proc.ProcessName, utcNow);
-                if (shellTrip is not null)
-                {
-                    tripNotice = shellTrip;
-                    demoteTier6 = true;
-                }
-            }
-
             EvaluateAndEnforceProcess(
                 proc,
                 config,
                 localNow,
                 utcNow,
                 remoteUnmanagedBrowserTokens,
-                demoteTier6,
+                ref demoteTier6,
                 isRetryAttempt,
+                allowBoundedSuspend: !isRetryAttempt && !demoteTier6,
                 events,
                 pendingNewApps,
                 inboxEntries,
                 ioErrorRetryPids,
+                autoDiscoveredRules,
+                strictAutoLearnRules,
                 ref tripNotice);
         }
         catch (Exception)
@@ -220,7 +242,164 @@ public sealed class WindowsProcessEnforcer(
             // Short-lived process exited before evaluation.
         }
 
-        return new ProcessEnforcementBatchResult(events, pendingNewApps, inboxEntries, ioErrorRetryPids, tripNotice);
+        return new ProcessEnforcementBatchResult(events, pendingNewApps, inboxEntries, ioErrorRetryPids, tripNotice, autoDiscoveredRules, strictAutoLearnRules);
+    }
+
+    /// <summary>
+    /// Bounded NtSuspendProcess guard (Decision 9): suspends ONLY unknown post-watermark non-Tier-0, non-PPL binaries
+    /// and script hosts during ETW inspection, with guaranteed try/finally NtResumeProcess and a 500ms hard watchdog timer.
+    /// </summary>
+    private sealed class BoundedProcessSuspendGuard : IDisposable
+    {
+        private readonly object _sync = new();
+        private readonly Microsoft.Win32.SafeHandles.SafeFileHandle? _handle;
+        private readonly Timer? _watchdogTimer;
+        private int _resumedOrKilled;
+        private bool _disposed;
+
+        private BoundedProcessSuspendGuard(Microsoft.Win32.SafeHandles.SafeFileHandle? handle, Timer? watchdogTimer)
+        {
+            _handle = handle;
+            _watchdogTimer = watchdogTimer;
+            if (handle is null)
+            {
+                _resumedOrKilled = 1;
+            }
+        }
+
+        public static BoundedProcessSuspendGuard TrySuspendIfEligible(
+            int pid,
+            string? processName,
+            string? rawImagePath,
+            NtfsFileIdentity? fastIdentity,
+            PolicyConfiguration config,
+            NtfsUsnOriginTracker usnTracker)
+        {
+            if (!OperatingSystem.IsWindows() || pid <= 4 || string.IsNullOrWhiteSpace(processName))
+            {
+                return new BoundedProcessSuspendGuard(null, null);
+            }
+
+            var protecting = config.AppBlocker.EffectiveProtectionMode != AppProtectionMode.Off ||
+                             config.AppBlocker.EffectiveUnsignedGuardMode == GuardEnforcementMode.Enforce ||
+                             config.AppBlocker.EffectiveNewAppGuardEnforcementMode == GuardEnforcementMode.Enforce;
+            if (!protecting)
+            {
+                return new BoundedProcessSuspendGuard(null, null);
+            }
+
+            var procToken = PolicyConfiguration.CanonicalAppToken(processName);
+            if (procToken.StartsWith("coreguard", StringComparison.OrdinalIgnoreCase) ||
+                PolicyConfiguration.IsProtectedFromBlocking(procToken))
+            {
+                // Only skip bounded suspend for Tier 0 protected tokens when their image path is genuinely in an
+                // authentic protected OS / CoreGuard / Defender location — never for malware named svchost.exe in Downloads!
+                if (string.IsNullOrWhiteSpace(rawImagePath) || IsAuthenticTier0PathForSuspendSkip(rawImagePath))
+                {
+                    return new BoundedProcessSuspendGuard(null, null);
+                }
+            }
+
+            var isScriptHost = ScriptAndLolBinInspector.IsScriptHostOrLolBin(processName);
+            if (!isScriptHost)
+            {
+                // Never suspend authentic %SystemRoot% binaries or known pre-baseline binaries.
+                if (!string.IsNullOrWhiteSpace(rawImagePath) &&
+                    ProcessPolicyEvaluator.IsWindowsSystemExecutablePath(rawImagePath))
+                {
+                    return new BoundedProcessSuspendGuard(null, null);
+                }
+
+                if (usnTracker.IsKnownPreBaselineFastPath(rawImagePath, fastIdentity))
+                {
+                    return new BoundedProcessSuspendGuard(null, null);
+                }
+            }
+
+            Microsoft.Win32.SafeHandles.SafeFileHandle? suspendHandle = null;
+            var suspended = false;
+            try
+            {
+                suspendHandle = PInvoke.OpenProcess_SafeHandle(
+                    PROCESS_ACCESS_RIGHTS.PROCESS_SUSPEND_RESUME,
+                    false,
+                    (uint)pid);
+                if (suspendHandle is null || suspendHandle.IsInvalid)
+                {
+                    suspendHandle?.Dispose();
+                    return new BoundedProcessSuspendGuard(null, null);
+                }
+
+                if (NtSuspendProcess(suspendHandle.DangerousGetHandle()) != 0)
+                {
+                    suspendHandle.Dispose();
+                    return new BoundedProcessSuspendGuard(null, null);
+                }
+
+                suspended = true;
+                BoundedProcessSuspendGuard? guard = null;
+                var timer = new Timer(_ => guard?.ResumeIfNeeded(), null, Timeout.Infinite, Timeout.Infinite);
+                guard = new BoundedProcessSuspendGuard(suspendHandle, timer);
+                timer.Change(MaxBoundedSuspendTimeoutMs, Timeout.Infinite);
+                return guard;
+            }
+            catch
+            {
+                if (suspended && suspendHandle is not null && !suspendHandle.IsInvalid)
+                {
+                    try { _ = NtResumeProcess(suspendHandle.DangerousGetHandle()); } catch { /* best effort */ }
+                }
+
+                suspendHandle?.Dispose();
+                return new BoundedProcessSuspendGuard(null, null);
+            }
+        }
+
+        public void MarkTerminated() => Interlocked.Exchange(ref _resumedOrKilled, 1);
+
+        public void ResumeIfNeeded()
+        {
+            if (Interlocked.Exchange(ref _resumedOrKilled, 1) != 0)
+            {
+                return;
+            }
+
+            lock (_sync)
+            {
+                if (_disposed || _handle is null || _handle.IsInvalid)
+                {
+                    return;
+                }
+
+                try
+                {
+                    _ = NtResumeProcess(_handle.DangerousGetHandle());
+                }
+                catch
+                {
+                    // Process exited.
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            try
+            {
+                _watchdogTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+            }
+            catch { /* ignore */ }
+
+            ResumeIfNeeded();
+
+            lock (_sync)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                _watchdogTimer?.Dispose();
+                _handle?.Dispose();
+            }
+        }
     }
 
     private void EvaluateAndEnforceProcess(
@@ -229,206 +408,370 @@ public sealed class WindowsProcessEnforcer(
         DateTimeOffset localNow,
         DateTimeOffset utcNow,
         IReadOnlySet<string>? remoteUnmanagedBrowserTokens,
-        bool demoteTier6,
+        ref bool demoteTier6,
         bool isRetryAttempt,
+        bool allowBoundedSuspend,
         List<BlockedEventRecord> events,
         List<PendingNewAppCandidate> pendingNewAppCandidates,
         List<BlockedOrQuarantinedAppEntry> inboxEntries,
         List<int> ioErrorRetryPids,
+        List<AppTrustRule> autoDiscoveredRules,
+        List<AppTrustRule> strictAutoLearnRules,
         ref CircuitBreakerTripNotice? tripNotice)
     {
-        var info = InspectProcess(proc, config, out var lastWriteUtc, out var ioPath, out var sigError, out var sigSource);
-        if (info is null)
+        // Fast pre-check for Decision 9 bounded NtSuspendProcess on ETW ProcessStart.
+        string? preName = null;
+        string? prePath = null;
+        FinalPathResolution? preResolved = null;
+        BoundedProcessSuspendGuard? suspendGuard = null;
+        try
         {
-            return;
-        }
-
-        // Handle IndeterminateIoError: NEVER kill, log diagnostic warning, and schedule at most 1 async retry.
-        if (info.EffectiveSignatureStatus == SignatureVerificationStatus.IndeterminateIoError)
-        {
-            if (!isRetryAttempt && _ioErrorRetriedPids.TryAdd(proc.Id, Environment.TickCount64))
+            if (allowBoundedSuspend)
             {
-                logger.LogWarning(
-                    "Signature verification returned IndeterminateIoError (hr=0x{Hr:X8}, src={Src}) for PID={Pid} ({Name}) at {Path}; sparing process and scheduling 1 async retry.",
-                    sigError, sigSource ?? "unknown", proc.Id, info.ProcessName, info.ExecutablePath ?? "(unknown)");
-                ioErrorRetryPids.Add(proc.Id);
-            }
-            else
-            {
-                logger.LogDebug(
-                    "Signature verification still IndeterminateIoError for PID={Pid} ({Name}); continuing without killing.",
-                    proc.Id, info.ProcessName);
-            }
-        }
-
-        var groupKey = AppGroupKeyBuilder.ComputeGroupKey(info);
-        var displayName = AppGroupKeyBuilder.ResolveFriendlyDisplayName(info);
-        _pidIdentityCache[proc.Id] = new CachedPidIdentity(groupKey, displayName, Environment.TickCount64);
-
-        var decision = ProcessPolicyEvaluator.Evaluate(
-            info,
-            config,
-            localNow,
-            remoteUnmanagedBrowserTokens,
-            tier6DemotedToAudit: demoteTier6);
-
-        if (!decision.ShouldTerminate && !decision.ShouldRecordInInbox)
-        {
-            return;
-        }
-
-        // Enrich SHA-256 on-demand when recording into Inbox or killing so binary:<sha256> grouping is exact.
-        var enrichedInfo = info;
-        if (string.IsNullOrWhiteSpace(enrichedInfo.Sha256Hash) &&
-            !string.IsNullOrWhiteSpace(ioPath) &&
-            !string.IsNullOrWhiteSpace(enrichedInfo.ExecutablePath) &&
-            lastWriteUtc != default)
-        {
-            var computedHash = TryComputeCachedSha256(ioPath, enrichedInfo.ExecutablePath, lastWriteUtc);
-            if (!string.IsNullOrWhiteSpace(computedHash))
-            {
-                enrichedInfo = enrichedInfo with { Sha256Hash = computedHash };
-                groupKey = AppGroupKeyBuilder.ComputeGroupKey(enrichedInfo);
-                _pidIdentityCache[proc.Id] = new CachedPidIdentity(groupKey, displayName, Environment.TickCount64);
-            }
-        }
-
-        string? parentDisplayName = null;
-        if (enrichedInfo.ParentProcessId is { } parentPid &&
-            _pidIdentityCache.TryGetValue(parentPid, out var parentIdentity))
-        {
-            parentDisplayName = parentIdentity.DisplayName;
-        }
-
-        if (decision.ShouldRecordInInbox)
-        {
-            var shouldEmitInbox = true;
-            if (decision.IsDryRunAudit)
-            {
-                var throttleKey = (proc.Id, groupKey);
-                var nowTick = Environment.TickCount64;
-                if (_recentDryRunAuditTick.TryGetValue(throttleKey, out var prevTick) &&
-                    nowTick - prevTick < 300_000)
+                try { preName = proc.ProcessName; } catch { return; }
+                prePath = TryQueryProcessImagePath(proc.Id);
+                if (!string.IsNullOrWhiteSpace(prePath))
                 {
-                    shouldEmitInbox = false;
+                    preResolved = TryResolveFinalPath(prePath);
+                }
+
+                suspendGuard = BoundedProcessSuspendGuard.TrySuspendIfEligible(
+                    proc.Id,
+                    preName,
+                    preResolved?.Path ?? prePath,
+                    preResolved?.FileIdentity,
+                    config,
+                    usnOriginTracker);
+            }
+
+            var info = InspectProcess(
+                proc,
+                config,
+                localNow,
+                utcNow,
+                preName,
+                preResolved,
+                out var createTimeTicks,
+                out var lastWriteUtc,
+                out var ioPath,
+                out var sigError,
+                out var sigSource,
+                out var fileIdentity,
+                out var autoRegisterInstallerChild);
+            if (info is null)
+            {
+                return;
+            }
+
+            if (!isRetryAttempt && !info.PathResolutionFailed)
+            {
+                var shellTrip = circuitBreaker.ObserveProcessStart(
+                    proc.Id,
+                    info.ProcessName,
+                    utcNow,
+                    info.ExecutablePath,
+                    info.EffectiveSignatureStatus,
+                    info.AuthenticodeSigner);
+                if (shellTrip is not null)
+                {
+                    tripNotice ??= shellTrip;
+                    demoteTier6 = true;
+                }
+            }
+
+            // Handle IndeterminateIoError: NEVER kill, log diagnostic warning, and schedule at most 1 async retry.
+            if (info.EffectiveSignatureStatus == SignatureVerificationStatus.IndeterminateIoError)
+            {
+                if (!isRetryAttempt && _ioErrorRetriedPids.TryAdd(proc.Id, Environment.TickCount64))
+                {
+                    logger.LogWarning(
+                        "Signature verification returned IndeterminateIoError (hr=0x{Hr:X8}, src={Src}) for PID={Pid} ({Name}) at {Path}; sparing process and scheduling 1 async retry.",
+                        sigError, sigSource ?? "unknown", proc.Id, info.ProcessName, info.ExecutablePath ?? "(unknown)");
+                    ioErrorRetryPids.Add(proc.Id);
                 }
                 else
                 {
-                    _recentDryRunAuditTick[throttleKey] = nowTick;
+                    logger.LogDebug(
+                        "Signature verification still IndeterminateIoError for PID={Pid} ({Name}); continuing without killing.",
+                        proc.Id, info.ProcessName);
                 }
             }
 
-            if (shouldEmitInbox)
-            {
-                var signerCn = AppGroupKeyBuilder.ExtractSignerCommonName(enrichedInfo.AuthenticodeSigner);
-                var installRoot = AppGroupKeyBuilder.TryGetDedicatedInstallFolderRoot(enrichedInfo.ExecutablePath);
-                var canTrustFolder = !string.IsNullOrWhiteSpace(installRoot) &&
-                                     AppGroupKeyBuilder.IsSafeInstallFolderRuleValue(installRoot);
-                var shadowWarning = decision.IsReversibleViaAllow
-                    ? ProcessPolicyEvaluator.DetectTier3ShadowingWarning(enrichedInfo, config, localNow)
-                    : null;
+            var groupKey = AppGroupKeyBuilder.ComputeGroupKey(info);
+            var displayName = AppGroupKeyBuilder.ResolveFriendlyDisplayName(info);
+            var signerCnForCache = info.EffectiveSignatureStatus == SignatureVerificationStatus.Valid
+                ? AppGroupKeyBuilder.ExtractSignerCommonName(info.AuthenticodeSigner)
+                : null;
 
-                inboxEntries.Add(new BlockedOrQuarantinedAppEntry
-                {
-                    GroupKey = groupKey,
-                    DisplayName = displayName,
-                    MatchedRule = decision.MatchedRule,
-                    RuleBadge = decision.RuleBadge ?? decision.MatchedRule.ToString(),
-                    RuleExplanation = decision.Reason ?? "Matched CoreGuard policy.",
-                    WasDryRunAudit = decision.IsDryRunAudit,
-                    IsReversibleViaAllow = decision.IsReversibleViaAllow,
-                    DeepLinkSection = decision.DeepLinkSection,
-                    SampleExecutablePath = enrichedInfo.ExecutablePath ?? enrichedInfo.ProcessName,
-                    ParentAppGroupKey = enrichedInfo.ParentAppGroupKey,
-                    ParentDisplayName = parentDisplayName,
-                    SignerCn = signerCn,
-                    ProductName = enrichedInfo.ProductName?.Trim(),
-                    PackageFamilyName = AppGroupKeyBuilder.TryResolvePackageFamilyName(enrichedInfo.PackageFamilyName, enrichedInfo.ExecutablePath),
-                    SignatureStatus = enrichedInfo.EffectiveSignatureStatus,
-                    MotwZoneId = enrichedInfo.MotwZoneId,
-                    MotwHostUrl = enrichedInfo.MotwHostUrl,
-                    Sha256Hash = enrichedInfo.Sha256Hash,
-                    HitCount = 1,
-                    FirstSeenUtc = utcNow,
-                    LastSeenUtc = utcNow,
-                    ReadyToAllowAtUtc = utcNow,
-                    CanTrustInstallFolder = canTrustFolder,
-                    InstallFolderRoot = canTrustFolder ? installRoot : null,
-                    RequiresMegaPublisherWarning = AppGroupKeyBuilder.IsMegaPublisher(signerCn),
-                    ShadowedByExplicitRuleWarning = shadowWarning
-                });
-            }
-        }
-
-        if (!decision.ShouldTerminate)
-        {
-            if (decision.IsDryRunAudit)
-            {
-                logger.LogInformation("AuditLearning dry-run hit PID={Pid} ({Name}) [{GroupKey}]: {Reason}",
-                    proc.Id, enrichedInfo.ProcessName, groupKey, decision.Reason);
-            }
-
-            return;
-        }
-
-        if (decision.ShouldQueuePendingApproval)
-        {
-            var token = PolicyConfiguration.CanonicalAppToken(enrichedInfo.ProcessName);
-            if (!string.IsNullOrEmpty(token))
-            {
-                pendingNewAppCandidates.Add(new PendingNewAppCandidate(
-                    token,
-                    enrichedInfo.ProcessName,
-                    enrichedInfo.ExecutablePath ?? enrichedInfo.ProcessName));
-            }
-        }
-
-        try
-        {
-            proc.Kill(entireProcessTree: true);
-            var record = new BlockedEventRecord(
-                Guid.NewGuid(),
+            var decision = ProcessPolicyEvaluator.Evaluate(
+                info,
+                config,
                 localNow,
-                decision.EventKind,
-                enrichedInfo.ProcessName,
-                decision.Reason ?? "Terminated by CoreGuard Process Enforcer.");
-            events.Add(record);
-            logger.LogInformation("Terminated process tree PID={Pid} ({Name}) [{Rule}]: {Reason}",
-                proc.Id, enrichedInfo.ProcessName, decision.MatchedRule, record.Reason);
+                remoteUnmanagedBrowserTokens,
+                tier6DemotedToAudit: demoteTier6);
 
-            var killTrip = circuitBreaker.ObserveCoreGuardProcessKill(enrichedInfo, decision);
-            if (killTrip is not null)
+            var isTrustedSignedApp = !decision.ShouldTerminate &&
+                                     info.EffectiveSignatureStatus == SignatureVerificationStatus.Valid &&
+                                     !string.IsNullOrWhiteSpace(signerCnForCache) &&
+                                     (info.IsPreBaselineVerified || info.IsSafeSelfUpdate || decision.MatchedRule is ProcessRuleId.Tier5UnifiedTrustAllowlist or ProcessRuleId.Tier0OsSafetyWall);
+
+            if (createTimeTicks > 0)
             {
-                tripNotice ??= killTrip;
+                _liveCreateTimeTicksByPid[proc.Id] = createTimeTicks;
+                _pidIdentityCache[(proc.Id, createTimeTicks)] = new CachedPidIdentity(
+                    groupKey,
+                    displayName,
+                    info.ExecutablePath,
+                    signerCnForCache,
+                    info.ProductName?.Trim(),
+                    isTrustedSignedApp,
+                    Environment.TickCount64);
+            }
+
+            if (!decision.ShouldTerminate)
+            {
+                // Release bounded suspend immediately once allowed!
+                suspendGuard?.ResumeIfNeeded();
+
+                if (info.IsPreBaselineVerified)
+                {
+                    usnOriginTracker.RecordVerifiedPreBaselineLaunch(info, fileIdentity);
+
+                    // Strict Lockdown Auto-Learn (Decision 8): silently promote ONLY pre-existing verified apps!
+                    if (config.AppBlocker.EffectiveProtectionMode == AppProtectionMode.StrictLockdown &&
+                        config.AppBlocker.StrictAutoLearn.IsActive &&
+                        !config.AppBlocker.StrictAutoLearn.IsPromotedToFullStrict &&
+                        !string.IsNullOrWhiteSpace(info.ExecutablePath) &&
+                        decision.MatchedRule != ProcessRuleId.Tier0OsSafetyWall &&
+                        decision.MatchedRule != ProcessRuleId.Tier5UnifiedTrustAllowlist &&
+                        _autoLearnedRuleKeys.TryAdd(groupKey, 1))
+                    {
+                        var rule = usnOriginTracker.BuildScopedTrustRuleForInstalledExecutable(
+                            info.ExecutablePath,
+                            fileIdentity is { HasUsn: true } fi ? fi.FileUsn : null,
+                            fileIdentity?.VolumeUsnJournalId,
+                            utcNow);
+                        if (rule is not null)
+                        {
+                            strictAutoLearnRules.Add(rule);
+                        }
+                    }
+                }
+
+                // Scoped Installer Inheritance auto-registration (Decision 5)
+                if (autoRegisterInstallerChild &&
+                    !string.IsNullOrWhiteSpace(info.ExecutablePath) &&
+                    !ProcessPolicyEvaluator.IsHighRiskDropZonePath(info.ExecutablePath) &&
+                    !ProcessPolicyEvaluator.IsWindowsSystemExecutablePath(info.ExecutablePath) &&
+                    _autoLearnedRuleKeys.TryAdd("inst:" + groupKey, 1))
+                {
+                    var rule = usnOriginTracker.BuildScopedTrustRuleForInstalledExecutable(
+                        info.ExecutablePath,
+                        fileIdentity is { HasUsn: true } fi ? fi.FileUsn : null,
+                        fileIdentity?.VolumeUsnJournalId,
+                        utcNow);
+                    if (rule is not null)
+                    {
+                        autoDiscoveredRules.Add(rule);
+                    }
+                }
+            }
+
+            if (!decision.ShouldTerminate && !decision.ShouldRecordInInbox)
+            {
+                return;
+            }
+
+            // Enrich SHA-256 on-demand when recording into Inbox or killing so binary:<sha256> grouping is exact.
+            var enrichedInfo = info;
+            if (string.IsNullOrWhiteSpace(enrichedInfo.Sha256Hash) &&
+                !string.IsNullOrWhiteSpace(ioPath) &&
+                !string.IsNullOrWhiteSpace(enrichedInfo.ExecutablePath) &&
+                lastWriteUtc != default)
+            {
+                var computedHash = TryComputeCachedSha256(ioPath, enrichedInfo.ExecutablePath, lastWriteUtc);
+                if (!string.IsNullOrWhiteSpace(computedHash))
+                {
+                    enrichedInfo = enrichedInfo with { Sha256Hash = computedHash };
+                    groupKey = AppGroupKeyBuilder.ComputeGroupKey(enrichedInfo);
+                    if (createTimeTicks > 0)
+                    {
+                        _pidIdentityCache[(proc.Id, createTimeTicks)] = new CachedPidIdentity(
+                            groupKey,
+                            displayName,
+                            enrichedInfo.ExecutablePath,
+                            signerCnForCache,
+                            enrichedInfo.ProductName?.Trim(),
+                            isTrustedSignedApp,
+                            Environment.TickCount64);
+                    }
+                }
+            }
+
+            string? parentDisplayName = null;
+            if (enrichedInfo.ParentProcessId is { } parentPid &&
+                TryGetVerifiedParentIdentity(parentPid, createTimeTicks) is { } parentIdentity)
+            {
+                parentDisplayName = parentIdentity.DisplayName;
+            }
+
+            if (decision.ShouldRecordInInbox)
+            {
+                var shouldEmitInbox = true;
+                if (decision.IsDryRunAudit)
+                {
+                    var throttleKey = (proc.Id, groupKey);
+                    var nowTick = Environment.TickCount64;
+                    if (_recentDryRunAuditTick.TryGetValue(throttleKey, out var prevTick) &&
+                        nowTick - prevTick < 300_000)
+                    {
+                        shouldEmitInbox = false;
+                    }
+                    else
+                    {
+                        _recentDryRunAuditTick[throttleKey] = nowTick;
+                    }
+                }
+
+                if (shouldEmitInbox)
+                {
+                    var signerCn = AppGroupKeyBuilder.ExtractSignerCommonName(enrichedInfo.AuthenticodeSigner);
+                    var installRoot = AppGroupKeyBuilder.TryGetDedicatedInstallFolderRoot(enrichedInfo.ExecutablePath);
+                    var canTrustFolder = !string.IsNullOrWhiteSpace(installRoot) &&
+                                         AppGroupKeyBuilder.IsSafeInstallFolderRuleValue(installRoot) &&
+                                         !enrichedInfo.HasExternalHardlink &&
+                                         !enrichedInfo.PathResolutionFailed &&
+                                         !(enrichedInfo.EffectiveSignatureStatus != SignatureVerificationStatus.Valid &&
+                                           AppGroupKeyBuilder.IsUserWritableInstallFolder(installRoot));
+                    var shadowWarning = decision.IsReversibleViaAllow
+                        ? ProcessPolicyEvaluator.DetectTier3ShadowingWarning(enrichedInfo, config, localNow)
+                        : null;
+
+                    inboxEntries.Add(new BlockedOrQuarantinedAppEntry
+                    {
+                        GroupKey = groupKey,
+                        DisplayName = displayName,
+                        MatchedRule = decision.MatchedRule,
+                        RuleBadge = decision.RuleBadge ?? decision.MatchedRule.ToString(),
+                        RuleExplanation = decision.Reason ?? "Matched CoreGuard policy.",
+                        WasDryRunAudit = decision.IsDryRunAudit,
+                        IsReversibleViaAllow = decision.IsReversibleViaAllow,
+                        DeepLinkSection = decision.DeepLinkSection,
+                        SampleExecutablePath = enrichedInfo.ExecutablePath ?? enrichedInfo.ProcessName,
+                        ParentAppGroupKey = enrichedInfo.ParentAppGroupKey,
+                        ParentDisplayName = parentDisplayName,
+                        SignerCn = signerCn,
+                        ProductName = enrichedInfo.ProductName?.Trim(),
+                        PackageFamilyName = AppGroupKeyBuilder.TryResolvePackageFamilyName(enrichedInfo.PackageFamilyName, enrichedInfo.ExecutablePath),
+                        SignatureStatus = enrichedInfo.EffectiveSignatureStatus,
+                        MotwZoneId = enrichedInfo.MotwZoneId,
+                        MotwHostUrl = enrichedInfo.MotwHostUrl,
+                        Sha256Hash = enrichedInfo.Sha256Hash,
+                        HitCount = 1,
+                        FirstSeenUtc = utcNow,
+                        LastSeenUtc = utcNow,
+                        ReadyToAllowAtUtc = utcNow,
+                        CanTrustInstallFolder = canTrustFolder,
+                        InstallFolderRoot = canTrustFolder ? installRoot : null,
+                        RequiresMegaPublisherWarning = AppGroupKeyBuilder.IsMegaPublisher(signerCn),
+                        ShadowedByExplicitRuleWarning = shadowWarning
+                    });
+                }
+            }
+
+            if (!decision.ShouldTerminate)
+            {
+                if (decision.IsDryRunAudit)
+                {
+                    logger.LogInformation("AuditLearning dry-run hit PID={Pid} ({Name}) [{GroupKey}]: {Reason}",
+                        proc.Id, enrichedInfo.ProcessName, groupKey, decision.Reason);
+                }
+
+                return;
+            }
+
+            if (decision.ShouldQueuePendingApproval)
+            {
+                var token = PolicyConfiguration.CanonicalAppToken(enrichedInfo.ProcessName);
+                if (!string.IsNullOrEmpty(token))
+                {
+                    pendingNewAppCandidates.Add(new PendingNewAppCandidate(
+                        token,
+                        enrichedInfo.ProcessName,
+                        enrichedInfo.ExecutablePath ?? enrichedInfo.ProcessName));
+                }
+            }
+
+            try
+            {
+                proc.Kill(entireProcessTree: true);
+                suspendGuard?.MarkTerminated();
+                var record = new BlockedEventRecord(
+                    Guid.NewGuid(),
+                    localNow,
+                    decision.EventKind,
+                    enrichedInfo.ProcessName,
+                    decision.Reason ?? "Terminated by CoreGuard Process Enforcer.");
+                events.Add(record);
+                logger.LogInformation("Terminated process tree PID={Pid} ({Name}) [{Rule}]: {Reason}",
+                    proc.Id, enrichedInfo.ProcessName, decision.MatchedRule, record.Reason);
+
+                var killTrip = circuitBreaker.ObserveCoreGuardProcessKill(enrichedInfo, decision);
+                if (killTrip is not null)
+                {
+                    tripNotice ??= killTrip;
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(ex, "Could not terminate PID={Pid} ({Name}).", proc.Id, enrichedInfo.ProcessName);
             }
         }
-        catch (Exception ex)
+        finally
         {
-            logger.LogDebug(ex, "Could not terminate PID={Pid} ({Name}).", proc.Id, enrichedInfo.ProcessName);
+            // Guaranteed NtResumeProcess on every non-killed exit path (Decision 9).
+            suspendGuard?.Dispose();
         }
     }
 
     private ProcessInspectionInfo? InspectProcess(
         Process proc,
         PolicyConfiguration config,
+        DateTimeOffset localNow,
+        DateTimeOffset utcNow,
+        string? preQueriedName,
+        FinalPathResolution? preResolvedPath,
+        out long createTimeTicks,
         out DateTime lastWriteUtc,
         out string? ioPath,
         out int sigTrustError,
-        out string? sigSource)
+        out string? sigSource,
+        out NtfsFileIdentity? fileIdentity,
+        out bool autoRegisterInstallerChild)
     {
+        createTimeTicks = TryQueryProcessCreateTimeUtcTicks(proc.Id);
         lastWriteUtc = default;
         ioPath = null;
         sigTrustError = 0;
         sigSource = null;
+        fileIdentity = null;
+        autoRegisterInstallerChild = false;
 
         string name;
-        try
+        if (!string.IsNullOrWhiteSpace(preQueriedName))
         {
-            name = proc.ProcessName;
+            name = preQueriedName;
         }
-        catch (Exception)
+        else
         {
-            return null;
+            try
+            {
+                name = proc.ProcessName;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
         }
 
         int? parentPid = null;
@@ -442,17 +785,36 @@ public sealed class WindowsProcessEnforcer(
             _parentPidByPid[proc.Id] = queriedParent;
         }
 
+        long parentCreateTimeTicks = 0;
         string? parentAppGroupKey = null;
+        string? parentExecutablePath = null;
+        string? parentSignerCn = null;
+        string? parentProductName = null;
+        var parentIsTrustedSignedApp = false;
         if (parentPid is { } ppid)
         {
-            if (!_pidIdentityCache.TryGetValue(ppid, out var parentIdent))
+            parentCreateTimeTicks = TryQueryProcessCreateTimeUtcTicks(ppid);
+            if (parentCreateTimeTicks <= 0 &&
+                createTimeTicks > 0 &&
+                _recentExitedCreateTimeByPid.TryGetValue(ppid, out var exitedParent) &&
+                exitedParent.CreateTimeTicks > 0 &&
+                exitedParent.CreateTimeTicks <= createTimeTicks &&
+                createTimeTicks <= exitedParent.ExitedFileTimeUtc + TimeSpan.FromSeconds(2).Ticks)
             {
-                parentIdent = TryResolveRunningParentIdentity(ppid);
+                // Recover verified (ParentPid, ParentCreateTimeTicks) for short-lived installer parents that exited
+                // immediately after spawning their child, enabling ScopedInstallerTracker._recentParentMembers grace.
+                parentCreateTimeTicks = exitedParent.CreateTimeTicks;
             }
 
+            var parentIdent = TryGetVerifiedParentIdentity(ppid, createTimeTicks) ??
+                              TryResolveRunningParentIdentity(ppid, createTimeTicks);
             if (parentIdent is not null)
             {
                 parentAppGroupKey = parentIdent.GroupKey;
+                parentExecutablePath = parentIdent.ExecutablePath;
+                parentSignerCn = parentIdent.SignerCn;
+                parentProductName = parentIdent.ProductName;
+                parentIsTrustedSignedApp = parentIdent.IsTrustedSignedApp;
             }
         }
 
@@ -468,38 +830,61 @@ public sealed class WindowsProcessEnforcer(
         string? packageFamilyName = null;
         var hasBrowserEngine = false;
         var hasWebView2 = false;
+        string? suspiciousSideloadDllPath = null;
         string? sha256Hash = null;
         string? commandLine = null;
+        string? currentDirectory = null;
+        string? scriptOrLolBinBlockReason = null;
         int? motwZoneId = null;
         string? motwHostUrl = null;
         var driveKind = ProcessDriveKind.Unknown;
+        var hasExternalHardlink = false;
+        IReadOnlyList<string>? hardlinkPaths = null;
+        var pathResolutionFailed = false;
 
-        var isWow64 = Environment.Is64BitOperatingSystem && !Environment.Is64BitProcess;
-        try
+        if (preResolvedPath is { } preRes)
         {
-            exePath = TryQueryProcessImagePath(proc.Id);
+            exePath = preRes.Path;
+            pathResolutionFailed = preRes.PathResolutionFailed;
+            fileIdentity = preRes.FileIdentity;
+            hasExternalHardlink = preRes.HasExternalHardlink;
+            hardlinkPaths = preRes.HardlinkPaths;
+            driveKind = originInspector.ResolveDriveKind(exePath);
         }
-        catch (Exception)
+        else
         {
-            // Protected or exiting process.
-        }
-
-        if (string.IsNullOrEmpty(exePath) && !isWow64)
-        {
+            var isWow64 = Environment.Is64BitOperatingSystem && !Environment.Is64BitProcess;
             try
             {
-                exePath = proc.MainModule?.FileName;
+                exePath = TryQueryProcessImagePath(proc.Id);
             }
             catch (Exception)
             {
-                // Protected/exiting process where MainModule is inaccessible.
+                // Protected or exiting process.
             }
-        }
 
-        if (!string.IsNullOrWhiteSpace(exePath))
-        {
-            exePath = TryResolveFinalPath(exePath);
-            driveKind = originInspector.ResolveDriveKind(exePath);
+            if (string.IsNullOrEmpty(exePath) && !isWow64)
+            {
+                try
+                {
+                    exePath = proc.MainModule?.FileName;
+                }
+                catch (Exception)
+                {
+                    // Protected/exiting process where MainModule is inaccessible.
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(exePath))
+            {
+                var resolved = TryResolveFinalPath(exePath);
+                exePath = resolved.Path;
+                pathResolutionFailed = resolved.PathResolutionFailed;
+                fileIdentity = resolved.FileIdentity;
+                hasExternalHardlink = resolved.HasExternalHardlink;
+                hardlinkPaths = resolved.HardlinkPaths;
+                driveKind = originInspector.ResolveDriveKind(exePath);
+            }
         }
 
         ioPath = ToLongFileIoPath(exePath);
@@ -555,7 +940,9 @@ public sealed class WindowsProcessEnforcer(
         {
             try
             {
-                commandLine = TryReadProcessCommandLine(proc.Id);
+                var pebParams = TryReadProcessPebParameters(proc.Id);
+                commandLine = pebParams.CommandLine;
+                currentDirectory = pebParams.CurrentDirectory;
             }
             catch (Exception)
             {
@@ -563,6 +950,7 @@ public sealed class WindowsProcessEnforcer(
             }
         }
 
+        var unifiedProtectionActive = config.AppBlocker.ProtectionMode is AppProtectionMode.SmartProtection or AppProtectionMode.StrictLockdown;
         var unsignedActive = config.AppBlocker.EffectiveUnsignedGuardMode != GuardEnforcementMode.Off;
         var newAppActive = config.AppBlocker.EffectiveNewAppGuardEnforcementMode != GuardEnforcementMode.Off;
         var webViewOrHeuristicActive =
@@ -571,24 +959,7 @@ public sealed class WindowsProcessEnforcer(
 
         if (fileExists && exePath is not null && ioPath is not null)
         {
-            if (!isSystemWindowsBinary &&
-                (webViewOrHeuristicActive || unsignedActive || newAppActive ||
-                 config.AppBlocker.AppTrustRules.Any(r => r.Scope == AppTrustScope.MsixPackage)))
-            {
-                try
-                {
-                    var artifacts = artifactInspector.InspectRuntimeArtifacts(proc, exePath);
-                    packageFamilyName = artifacts.PackageFamilyName;
-                    hasBrowserEngine = artifacts.HasEmbeddedBrowserEngine;
-                    hasWebView2 = artifacts.HasWebView2Engine;
-                }
-                catch (Exception)
-                {
-                    // Ignore artifact inspection errors.
-                }
-            }
-
-            if (!isSystemWindowsBinary && (unsignedActive || newAppActive))
+            if (!isSystemWindowsBinary && (unsignedActive || newAppActive || unifiedProtectionActive))
             {
                 var motw = originInspector.ReadMarkOfTheWeb(exePath, lastWriteUtc.Ticks);
                 motwZoneId = motw.ZoneId;
@@ -596,19 +967,22 @@ public sealed class WindowsProcessEnforcer(
             }
 
             var hasSigRule = NeedsSignatureRule(config);
+            // ALWAYS verify signatures on %SystemRoot% and WindowsApps too (cached by VolumeSerial, FileId, FileUsn, Pfn)
+            // so tampered, unsigned, or third-party-signed binaries can NEVER hide inside %SystemRoot% or WindowsApps.
             var needsSignatureCheck =
                 hasSigRule ||
-                (!isSystemWindowsBinary &&
-                 (unsignedActive ||
-                  newAppActive ||
-                  config.BrowserHardening.BlockUnmanagedBrowsers ||
-                  config.BrowserHardening.AutoDetectHeuristicBrowsers ||
-                  config.BrowserHardening.BlockEmbeddedWebViewApps));
+                unsignedActive ||
+                newAppActive ||
+                unifiedProtectionActive ||
+                config.BrowserHardening.BlockUnmanagedBrowsers ||
+                config.BrowserHardening.AutoDetectHeuristicBrowsers ||
+                config.BrowserHardening.BlockEmbeddedWebViewApps ||
+                (isSystemWindowsBinary && config.HasActiveRestrictions);
             if (needsSignatureCheck)
             {
                 try
                 {
-                    var sig = authenticodeVerifier.VerifyFile(ioPath, packageFamilyName);
+                    var sig = authenticodeVerifier.VerifyFile(ioPath, packageFamilyName, fileIdentity);
                     sigStatus = sig.Status;
                     sigTrustError = sig.Win32TrustError;
                     sigSource = sig.VerificationSource;
@@ -627,6 +1001,52 @@ public sealed class WindowsProcessEnforcer(
                 }
             }
 
+            var checkDllSideloads = unifiedProtectionActive && !isSystemWindowsBinary;
+            if (!isSystemWindowsBinary &&
+                (webViewOrHeuristicActive || unsignedActive || newAppActive || unifiedProtectionActive ||
+                 config.AppBlocker.AppTrustRules.Any(r => r.Scope == AppTrustScope.MsixPackage)))
+            {
+                try
+                {
+                    var hostSignerCn = sigStatus == SignatureVerificationStatus.Valid
+                        ? AppGroupKeyBuilder.ExtractSignerCommonName(authenticodeSigner)
+                        : null;
+                    var artifacts = artifactInspector.InspectRuntimeArtifacts(
+                        proc,
+                        exePath,
+                        checkDllSideloads: checkDllSideloads,
+                        developerWorkspaces: config.AppBlocker.DeveloperWorkspaces,
+                        hostSignerCn: hostSignerCn);
+                    packageFamilyName = artifacts.PackageFamilyName;
+                    hasBrowserEngine = artifacts.HasEmbeddedBrowserEngine;
+                    hasWebView2 = artifacts.HasWebView2Engine;
+                    suspiciousSideloadDllPath = artifacts.SuspiciousSideloadDllPath;
+
+                    // If GetPackageFamilyName revealed a PFN for a WindowsApps binary and initial sig check missed it, re-verify with PFN.
+                    if (!string.IsNullOrWhiteSpace(packageFamilyName) &&
+                        sigStatus == SignatureVerificationStatus.Unsigned &&
+                        ProcessPolicyEvaluator.IsCanonicalWindowsAppsPath(exePath))
+                    {
+                        var msixSig = authenticodeVerifier.VerifyFile(ioPath, packageFamilyName, fileIdentity);
+                        sigStatus = msixSig.Status;
+                        sigTrustError = msixSig.Win32TrustError;
+                        sigSource = msixSig.VerificationSource;
+                        authenticodeValid = msixSig.Status switch
+                        {
+                            SignatureVerificationStatus.Valid => true,
+                            SignatureVerificationStatus.Unsigned or SignatureVerificationStatus.Tampered => false,
+                            _ => null
+                        };
+                        authenticodeSigner = msixSig.SignerSubject;
+                        authenticodeThumbprint = msixSig.ThumbprintSha1;
+                    }
+                }
+                catch (Exception)
+                {
+                    // Ignore artifact inspection errors.
+                }
+            }
+
             if (!isSystemWindowsBinary && ProcessPolicyEvaluator.NeedsSha256Hashing(config))
             {
                 try
@@ -640,7 +1060,88 @@ public sealed class WindowsProcessEnforcer(
             }
         }
 
-        return new ProcessInspectionInfo(
+        // Evaluate Script Host / LOLBin referenced payload files (Decision 7)
+        if (unifiedProtectionActive &&
+            !string.IsNullOrWhiteSpace(commandLine) &&
+            ScriptAndLolBinInspector.IsScriptHostOrLolBin(name, origFile))
+        {
+            var payloadPaths = ScriptAndLolBinInspector.ExtractReferencedPayloadPaths(
+                name, origFile, commandLine, currentDirectory);
+            if (payloadPaths.Count > 0)
+            {
+                var evidences = new List<PayloadOriginEvidence>(payloadPaths.Count);
+                foreach (var candidatePath in payloadPaths)
+                {
+                    try
+                    {
+                        var ioCandidate = ToLongFileIoPath(candidatePath) ?? candidatePath;
+                        if (!File.Exists(ioCandidate))
+                        {
+                            continue;
+                        }
+
+                        var resolvedPayload = TryResolveFinalPath(candidatePath);
+                        var payloadPath = resolvedPayload.Path;
+                        var payloadMotw = originInspector.ReadMarkOfTheWeb(
+                            payloadPath,
+                            resolvedPayload.FileIdentity?.LastWriteTicks ?? 0);
+                        var payloadHasDropHardlink = resolvedPayload.HasExternalHardlink ||
+                            (resolvedPayload.HardlinkPaths is { Count: > 1 } &&
+                             resolvedPayload.HardlinkPaths.Any(ProcessPolicyEvaluator.IsHighRiskDropZonePath));
+                        var payloadPreBaseline =
+                            !resolvedPayload.PathResolutionFailed &&
+                            !payloadHasDropHardlink &&
+                            usnOriginTracker.IsPreBaselineVerified(
+                                payloadPath,
+                                resolvedPayload.FileIdentity,
+                                payloadMotw.ZoneId);
+                        var payloadDropZone = payloadHasDropHardlink ||
+                            ProcessPolicyEvaluator.IsHighRiskDropZonePath(payloadPath);
+                        var payloadDevWs =
+                            !resolvedPayload.PathResolutionFailed &&
+                            !resolvedPayload.HasExternalHardlink &&
+                            ScriptAndLolBinInspector.IsPathInsideDeveloperWorkspaces(
+                                payloadPath,
+                                config.AppBlocker.DeveloperWorkspaces) &&
+                            (resolvedPayload.HardlinkPaths is not { Count: > 1 } ||
+                             resolvedPayload.HardlinkPaths.All(l =>
+                                 ScriptAndLolBinInspector.IsPathInsideDeveloperWorkspaces(l, config.AppBlocker.DeveloperWorkspaces)));
+
+                        evidences.Add(new PayloadOriginEvidence(
+                            ResolvedPath: payloadPath,
+                            MotwZoneId: payloadMotw.ZoneId,
+                            IsPostWatermarkOrNew: !payloadPreBaseline,
+                            IsInHighRiskDropZone: payloadDropZone,
+                            IsInDeveloperWorkspace: payloadDevWs));
+                    }
+                    catch
+                    {
+                        // Ignore inaccessible payload path probes.
+                    }
+                }
+
+                if (evidences.Count > 0)
+                {
+                    scriptOrLolBinBlockReason = ScriptAndLolBinInspector.EvaluatePayloadEvidence(name, evidences);
+                }
+            }
+        }
+
+        // Compute Hybrid MFT-USN Pre-Baseline, Safe Self-Update, Scoped Installer Inheritance, and Install Window flags.
+        var hasDropZoneHardlink = hardlinkPaths is { Count: > 1 } &&
+                                  hardlinkPaths.Any(ProcessPolicyEvaluator.IsHighRiskDropZonePath);
+        var isPreBaselineVerified =
+            !pathResolutionFailed &&
+            !hasExternalHardlink &&
+            !hasDropZoneHardlink &&
+            !string.IsNullOrWhiteSpace(exePath) &&
+            usnOriginTracker.IsPreBaselineVerified(exePath, fileIdentity, motwZoneId);
+
+        var isInInstallWindow =
+            config.AppBlocker.ActiveInstallWindow.IsActive(utcNow) &&
+            !config.AppBlocker.IsLocked(localNow);
+
+        var baseInfo = new ProcessInspectionInfo(
             ProcessId: proc.Id,
             ProcessName: name,
             ExecutablePath: exePath,
@@ -661,32 +1162,118 @@ public sealed class WindowsProcessEnforcer(
             ParentAppGroupKey: parentAppGroupKey,
             MotwZoneId: motwZoneId,
             MotwHostUrl: motwHostUrl,
-            DriveKind: driveKind);
+            DriveKind: driveKind,
+            FileUsn: fileIdentity is { HasUsn: true } fiUsn ? fiUsn.FileUsn : null,
+            VolumeUsnJournalId: fileIdentity?.VolumeUsnJournalId,
+            HasExternalHardlink: hasExternalHardlink,
+            HardlinkPaths: hardlinkPaths,
+            PathResolutionFailed: pathResolutionFailed,
+            IsPreBaselineVerified: isPreBaselineVerified,
+            IsSafeSelfUpdate: false,
+            IsScopedInstallerChild: false,
+            IsInInstallWindow: isInInstallWindow,
+            CurrentDirectory: currentDirectory,
+            ScriptOrLolBinBlockReason: scriptOrLolBinBlockReason,
+            SuspiciousSideloadDllPath: suspiciousSideloadDllPath,
+            ParentExecutablePath: parentExecutablePath,
+            ParentSignerCn: parentSignerCn,
+            ParentProductName: parentProductName,
+            ParentIsTrustedSignedApp: parentIsTrustedSignedApp);
+
+        var isSafeSelfUpdate =
+            !isPreBaselineVerified &&
+            SafeSelfUpdateEvaluator.Evaluate(baseInfo, config, usnOriginTracker.GetKnownSignedAppSnapshot()) != SafeSelfUpdateChannel.None;
+
+        var isScopedInstallerChild = scopedInstallerTracker.TryMatchOrBind(
+            baseInfo,
+            createTimeTicks,
+            parentPid,
+            parentCreateTimeTicks,
+            utcNow,
+            out autoRegisterInstallerChild);
+
+        return baseInfo with
+        {
+            IsSafeSelfUpdate = isSafeSelfUpdate,
+            IsScopedInstallerChild = isScopedInstallerChild
+        };
     }
 
-    private CachedPidIdentity? TryResolveRunningParentIdentity(int parentPid)
+    private CachedPidIdentity? TryGetVerifiedParentIdentity(int parentPid, long childCreateTimeTicks)
+    {
+        var liveParentCreateTime = TryQueryProcessCreateTimeUtcTicks(parentPid);
+        if (liveParentCreateTime > 0)
+        {
+            // Anti-PID-reuse check: parent must have started at or before the child.
+            if (childCreateTimeTicks > 0 && liveParentCreateTime > childCreateTimeTicks)
+            {
+                return null;
+            }
+
+            if (_pidIdentityCache.TryGetValue((parentPid, liveParentCreateTime), out var cached))
+            {
+                return cached;
+            }
+        }
+
+        return null;
+    }
+
+    private CachedPidIdentity? TryResolveRunningParentIdentity(int parentPid, long childCreateTimeTicks)
     {
         try
         {
+            var parentCreateTime = TryQueryProcessCreateTimeUtcTicks(parentPid);
+            if (parentCreateTime <= 0 || (childCreateTimeTicks > 0 && parentCreateTime > childCreateTimeTicks))
+            {
+                return null;
+            }
+
             var rawPath = TryQueryProcessImagePath(parentPid);
             if (string.IsNullOrWhiteSpace(rawPath))
             {
                 return null;
             }
 
-            var resolvedPath = TryResolveFinalPath(rawPath);
-            var parentName = Path.GetFileNameWithoutExtension(resolvedPath);
+            var resolved = TryResolveFinalPath(rawPath);
+            if (resolved.PathResolutionFailed)
+            {
+                return null;
+            }
+
+            var parentName = Path.GetFileNameWithoutExtension(resolved.Path);
             if (string.IsNullOrWhiteSpace(parentName))
             {
                 return null;
             }
 
-            var probe = new ProcessInspectionInfo(parentPid, parentName, resolvedPath);
+            var ioParentPath = ToLongFileIoPath(resolved.Path) ?? resolved.Path;
+            var parentSig = authenticodeVerifier.VerifyFile(ioParentPath, null, resolved.FileIdentity);
+            var parentSignerCn = parentSig.Status == SignatureVerificationStatus.Valid
+                ? AppGroupKeyBuilder.ExtractSignerCommonName(parentSig.SignerSubject)
+                : null;
+            string? parentProd = null;
+            try { parentProd = FileVersionInfo.GetVersionInfo(ioParentPath).ProductName?.Trim(); } catch { /* ignore */ }
+            var parentMotw = originInspector.ReadMarkOfTheWeb(resolved.Path, resolved.FileIdentity?.LastWriteTicks ?? 0);
+            var parentPreBaseline = !resolved.HasExternalHardlink &&
+                                    usnOriginTracker.IsPreBaselineVerified(resolved.Path, resolved.FileIdentity, parentMotw.ZoneId);
+            var parentTrustedSigned = parentSig.Status == SignatureVerificationStatus.Valid &&
+                                      !string.IsNullOrWhiteSpace(parentSignerCn) &&
+                                      (parentPreBaseline ||
+                                       (ProcessPolicyEvaluator.IsWindowsSystemExecutablePath(resolved.Path) &&
+                                        ProcessPolicyEvaluator.IsMicrosoftSigner(parentSignerCn)));
+
+            var probe = new ProcessInspectionInfo(parentPid, parentName, resolved.Path, ProductName: parentProd, AuthenticodeSigner: parentSig.SignerSubject, SignatureStatus: parentSig.Status);
             var ident = new CachedPidIdentity(
                 AppGroupKeyBuilder.ComputeGroupKey(probe),
                 AppGroupKeyBuilder.ResolveFriendlyDisplayName(probe),
+                resolved.Path,
+                parentSignerCn,
+                parentProd,
+                parentTrustedSigned,
                 Environment.TickCount64);
-            _pidIdentityCache[parentPid] = ident;
+            _liveCreateTimeTicksByPid[parentPid] = parentCreateTime;
+            _pidIdentityCache[(parentPid, parentCreateTime)] = ident;
             return ident;
         }
         catch
@@ -694,6 +1281,46 @@ public sealed class WindowsProcessEnforcer(
             return null;
         }
     }
+
+    internal static long TryQueryProcessCreateTimeUtcTicks(int pid)
+    {
+        if (!OperatingSystem.IsWindows() || pid <= 4)
+        {
+            return 0;
+        }
+
+        try
+        {
+            using var handle = PInvoke.OpenProcess_SafeHandle(
+                PROCESS_ACCESS_RIGHTS.PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                (uint)pid);
+            if (handle is null || handle.IsInvalid)
+            {
+                return 0;
+            }
+
+            if (GetProcessTimes(handle.DangerousGetHandle(), out var createTime, out _, out _, out _))
+            {
+                return createTime;
+            }
+        }
+        catch
+        {
+            // Exiting or protected process.
+        }
+
+        return 0;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetProcessTimes(
+        nint hProcess,
+        out long lpCreationTime,
+        out long lpExitTime,
+        out long lpKernelTime,
+        out long lpUserTime);
 
     private void PruneEphemeralCachesIfNeeded()
     {
@@ -730,6 +1357,46 @@ public sealed class WindowsProcessEnforcer(
                 }
             }
         }
+
+        if (_recentExitedCreateTimeByPid.Count > 2048)
+        {
+            foreach (var kv in _recentExitedCreateTimeByPid)
+            {
+                if (nowTick - kv.Value.ExitedTickMs > 180_000)
+                {
+                    _recentExitedCreateTimeByPid.TryRemove(kv.Key, out _);
+                }
+            }
+        }
+    }
+
+    private static bool IsAuthenticTier0PathForSuspendSkip(string rawImagePath)
+    {
+        var norm = AppGroupKeyBuilder.NormalizePath(rawImagePath);
+        if (ProcessPolicyEvaluator.IsWindowsSystemExecutablePath(norm))
+        {
+            return true;
+        }
+
+        var appDir = AppContext.BaseDirectory?.Trim().Replace('/', '\\').TrimEnd('\\');
+        if (!string.IsNullOrEmpty(appDir) && norm.StartsWith(appDir + @"\", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        var osDrive = winDir.Length >= 2 && char.IsAsciiLetter(winDir[0]) ? char.ToUpperInvariant(winDir[0]) : 'C';
+        if (norm.Length < 4 || char.ToUpperInvariant(norm[0]) != osDrive || norm[1] != ':')
+        {
+            return false;
+        }
+
+        var rel = norm[2..];
+        return rel.StartsWith(@"\Program Files\CoreGuard\", StringComparison.OrdinalIgnoreCase) ||
+               rel.StartsWith(@"\Program Files (x86)\CoreGuard\", StringComparison.OrdinalIgnoreCase) ||
+               rel.StartsWith(@"\ProgramData\Microsoft\Windows Defender\Platform\", StringComparison.OrdinalIgnoreCase) ||
+               rel.StartsWith(@"\Program Files\Common Files\Microsoft Shared\", StringComparison.OrdinalIgnoreCase) ||
+               rel.StartsWith(@"\Program Files (x86)\Common Files\Microsoft Shared\", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool NeedsSignatureRule(PolicyConfiguration config)
@@ -793,7 +1460,9 @@ public sealed class WindowsProcessEnforcer(
         "bcdedit", "reagentc", "w32tm", "tzutil", "reg", "sc", "net", "net1",
         "takeown", "icacls", "netsh", "control", "rundll32", "powershell_ise",
         "wmic", "fltmc", "pnputil",
-        "cscript", "wscript", "mshta", "python", "python3", "py", "node", "ruby", "bash", "wsl",
+        "cscript", "wscript", "mshta", "python", "python3", "pythonw", "py", "pyw",
+        "node", "deno", "bun", "dotnet", "java", "javaw", "ruby", "perl", "bash", "sh", "mintty", "wsl",
+        "regsvr32", "msiexec", "msbuild", "certutil", "bitsadmin", "forfiles", "pcalua",
         "schtasks", "wevtutil", "diskpart"
     };
 
@@ -865,14 +1534,6 @@ public sealed class WindowsProcessEnforcer(
         public nuint InheritedFromUniqueProcessId;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct UnicodeString
-    {
-        public ushort Length;
-        public ushort MaximumLength;
-        public nint Buffer;
-    }
-
     [DllImport("ntdll.dll")]
     private static extern int NtQueryInformationProcess(
         nint processHandle,
@@ -880,6 +1541,20 @@ public sealed class WindowsProcessEnforcer(
         out ProcessBasicInfo processInformation,
         int processInformationLength,
         out int returnLength);
+
+    [DllImport("ntdll.dll", EntryPoint = "NtQueryInformationProcess")]
+    private static extern int NtQueryInformationProcessPtr(
+        nint processHandle,
+        int processInformationClass,
+        out nint processInformation,
+        int processInformationLength,
+        out int returnLength);
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtSuspendProcess(nint processHandle);
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtResumeProcess(nint processHandle);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool ReadProcessMemory(
@@ -889,7 +1564,11 @@ public sealed class WindowsProcessEnforcer(
         nint nSize,
         out nint lpNumberOfBytesRead);
 
-    private static string? TryReadProcessCommandLine(int pid)
+    /// <summary>
+    /// WoW64-aware PEB reader extracting BOTH CommandLine and CurrentDirectory.DosPath
+    /// for native 64-bit processes (PEB64) AND 32-bit WoW64 processes (PEB32 via ProcessWow64Information = 26).
+    /// </summary>
+    private static PebProcessParameters TryReadProcessPebParameters(int pid)
     {
         try
         {
@@ -899,62 +1578,130 @@ public sealed class WindowsProcessEnforcer(
                 (uint)pid);
             if (handle is null || handle.IsInvalid)
             {
-                return null;
+                return default;
             }
 
-            if (NtQueryInformationProcess(handle.DangerousGetHandle(), 0, out var pbi, Marshal.SizeOf<ProcessBasicInfo>(), out _) != 0 ||
+            var rawHandle = handle.DangerousGetHandle();
+
+            // Check ProcessWow64Information (26): non-zero means 32-bit WoW64 process running on 64-bit Windows!
+            if (nint.Size == 8 &&
+                NtQueryInformationProcessPtr(rawHandle, ProcessWow64InformationClass, out var wow64Peb, nint.Size, out _) == 0 &&
+                wow64Peb != 0)
+            {
+                var ptr32Buf = new byte[4];
+                if (!ReadProcessMemory(rawHandle, wow64Peb + 0x10, ptr32Buf, 4, out _))
+                {
+                    return default;
+                }
+
+                var procParams32 = (nint)(nuint)BitConverter.ToUInt32(ptr32Buf, 0);
+                if (procParams32 == 0)
+                {
+                    return default;
+                }
+
+                var cwd32 = ReadRemoteUnicodeString32(rawHandle, procParams32 + 0x24);
+                var cmd32 = ReadRemoteUnicodeString32(rawHandle, procParams32 + 0x40);
+                return new PebProcessParameters(cmd32, cwd32);
+            }
+
+            if (NtQueryInformationProcess(rawHandle, ProcessBasicInformationClass, out var pbi, Marshal.SizeOf<ProcessBasicInfo>(), out _) != 0 ||
                 pbi.PebBaseAddress == 0)
             {
-                return null;
+                return default;
             }
 
             var ptrSize = nint.Size;
             var procParamsOffset = ptrSize == 8 ? 0x20 : 0x10;
             var ptrBuf = new byte[ptrSize];
-            if (!ReadProcessMemory(handle.DangerousGetHandle(), pbi.PebBaseAddress + procParamsOffset, ptrBuf, ptrSize, out _))
+            if (!ReadProcessMemory(rawHandle, pbi.PebBaseAddress + procParamsOffset, ptrBuf, ptrSize, out _))
             {
-                return null;
+                return default;
             }
 
-            var procParamsAddr = ptrSize == 8 ? (nint)BitConverter.ToInt64(ptrBuf, 0) : (nint)BitConverter.ToInt32(ptrBuf, 0);
+            var procParamsAddr = ptrSize == 8 ? (nint)BitConverter.ToInt64(ptrBuf, 0) : (nint)(nuint)BitConverter.ToUInt32(ptrBuf, 0);
             if (procParamsAddr == 0)
             {
-                return null;
+                return default;
             }
 
-            var cmdLineOffset = ptrSize == 8 ? 0x70 : 0x40;
-            var usSize = Marshal.SizeOf<UnicodeString>();
-            var usBuf = new byte[usSize];
-            if (!ReadProcessMemory(handle.DangerousGetHandle(), procParamsAddr + cmdLineOffset, usBuf, usSize, out _))
+            if (ptrSize == 8)
             {
-                return null;
+                var cwd64 = ReadRemoteUnicodeString64(rawHandle, procParamsAddr + 0x38);
+                var cmd64 = ReadRemoteUnicodeString64(rawHandle, procParamsAddr + 0x70);
+                return new PebProcessParameters(cmd64, cwd64);
             }
-
-            var length = BitConverter.ToUInt16(usBuf, 0);
-            if (length == 0)
+            else
             {
-                return null;
+                var cwd32 = ReadRemoteUnicodeString32(rawHandle, procParamsAddr + 0x24);
+                var cmd32 = ReadRemoteUnicodeString32(rawHandle, procParamsAddr + 0x40);
+                return new PebProcessParameters(cmd32, cwd32);
             }
-
-            var bufferPtr = ptrSize == 8 ? (nint)BitConverter.ToInt64(usBuf, 8) : (nint)BitConverter.ToInt32(usBuf, 4);
-            if (bufferPtr == 0)
-            {
-                return null;
-            }
-
-            var readBytes = Math.Min((int)length, MaxCommandLineReadBytes);
-            var cmdBytes = new byte[readBytes];
-            if (!ReadProcessMemory(handle.DangerousGetHandle(), bufferPtr, cmdBytes, readBytes, out _))
-            {
-                return null;
-            }
-
-            return System.Text.Encoding.Unicode.GetString(cmdBytes).TrimEnd('\0');
         }
         catch
         {
+            return default;
+        }
+    }
+
+    private static string? ReadRemoteUnicodeString64(nint rawHandle, nint unicodeStringAddr)
+    {
+        var usBuf = new byte[16];
+        if (!ReadProcessMemory(rawHandle, unicodeStringAddr, usBuf, 16, out _))
+        {
             return null;
         }
+
+        var length = BitConverter.ToUInt16(usBuf, 0);
+        if (length == 0)
+        {
+            return null;
+        }
+
+        var bufferPtr = (nint)BitConverter.ToInt64(usBuf, 8);
+        if (bufferPtr == 0)
+        {
+            return null;
+        }
+
+        var readBytes = Math.Min((int)length, MaxCommandLineReadBytes);
+        var bytes = new byte[readBytes];
+        if (!ReadProcessMemory(rawHandle, bufferPtr, bytes, readBytes, out _))
+        {
+            return null;
+        }
+
+        return System.Text.Encoding.Unicode.GetString(bytes).TrimEnd('\0');
+    }
+
+    private static string? ReadRemoteUnicodeString32(nint rawHandle, nint unicodeStringAddr)
+    {
+        var usBuf = new byte[8];
+        if (!ReadProcessMemory(rawHandle, unicodeStringAddr, usBuf, 8, out _))
+        {
+            return null;
+        }
+
+        var length = BitConverter.ToUInt16(usBuf, 0);
+        if (length == 0)
+        {
+            return null;
+        }
+
+        var bufferPtr = (nint)(nuint)BitConverter.ToUInt32(usBuf, 4);
+        if (bufferPtr == 0)
+        {
+            return null;
+        }
+
+        var readBytes = Math.Min((int)length, MaxCommandLineReadBytes);
+        var bytes = new byte[readBytes];
+        if (!ReadProcessMemory(rawHandle, bufferPtr, bytes, readBytes, out _))
+        {
+            return null;
+        }
+
+        return System.Text.Encoding.Unicode.GetString(bytes).TrimEnd('\0');
     }
 
     internal static string? TryQueryProcessImagePath(int pid)
@@ -1025,11 +1772,11 @@ public sealed class WindowsProcessEnforcer(
         uint cchFilePath,
         uint dwFlags);
 
-    private static string TryResolveFinalPath(string rawPath)
+    private static FinalPathResolution TryResolveFinalPath(string rawPath)
     {
         if (!OperatingSystem.IsWindows())
         {
-            return rawPath;
+            return new FinalPathResolution(rawPath, PathResolutionFailed: false, FileIdentity: null, HasExternalHardlink: false, HardlinkPaths: null);
         }
 
         try
@@ -1046,38 +1793,88 @@ public sealed class WindowsProcessEnforcer(
 
             if (handle is null || handle.IsInvalid)
             {
-                return rawPath;
+                var err = Marshal.GetLastWin32Error();
+                var isPplOrTransientIo = err is ErrorAccessDenied or ErrorSharingViolation or ErrorLockViolation;
+                return new FinalPathResolution(
+                    rawPath,
+                    PathResolutionFailed: !isPplOrTransientIo,
+                    FileIdentity: null,
+                    HasExternalHardlink: false,
+                    HardlinkPaths: null);
             }
 
             var buf = new char[1024];
             var len = GetFinalPathNameByHandleW(handle, buf, (uint)buf.Length, 0);
-            if (len > buf.Length)
+            if (len > buf.Length && len <= 32768)
             {
                 buf = new char[len];
                 len = GetFinalPathNameByHandleW(handle, buf, (uint)buf.Length, 0);
             }
 
-            if (len > 0 && len <= buf.Length)
+            if (len == 0 || len > buf.Length)
             {
-                var finalPath = new string(buf, 0, (int)len);
-                if (finalPath.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
-                {
-                    return @"\\" + finalPath[8..];
-                }
-
-                if (finalPath.StartsWith(@"\\?\", StringComparison.Ordinal))
-                {
-                    return finalPath[4..];
-                }
-
-                return finalPath;
+                return new FinalPathResolution(rawPath, PathResolutionFailed: true, FileIdentity: null, HasExternalHardlink: false, HardlinkPaths: null);
             }
+
+            var finalPath = new string(buf, 0, (int)len);
+            if (finalPath.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+            {
+                finalPath = @"\\" + finalPath[8..];
+            }
+            else if (finalPath.StartsWith(@"\\?\", StringComparison.Ordinal))
+            {
+                finalPath = finalPath[4..];
+            }
+
+            char? driveLetter = finalPath.Length >= 2 && char.IsAsciiLetter(finalPath[0]) && finalPath[1] == ':'
+                ? char.ToUpperInvariant(finalPath[0])
+                : null;
+            var fileIdentity = NtfsFileIdentityHelper.TryGetFileIdentity(handle, driveLetter);
+
+            var hasExternalHardlink = false;
+            IReadOnlyList<string>? hardlinkPaths = null;
+            if (fileIdentity is { NumberOfLinks: > 1 } &&
+                !ProcessPolicyEvaluator.IsWindowsSystemExecutablePath(finalPath))
+            {
+                var (enumOk, links) = NtfsFileIdentityHelper.TryEnumerateHardlinks(finalPath);
+                if (!enumOk || links.Count == 0)
+                {
+                    // Fail closed: cannot verify where external hardlinks live -> reject InstallFolder trust.
+                    hasExternalHardlink = true;
+                }
+                else
+                {
+                    hardlinkPaths = links;
+                    if (links.Any(ProcessPolicyEvaluator.IsHighRiskDropZonePath))
+                    {
+                        hasExternalHardlink = true;
+                    }
+                    else
+                    {
+                        var folderRoot = AppGroupKeyBuilder.TryGetDedicatedInstallFolderRoot(finalPath) ??
+                                         AppGroupKeyBuilder.TryGetSelfUpdateAppFolderRoot(finalPath);
+                        if (!string.IsNullOrWhiteSpace(folderRoot))
+                        {
+                            var prefix = folderRoot.TrimEnd('\\') + @"\";
+                            if (links.Any(l => !l.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
+                            {
+                                hasExternalHardlink = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            return new FinalPathResolution(
+                finalPath,
+                PathResolutionFailed: false,
+                FileIdentity: fileIdentity,
+                HasExternalHardlink: hasExternalHardlink,
+                HardlinkPaths: hardlinkPaths);
         }
         catch
         {
-            // Fall back to queried process path if file handle is inaccessible.
+            return new FinalPathResolution(rawPath, PathResolutionFailed: true, FileIdentity: null, HasExternalHardlink: false, HardlinkPaths: null);
         }
-
-        return rawPath;
     }
 }

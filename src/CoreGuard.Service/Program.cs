@@ -47,6 +47,8 @@ builder.Services.AddSingleton<WindowsHostsFileManager>();
 builder.Services.AddSingleton<RemoteBlocklistSyncManager>();
 builder.Services.AddSingleton<AuthenticodeVerifier>();
 builder.Services.AddSingleton<ProcessOriginInspector>();
+builder.Services.AddSingleton<NtfsUsnOriginTracker>();
+builder.Services.AddSingleton<ScopedInstallerTracker>();
 builder.Services.AddSingleton<ProcessArtifactInspector>();
 builder.Services.AddSingleton<BootHealthCircuitBreaker>();
 builder.Services.AddSingleton<SystemMachineBaselineBuilder>();

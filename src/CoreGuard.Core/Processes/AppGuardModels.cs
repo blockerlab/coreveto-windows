@@ -91,6 +91,96 @@ public enum AppTrustScope
 }
 
 /// <summary>
+/// Unified 3-mode App &amp; Binary Protection model (v1.2.0):
+/// Off | SmartProtection (Recommended, day-1 via Hybrid MFT-USN, no Auto-Learn) | StrictLockdown (SmartProtection + Strict Auto-Learn).
+/// </summary>
+public enum AppProtectionMode
+{
+    Off = 0,
+    SmartProtection = 1,
+    StrictLockdown = 2
+}
+
+/// <summary>
+/// Safe Self-Update verification channel matched for a post-watermark signed binary.
+/// </summary>
+public enum SafeSelfUpdateChannel
+{
+    None = 0,
+    MsixStoreSamePfn = 1,
+    InPlaceFolderSameSigner = 2,
+    CrossFolderSquirrelSamePublisherProduct = 3,
+    TempStagedTrustedParentSameSigner = 4,
+    WindowsUpdateOrDriverStore = 5
+}
+
+/// <summary>
+/// Opt-in developer workspace directory where locally built unsigned zero-MOTW tools &amp; scripts
+/// are exempted from Tier 6c/6d/script guards while Tiers 2/3/4/6a/6b and MOTW remain 100% enforced.
+/// </summary>
+public sealed record DeveloperWorkspaceEntry
+{
+    public string Id { get; init; } = Guid.NewGuid().ToString("N");
+    public required string FolderPath { get; init; }
+    public required string DisplayName { get; init; }
+    public DateTimeOffset AddedAtUtc { get; init; }
+}
+
+/// <summary>
+/// Persisted per-volume NTFS USN journal watermark captured when Smart Protection or Strict Lockdown activates.
+/// </summary>
+public sealed record VolumeUsnWatermark
+{
+    public required string DriveLetter { get; init; }
+    public uint VolumeSerial { get; init; }
+    public ulong UsnJournalId { get; init; }
+    public long WatermarkUsn { get; init; }
+    public DateTimeOffset CapturedAtUtc { get; init; }
+}
+
+/// <summary>
+/// Bounded temporary Install New App window (15m / 30m / 60m) with per-volume start USNs
+/// for FSCTL_READ_USN_JOURNAL delta auto-registration at window close.
+/// </summary>
+public sealed record InstallWindowState
+{
+    public DateTimeOffset? StartedAtUtc { get; init; }
+    public DateTimeOffset? ActiveUntilUtc { get; init; }
+    public int DurationMinutes { get; init; }
+    public List<VolumeUsnWatermark> WindowStartUsns { get; init; } = [];
+
+    public bool IsActive(DateTimeOffset nowUtc) =>
+        ActiveUntilUtc is { } until && nowUtc < until;
+
+    public bool Equals(InstallWindowState? other)
+    {
+        if (other is null) return false;
+        if (ReferenceEquals(this, other)) return true;
+        return StartedAtUtc == other.StartedAtUtc &&
+               ActiveUntilUtc == other.ActiveUntilUtc &&
+               DurationMinutes == other.DurationMinutes &&
+               WindowStartUsns.SequenceEqual(other.WindowStartUsns);
+    }
+
+    public override int GetHashCode() => HashCode.Combine(StartedAtUtc, ActiveUntilUtc, DurationMinutes);
+}
+
+/// <summary>
+/// Tracks Strict Lockdown activity-based Auto-Learn progress toward automatic promotion:
+/// 48h wall-clock + >= 8h active interactive desktop time + 6h quiet period (extends up to 7-day cap).
+/// </summary>
+public sealed record StrictAutoLearnState
+{
+    public bool IsActive { get; init; }
+    public bool IsPromotedToFullStrict { get; init; }
+    public DateTimeOffset? StartedAtUtc { get; init; }
+    public DateTimeOffset? LastNewPreBaselineAppSeenUtc { get; init; }
+    public DateTimeOffset? PromotedAtUtc { get; init; }
+    public long ActiveInteractiveSeconds { get; init; }
+    public int AutoPromotedRuleCount { get; init; }
+}
+
+/// <summary>
 /// Structured rule identifier returned by the unified Tier 0-6 ProcessPolicyEvaluator pipeline.
 /// </summary>
 public enum ProcessRuleId
@@ -114,7 +204,9 @@ public enum ProcessRuleId
     Tier6HeuristicBrowser = 60,
     Tier6EmbeddedWebView = 61,
     Tier6UnsignedInScope = 62,
-    Tier6NewAppQuarantine = 63
+    Tier6NewAppQuarantine = 63,
+    Tier6ScriptOrLolBinPayload = 64,
+    Tier6DllSideload = 65
 }
 
 /// <summary>
@@ -130,6 +222,23 @@ public sealed record AppTrustRule
     public DateTimeOffset ApprovedAtUtc { get; init; }
     public bool OverridesHeuristicAndWebView { get; init; } = true;
     public bool OverridesUnsigned { get; init; } = true;
+
+    /// <summary>
+    /// Optional Authenticode leaf Common Name pinned to an <see cref="AppTrustScope.InstallFolder"/> rule.
+    /// When set, executables inside the folder MUST carry a valid signature from this exact Signer CN.
+    /// </summary>
+    public string? PinnedSignerCn { get; init; }
+
+    /// <summary>
+    /// Optional NTFS USN watermark recorded when an <see cref="AppTrustScope.InstallFolder"/> rule was approved.
+    /// Unsigned binaries in admin-only folders created after this USN are rejected.
+    /// </summary>
+    public long? ApprovedWatermarkUsn { get; init; }
+
+    /// <summary>
+    /// NTFS USN Journal ID associated with <see cref="ApprovedWatermarkUsn"/> so journal resets fail closed.
+    /// </summary>
+    public ulong? VolumeUsnJournalId { get; init; }
 
     public string CanonicalKey => Scope switch
     {
@@ -294,7 +403,14 @@ public static partial class AppGroupKeyBuilder
         "NVIDIA Corporation", "AMD", "Valve", "Epic Games", "Autodesk", "Cisco",
         "VMware", "Parallels", "Python Software Foundation", "WindowsPowerShell",
         "PowerShell", "Electronic Arts", "Riot Games", "Blizzard Entertainment",
-        "Dell", "HP", "Lenovo", "ASUS", "Realtek", "Logitech", "Razer", "Corsair"
+        "Dell", "HP", "Lenovo", "ASUS", "Realtek", "Logitech", "Razer", "Corsair",
+        "Steam", "SteamLibrary", "Battle.net", "GOG Galaxy", "GOG Games",
+        "EA Games", "Origin Games", "Ubisoft", "Ubisoft Game Launcher", "XboxGames"
+    };
+
+    private static readonly HashSet<string> GameLibraryStagingSubdirs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "downloading", "temp", "workshop", "shadercache", "compatdata", "sourcemods"
     };
 
     private static readonly HashSet<string> GenericExecutableSubfolders = new(StringComparer.OrdinalIgnoreCase)
@@ -457,6 +573,14 @@ public static partial class AppGroupKeyBuilder
         var drivePrefix = norm[..2]; // e.g. "C:"
         var rel = norm[2..];         // e.g. "\Program Files\Discord\app-1.0\Discord.exe"
 
+        // Dedicated per-game library containers (Steam\steamapps\common\<Game>, Ubisoft\...\games\<Game>,
+        // GOG Galaxy\Games\<Game>, Epic Games\<Game>, EA Games\<Game>, Battle.net\<Game>, XboxGames\<Game>, etc.)
+        // resolve strictly to the individual <Game> directory and NEVER collapse the parent launcher/library root.
+        if (TryGetDedicatedGameLibraryAppRoot(drivePrefix, rel, out var gameLibraryRoot))
+        {
+            return ProcessPolicyEvaluator.IsSharedOrBroadDirectory(gameLibraryRoot) ? null : gameLibraryRoot;
+        }
+
         string? baseRoot = null;
         string? afterBase = null;
 
@@ -530,9 +654,500 @@ public static partial class AppGroupKeyBuilder
         return ProcessPolicyEvaluator.IsSharedOrBroadDirectory(candidateRoot) ? null : candidateRoot;
     }
 
-    public static bool IsSafeInstallFolderRuleValue(string? folderPath)
+    private static bool TryGetDedicatedGameLibraryAppRoot(string drivePrefix, string rel, out string? gameRoot)
+    {
+        gameRoot = null;
+        var parts = rel.Split('\\', StringSplitOptions.RemoveEmptyEntries);
+        // Must have at least <container>\<game>\<exe>
+        if (parts.Length < 3)
+        {
+            return false;
+        }
+
+        // 1. Steam / SteamLibrary: ...\Steam\steamapps\common\<Game>\<exe> or ...\SteamLibrary\steamapps\common\<Game>\<exe>
+        for (var i = 0; i < parts.Length - 2; i++)
+        {
+            if (parts[i].Equals("steamapps", StringComparison.OrdinalIgnoreCase))
+            {
+                if (parts[i + 1].Equals("common", StringComparison.OrdinalIgnoreCase) &&
+                    i + 3 < parts.Length &&
+                    !GenericExecutableSubfolders.Contains(parts[i + 2]))
+                {
+                    gameRoot = $@"{drivePrefix}\{string.Join('\\', parts.Take(i + 3))}";
+                    return true;
+                }
+
+                // Any other steamapps subdir (downloading, temp, workshop, etc.) must NEVER collapse into InstallFolder.
+                return true;
+            }
+        }
+
+        // 2. Ubisoft Game Launcher: ...\Ubisoft Game Launcher\games\<Game>\<exe>
+        for (var i = 0; i < parts.Length - 2; i++)
+        {
+            if (parts[i].Equals("Ubisoft Game Launcher", StringComparison.OrdinalIgnoreCase) &&
+                parts[i + 1].Equals("games", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 3 < parts.Length && !GenericExecutableSubfolders.Contains(parts[i + 2]))
+                {
+                    gameRoot = $@"{drivePrefix}\{string.Join('\\', parts.Take(i + 3))}";
+                }
+
+                return true;
+            }
+        }
+
+        // 3. GOG Galaxy: ...\GOG Galaxy\Games\<Game>\<exe>
+        for (var i = 0; i < parts.Length - 2; i++)
+        {
+            if (parts[i].Equals("GOG Galaxy", StringComparison.OrdinalIgnoreCase) &&
+                parts[i + 1].Equals("Games", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 3 < parts.Length && !GenericExecutableSubfolders.Contains(parts[i + 2]))
+                {
+                    gameRoot = $@"{drivePrefix}\{string.Join('\\', parts.Take(i + 3))}";
+                }
+
+                return true;
+            }
+        }
+
+        // 4. Flat per-game library containers anywhere on a fixed volume (e.g., D:\Epic Games\<Game>\,
+        //    C:\XboxGames\<Game>\, D:\GOG Games\<Game>\, C:\Program Files\EA Games\<Game>\,
+        //    C:\Program Files (x86)\Origin Games\<Game>\, D:\Battle.net\<Game>\).
+        for (var i = 0; i < parts.Length - 2; i++)
+        {
+            var seg = parts[i];
+            if (seg.Equals("XboxGames", StringComparison.OrdinalIgnoreCase) ||
+                seg.Equals("GOG Games", StringComparison.OrdinalIgnoreCase) ||
+                seg.Equals("EA Games", StringComparison.OrdinalIgnoreCase) ||
+                seg.Equals("Origin Games", StringComparison.OrdinalIgnoreCase) ||
+                seg.Equals("Epic Games", StringComparison.OrdinalIgnoreCase) ||
+                seg.Equals("Battle.net", StringComparison.OrdinalIgnoreCase))
+            {
+                // Require at least <Container>\<Game>\<exe> (never inside Users\Downloads/Desktop/Temp!)
+                if (parts[0].Equals("Users", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                var gameDir = parts[i + 1];
+                if (!GenericExecutableSubfolders.Contains(gameDir) &&
+                    !GameLibraryStagingSubdirs.Contains(gameDir) &&
+                    !gameDir.StartsWith("app-", StringComparison.OrdinalIgnoreCase))
+                {
+                    gameRoot = $@"{drivePrefix}\{string.Join('\\', parts.Take(i + 2))}";
+                }
+
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Returns true if the path lives inside a game library container (which is often user-writable even under Program Files).
+    /// </summary>
+    public static bool IsGameLibraryPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        var norm = NormalizePath(path);
+        return norm.Contains(@"\Steam\", StringComparison.OrdinalIgnoreCase) ||
+               norm.Contains(@"\SteamLibrary\", StringComparison.OrdinalIgnoreCase) ||
+               norm.Contains(@"\Epic Games\", StringComparison.OrdinalIgnoreCase) ||
+               norm.Contains(@"\GOG Galaxy\Games\", StringComparison.OrdinalIgnoreCase) ||
+               norm.Contains(@"\GOG Games\", StringComparison.OrdinalIgnoreCase) ||
+               norm.Contains(@"\EA Games\", StringComparison.OrdinalIgnoreCase) ||
+               norm.Contains(@"\Origin Games\", StringComparison.OrdinalIgnoreCase) ||
+               norm.Contains(@"\Battle.net\", StringComparison.OrdinalIgnoreCase) ||
+               norm.Contains(@"\Ubisoft Game Launcher\games\", StringComparison.OrdinalIgnoreCase) ||
+               norm.Contains(@"\XboxGames\", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Returns true when the folder is user-writable (e.g., under \Users\, non-OS fixed drives, or game library roots)
+    /// rather than an admin-only fixed OS %ProgramFiles% / %ProgramFiles(x86)% install root.
+    /// Unsigned apps in user-writable folders MUST use ExactBinaryHash (SHA-256) only.
+    /// </summary>
+    public static bool IsUserWritableInstallFolder(string? folderPath)
     {
         if (string.IsNullOrWhiteSpace(folderPath))
+        {
+            return true;
+        }
+
+        var norm = NormalizePath(folderPath).TrimEnd('\\') + @"\";
+        if (IsGameLibraryPath(norm))
+        {
+            return true;
+        }
+
+        return !ProcessPolicyEvaluator.IsFixedOsProgramFilesPath(norm);
+    }
+
+    private static readonly HashSet<string> GeneralPurposeLauncherTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        // Shells & script hosts
+        "cmd", "powershell", "pwsh", "windowsterminal", "wt", "bash", "sh", "zsh", "mintty",
+        "gitbash", "wsl", "wslhost", "cscript", "wscript", "mshta", "explorer", "rundll32",
+        "regsvr32", "forfiles", "pcalua", "python", "python3", "pythonw", "py", "pyw",
+        "node", "deno", "bun", "perl", "ruby", "java", "javaw",
+        // Browsers
+        "chrome", "msedge", "brave", "firefox", "opera", "operagx", "vivaldi", "arc", "zen",
+        "librewolf", "waterfox", "tor", "duckduckgo", "chromium", "iexplore",
+        // Archivers
+        "7z", "7zfm", "7zg", "winrar", "rar", "unrar", "winzip", "winzip32", "winzip64",
+        "peazip", "bandizip", "nanazip", "tar", "unzip",
+        // Downloaders & torrent clients
+        "curl", "wget", "aria2c", "certutil", "bitsadmin", "idman", "fdm", "jdownloader2",
+        "qbittorrent", "utorrent", "bittorrent", "transmission", "deluge",
+        // Package managers
+        "winget", "choco", "chocolatey", "scoop", "pip", "pip3", "npm", "npx", "yarn", "pnpm",
+        "cargo", "rustup", "go", "dotnet", "conda", "mamba", "uv", "gem", "composer", "nu", "vcpkg"
+    };
+
+    private static readonly HashSet<string> SharedAppDataVendorContainers = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Temp", "Packages", "Microsoft", "Google", "Mozilla", "Adobe", "JetBrains",
+        "Programs", "Windows", "ElevatedDiagnostics", "CrashDumps", "D3DSCache",
+        "ConnectedDevicesPlatform", "Comms", "PeerDistRepub", "PlaceholderTileLogoFolder",
+        "Publishers", "VirtualStore", "squirreltemp"
+    };
+
+    /// <summary>
+    /// Returns true if the process is a general-purpose shell, browser, archiver, downloader, or package manager.
+    /// Such apps MUST NEVER receive Scoped Installer Inheritance or Temp-Staged Self-Update parent trust.
+    /// </summary>
+    public static bool IsGeneralPurposeLauncher(string? processName, string? executablePath = null)
+    {
+        var token = PolicyConfiguration.CanonicalAppToken(processName ?? string.Empty);
+        if (!string.IsNullOrEmpty(token) && GeneralPurposeLauncherTokens.Contains(token))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(executablePath))
+        {
+            var fileName = ExtractWindowsFileName(executablePath);
+            var dotIdx = fileName.LastIndexOf('.');
+            var fileStem = dotIdx > 0 ? fileName[..dotIdx] : fileName;
+            var fileToken = PolicyConfiguration.CanonicalAppToken(fileStem);
+            if (!string.IsNullOrEmpty(fileToken) && GeneralPurposeLauncherTokens.Contains(fileToken))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static string ExtractWindowsFileName(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return string.Empty;
+        }
+
+        var trimmed = path.Trim().TrimEnd('\\', '/');
+        var lastSep = trimmed.LastIndexOfAny(['\\', '/']);
+        return lastSep >= 0 ? trimmed[(lastSep + 1)..] : trimmed;
+    }
+
+    private static readonly HashSet<string> BrowserLauncherTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "chrome", "msedge", "brave", "firefox", "opera", "operagx", "vivaldi", "arc", "zen",
+        "librewolf", "waterfox", "tor", "duckduckgo", "chromium", "iexplore"
+    };
+
+    /// <summary>
+    /// Returns true if the process is a browser executable (managed or unmanaged).
+    /// </summary>
+    public static bool IsBrowserLauncher(string? processName, string? executablePath = null)
+    {
+        var token = PolicyConfiguration.CanonicalAppToken(processName ?? string.Empty);
+        if (!string.IsNullOrEmpty(token) && BrowserLauncherTokens.Contains(token))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(executablePath))
+        {
+            var fileName = ExtractWindowsFileName(executablePath);
+            var dotIdx = fileName.LastIndexOf('.');
+            var fileStem = dotIdx > 0 ? fileName[..dotIdx] : fileName;
+            var fileToken = PolicyConfiguration.CanonicalAppToken(fileStem);
+            if (!string.IsNullOrEmpty(fileToken) && BrowserLauncherTokens.Contains(fileToken))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static bool HasPathTraversalOrInvalidSegment(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return true;
+        }
+
+        var norm = NormalizePath(path);
+        foreach (var ch in norm)
+        {
+            if (char.IsControl(ch) || ch is '*' or '?' or '"' or '<' or '>' or '|')
+            {
+                return true;
+            }
+        }
+
+        // Disallow double backslashes after optional leading \\ UNC prefix.
+        var body = norm.StartsWith(@"\\", StringComparison.Ordinal) ? norm[2..] : norm;
+        if (body.Contains(@"\\", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        foreach (var seg in body.Split('\\', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (seg == "." || seg == "..")
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Strictly validates an opt-in Developer Workspace folder path (Decision 7).
+    /// Hard-rejects drive roots, %USERPROFILE%, drop zones (Downloads/Desktop/Temp/Public/OneDrive),
+    /// AppData, Program Files, ProgramData, Windows (%SystemRoot%), UNC paths, and path traversal (..).
+    /// </summary>
+    public static bool IsSafeDeveloperWorkspacePath(string? folderPath)
+    {
+        if (string.IsNullOrWhiteSpace(folderPath) || HasPathTraversalOrInvalidSegment(folderPath))
+        {
+            return false;
+        }
+
+        var norm = NormalizePath(folderPath).TrimEnd('\\');
+        if (norm.StartsWith(@"\\", StringComparison.Ordinal) ||
+            norm.Length < 4 ||
+            !char.IsAsciiLetter(norm[0]) ||
+            norm[1] != ':' ||
+            norm[2] != '\\')
+        {
+            return false;
+        }
+
+        if (ProcessPolicyEvaluator.IsSharedOrBroadDirectory(norm))
+        {
+            return false;
+        }
+
+        var rel = norm[2..];
+        // Hard-reject Windows, Program Files, ProgramData, Temp, Recovery, System Volume Information, $Recycle.Bin.
+        if (rel.Equals(@"\Program Files", StringComparison.OrdinalIgnoreCase) ||
+            rel.StartsWith(@"\Program Files\", StringComparison.OrdinalIgnoreCase) ||
+            rel.Equals(@"\Program Files (x86)", StringComparison.OrdinalIgnoreCase) ||
+            rel.StartsWith(@"\Program Files (x86)\", StringComparison.OrdinalIgnoreCase) ||
+            rel.Equals(@"\ProgramData", StringComparison.OrdinalIgnoreCase) ||
+            rel.StartsWith(@"\ProgramData\", StringComparison.OrdinalIgnoreCase) ||
+            rel.Equals(@"\Windows", StringComparison.OrdinalIgnoreCase) ||
+            rel.StartsWith(@"\Windows\", StringComparison.OrdinalIgnoreCase) ||
+            rel.StartsWith(@"\$Recycle.Bin", StringComparison.OrdinalIgnoreCase) ||
+            rel.StartsWith(@"\System Volume Information", StringComparison.OrdinalIgnoreCase) ||
+            rel.StartsWith(@"\Recovery", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        // Reject anything inside AppData, Downloads, Desktop, Temp, or Users\Public.
+        if (norm.Contains(@"\AppData\", StringComparison.OrdinalIgnoreCase) ||
+            norm.EndsWith(@"\AppData", StringComparison.OrdinalIgnoreCase) ||
+            norm.Contains(@"\Downloads\", StringComparison.OrdinalIgnoreCase) ||
+            norm.EndsWith(@"\Downloads", StringComparison.OrdinalIgnoreCase) ||
+            norm.Contains(@"\Desktop\", StringComparison.OrdinalIgnoreCase) ||
+            norm.EndsWith(@"\Desktop", StringComparison.OrdinalIgnoreCase) ||
+            norm.Contains(@"\Temp\", StringComparison.OrdinalIgnoreCase) ||
+            norm.EndsWith(@"\Temp", StringComparison.OrdinalIgnoreCase) ||
+            norm.Contains(@"\Users\Public\", StringComparison.OrdinalIgnoreCase) ||
+            norm.EndsWith(@"\Users\Public", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        // Reject bare C:\Users\<user> (must be a specific subfolder like C:\Users\<user>\source\repos or C:\dev\myproject).
+        if (rel.StartsWith(@"\Users\", StringComparison.OrdinalIgnoreCase))
+        {
+            var parts = rel[@"\Users\".Length..].Split('\\', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 2)
+            {
+                return false;
+            }
+
+            // Also reject bare OneDrive root or Documents root.
+            if (parts.Length == 2 &&
+                (parts[1].StartsWith("OneDrive", StringComparison.OrdinalIgnoreCase) ||
+                 parts[1].Equals("Documents", StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Returns a signer-pinned dedicated app folder root for Safe Self-Update (Channel 2),
+    /// covering %ProgramFiles%, %ProgramFiles(x86)%, %LOCALAPPDATA%\Programs, game library per-game folders,
+    /// AND dedicated single-app folders under %LOCALAPPDATA%\<App>\ or %APPDATA%\<App>\ (e.g., Discord, Slack, Spotify),
+    /// while strictly excluding shared/container directories.
+    /// </summary>
+    public static string? TryGetSelfUpdateAppFolderRoot(string? executablePath)
+    {
+        var dedicated = TryGetDedicatedInstallFolderRoot(executablePath);
+        if (!string.IsNullOrWhiteSpace(dedicated))
+        {
+            return dedicated;
+        }
+
+        if (string.IsNullOrWhiteSpace(executablePath))
+        {
+            return null;
+        }
+
+        var norm = NormalizePath(executablePath);
+        if (norm.StartsWith(@"\\", StringComparison.Ordinal) ||
+            norm.Length < 4 ||
+            !char.IsAsciiLetter(norm[0]) ||
+            norm[1] != ':' ||
+            norm[2] != '\\')
+        {
+            return null;
+        }
+
+        var drivePrefix = norm[..2];
+        var rel = norm[2..];
+        if (!rel.StartsWith(@"\Users\", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var parts = rel[@"\Users\".Length..].Split('\\', StringSplitOptions.RemoveEmptyEntries);
+        // Expect: <username>\AppData\(Local|Roaming)\<AppFolder>\<...>\<exe>
+        if (parts.Length < 5 ||
+            parts[0].Equals("Public", StringComparison.OrdinalIgnoreCase) ||
+            !parts[1].Equals("AppData", StringComparison.OrdinalIgnoreCase) ||
+            (!parts[2].Equals("Local", StringComparison.OrdinalIgnoreCase) &&
+             !parts[2].Equals("Roaming", StringComparison.OrdinalIgnoreCase)))
+        {
+            return null;
+        }
+
+        var appDir = parts[3];
+        if (SharedAppDataVendorContainers.Contains(appDir))
+        {
+            // Allow 2-segment mega-vendor subfolder inside AppData\Local\<Vendor>\<App>\ (e.g. AppData\Local\Google\Chrome)
+            // ONLY if it's a MultiAppVendorFolder and not Temp/Packages/Programs.
+            if (MultiAppVendorFolders.Contains(appDir) &&
+                parts.Length >= 6 &&
+                !GenericExecutableSubfolders.Contains(parts[4]) &&
+                !parts[4].Equals("Temp", StringComparison.OrdinalIgnoreCase) &&
+                !parts[4].StartsWith("app-", StringComparison.OrdinalIgnoreCase))
+            {
+                var twoSeg = $@"{drivePrefix}\Users\{parts[0]}\AppData\{parts[2]}\{appDir}\{parts[4]}";
+                return ProcessPolicyEvaluator.IsSharedOrBroadDirectory(twoSeg) ? null : twoSeg;
+            }
+
+            return null;
+        }
+
+        var root = $@"{drivePrefix}\Users\{parts[0]}\AppData\{parts[2]}\{appDir}";
+        return ProcessPolicyEvaluator.IsSharedOrBroadDirectory(root) ? null : root;
+    }
+
+    /// <summary>
+    /// Strict check for Microsoft runtime redistributable installers allowed under Scoped Installer Inheritance:
+    /// Visual C++ Redistributable, .NET Runtime, Edge WebView2 Runtime, and DirectX Runtime ONLY.
+    /// Inspects ONLY signed PE version metadata (ProductName, FileDescription, OriginalFileName) —
+    /// NEVER the mutable on-disk ProcessName (so renaming powershell.exe to vc_redist.exe can never spoof!).
+    /// </summary>
+    public static bool IsAllowedMicrosoftRuntimeRedist(ProcessInspectionInfo proc)
+    {
+        if (proc.EffectiveSignatureStatus != SignatureVerificationStatus.Valid ||
+            !ProcessPolicyEvaluator.IsMicrosoftSigner(proc.AuthenticodeSigner))
+        {
+            return false;
+        }
+
+        var combined = $"{proc.ProductName} {proc.FileDescription} {proc.OriginalFileName}";
+        if (string.IsNullOrWhiteSpace(combined))
+        {
+            return false;
+        }
+
+        return combined.Contains("Visual C++", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("vc_redist", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("vcredist", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains(".NET Desktop Runtime", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains(".NET Runtime", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("windowsdesktop-runtime", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("dotnet-runtime", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("Edge WebView2", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("MicrosoftEdgeWebView2", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("DirectX", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("dxsetup", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Validates an ExactBinaryHash rule value, strictly rejecting legacy binary:path: / path: / name: fallbacks.
+    /// </summary>
+    public static bool IsValidExactBinaryHashValue(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return false;
+        }
+
+        var t = value.Trim();
+        if (t.StartsWith("binary:", StringComparison.OrdinalIgnoreCase))
+        {
+            t = t["binary:".Length..].Trim();
+        }
+
+        if (t.Length < 4 ||
+            t.StartsWith("path:", StringComparison.OrdinalIgnoreCase) ||
+            t.StartsWith("name:", StringComparison.OrdinalIgnoreCase) ||
+            t.Contains(':') ||
+            t.Contains('\\') ||
+            t.Contains('/') ||
+            t.Contains('*') ||
+            t.Contains('?'))
+        {
+            return false;
+        }
+
+        foreach (var ch in t)
+        {
+            if (char.IsWhiteSpace(ch))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    public static bool IsSafeInstallFolderRuleValue(string? folderPath)
+    {
+        if (string.IsNullOrWhiteSpace(folderPath) || HasPathTraversalOrInvalidSegment(folderPath))
         {
             return false;
         }
@@ -578,11 +1193,6 @@ public static partial class AppGroupKeyBuilder
         if (!string.IsNullOrWhiteSpace(proc.Sha256Hash))
         {
             return $"binary:{proc.Sha256Hash.Trim().ToLowerInvariant()}";
-        }
-
-        if (!string.IsNullOrWhiteSpace(proc.ExecutablePath))
-        {
-            return $"binary:path:{NormalizePath(proc.ExecutablePath).ToLowerInvariant()}";
         }
 
         var canon = PolicyConfiguration.CanonicalAppToken(proc.ProcessName);

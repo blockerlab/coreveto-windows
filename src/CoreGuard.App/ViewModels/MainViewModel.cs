@@ -163,6 +163,11 @@ public sealed partial class InboxAppDisplayItem : ObservableObject
                 return AppTrustScope.MsixPackage;
             }
 
+            if (CanTrustInstallFolder)
+            {
+                return AppTrustScope.InstallFolder;
+            }
+
             if (Entry.SignatureStatus == SignatureVerificationStatus.Valid &&
                 !string.IsNullOrWhiteSpace(Entry.SignerCn) &&
                 !string.IsNullOrWhiteSpace(Entry.ProductName) &&
@@ -175,25 +180,24 @@ public sealed partial class InboxAppDisplayItem : ObservableObject
         }
     }
 
-    public string AllowAppButtonLabel => RecommendedAllowScope switch
-    {
-        AppTrustScope.MsixPackage => "Allow MSIX App",
-        AppTrustScope.PublisherAndProduct => "Allow App (Signed)",
-        _ => "Allow Exact Binary"
-    };
+    public string AllowAppButtonLabel => "Allow App";
 
-    public string SignatureAndMotwPill
+    public bool CanAllowExactBinary => IsReversibleViaAllow &&
+                                       !string.IsNullOrWhiteSpace(Entry.Sha256Hash) &&
+                                       AppGroupKeyBuilder.IsValidExactBinaryHashValue(Entry.Sha256Hash);
+
+    public string SignatureAndOriginPill
     {
         get
         {
             var sigText = Entry.SignatureStatus switch
             {
                 SignatureVerificationStatus.Valid => !string.IsNullOrWhiteSpace(Entry.SignerCn)
-                    ? $"Signed: {Entry.SignerCn}"
-                    : "Valid Signature",
+                    ? $"Signed by {Entry.SignerCn}"
+                    : "Verified Signature",
                 SignatureVerificationStatus.Tampered => "TAMPERED SIGNATURE",
                 SignatureVerificationStatus.Unsigned => "Unsigned",
-                SignatureVerificationStatus.IndeterminateIoError => "I/O Locked (Spared)",
+                SignatureVerificationStatus.IndeterminateIoError => "Temporarily Locked (Spared)",
                 _ => "Unverified"
             };
 
@@ -202,12 +206,14 @@ public sealed partial class InboxAppDisplayItem : ObservableObject
                 var hostPart = !string.IsNullOrWhiteSpace(Entry.MotwHostUrl)
                     ? $" · {Entry.MotwHostUrl}"
                     : string.Empty;
-                return $"{sigText} · Internet Download (Zone {Entry.MotwZoneId}){hostPart}";
+                return $"{sigText} · Downloaded from internet{hostPart}";
             }
 
             return sigText;
         }
     }
+
+    public string SignatureAndMotwPill => SignatureAndOriginPill;
 
     public string BadgeColorHex => IsTampered
         ? "#E74C3C"
@@ -1382,11 +1388,52 @@ public sealed partial class MainViewModel : ObservableObject
 
     public string UnsignedScopeDescription => SelectedUnsignedScope switch
     {
-        UnsignedEnforcementScope.HighRiskAndMotwOnly => "Recommended (Tier 1): Enforces on Mark-of-the-Web internet downloads (ZoneId >= 3), Downloads, Desktop, Temp, %PUBLIC%, USB drives, and network shares. Fixed OS-volume Program Files, WindowsApps & DriverStore stay exempt from Unsigned (Tampered is always blocked everywhere).",
+        UnsignedEnforcementScope.HighRiskAndMotwOnly => "Recommended (Tier 1): Enforces on internet downloads, Downloads, Desktop, Temp, %PUBLIC%, USB drives, and network shares. Fixed OS-volume Program Files, WindowsApps & DriverStore stay exempt from Unsigned (Tampered is always blocked everywhere).",
         UnsignedEnforcementScope.HighRiskMotwAndUserAppData => "Tier 2: Covers Tier 1 plus unsigned binaries inside user-writable %LOCALAPPDATA%, %APPDATA%, and user profile directories. Fixed OS-volume Program Files stays exempt.",
         UnsignedEnforcementScope.AllNonSystemPaths => "Legacy Strict (Tier 3): Blocks unsigned executables in ALL non-system folders (including unsigned indie/developer tools in Program Files) unless explicitly trusted.",
         _ => string.Empty
     };
+
+    // =========================================================================
+    // v1.2.0 Unified 3-Mode App Protection, Install New App Window,
+    // Strict Auto-Learn Progress & Opt-in Developer Workspaces
+    // =========================================================================
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsProtectionModeOff))]
+    [NotifyPropertyChangedFor(nameof(IsProtectionModeSmart))]
+    [NotifyPropertyChangedFor(nameof(IsProtectionModeStrict))]
+    private AppProtectionMode _effectiveAppProtectionMode = AppProtectionMode.Off;
+
+    public bool IsProtectionModeOff => EffectiveAppProtectionMode == AppProtectionMode.Off;
+    public bool IsProtectionModeSmart => EffectiveAppProtectionMode == AppProtectionMode.SmartProtection;
+    public bool IsProtectionModeStrict => EffectiveAppProtectionMode == AppProtectionMode.StrictLockdown;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsInstallWindowInactive))]
+    private bool _isInstallWindowActive;
+
+    public bool IsInstallWindowInactive => !IsInstallWindowActive;
+
+    [ObservableProperty]
+    private string _installWindowStatusText = string.Empty;
+
+    [ObservableProperty]
+    private bool _canStartInstallWindow = true;
+
+    [ObservableProperty]
+    private string _installWindowHintText = "Temporarily open a 15, 30, or 60 minute install window for large suites or games. Newly installed apps are registered automatically when the window closes.";
+
+    [ObservableProperty]
+    private bool _isStrictAutoLearnActive;
+
+    [ObservableProperty]
+    private string _strictAutoLearnStatusText = string.Empty;
+
+    [ObservableProperty]
+    private string _newDeveloperWorkspacePath = string.Empty;
+
+    public ObservableCollection<DeveloperWorkspaceEntry> DeveloperWorkspaces { get; } = [];
 
     public bool IsLegacyAllPathsScopeWarningVisible => SelectedUnsignedScope == UnsignedEnforcementScope.AllNonSystemPaths;
 
@@ -3196,30 +3243,13 @@ public sealed partial class MainViewModel : ObservableObject
     private async Task<bool> ApplyAppBlockerCoreAsync(CancellationToken cancellationToken)
     {
         var curAb = _localPolicy.Configuration.AppBlocker;
-        var nextUnsignedMode = SelectedUnsignedGuardMode;
-        var nextNewAppMode = SelectedNewAppEnforcementMode;
+        // Preserve the active ProtectionMode guard settings (managed via the 3 Mode Cards) so saving
+        // explicit block lists or legacy approved identifiers never clobbers Smart Protection / Strict Lockdown.
+        var nextUnsignedMode = curAb.EffectiveUnsignedGuardMode;
+        var nextNewAppMode = curAb.EffectiveNewAppGuardEnforcementMode;
         var nextNewAppGuard = nextNewAppMode == GuardEnforcementMode.Off
             ? NewAppGuardMode.Off
-            : (SelectedNewAppGuard == NewAppGuardMode.Off ? NewAppGuardMode.DelayBeforeLaunch : SelectedNewAppGuard);
-
-        if (nextUnsignedMode == GuardEnforcementMode.Enforce &&
-            curAb.EffectiveUnsignedGuardMode == GuardEnforcementMode.Off &&
-            !Confirm(
-                "Confirm Enforce Block Unsigned",
-                "Tip: Starting in Learning Mode (Dry-Run Audit) first lets you review unsigned tools with zero kills.\n\nSwitch directly to Enforce now? (Tier 1 protects Downloads, Desktop, Temp, USB, network shares, and Internet files while sparing Program Files; tampered signatures are always blocked everywhere.)"))
-        {
-            return false;
-        }
-
-        if (nextNewAppMode == GuardEnforcementMode.Enforce &&
-            curAb.EffectiveNewAppGuardEnforcementMode == GuardEnforcementMode.Off &&
-            curAb.AppTrustRules.Count == 0 &&
-            !Confirm(
-                "Confirm Smart Quarantine Enforce Without Baseline",
-                "You haven't run the SYSTEM Machine Baseline scan yet. Starting in Learning Mode or running the SYSTEM Baseline scan first is strongly recommended.\n\nSwitch directly to Enforce anyway?"))
-        {
-            return false;
-        }
+            : (curAb.NewAppGuard == NewAppGuardMode.Off ? NewAppGuardMode.DelayBeforeLaunch : curAb.NewAppGuard);
 
         var dto = new AppBlockerUpdateDto(
             NewAppGuard: nextNewAppGuard,
@@ -3229,9 +3259,9 @@ public sealed partial class MainViewModel : ObservableObject
             FocusModeEnabled: FocusModeEnabled,
             BlockUnsignedOrTamperedApps: nextUnsignedMode != GuardEnforcementMode.Off,
             UnsignedGuardMode: nextUnsignedMode,
-            UnsignedScope: SelectedUnsignedScope,
+            UnsignedScope: curAb.UnsignedScope,
             NewAppGuardEnforcementMode: nextNewAppMode,
-            LearningWindowPreset: SelectedLearningWindowPreset);
+            LearningWindowPreset: curAb.LearningWindowPreset);
         return await SendMutationAsync(IpcCommandType.SetAppBlocker, dto, cancellationToken);
     }
 
@@ -3325,6 +3355,52 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
+    private Task SelectProtectionModeOffAsync(CancellationToken cancellationToken) =>
+        SendMutationAsync(IpcCommandType.SetAppProtectionMode, new SetAppProtectionModeDto(AppProtectionMode.Off), cancellationToken);
+
+    [RelayCommand]
+    private Task SelectProtectionModeSmartAsync(CancellationToken cancellationToken) =>
+        SendMutationAsync(IpcCommandType.SetAppProtectionMode, new SetAppProtectionModeDto(AppProtectionMode.SmartProtection), cancellationToken);
+
+    [RelayCommand]
+    private Task SelectProtectionModeStrictAsync(CancellationToken cancellationToken) =>
+        SendMutationAsync(IpcCommandType.SetAppProtectionMode, new SetAppProtectionModeDto(AppProtectionMode.StrictLockdown), cancellationToken);
+
+    public Task RequestInstallWindowMinutesAsync(int minutes, CancellationToken cancellationToken = default) =>
+        SendMutationAsync(IpcCommandType.RequestInstallWindow, new RequestInstallWindowDto(minutes), cancellationToken);
+
+    [RelayCommand]
+    private Task EndInstallWindowEarlyAsync(CancellationToken cancellationToken) =>
+        SendMutationAsync(IpcCommandType.EndInstallWindowEarly, true, cancellationToken);
+
+    [RelayCommand]
+    private Task PromoteStrictLockdownNowAsync(CancellationToken cancellationToken) =>
+        SendMutationAsync(IpcCommandType.PromoteStrictLockdownNow, true, cancellationToken);
+
+    [RelayCommand]
+    private async Task AddDeveloperWorkspaceAsync(CancellationToken cancellationToken)
+    {
+        var path = (NewDeveloperWorkspacePath ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            SetFeedback("Choose a dedicated project folder first.", "Warning");
+            return;
+        }
+
+        if (await SendMutationAsync(IpcCommandType.AddDeveloperWorkspace, new DeveloperWorkspaceDto(path), cancellationToken))
+        {
+            NewDeveloperWorkspacePath = string.Empty;
+        }
+    }
+
+    [RelayCommand]
+    private Task RemoveDeveloperWorkspaceAsync(DeveloperWorkspaceEntry? entry, CancellationToken cancellationToken)
+    {
+        if (entry is null) return Task.CompletedTask;
+        return SendMutationAsync(IpcCommandType.RemoveDeveloperWorkspace, entry.Id, cancellationToken);
+    }
+
+    [RelayCommand]
     private Task AllowInboxAppAsync(InboxAppDisplayItem? item, CancellationToken cancellationToken)
     {
         var target = item ?? SelectedInboxApp;
@@ -3332,6 +3408,17 @@ public sealed partial class MainViewModel : ObservableObject
         return SendMutationAsync(
             IpcCommandType.ApproveInboxApp,
             new ApproveInboxAppDto(target.GroupKey, target.RecommendedAllowScope, ConfirmedMegaPublisher: false),
+            cancellationToken);
+    }
+
+    [RelayCommand]
+    private Task AllowInboxExactBinaryAsync(InboxAppDisplayItem? item, CancellationToken cancellationToken)
+    {
+        var target = item ?? SelectedInboxApp;
+        if (target is null || !target.CanAllowExactBinary) return Task.CompletedTask;
+        return SendMutationAsync(
+            IpcCommandType.ApproveInboxApp,
+            new ApproveInboxAppDto(target.GroupKey, AppTrustScope.ExactBinaryHash, ConfirmedMegaPublisher: false),
             cancellationToken);
     }
 
@@ -4344,7 +4431,10 @@ public sealed partial class MainViewModel : ObservableObject
         IpcCommandType.SetWebFilter => "WebFilter",
         IpcCommandType.SetBrowserHardening => "BrowserHardening",
         IpcCommandType.SetBlockNotificationMode => "BlockNotifications",
-        IpcCommandType.SetAppBlocker or IpcCommandType.ApplyBaselineTrustRules => "AppBlocker",
+        IpcCommandType.SetAppBlocker or IpcCommandType.ApplyBaselineTrustRules or
+        IpcCommandType.SetAppProtectionMode or IpcCommandType.RequestInstallWindow or
+        IpcCommandType.EndInstallWindowEarly or IpcCommandType.AddDeveloperWorkspace or
+        IpcCommandType.RemoveDeveloperWorkspace or IpcCommandType.PromoteStrictLockdownNow => "AppBlocker",
         IpcCommandType.SetDailySchedule => "DailySchedule",
         IpcCommandType.SetDailyAllowance => "DailyAllowance",
         _ => null
@@ -4540,6 +4630,51 @@ public sealed partial class MainViewModel : ObservableObject
             .Select(r => new AppTrustRuleDisplayItem(r))
             .ToList();
         SyncCollection(ActiveAppTrustRules, trustDisplay, r => r.CanonicalKey, StringComparer.OrdinalIgnoreCase);
+
+        // Sync v1.2.0 unified App Protection mode, Hardened Install Window, Strict Auto-Learn, and Developer Workspaces.
+        EffectiveAppProtectionMode = ab.EffectiveProtectionMode;
+        var isCommittedLocked = ab.IsLocked(nowUtc);
+        var winActive = ab.ActiveInstallWindow.IsActive(nowUtc) && !isCommittedLocked;
+        IsInstallWindowActive = winActive;
+        CanStartInstallWindow = !isCommittedLocked && !winActive;
+        if (winActive && ab.ActiveInstallWindow.ActiveUntilUtc is { } winUntil)
+        {
+            var rem = winUntil - nowUtc;
+            var remMins = Math.Max(1, (int)Math.Ceiling(rem.TotalMinutes));
+            InstallWindowStatusText = $"Install Window active until {winUntil.ToLocalTime():t} ({remMins} min remaining). Newly installed apps will be registered automatically when closed.";
+        }
+        else
+        {
+            InstallWindowStatusText = string.Empty;
+        }
+
+        InstallWindowHintText = isCommittedLocked
+            ? $"Install New App window is disabled while Commitment Lock is active until {ab.LockedUntil!.Value.ToLocalTime():g}."
+            : (snapshot.Cooldown.EffectiveDelay(PolicyChangeSeverity.Critical) > TimeSpan.Zero
+                ? $"Opening an Install Window follows your {FormatRemaining(snapshot.Cooldown.EffectiveDelay(PolicyChangeSeverity.Critical))} Cooldown delay before activating."
+                : "Temporarily open a 15, 30, or 60 minute window for large app suites. Newly installed apps are registered automatically when the window closes.");
+
+        var autoLearn = ab.StrictAutoLearn;
+        IsStrictAutoLearnActive = ab.EffectiveProtectionMode == AppProtectionMode.StrictLockdown &&
+                                  autoLearn.IsActive &&
+                                  !autoLearn.IsPromotedToFullStrict;
+        if (IsStrictAutoLearnActive)
+        {
+            var activeHours = autoLearn.ActiveInteractiveSeconds / 3600.0;
+            var wallHours = autoLearn.StartedAtUtc is { } started ? Math.Max(0, (nowUtc - started).TotalHours) : 0;
+            StrictAutoLearnStatusText =
+                $"Strict Lockdown is learning your existing apps silently ({wallHours:F1}h / 48h elapsed · {activeHours:F1}h / 8h active desktop time · {autoLearn.AutoPromotedRuleCount} app(s) learned). Newly downloaded apps are already blocked.";
+        }
+        else if (ab.EffectiveProtectionMode == AppProtectionMode.StrictLockdown && autoLearn.IsPromotedToFullStrict)
+        {
+            StrictAutoLearnStatusText = "Strict Lockdown is fully active — only approved apps can run.";
+        }
+        else
+        {
+            StrictAutoLearnStatusText = string.Empty;
+        }
+
+        SyncCollection(DeveloperWorkspaces, ab.DeveloperWorkspaces, w => w.FolderPath, StringComparer.OrdinalIgnoreCase);
 
         if (snapshot.BootCircuitBreaker is { } breaker)
         {

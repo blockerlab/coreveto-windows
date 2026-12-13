@@ -2325,7 +2325,7 @@
                 <TabItem Header="App Blocker">
                     <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto">
                         <StackPanel MaxWidth="940" HorizontalAlignment="Stretch">
-                            <TextBlock Text="App Blocker &amp; Smart Quarantine" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
+                            <TextBlock Text="App Protection &amp; Blocker" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,14" />
 
                             <!-- Circuit Breaker Recovery Banner (App Protection View) -->
                             <Border Style="{StaticResource CoreGuardCardStyle}"
@@ -2337,224 +2337,188 @@
                                     <TextBlock Text="{Binding BootCircuitBreakerBannerTitle}" FontSize="15" FontWeight="SemiBold" Foreground="#FF8A80" TextWrapping="Wrap" Margin="0,0,0,4" />
                                     <TextBlock Text="{Binding BootCircuitBreakerBannerDetail}" Foreground="{StaticResource CoreGuardTextPrimary}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,4" />
                                     <TextBlock Text="{Binding BootCircuitBreakerOffendersText}" Foreground="{StaticResource CoreGuardWarningBrush}" FontSize="11.5" TextWrapping="Wrap" Margin="0,0,0,8" />
-                                    <ui:Button Content="Re-Arm Tier 6 Guards" Appearance="Primary" Command="{Binding RearmBootCircuitBreakerCommand}" HorizontalAlignment="Left" />
+                                    <ui:Button Content="Resume Full App Protection" Appearance="Primary" Command="{Binding RearmBootCircuitBreakerCommand}" HorizontalAlignment="Left" />
                                 </StackPanel>
                             </Border>
 
-                            <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
-                                <StackPanel IsEnabled="{Binding CanSubmitActions}">
-                                    <DockPanel Margin="0,0,0,4">
-                                        <Button DockPanel.Dock="Right"
-                                                Style="{StaticResource CoreGuardInfoButtonStyle}"
-                                                Click="OnInfoButtonClick"
-                                                Tag="Inspects running and Start Menu / installed apps so CoreGuard can block or approve programs by combined digital signature, SHA-256 hash, install folder, and original PE name instead of weak .exe filenames. AutoSmartIdentity is recommended because renamed copies and relocated binaries stay matched."
-                                                Margin="8,0,0,0" />
-                                        <Border DockPanel.Dock="Right" Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="TAMPER-PROOF" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
-                                        <TextBlock Text="Tamper-Proof App Rule Builder (Cannot Be Bypassed by Renaming .exe)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
-                                    </DockPanel>
-                                    <TextBlock Text="Search installed or running programs or browse an .exe below to generate a tamper-proof rule. Focus Mode settings live on the Focus &amp; Schedules tab."
-                                               Style="{StaticResource CoreGuardFieldHintStyle}" />
-                                    <ui:TextBox PlaceholderText="Search installed or running apps (e.g. Chrome, Discord, Spotify)..."
-                                                Text="{Binding AppPickerSearchText, UpdateSourceTrigger=PropertyChanged}"
-                                                Margin="0,0,0,6" />
-                                    <Grid Margin="0,0,0,8">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <ComboBox Grid.Column="0"
-                                                  ItemsSource="{Binding RunningApps}"
-                                                  DisplayMemberPath="DisplayLabel"
-                                                  SelectedItem="{Binding SelectedRunningApp}"
-                                                  AutomationProperties.Name="Pick Installed or Running App"
-                                                  Margin="0,0,8,0" />
-                                        <ui:Button Grid.Column="1" Content="Refresh" Appearance="Secondary" Command="{Binding RefreshRunningAppsCommand}" Margin="0,0,8,0" />
-                                        <ui:Button Grid.Column="2" Content="Window / Process List..." Appearance="Secondary" Click="OnOpenAppPickerPickedAppClick" Margin="0,0,8,0" ToolTip="Pick from active windows, running processes (with icons), or installed apps" />
-                                        <ui:Button Grid.Column="3" Content="Pick Window..." Appearance="Secondary" Click="OnPickWindowPickedAppExeClick" Margin="0,0,8,0" ToolTip="Click any visible app window on your screen to inspect its executable" />
-                                        <ui:Button Grid.Column="4" Content="Browse .exe..." Appearance="Secondary" Click="OnBrowsePickedAppExeClick" />
-                                    </Grid>
-                                    <UniformGrid Columns="2" Margin="0,0,0,4">
-                                        <StackPanel Margin="0,0,8,0">
-                                            <TextBlock Text="Identity Matching Mode" FontWeight="SemiBold" FontSize="12" Margin="0,0,0,4" />
-                                            <ComboBox ItemsSource="{Binding AppIdentityModes}" SelectedItem="{Binding SelectedAppIdentityMode}" ItemTemplate="{StaticResource EnumComboItemTemplate}" AutomationProperties.Name="App Identity Rule Mode" />
-                                        </StackPanel>
-                                        <StackPanel Margin="8,0,0,0">
-                                            <TextBlock Text="Generated Rule Token" FontWeight="SemiBold" FontSize="12" Margin="0,0,0,4" />
-                                            <ui:TextBox PlaceholderText="auto:... or signer:... or sha256:..." Text="{Binding PickedAppRuleToken, UpdateSourceTrigger=PropertyChanged}" />
-                                        </StackPanel>
-                                    </UniformGrid>
-                                    <TextBlock Text="{Binding AppIdentityModeDescription}" Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,4" />
-                                    <TextBlock Text="{Binding PickedAppIdentitySummary}" Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,10" />
-                                    <WrapPanel>
-                                        <ui:Button Content="+ Always Blocked" Appearance="Secondary" Command="{Binding AddPickedAppToAlwaysBlockedCommand}" Margin="0,0,8,4" />
-                                        <ui:Button Content="+ Focus Blocked" Appearance="Secondary" Command="{Binding AddPickedAppToFocusBlockedCommand}" Margin="0,0,8,4" />
-                                        <ui:Button Content="+ Approved" Appearance="Secondary" Command="{Binding AddPickedAppToApprovedCommand}" Margin="0,0,8,4" />
-                                    </WrapPanel>
-                                </StackPanel>
-                            </Border>
-
+                            <!-- Unified 3-Mode App Protection Selector + Install New App -->
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel IsEnabled="{Binding CanSubmitActions}">
                                     <DockPanel Margin="0,0,0,8">
                                         <Button DockPanel.Dock="Right"
                                                 Style="{StaticResource CoreGuardInfoButtonStyle}"
                                                 Click="OnInfoButtonClick"
-                                                Tag="Risk-tiered binary integrity &amp; Smart Quarantine. Start in Learning Mode (zero kills) to review hits in the Inbox below before switching to Enforce. Tampered/revoked signatures are ALWAYS blocked everywhere." />
+                                                Tag="Choose how CoreGuard protects your PC from newly downloaded apps, unsigned files, and risky scripts. Smart Protection works right away without breaking existing apps; Strict Lockdown learns your existing apps silently before locking down to approved apps only. Tampered digital signatures are always blocked." />
                                         <Border DockPanel.Dock="Right" Style="{StaticResource CriticalDelayBadgeBorderStyle}"><TextBlock Style="{StaticResource CriticalDelayBadgeTextStyle}" /></Border>
-                                        <TextBlock Text="Binary Integrity Guard, Smart Quarantine &amp; Explicit Rules" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
+                                        <TextBlock Text="App Protection Mode" FontSize="15.5" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
                                     </DockPanel>
 
-                                    <UniformGrid Columns="2" Margin="0,0,0,6">
-                                        <StackPanel Margin="0,0,8,0">
-                                            <TextBlock Text="Unsigned &amp; Tampered App Protection" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                            <ComboBox ItemsSource="{Binding GuardEnforcementModes}"
-                                                      SelectedItem="{Binding SelectedUnsignedGuardMode}"
-                                                      ItemTemplate="{StaticResource EnumComboItemTemplate}"
-                                                      AutomationProperties.Name="Unsigned App Guard Mode" />
-                                        </StackPanel>
-                                        <StackPanel Margin="8,0,0,0">
-                                            <TextBlock Text="Unsigned Enforcement Risk Scope" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                            <ComboBox ItemsSource="{Binding UnsignedEnforcementScopes}"
-                                                      SelectedItem="{Binding SelectedUnsignedScope}"
-                                                      ItemTemplate="{StaticResource EnumComboItemTemplate}"
-                                                      AutomationProperties.Name="Unsigned Enforcement Risk Scope" />
-                                        </StackPanel>
-                                    </UniformGrid>
-                                    <TextBlock Text="{Binding UnsignedGuardModeDescription}" Style="{StaticResource CoreGuardFieldHintStyle}" />
-                                    <TextBlock Text="{Binding UnsignedScopeDescription}" Style="{StaticResource CoreGuardFieldHintStyle}" />
-                                    <Border Visibility="{Binding IsLegacyAllPathsScopeWarningVisible, Converter={StaticResource BoolToVis}}"
-                                            Background="#352414"
-                                            BorderBrush="{StaticResource CoreGuardWarningBrush}"
-                                            BorderThickness="1"
-                                            CornerRadius="6"
-                                            Padding="10,6"
-                                            Margin="0,0,0,10">
-                                        <TextBlock Text="Caution: Tier 3 (All Non-System Paths) blocks unsigned executables even inside Program Files (such as unsigned indie tools or local builds). Prefer Tier 1 unless you require maximum strictness."
-                                                   Foreground="{StaticResource CoreGuardWarningBrush}" FontSize="11.5" TextWrapping="Wrap" />
-                                    </Border>
+                                    <UniformGrid Columns="3" Margin="0,0,0,12">
+                                        <!-- Mode Card 1: Off -->
+                                        <Border CornerRadius="8" Padding="12" Margin="0,0,6,0" BorderThickness="1.5">
+                                            <Border.Style>
+                                                <Style TargetType="Border">
+                                                    <Setter Property="Background" Value="{StaticResource CoreGuardWindowBackground}" />
+                                                    <Setter Property="BorderBrush" Value="{StaticResource CoreGuardBorderBrush}" />
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsProtectionModeOff}" Value="True">
+                                                            <Setter Property="Background" Value="#1E2534" />
+                                                            <Setter Property="BorderBrush" Value="{StaticResource CoreGuardAccentBrush}" />
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Border.Style>
+                                            <DockPanel>
+                                                <ui:Button DockPanel.Dock="Bottom"
+                                                           Content="Use Off"
+                                                           Appearance="Secondary"
+                                                           HorizontalAlignment="Stretch"
+                                                           Margin="0,10,0,0"
+                                                           Command="{Binding SelectProtectionModeOffCommand}" />
+                                                <StackPanel>
+                                                    <TextBlock Text="Off" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,4" />
+                                                    <TextBlock Text="Only blocks apps you explicitly list below, plus tampered signatures and active shields."
+                                                               FontSize="11.5" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" />
+                                                </StackPanel>
+                                            </DockPanel>
+                                        </Border>
 
-                                    <UniformGrid Columns="3" Margin="0,4,0,6">
-                                        <StackPanel Margin="0,0,6,0">
-                                            <TextBlock Text="Smart Quarantine Mode" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                            <ComboBox ItemsSource="{Binding GuardEnforcementModes}"
-                                                      SelectedItem="{Binding SelectedNewAppEnforcementMode}"
-                                                      ItemTemplate="{StaticResource EnumComboItemTemplate}"
-                                                      AutomationProperties.Name="Smart Quarantine Enforcement Mode" />
-                                        </StackPanel>
-                                        <StackPanel Margin="3,0,3,0">
-                                            <TextBlock Text="Quarantine Behavior" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                            <ComboBox ItemsSource="{Binding NewAppGuardModes}"
-                                                      SelectedItem="{Binding SelectedNewAppGuard}"
-                                                      ItemTemplate="{StaticResource EnumComboItemTemplate}"
-                                                      AutomationProperties.Name="New App Guard Mode" />
-                                        </StackPanel>
-                                        <StackPanel Margin="6,0,0,0">
-                                            <TextBlock Text="Learning Window Preset" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                            <ComboBox ItemsSource="{Binding LearningWindowPresets}"
-                                                      SelectedItem="{Binding SelectedLearningWindowPreset}"
-                                                      ItemTemplate="{StaticResource EnumComboItemTemplate}"
-                                                      AutomationProperties.Name="Learning Mode Window Preset" />
-                                        </StackPanel>
+                                        <!-- Mode Card 2: Smart Protection (Recommended) -->
+                                        <Border CornerRadius="8" Padding="12" Margin="3,0,3,0" BorderThickness="1.5">
+                                            <Border.Style>
+                                                <Style TargetType="Border">
+                                                    <Setter Property="Background" Value="{StaticResource CoreGuardWindowBackground}" />
+                                                    <Setter Property="BorderBrush" Value="{StaticResource CoreGuardBorderBrush}" />
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsProtectionModeSmart}" Value="True">
+                                                            <Setter Property="Background" Value="#16293D" />
+                                                            <Setter Property="BorderBrush" Value="{StaticResource CoreGuardAccentBrush}" />
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Border.Style>
+                                            <DockPanel>
+                                                <ui:Button DockPanel.Dock="Bottom"
+                                                           Content="Use Smart Protection"
+                                                           Appearance="Primary"
+                                                           HorizontalAlignment="Stretch"
+                                                           Margin="0,10,0,0"
+                                                           Command="{Binding SelectProtectionModeSmartCommand}" />
+                                                <StackPanel>
+                                                    <WrapPanel Margin="0,0,0,4">
+                                                        <TextBlock Text="Smart Protection" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,6,0" />
+                                                        <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                                    </WrapPanel>
+                                                    <TextBlock Text="Works on day 1. Your existing apps keep running and auto-update cleanly. Newly downloaded apps and risky scripts wait in the Inbox."
+                                                               FontSize="11.5" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" />
+                                                </StackPanel>
+                                            </DockPanel>
+                                        </Border>
+
+                                        <!-- Mode Card 3: Strict Lockdown -->
+                                        <Border CornerRadius="8" Padding="12" Margin="6,0,0,0" BorderThickness="1.5">
+                                            <Border.Style>
+                                                <Style TargetType="Border">
+                                                    <Setter Property="Background" Value="{StaticResource CoreGuardWindowBackground}" />
+                                                    <Setter Property="BorderBrush" Value="{StaticResource CoreGuardBorderBrush}" />
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsProtectionModeStrict}" Value="True">
+                                                            <Setter Property="Background" Value="#251D36" />
+                                                            <Setter Property="BorderBrush" Value="{StaticResource CoreGuardAccentBrush}" />
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Border.Style>
+                                            <DockPanel>
+                                                <ui:Button DockPanel.Dock="Bottom"
+                                                           Content="Use Strict Lockdown"
+                                                           Appearance="Secondary"
+                                                           HorizontalAlignment="Stretch"
+                                                           Margin="0,10,0,0"
+                                                           Command="{Binding SelectProtectionModeStrictCommand}" />
+                                                <StackPanel>
+                                                    <TextBlock Text="Strict Lockdown" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,4" />
+                                                    <TextBlock Text="Enforces Smart Protection immediately while silently learning your existing apps. Once locked, only approved apps can run."
+                                                               FontSize="11.5" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" />
+                                                </StackPanel>
+                                            </DockPanel>
+                                        </Border>
                                     </UniformGrid>
-                                    <TextBlock Text="{Binding NewAppEnforcementModeDescription}" Style="{StaticResource CoreGuardFieldHintStyle}" />
-                                    <TextBlock Text="{Binding NewAppGuardDescription}" Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,6" />
-                                    <Border Visibility="{Binding HasLearningWindowStatus, Converter={StaticResource BoolToVis}}"
+
+                                    <!-- Strict Auto-Learn Status Banner -->
+                                    <Border Visibility="{Binding IsStrictAutoLearnActive, Converter={StaticResource BoolToVis}}"
                                             Background="#1A2740"
                                             BorderBrush="{StaticResource CoreGuardAccentBrush}"
                                             BorderThickness="1"
                                             CornerRadius="6"
-                                            Padding="10,6"
+                                            Padding="10,8"
                                             Margin="0,0,0,10">
-                                        <TextBlock Text="{Binding LearningWindowStatusText}"
-                                                   Foreground="#93C5FD" FontSize="11.5" TextWrapping="Wrap" />
+                                        <DockPanel>
+                                            <ui:Button DockPanel.Dock="Right"
+                                                       Content="Review &amp; Lock Now"
+                                                       Appearance="Primary"
+                                                       Command="{Binding PromoteStrictLockdownNowCommand}"
+                                                       VerticalAlignment="Center"
+                                                       Margin="10,0,0,0" />
+                                            <TextBlock Text="{Binding StrictAutoLearnStatusText}"
+                                                       Foreground="#93C5FD" FontSize="11.5" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                        </DockPanel>
                                     </Border>
 
-                                    <TextBlock Text="Always-Blocked Apps (comma-separated auto:/signer:/sha256:/path: or names)" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,4" />
-                                    <ui:TextBox PlaceholderText="signer:Discord Inc., discord, steam" Text="{Binding AlwaysBlockedAppsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,4" />
-                                    <TextBlock Text="Tier 3 Explicit Blocks override all Tier 5 trust rules and match even if the .exe is renamed." Style="{StaticResource CoreGuardFieldHintStyle}" />
-
-                                    <TextBlock Text="Legacy Approved App Identifiers (auto:/signer:/path:)" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,4" />
-                                    <ui:TextBox PlaceholderText="code, devenv, notepad" Text="{Binding ApprovedAppsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,4" />
-                                    <TextBlock Text="Backward-compatible allowlist (prefer the unified SYSTEM Machine Baseline &amp; App Inbox trust rules below)." Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,12" />
-
-                                    <ui:Button Content="Apply App Blocker Settings" Appearance="Primary" Command="{Binding ApplyAppBlockerCommand}" Margin="0,0,0,10" />
-                                    <TextBlock Text="Real-time ETW Kernel Process Monitor (&lt;5ms) with Parent-PID tracking inspects paths, 4-state Authenticode/Catalog/MSIX AppxSignature.p7x, Mark-of-the-Web (Zone.Identifier), volume type, SHA-256, and loaded browser DLLs."
-                                               TextWrapping="Wrap" Foreground="{StaticResource CoreGuardTextSecondary}" FontSize="12" />
+                                    <!-- 1-Click Install New App Toolbar / Active Install Window Banner -->
+                                    <Border Background="{StaticResource CoreGuardWindowBackground}"
+                                            BorderBrush="{StaticResource CoreGuardBorderBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="6"
+                                            Padding="10,8">
+                                        <StackPanel>
+                                            <DockPanel Visibility="{Binding IsInstallWindowActive, Converter={StaticResource BoolToVis}}">
+                                                <ui:Button DockPanel.Dock="Right"
+                                                           Content="End Install Window"
+                                                           Appearance="Primary"
+                                                           Command="{Binding EndInstallWindowEarlyCommand}"
+                                                           VerticalAlignment="Center"
+                                                           Margin="10,0,0,0" />
+                                                <TextBlock Text="{Binding InstallWindowStatusText}"
+                                                           Foreground="{StaticResource CoreGuardSuccessBrush}"
+                                                           FontWeight="SemiBold"
+                                                           FontSize="12"
+                                                           TextWrapping="Wrap"
+                                                           VerticalAlignment="Center" />
+                                            </DockPanel>
+                                            <DockPanel Visibility="{Binding IsInstallWindowInactive, Converter={StaticResource BoolToVis}}">
+                                                <ui:Button DockPanel.Dock="Left"
+                                                           Content="Install New App ▾"
+                                                           Appearance="Secondary"
+                                                           IsEnabled="{Binding CanStartInstallWindow}"
+                                                           Click="OnOpenInstallNewAppMenuClick"
+                                                           Margin="0,0,12,0"
+                                                           VerticalAlignment="Center" />
+                                                <TextBlock Text="{Binding InstallWindowHintText}"
+                                                           Foreground="{StaticResource CoreGuardTextSecondary}"
+                                                           FontSize="11.5"
+                                                           TextWrapping="Wrap"
+                                                           VerticalAlignment="Center" />
+                                            </DockPanel>
+                                        </StackPanel>
+                                    </Border>
                                 </StackPanel>
                             </Border>
 
-                            <!-- SYSTEM Machine Baseline Builder & Review Card -->
+                            <!-- Grouped App Inbox -->
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel IsEnabled="{Binding CanSubmitActions}">
                                     <DockPanel Margin="0,0,0,4">
                                         <Button DockPanel.Dock="Right"
                                                 Style="{StaticResource CoreGuardInfoButtonStyle}"
                                                 Click="OnInfoButtonClick"
-                                                Tag="Runs inside CoreGuard.Service as LocalSystem to inventory Session 0 Windows services, elevated helpers, MSIX packages, %ProgramFiles% app roots, and scheduled tasks into grouped trust rules (msix:, folder:, pubprod:)." />
-                                        <Border DockPanel.Dock="Right" Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="SYSTEM BASELINE" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
-                                        <TextBlock Text="SYSTEM Machine Baseline Builder &amp; Review" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
+                                                Tag="Apps and scripts stopped by CoreGuard are grouped here by app identity. Clicking Allow App approves the app safely and allows its installer to finish. Tampered signatures can never be allowed." />
+                                        <TextBlock Text="App Inbox" FontSize="15.5" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
                                     </DockPanel>
-                                    <TextBlock Text="{Binding BaselineScanStatusText}" Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,8" />
-                                    <WrapPanel Margin="0,0,0,8">
-                                        <ui:Button Content="Run SYSTEM Machine Baseline Scan" Appearance="Primary" Command="{Binding RunSystemBaselineScanCommand}" Margin="0,0,8,4" />
-                                        <ui:Button Content="Approve Selected &amp; Keep Learning"
-                                                   Appearance="Secondary"
-                                                   Command="{Binding ApproveBaselineKeepLearningCommand}"
-                                                   Visibility="{Binding HasBaselineCandidates, Converter={StaticResource BoolToVis}}"
-                                                   Margin="0,0,8,4" />
-                                        <ui:Button Content="Approve Selected &amp; Switch to Enforce"
-                                                   Appearance="Primary"
-                                                   Command="{Binding ApproveBaselineAndEnforceCommand}"
-                                                   Visibility="{Binding HasBaselineCandidates, Converter={StaticResource BoolToVis}}"
-                                                   Margin="0,0,8,4" />
-                                    </WrapPanel>
-                                    <ListBox ItemsSource="{Binding BaselineCandidates}"
-                                             Visibility="{Binding HasBaselineCandidates, Converter={StaticResource BoolToVis}}"
-                                             ItemContainerStyle="{StaticResource CoreGuardListItemStyle}"
-                                             ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                                             MaxHeight="220"
-                                             Background="{StaticResource CoreGuardWindowBackground}"
-                                             BorderBrush="{StaticResource CoreGuardBorderBrush}"
-                                             BorderThickness="1">
-                                        <ListBox.ItemTemplate>
-                                            <DataTemplate>
-                                                <DockPanel>
-                                                    <CheckBox DockPanel.Dock="Left" IsChecked="{Binding IsSelected, Mode=TwoWay}" VerticalAlignment="Center" Margin="0,0,10,0" />
-                                                    <StackPanel>
-                                                        <WrapPanel>
-                                                            <TextBlock Text="{Binding DisplayName, Mode=OneWay}" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,8,0" />
-                                                            <Border Background="#1A2740" BorderBrush="{StaticResource CoreGuardAccentBrush}" BorderThickness="1" CornerRadius="4" Padding="5,1" Margin="0,0,6,0">
-                                                                <TextBlock Text="{Binding SourceCategory, Mode=OneWay}" Foreground="#7BB0FF" FontSize="10" FontWeight="SemiBold" />
-                                                            </Border>
-                                                            <TextBlock Text="{Binding SignaturePill, Mode=OneWay}" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" VerticalAlignment="Center" />
-                                                        </WrapPanel>
-                                                        <TextBlock Text="{Binding RulePreview, Mode=OneWay}" FontSize="11" Foreground="{StaticResource CoreGuardSuccessBrush}" TextWrapping="Wrap" Margin="0,2,0,0" />
-                                                        <TextBlock Text="{Binding SampleExecutablePath, Mode=OneWay}" FontSize="10.5" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" />
-                                                    </StackPanel>
-                                                </DockPanel>
-                                            </DataTemplate>
-                                        </ListBox.ItemTemplate>
-                                    </ListBox>
-                                </StackPanel>
-                            </Border>
-
-                            <!-- Unified Blocked & Quarantined Apps Inbox -->
-                            <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
-                                <StackPanel IsEnabled="{Binding CanSubmitActions}">
-                                    <DockPanel Margin="0,0,0,4">
-                                        <Button DockPanel.Dock="Right"
-                                                Style="{StaticResource CoreGuardInfoButtonStyle}"
-                                                Click="OnInfoButtonClick"
-                                                Tag="Unified inbox grouped by app identity (msix:, folder:, pubprod:, binary:). Shows both blocked processes and Learning Mode dry-run hits with signature/MOTW details, helper .exes, and cooldown-respecting allow actions." />
-                                        <TextBlock Text="Blocked &amp; Quarantined Apps Inbox" FontSize="15.5" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
-                                    </DockPanel>
-                                    <TextBlock Text="Every blocked app and Learning Mode hit appears here grouped by app (helpers fold under their app). Trust Install Folder is hidden for shared folders (Downloads, Desktop, Temp, Common Files); Tampered signatures can never be allowed."
+                                    <TextBlock Text="Blocked and quarantined apps appear here grouped with their helper files. Choose Allow App to approve a trusted app, or Keep Blocked to dismiss."
                                                Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,10" />
 
-                                    <Grid Margin="0,0,0,10">
+                                    <Grid Margin="0,0,0,6">
                                         <ListBox ItemsSource="{Binding BlockedAndQuarantinedApps}"
                                                  SelectedItem="{Binding SelectedInboxApp, Mode=TwoWay}"
                                                  ItemContainerStyle="{StaticResource CoreGuardListItemStyle}"
@@ -2629,7 +2593,7 @@
 
                                                         <WrapPanel Margin="0,0,0,3">
                                                             <Border Background="#1B2230" BorderBrush="{StaticResource CoreGuardBorderBrush}" BorderThickness="1" CornerRadius="4" Padding="6,1" Margin="0,0,6,2">
-                                                                <TextBlock Text="{Binding SignatureAndMotwPill, Mode=OneWay}" FontSize="10.5" Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                                                <TextBlock Text="{Binding SignatureAndOriginPill, Mode=OneWay}" FontSize="10.5" Foreground="{StaticResource CoreGuardTextSecondary}" />
                                                             </Border>
                                                             <TextBlock Text="{Binding CountdownText, Mode=OneWay}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardAccentBrush}" VerticalAlignment="Center" Margin="0,0,8,2" />
                                                             <TextBlock Text="{Binding LastSeenLocalText, Mode=OneWay}" FontSize="10.5" Foreground="{StaticResource CoreGuardTextSecondary}" VerticalAlignment="Center" Margin="0,0,0,2" />
@@ -2660,26 +2624,23 @@
                                                         </Expander>
 
                                                         <WrapPanel Margin="0,6,0,0">
-                                                            <ui:Button Content="{Binding AllowAppButtonLabel, Mode=OneWay}"
+                                                            <ui:Button Content="Allow App"
                                                                        Appearance="Primary"
                                                                        IsEnabled="{Binding IsReadyToAllow, Mode=OneWay}"
                                                                        Visibility="{Binding IsReversibleViaAllow, Converter={StaticResource BoolToVis}}"
                                                                        Command="{Binding DataContext.AllowInboxAppCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                                                        CommandParameter="{Binding}"
                                                                        Margin="0,0,6,4" />
-                                                            <ui:Button Content="Trust Install Folder"
+                                                            <ui:Button Content="Keep Blocked"
                                                                        Appearance="Secondary"
-                                                                       IsEnabled="{Binding IsReadyToAllow, Mode=OneWay}"
-                                                                       Visibility="{Binding CanTrustInstallFolder, Converter={StaticResource BoolToVis}}"
-                                                                       Command="{Binding DataContext.TrustInboxInstallFolderCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                       Command="{Binding DataContext.DismissInboxAppCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                                                        CommandParameter="{Binding}"
                                                                        Margin="0,0,6,4" />
-                                                            <ui:Button Content="Trust Publisher"
+                                                            <ui:Button Content="⋯"
                                                                        Appearance="Secondary"
-                                                                       IsEnabled="{Binding IsReadyToAllow, Mode=OneWay}"
-                                                                       Visibility="{Binding CanTrustPublisher, Converter={StaticResource BoolToVis}}"
-                                                                       Command="{Binding DataContext.TrustInboxPublisherCommand, RelativeSource={RelativeSource AncestorType=Window}}"
-                                                                       CommandParameter="{Binding}"
+                                                                       ToolTip="More allow options (Exact File, Install Folder, or Publisher)"
+                                                                       Visibility="{Binding IsReversibleViaAllow, Converter={StaticResource BoolToVis}}"
+                                                                       Click="OnOpenInboxOverflowMenuClick"
                                                                        Margin="0,0,6,4" />
                                                             <ui:Button Content="{Binding DeepLinkButtonLabel, Mode=OneWay}"
                                                                        Appearance="Secondary"
@@ -2687,17 +2648,12 @@
                                                                        Command="{Binding DataContext.OpenInboxRuleSectionCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                                                        CommandParameter="{Binding}"
                                                                        Margin="0,0,6,4" />
-                                                            <ui:Button Content="Keep Blocked / Dismiss"
-                                                                       Appearance="Secondary"
-                                                                       Command="{Binding DataContext.DismissInboxAppCommand, RelativeSource={RelativeSource AncestorType=Window}}"
-                                                                       CommandParameter="{Binding}"
-                                                                       Margin="0,0,6,4" />
                                                         </WrapPanel>
                                                     </StackPanel>
                                                 </DataTemplate>
                                             </ListBox.ItemTemplate>
                                         </ListBox>
-                                        <TextBlock Text="No blocked or quarantined apps waiting in the Inbox."
+                                        <TextBlock Text="All clear — no blocked or quarantined apps waiting in the Inbox."
                                                    Visibility="{Binding BlockedAndQuarantinedApps.Count, Converter={StaticResource ZeroCountToVis}}"
                                                    Foreground="{StaticResource CoreGuardTextSecondary}"
                                                    HorizontalAlignment="Center"
@@ -2707,69 +2663,232 @@
                                 </StackPanel>
                             </Border>
 
-                            <!-- Active Unified Tier 5 App Trust Rules -->
+                            <!-- Separate Block Specific Apps Card -->
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel IsEnabled="{Binding CanSubmitActions}">
-                                    <TextBlock Text="Active Trusted App Rules (Tier 5 Allowlist)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,4" />
-                                    <TextBlock Text="Evaluated once ahead of all Tier 6 guards (Smart Quarantine, Unsigned, Embedded WebView, Heuristic Browser). Revoking a trust rule applies immediately."
-                                               Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,8" />
-                                    <Grid>
-                                        <ListBox ItemsSource="{Binding ActiveAppTrustRules}"
-                                                 ItemContainerStyle="{StaticResource CoreGuardListItemStyle}"
-                                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                                                 MinHeight="64"
-                                                 MaxHeight="200"
-                                                 Background="{StaticResource CoreGuardWindowBackground}"
-                                                 BorderBrush="{StaticResource CoreGuardBorderBrush}"
-                                                 BorderThickness="1">
-                                            <ListBox.ItemTemplate>
-                                                <DataTemplate>
-                                                    <DockPanel>
-                                                        <ui:Button DockPanel.Dock="Right"
-                                                                   Content="Revoke"
-                                                                   Appearance="Secondary"
-                                                                   Command="{Binding DataContext.RemoveAppTrustRuleCommand, RelativeSource={RelativeSource AncestorType=Window}}"
-                                                                   CommandParameter="{Binding}"
-                                                                   VerticalAlignment="Center"
-                                                                   Margin="8,0,0,0" />
-                                                        <StackPanel>
-                                                            <WrapPanel>
-                                                                <TextBlock Text="{Binding DisplayName, Mode=OneWay}" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,8,0" />
-                                                                <Border Background="#163022" BorderBrush="{StaticResource CoreGuardSuccessBrush}" BorderThickness="1" CornerRadius="4" Padding="5,1" Margin="0,0,6,0">
-                                                                    <TextBlock Text="{Binding ScopeLabel, Mode=OneWay}" Foreground="{StaticResource CoreGuardSuccessBrush}" FontSize="10" FontWeight="Bold" />
-                                                                </Border>
-                                                                <TextBlock Text="{Binding CoverageSummary, Mode=OneWay}" FontSize="10.5" Foreground="{StaticResource CoreGuardTextSecondary}" VerticalAlignment="Center" />
-                                                            </WrapPanel>
-                                                            <TextBlock Text="{Binding Value, Mode=OneWay}" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" />
-                                                        </StackPanel>
-                                                    </DockPanel>
-                                                </DataTemplate>
-                                            </ListBox.ItemTemplate>
-                                        </ListBox>
-                                        <TextBlock Text="No unified app trust rules yet. Run the SYSTEM Machine Baseline scan or approve apps from the Inbox above."
-                                                   Visibility="{Binding ActiveAppTrustRules.Count, Converter={StaticResource ZeroCountToVis}}"
-                                                   Foreground="{StaticResource CoreGuardTextSecondary}"
-                                                   HorizontalAlignment="Center"
-                                                   VerticalAlignment="Center"
-                                                   IsHitTestVisible="False" />
+                                    <DockPanel Margin="0,0,0,4">
+                                        <Button DockPanel.Dock="Right"
+                                                Style="{StaticResource CoreGuardInfoButtonStyle}"
+                                                Click="OnInfoButtonClick"
+                                                Tag="Block specific distraction or unwanted apps 24/7 by digital signature, file hash, install folder, or name so renaming the .exe cannot bypass the block. Focus-only apps live on Focus &amp; Schedules."
+                                                Margin="8,0,0,0" />
+                                        <Border DockPanel.Dock="Right" Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="24/7 BLOCK" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
+                                        <TextBlock Text="Block Specific Apps" FontSize="15.5" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
+                                    </DockPanel>
+                                    <TextBlock Text="Search installed or running apps or browse an .exe to block it 24/7 (even if renamed). Explicit blocks override all allowed-app rules."
+                                               Style="{StaticResource CoreGuardFieldHintStyle}" />
+                                    <ui:TextBox PlaceholderText="Search installed or running apps (e.g. Discord, Steam, Telegram)..."
+                                                Text="{Binding AppPickerSearchText, UpdateSourceTrigger=PropertyChanged}"
+                                                Margin="0,0,0,6" />
+                                    <Grid Margin="0,0,0,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <ComboBox Grid.Column="0"
+                                                  ItemsSource="{Binding RunningApps}"
+                                                  DisplayMemberPath="DisplayLabel"
+                                                  SelectedItem="{Binding SelectedRunningApp}"
+                                                  AutomationProperties.Name="Pick Installed or Running App"
+                                                  Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="1" Content="Refresh" Appearance="Secondary" Command="{Binding RefreshRunningAppsCommand}" Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="2" Content="Window / Process List..." Appearance="Secondary" Click="OnOpenAppPickerPickedAppClick" Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="3" Content="Pick Window..." Appearance="Secondary" Click="OnPickWindowPickedAppExeClick" Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="4" Content="Browse .exe..." Appearance="Secondary" Click="OnBrowsePickedAppExeClick" />
                                     </Grid>
+                                    <UniformGrid Columns="2" Margin="0,0,0,4">
+                                        <StackPanel Margin="0,0,8,0">
+                                            <TextBlock Text="Identity Matching Mode" FontWeight="SemiBold" FontSize="12" Margin="0,0,0,4" />
+                                            <ComboBox ItemsSource="{Binding AppIdentityModes}" SelectedItem="{Binding SelectedAppIdentityMode}" ItemTemplate="{StaticResource EnumComboItemTemplate}" AutomationProperties.Name="App Identity Rule Mode" />
+                                        </StackPanel>
+                                        <StackPanel Margin="8,0,0,0">
+                                            <TextBlock Text="Generated Rule Token" FontWeight="SemiBold" FontSize="12" Margin="0,0,0,4" />
+                                            <ui:TextBox PlaceholderText="auto:... or signer:... or sha256:..." Text="{Binding PickedAppRuleToken, UpdateSourceTrigger=PropertyChanged}" />
+                                        </StackPanel>
+                                    </UniformGrid>
+                                    <TextBlock Text="{Binding PickedAppIdentitySummary}" Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,8" />
+                                    <WrapPanel Margin="0,0,0,10">
+                                        <ui:Button Content="+ Always Blocked" Appearance="Secondary" Command="{Binding AddPickedAppToAlwaysBlockedCommand}" Margin="0,0,8,4" />
+                                        <ui:Button Content="+ Focus Blocked" Appearance="Secondary" Command="{Binding AddPickedAppToFocusBlockedCommand}" Margin="0,0,8,4" />
+                                    </WrapPanel>
+
+                                    <TextBlock Text="Always-Blocked Apps (24/7)" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,4" />
+                                    <ui:TextBox PlaceholderText="signer:Discord Inc., discord, steam" Text="{Binding AlwaysBlockedAppsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,8" />
+                                    <ui:Button Content="Apply Blocked Apps" Appearance="Primary" Command="{Binding ApplyAppBlockerCommand}" HorizontalAlignment="Left" />
                                 </StackPanel>
                             </Border>
 
-                            <!-- Legacy v1.0.6 Quarantined Queue (kept for seamless migration) -->
-                            <Expander Header="Legacy Pending App Queue (v1.0.6 Compatibility)" Margin="0,0,0,8">
-                                <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,6,0,0">
-                                    <StackPanel IsEnabled="{Binding CanSubmitActions}">
-                                        <Grid Margin="0,0,0,10">
-                                            <ListBox ItemsSource="{Binding PendingNewAppApprovals}"
-                                                     SelectedItem="{Binding SelectedPendingNewApp, Mode=TwoWay}"
+                            <!-- Collapsed Advanced Drawer -->
+                            <Expander Header="Advanced ▸  Developer Workspaces, Approved Apps &amp; Manual Baseline" IsExpanded="False" Margin="0,0,0,12">
+                                <StackPanel Margin="0,10,0,0" IsEnabled="{Binding CanSubmitActions}">
+                                    <!-- Opt-In Developer Workspaces (Decision 7) -->
+                                    <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
+                                        <StackPanel>
+                                            <DockPanel Margin="0,0,0,4">
+                                                <Border DockPanel.Dock="Right" Style="{StaticResource CriticalDelayBadgeBorderStyle}"><TextBlock Style="{StaticResource CriticalDelayBadgeTextStyle}" /></Border>
+                                                <TextBlock Text="Developer Workspaces" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                            </DockPanel>
+                                            <TextBlock Text="Allow locally compiled unsigned builds and local scripts inside dedicated project folders (never internet downloads, drive roots, user profile root, Downloads, Desktop, Temp, AppData, Program Files, or Windows). Adding a workspace obeys Cooldown; removing is immediate."
+                                                       Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,8" />
+                                            <Grid Margin="0,0,0,8">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <ui:TextBox Grid.Column="0" PlaceholderText="e.g. C:\dev\my-project" Text="{Binding NewDeveloperWorkspacePath, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0" />
+                                                <ui:Button Grid.Column="1" Content="Browse Folder..." Appearance="Secondary" Click="OnBrowseDeveloperWorkspaceClick" Margin="0,0,8,0" />
+                                                <ui:Button Grid.Column="2" Content="Add Workspace" Appearance="Primary" Command="{Binding AddDeveloperWorkspaceCommand}" />
+                                            </Grid>
+                                            <Grid>
+                                                <ListBox ItemsSource="{Binding DeveloperWorkspaces}"
+                                                         ItemContainerStyle="{StaticResource CoreGuardListItemStyle}"
+                                                         MinHeight="52"
+                                                         MaxHeight="150"
+                                                         Background="{StaticResource CoreGuardWindowBackground}"
+                                                         BorderBrush="{StaticResource CoreGuardBorderBrush}"
+                                                         BorderThickness="1">
+                                                    <ListBox.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <DockPanel>
+                                                                <ui:Button DockPanel.Dock="Right"
+                                                                           Content="Remove"
+                                                                           Appearance="Secondary"
+                                                                           Command="{Binding DataContext.RemoveDeveloperWorkspaceCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                           CommandParameter="{Binding}"
+                                                                           VerticalAlignment="Center"
+                                                                           Margin="8,0,0,0" />
+                                                                <StackPanel>
+                                                                    <TextBlock Text="{Binding DisplayName, Mode=OneWay}" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
+                                                                    <TextBlock Text="{Binding FolderPath, Mode=OneWay}" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" />
+                                                                </StackPanel>
+                                                            </DockPanel>
+                                                        </DataTemplate>
+                                                    </ListBox.ItemTemplate>
+                                                </ListBox>
+                                                <TextBlock Text="No Developer Workspaces configured."
+                                                           Visibility="{Binding DeveloperWorkspaces.Count, Converter={StaticResource ZeroCountToVis}}"
+                                                           Foreground="{StaticResource CoreGuardTextSecondary}"
+                                                           HorizontalAlignment="Center"
+                                                           VerticalAlignment="Center"
+                                                           IsHitTestVisible="False" />
+                                            </Grid>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- Approved Apps & Trust Rules -->
+                                    <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
+                                        <StackPanel>
+                                            <TextBlock Text="Approved Apps &amp; Scoped Trust Rules" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,4" />
+                                            <TextBlock Text="Apps approved from the App Inbox, Install Windows, or Strict Auto-Learn. Revoking an entry takes effect immediately."
+                                                       Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,8" />
+                                            <Grid>
+                                                <ListBox ItemsSource="{Binding ActiveAppTrustRules}"
+                                                         ItemContainerStyle="{StaticResource CoreGuardListItemStyle}"
+                                                         ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                                         MinHeight="64"
+                                                         MaxHeight="200"
+                                                         Background="{StaticResource CoreGuardWindowBackground}"
+                                                         BorderBrush="{StaticResource CoreGuardBorderBrush}"
+                                                         BorderThickness="1">
+                                                    <ListBox.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <DockPanel>
+                                                                <ui:Button DockPanel.Dock="Right"
+                                                                           Content="Revoke"
+                                                                           Appearance="Secondary"
+                                                                           Command="{Binding DataContext.RemoveAppTrustRuleCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                           CommandParameter="{Binding}"
+                                                                           VerticalAlignment="Center"
+                                                                           Margin="8,0,0,0" />
+                                                                <StackPanel>
+                                                                    <WrapPanel>
+                                                                        <TextBlock Text="{Binding DisplayName, Mode=OneWay}" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,8,0" />
+                                                                        <Border Background="#163022" BorderBrush="{StaticResource CoreGuardSuccessBrush}" BorderThickness="1" CornerRadius="4" Padding="5,1" Margin="0,0,6,0">
+                                                                            <TextBlock Text="{Binding ScopeLabel, Mode=OneWay}" Foreground="{StaticResource CoreGuardSuccessBrush}" FontSize="10" FontWeight="Bold" />
+                                                                        </Border>
+                                                                        <TextBlock Text="{Binding CoverageSummary, Mode=OneWay}" FontSize="10.5" Foreground="{StaticResource CoreGuardTextSecondary}" VerticalAlignment="Center" />
+                                                                    </WrapPanel>
+                                                                    <TextBlock Text="{Binding Value, Mode=OneWay}" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" />
+                                                                </StackPanel>
+                                                            </DockPanel>
+                                                        </DataTemplate>
+                                                    </ListBox.ItemTemplate>
+                                                </ListBox>
+                                                <TextBlock Text="No custom approved-app rules yet."
+                                                           Visibility="{Binding ActiveAppTrustRules.Count, Converter={StaticResource ZeroCountToVis}}"
+                                                           Foreground="{StaticResource CoreGuardTextSecondary}"
+                                                           HorizontalAlignment="Center"
+                                                           VerticalAlignment="Center"
+                                                           IsHitTestVisible="False" />
+                                            </Grid>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- Manual Machine Baseline Scan (Power-user / Strict Lockdown helper) -->
+                                    <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
+                                        <StackPanel>
+                                            <TextBlock Text="Manual Machine Baseline Scan" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,4" />
+                                            <TextBlock Text="{Binding BaselineScanStatusText}" Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,8" />
+                                            <WrapPanel Margin="0,0,0,8">
+                                                <ui:Button Content="Scan Installed Apps &amp; Services" Appearance="Secondary" Command="{Binding RunSystemBaselineScanCommand}" Margin="0,0,8,4" />
+                                                <ui:Button Content="Approve Selected Apps"
+                                                           Appearance="Primary"
+                                                           Command="{Binding ApproveBaselineAndEnforceCommand}"
+                                                           Visibility="{Binding HasBaselineCandidates, Converter={StaticResource BoolToVis}}"
+                                                           Margin="0,0,8,4" />
+                                            </WrapPanel>
+                                            <ListBox ItemsSource="{Binding BaselineCandidates}"
+                                                     Visibility="{Binding HasBaselineCandidates, Converter={StaticResource BoolToVis}}"
                                                      ItemContainerStyle="{StaticResource CoreGuardListItemStyle}"
                                                      ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                                                     MinHeight="64"
-                                                     MaxHeight="160"
+                                                     MaxHeight="200"
                                                      Background="{StaticResource CoreGuardWindowBackground}"
                                                      BorderBrush="{StaticResource CoreGuardBorderBrush}"
                                                      BorderThickness="1">
+                                                <ListBox.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <DockPanel>
+                                                            <CheckBox DockPanel.Dock="Left" IsChecked="{Binding IsSelected, Mode=TwoWay}" VerticalAlignment="Center" Margin="0,0,10,0" />
+                                                            <StackPanel>
+                                                                <WrapPanel>
+                                                                    <TextBlock Text="{Binding DisplayName, Mode=OneWay}" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,8,0" />
+                                                                    <Border Background="#1A2740" BorderBrush="{StaticResource CoreGuardAccentBrush}" BorderThickness="1" CornerRadius="4" Padding="5,1" Margin="0,0,6,0">
+                                                                        <TextBlock Text="{Binding SourceCategory, Mode=OneWay}" Foreground="#7BB0FF" FontSize="10" FontWeight="SemiBold" />
+                                                                    </Border>
+                                                                    <TextBlock Text="{Binding SignaturePill, Mode=OneWay}" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" VerticalAlignment="Center" />
+                                                                </WrapPanel>
+                                                                <TextBlock Text="{Binding RulePreview, Mode=OneWay}" FontSize="11" Foreground="{StaticResource CoreGuardSuccessBrush}" TextWrapping="Wrap" Margin="0,2,0,0" />
+                                                                <TextBlock Text="{Binding SampleExecutablePath, Mode=OneWay}" FontSize="10.5" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" />
+                                                            </StackPanel>
+                                                        </DockPanel>
+                                                    </DataTemplate>
+                                                </ListBox.ItemTemplate>
+                                            </ListBox>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- Legacy Compatibility (Approved Identifiers + v1.0.6 Pending Queue) -->
+                                    <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,8">
+                                        <StackPanel>
+                                            <TextBlock Text="Legacy Compatibility" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,4" />
+                                            <TextBlock Text="Legacy Approved App Identifiers" FontWeight="SemiBold" FontSize="12" Margin="0,0,0,4" />
+                                            <ui:TextBox PlaceholderText="code, devenv, notepad" Text="{Binding ApprovedAppsInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,8" />
+                                            <ui:Button Content="Save Legacy Approved List" Appearance="Secondary" Command="{Binding ApplyAppBlockerCommand}" HorizontalAlignment="Left" Margin="0,0,0,10" />
+                                            <Grid Margin="0,0,0,8" Visibility="{Binding PendingNewAppApprovals.Count, Converter={StaticResource ZeroCountToVis}, FallbackValue=Collapsed}">
+                                                <TextBlock Text="No legacy pending apps waiting." Foreground="{StaticResource CoreGuardTextSecondary}" FontSize="11.5" />
+                                            </Grid>
+                                            <ListBox ItemsSource="{Binding PendingNewAppApprovals}"
+                                                     SelectedItem="{Binding SelectedPendingNewApp, Mode=TwoWay}"
+                                                     ItemContainerStyle="{StaticResource CoreGuardListItemStyle}"
+                                                     MaxHeight="140"
+                                                     Background="{StaticResource CoreGuardWindowBackground}"
+                                                     BorderBrush="{StaticResource CoreGuardBorderBrush}"
+                                                     BorderThickness="1"
+                                                     Margin="0,0,0,8">
                                                 <ListBox.ItemTemplate>
                                                     <DataTemplate>
                                                         <StackPanel>
@@ -2784,19 +2903,13 @@
                                                     </DataTemplate>
                                                 </ListBox.ItemTemplate>
                                             </ListBox>
-                                            <TextBlock Text="No legacy quarantined apps waiting."
-                                                       Visibility="{Binding PendingNewAppApprovals.Count, Converter={StaticResource ZeroCountToVis}}"
-                                                       Foreground="{StaticResource CoreGuardTextSecondary}"
-                                                       HorizontalAlignment="Center"
-                                                       VerticalAlignment="Center"
-                                                       IsHitTestVisible="False" />
-                                        </Grid>
-                                        <WrapPanel>
-                                            <ui:Button Content="Approve Ready App" Appearance="Primary" Command="{Binding ApprovePendingNewAppCommand}" Margin="0,0,8,6" />
-                                            <ui:Button Content="Dismiss" Appearance="Secondary" Command="{Binding DismissPendingNewAppCommand}" Margin="0,0,8,6" />
-                                        </WrapPanel>
-                                    </StackPanel>
-                                </Border>
+                                            <WrapPanel>
+                                                <ui:Button Content="Approve Legacy Pending App" Appearance="Secondary" Command="{Binding ApprovePendingNewAppCommand}" Margin="0,0,8,4" />
+                                                <ui:Button Content="Dismiss" Appearance="Secondary" Command="{Binding DismissPendingNewAppCommand}" Margin="0,0,8,4" />
+                                            </WrapPanel>
+                                        </StackPanel>
+                                    </Border>
+                                </StackPanel>
                             </Expander>
                         </StackPanel>
                     </ScrollViewer>

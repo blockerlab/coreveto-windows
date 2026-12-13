@@ -1120,9 +1120,21 @@ public sealed class SecurityAndDnsUpgradesTests
             302,
             "Copilot",
             @"C:\Program Files\WindowsApps\Microsoft.Copilot_1.0.0.0_arm64__8wekyb3d8bbwe\Copilot.exe",
+            AuthenticodeValid: true,
+            AuthenticodeSigner: "CN=Microsoft Corporation",
             PackageFamilyName: "Microsoft.Copilot_8wekyb3d8bbwe",
-            HasWebView2Engine: true);
+            HasWebView2Engine: true,
+            SignatureStatus: SignatureVerificationStatus.Valid);
         Assert.False(ProcessPolicyEvaluator.Evaluate(copilot, config, now).ShouldTerminate);
+
+        // Unsigned binary inside Microsoft WindowsApps package folder MUST be blocked (no blind path exemption).
+        var unsignedCopilot = copilot with
+        {
+            AuthenticodeValid = false,
+            AuthenticodeSigner = null,
+            SignatureStatus = SignatureVerificationStatus.Unsigned
+        };
+        Assert.True(ProcessPolicyEvaluator.Evaluate(unsignedCopilot, config, now).ShouldTerminate);
 
         // Spoofed binary outside WindowsApps with WebView2 is strictly blocked.
         var spoofed = new ProcessInspectionInfo(
@@ -1290,24 +1302,32 @@ public sealed class SecurityAndDnsUpgradesTests
             }
         };
 
-        // Win11 24H2 ShellHost / LockApp / LogonUI / CredentialUIBroker / TextInputHost / sshd must never be terminated.
+        // Win11 24H2 ShellHost / LockApp / LogonUI / CredentialUIBroker / TextInputHost / sshd with valid Microsoft catalog/Authenticode signatures must never be terminated.
         Assert.False(ProcessPolicyEvaluator.Evaluate(
-            new ProcessInspectionInfo(201, "ShellHost", @"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\ShellHost.exe", AuthenticodeValid: false, HasWebView2Engine: true),
+            new ProcessInspectionInfo(201, "ShellHost", @"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\ShellHost.exe", AuthenticodeValid: true, AuthenticodeSigner: "CN=Microsoft Windows", HasWebView2Engine: true, SignatureStatus: SignatureVerificationStatus.Valid),
             aggressiveConfig, now).ShouldTerminate);
         Assert.False(ProcessPolicyEvaluator.Evaluate(
-            new ProcessInspectionInfo(202, "LockApp", @"C:\Windows\SystemApps\Microsoft.LockApp_cw5n1h2txyewy\LockApp.exe", AuthenticodeValid: false, HasWebView2Engine: true),
+            new ProcessInspectionInfo(202, "LockApp", @"C:\Windows\SystemApps\Microsoft.LockApp_cw5n1h2txyewy\LockApp.exe", AuthenticodeValid: true, AuthenticodeSigner: "CN=Microsoft Windows", HasWebView2Engine: true, SignatureStatus: SignatureVerificationStatus.Valid),
             aggressiveConfig, now).ShouldTerminate);
         Assert.False(ProcessPolicyEvaluator.Evaluate(
-            new ProcessInspectionInfo(203, "LogonUI", @"C:\Windows\System32\LogonUI.exe", AuthenticodeValid: false),
+            new ProcessInspectionInfo(203, "LogonUI", @"C:\Windows\System32\LogonUI.exe", AuthenticodeValid: true, AuthenticodeSigner: "CN=Microsoft Windows", SignatureStatus: SignatureVerificationStatus.Valid),
             aggressiveConfig, now).ShouldTerminate);
         Assert.False(ProcessPolicyEvaluator.Evaluate(
-            new ProcessInspectionInfo(204, "CredentialUIBroker", @"C:\Windows\System32\CredentialUIBroker.exe", AuthenticodeValid: false),
+            new ProcessInspectionInfo(204, "CredentialUIBroker", @"C:\Windows\System32\CredentialUIBroker.exe", AuthenticodeValid: true, AuthenticodeSigner: "CN=Microsoft Windows", SignatureStatus: SignatureVerificationStatus.Valid),
             aggressiveConfig, now).ShouldTerminate);
         Assert.False(ProcessPolicyEvaluator.Evaluate(
-            new ProcessInspectionInfo(205, "TextInputHost", @"C:\Windows\SystemApps\MicrosoftWindows.Client.Core_cw5n1h2txyewy\TextInputHost.exe", AuthenticodeValid: false),
+            new ProcessInspectionInfo(205, "TextInputHost", @"C:\Windows\SystemApps\MicrosoftWindows.Client.Core_cw5n1h2txyewy\TextInputHost.exe", AuthenticodeValid: true, AuthenticodeSigner: "CN=Microsoft Windows", SignatureStatus: SignatureVerificationStatus.Valid),
             aggressiveConfig, now).ShouldTerminate);
         Assert.False(ProcessPolicyEvaluator.Evaluate(
-            new ProcessInspectionInfo(206, "sshd", @"C:\Windows\System32\OpenSSH\sshd.exe", AuthenticodeValid: true),
+            new ProcessInspectionInfo(206, "sshd", @"C:\Windows\System32\OpenSSH\sshd.exe", AuthenticodeValid: true, AuthenticodeSigner: "CN=Microsoft Windows", SignatureStatus: SignatureVerificationStatus.Valid),
+            aggressiveConfig, now).ShouldTerminate);
+
+        // Unsigned or tampered binaries inside %SystemRoot% MUST be blocked (no blind %SystemRoot% exemption).
+        Assert.True(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(299, "LogonUI", @"C:\Windows\System32\LogonUI.exe", SignatureStatus: SignatureVerificationStatus.Unsigned),
+            aggressiveConfig, now).ShouldTerminate);
+        Assert.True(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(298, "ShellHost", @"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\ShellHost.exe", SignatureStatus: SignatureVerificationStatus.Tampered),
             aggressiveConfig, now).ShouldTerminate);
 
         // WindowsApps inbox UWP apps & shared EdgeWebView2 runtime must be exempt from heuristic/quarantine/WebView2 blocks.
@@ -1567,10 +1587,18 @@ public sealed class SecurityAndDnsUpgradesTests
             new ProcessInspectionInfo(304, "spice-webdavd", @"C:\Program Files\SPICE webdavd\spice-webdavd.exe", AuthenticodeValid: false),
             config, now).ShouldTerminate);
         Assert.False(ProcessPolicyEvaluator.Evaluate(
-            new ProcessInspectionInfo(305, "rdpclip", @"C:\Windows\System32\rdpclip.exe", AuthenticodeValid: false),
+            new ProcessInspectionInfo(305, "rdpclip", @"C:\Windows\System32\rdpclip.exe", AuthenticodeValid: true, AuthenticodeSigner: "CN=Microsoft Windows", SignatureStatus: SignatureVerificationStatus.Valid),
             config, now).ShouldTerminate);
         Assert.False(ProcessPolicyEvaluator.Evaluate(
-            new ProcessInspectionInfo(306, "WinStore.App", @"C:\Program Files\WindowsApps\Microsoft.WindowsStore_22610.1401.18.0_arm64__8wekyb3d8bbwe\WinStore.App.exe", AuthenticodeValid: false),
+            new ProcessInspectionInfo(306, "WinStore.App", @"C:\Program Files\WindowsApps\Microsoft.WindowsStore_22610.1401.18.0_arm64__8wekyb3d8bbwe\WinStore.App.exe", AuthenticodeValid: true, AuthenticodeSigner: "CN=Microsoft Corporation", SignatureStatus: SignatureVerificationStatus.Valid),
+            config, now).ShouldTerminate);
+
+        // Unsigned binaries inside System32 or Microsoft WindowsApps MUST be blocked.
+        Assert.True(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(308, "rdpclip", @"C:\Windows\System32\rdpclip.exe", SignatureStatus: SignatureVerificationStatus.Unsigned),
+            config, now).ShouldTerminate);
+        Assert.True(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(309, "WinStore.App", @"C:\Program Files\WindowsApps\Microsoft.WindowsStore_22610.1401.18.0_arm64__8wekyb3d8bbwe\WinStore.App.exe", SignatureStatus: SignatureVerificationStatus.Unsigned),
             config, now).ShouldTerminate);
 
         // User-space impostor with same name in Downloads is still blocked.

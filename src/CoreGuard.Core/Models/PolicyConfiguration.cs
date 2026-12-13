@@ -620,6 +620,11 @@ public sealed record AppBlockerPolicy
     public AuditLearningWindowPreset LearningWindowPreset { get; init; } = AuditLearningWindowPreset.Hours24;
     public DateTimeOffset? UnsignedLearningEndsUtc { get; init; }
     public DateTimeOffset? NewAppLearningEndsUtc { get; init; }
+    public AppProtectionMode? ProtectionMode { get; init; }
+    public InstallWindowState ActiveInstallWindow { get; init; } = new();
+    public List<DeveloperWorkspaceEntry> DeveloperWorkspaces { get; init; } = [];
+    public StrictAutoLearnState StrictAutoLearn { get; init; } = new();
+    public List<VolumeUsnWatermark> VolumeWatermarks { get; init; } = [];
     public HashSet<string> ApprovedAppIdentifiers { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public List<AppTrustRule> AppTrustRules { get; init; } = [];
     public List<PendingAppApproval> PendingNewAppApprovals { get; init; } = [];
@@ -628,24 +633,57 @@ public sealed record AppBlockerPolicy
     public TemporaryAllowanceLease ActiveAllowanceLease { get; init; } = new();
 
     /// <summary>
+    /// Unified v1.2.0 App Protection Mode (Off / SmartProtection / StrictLockdown).
+    /// When ProtectionMode is null (pre-v1.2.0 state.json), derives cleanly from legacy flags without weakening protection.
+    /// </summary>
+    public AppProtectionMode EffectiveProtectionMode
+    {
+        get
+        {
+            if (ProtectionMode is { } explicitMode)
+            {
+                return explicitMode;
+            }
+
+            if (EffectiveNewAppGuardEnforcementMode == GuardEnforcementMode.Enforce &&
+                NewAppGuard == NewAppGuardMode.LockCompletely)
+            {
+                return AppProtectionMode.StrictLockdown;
+            }
+
+            if (EffectiveNewAppGuardEnforcementMode != GuardEnforcementMode.Off ||
+                EffectiveUnsignedGuardMode != GuardEnforcementMode.Off)
+            {
+                return AppProtectionMode.SmartProtection;
+            }
+
+            return AppProtectionMode.Off;
+        }
+    }
+
+    /// <summary>
     /// Backward-compatible effective enforcement mode for Block Unsigned / Tampered protection.
     /// Legacy v1.0.6 configs with BlockUnsignedOrTamperedApps = true and UnsignedGuardMode = Off migrate to Enforce.
     /// </summary>
     public GuardEnforcementMode EffectiveUnsignedGuardMode =>
-        UnsignedGuardMode != GuardEnforcementMode.Off
-            ? UnsignedGuardMode
-            : (BlockUnsignedOrTamperedApps ? GuardEnforcementMode.Enforce : GuardEnforcementMode.Off);
+        ProtectionMode is AppProtectionMode.SmartProtection or AppProtectionMode.StrictLockdown
+            ? GuardEnforcementMode.Enforce
+            : (UnsignedGuardMode != GuardEnforcementMode.Off
+                ? UnsignedGuardMode
+                : (BlockUnsignedOrTamperedApps ? GuardEnforcementMode.Enforce : GuardEnforcementMode.Off));
 
     /// <summary>
     /// Backward-compatible effective enforcement mode for Smart Quarantine (New App Guard).
     /// Legacy v1.0.6 configs with NewAppGuard != Off and NewAppGuardEnforcementMode = Off migrate to Enforce.
     /// </summary>
     public GuardEnforcementMode EffectiveNewAppGuardEnforcementMode =>
-        NewAppGuard == NewAppGuardMode.Off
-            ? GuardEnforcementMode.Off
-            : (NewAppGuardEnforcementMode != GuardEnforcementMode.Off
-                ? NewAppGuardEnforcementMode
-                : GuardEnforcementMode.Enforce);
+        ProtectionMode is AppProtectionMode.SmartProtection or AppProtectionMode.StrictLockdown
+            ? GuardEnforcementMode.Enforce
+            : (NewAppGuard == NewAppGuardMode.Off
+                ? GuardEnforcementMode.Off
+                : (NewAppGuardEnforcementMode != GuardEnforcementMode.Off
+                    ? NewAppGuardEnforcementMode
+                    : GuardEnforcementMode.Enforce));
 
     public bool IsLocked(DateTimeOffset now) => LockedUntil is { } until && now < until;
 
@@ -669,7 +707,7 @@ public sealed record AppBlockerPolicy
     public bool HasActiveRestrictions =>
         FocusModeEnabled || AlwaysBlockedAppIdentifiers.Count > 0 || BlockedAppIdentifiers.Count > 0 ||
         LockedUntil is not null || DailySchedule.Enabled || EffectiveNewAppGuardEnforcementMode != GuardEnforcementMode.Off ||
-        EffectiveUnsignedGuardMode != GuardEnforcementMode.Off;
+        EffectiveUnsignedGuardMode != GuardEnforcementMode.Off || EffectiveProtectionMode != AppProtectionMode.Off;
 
     public bool Equals(AppBlockerPolicy? other)
     {
@@ -688,6 +726,11 @@ public sealed record AppBlockerPolicy
                LearningWindowPreset == other.LearningWindowPreset &&
                UnsignedLearningEndsUtc == other.UnsignedLearningEndsUtc &&
                NewAppLearningEndsUtc == other.NewAppLearningEndsUtc &&
+               ProtectionMode == other.ProtectionMode &&
+               Equals(ActiveInstallWindow, other.ActiveInstallWindow) &&
+               DeveloperWorkspaces.SequenceEqual(other.DeveloperWorkspaces) &&
+               Equals(StrictAutoLearn, other.StrictAutoLearn) &&
+               VolumeWatermarks.SequenceEqual(other.VolumeWatermarks) &&
                ApprovedAppIdentifiers.SetEquals(other.ApprovedAppIdentifiers) &&
                AppTrustRules.SequenceEqual(other.AppTrustRules) &&
                PendingNewAppApprovals.SequenceEqual(other.PendingNewAppApprovals) &&
@@ -697,7 +740,7 @@ public sealed record AppBlockerPolicy
     }
 
     public override int GetHashCode() => HashCode.Combine(
-        FocusModeEnabled, LockedUntil, DailySchedule, NewAppGuard, EffectiveUnsignedGuardMode, UnsignedScope, EffectiveNewAppGuardEnforcementMode, DailyAllowance);
+        FocusModeEnabled, LockedUntil, DailySchedule, NewAppGuard, EffectiveUnsignedGuardMode, UnsignedScope, EffectiveNewAppGuardEnforcementMode, EffectiveProtectionMode);
 }
 
 public sealed record ShieldProtectionPolicy

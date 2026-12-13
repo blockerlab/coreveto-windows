@@ -37,7 +37,7 @@ public sealed class EtwProcessStartMonitor : IDisposable
     private readonly Channel<EtwProcessEvent> _eventChannel = Channel.CreateBounded<EtwProcessEvent>(new BoundedChannelOptions(8192)
     {
         FullMode = BoundedChannelFullMode.DropOldest,
-        SingleReader = true,
+        SingleReader = false,
         SingleWriter = false
     });
 

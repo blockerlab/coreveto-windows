@@ -328,7 +328,8 @@ public sealed class PolicyEngine
             AppBlocker = Configuration.AppBlocker with
             {
                 FocusModeEnabled = true,
-                LockedUntil = until
+                LockedUntil = until,
+                ActiveInstallWindow = new InstallWindowState()
             }
         };
 
@@ -990,7 +991,7 @@ public sealed class PolicyEngine
     {
         var promotedUnsigned = prevUnsigned != GuardEnforcementMode.Enforce && nextUnsigned == GuardEnforcementMode.Enforce;
         var promotedNewApp = prevNewApp != GuardEnforcementMode.Enforce && nextNewApp == GuardEnforcementMode.Enforce;
-        if ((!promotedUnsigned && !promotedNewApp) || currentInbox.Count == 0 || BootCircuitBreaker?.IsTripped == true)
+        if ((!promotedUnsigned && !promotedNewApp) || currentInbox.Count == 0)
         {
             return currentInbox is List<BlockedOrQuarantinedAppEntry> list ? list : currentInbox.ToList();
         }
@@ -1085,12 +1086,21 @@ public sealed class PolicyEngine
                 continue;
             }
 
+            if (rule.Scope == AppTrustScope.ExactBinaryHash &&
+                !AppGroupKeyBuilder.IsValidExactBinaryHashValue(rule.Value))
+            {
+                continue;
+            }
+
             var normalized = rule with
             {
                 Id = string.IsNullOrWhiteSpace(rule.Id) ? Guid.NewGuid().ToString("N") : rule.Id.Trim(),
                 Value = rule.Value.Trim(),
                 DisplayName = string.IsNullOrWhiteSpace(rule.DisplayName) ? rule.Value.Trim() : rule.DisplayName.Trim(),
-                ApprovedAtUtc = rule.ApprovedAtUtc == default ? now : rule.ApprovedAtUtc
+                ApprovedAtUtc = rule.ApprovedAtUtc == default ? now : rule.ApprovedAtUtc,
+                PinnedSignerCn = string.IsNullOrWhiteSpace(rule.PinnedSignerCn)
+                    ? null
+                    : AppGroupKeyBuilder.ExtractSignerCommonName(rule.PinnedSignerCn)
             };
 
             if (seenKeys.Add(normalized.CanonicalKey))
@@ -1666,27 +1676,11 @@ public sealed class PolicyEngine
         return true;
     }
 
-    private TimeSpan ComputeSmartQuarantineDelay()
-    {
-        var defaultFloor = TimeSpan.FromMinutes(15);
-        var standard = Cooldown.StandardDelay < TimeSpan.Zero ? TimeSpan.Zero : Cooldown.StandardDelay;
-        if (standard == TimeSpan.Zero)
-        {
-            var critical = Cooldown.CriticalMinimumDelay < TimeSpan.Zero ? TimeSpan.Zero : Cooldown.CriticalMinimumDelay;
-            return critical > defaultFloor ? critical : defaultFloor;
-        }
+    private TimeSpan ComputeSmartQuarantineDelay() =>
+        Cooldown.EffectiveDelay(PolicyChangeSeverity.Critical);
 
-        return standard > defaultFloor ? standard : defaultFloor;
-    }
-
-    private bool IsMatchedGuardConfiguredForZeroDelayLearning(ProcessRuleId matchedRule)
-    {
-        if (BootCircuitBreaker?.IsTripped == true)
-        {
-            return true;
-        }
-
-        return matchedRule switch
+    private bool IsMatchedGuardConfiguredForZeroDelayLearning(ProcessRuleId matchedRule) =>
+        matchedRule switch
         {
             ProcessRuleId.Tier6UnsignedInScope =>
                 Configuration.AppBlocker.EffectiveUnsignedGuardMode == GuardEnforcementMode.AuditLearning,
@@ -1694,12 +1688,11 @@ public sealed class PolicyEngine
                 Configuration.AppBlocker.EffectiveNewAppGuardEnforcementMode == GuardEnforcementMode.AuditLearning,
             _ => false
         };
-    }
 
     /// <summary>
     /// Records or updates a grouped Blocked &amp; Quarantined App Inbox entry (both active blocks and AuditLearning dry-run hits).
     /// Deduplicates by deterministic GroupKey, aggregates helper executable paths, preserves the original cooldown deadline
-    /// across repeat hits (never resetting the 15m timer on background retries), and enforces cooldown on boot-grace hits when Enforced.
+    /// across repeat hits (never resetting the cooldown timer on background retries), and enforces cooldown + Commitment Lock.
     /// </summary>
     public bool RecordBlockedOrQuarantinedApp(BlockedOrQuarantinedAppEntry incoming, DateTimeOffset now)
     {
@@ -1709,14 +1702,15 @@ public sealed class PolicyEngine
         }
 
         var groupKey = incoming.GroupKey.Trim();
+        var isLocked = Configuration.AppBlocker.IsLocked(now);
         var baseQuarantineDelay = ComputeSmartQuarantineDelay();
-        var allowZeroDelay = incoming.WasDryRunAudit && IsMatchedGuardConfiguredForZeroDelayLearning(incoming.MatchedRule);
+        var allowZeroDelay = !isLocked &&
+                             incoming.WasDryRunAudit &&
+                             IsMatchedGuardConfiguredForZeroDelayLearning(incoming.MatchedRule);
         var delay = allowZeroDelay ? TimeSpan.Zero : baseQuarantineDelay;
 
-        DateTimeOffset? activeLockUntil = !allowZeroDelay &&
-                                          Configuration.AppBlocker.LockedUntil is { } lockedUntil &&
-                                          lockedUntil > now
-            ? lockedUntil
+        DateTimeOffset? activeLockUntil = isLocked
+            ? Configuration.AppBlocker.LockedUntil
             : null;
         if (activeLockUntil is { } lockEnd)
         {
@@ -1804,7 +1798,9 @@ public sealed class PolicyEngine
             var installRoot = incoming.InstallFolderRoot ??
                 AppGroupKeyBuilder.TryGetDedicatedInstallFolderRoot(incoming.SampleExecutablePath);
             var canTrustFolder = !string.IsNullOrWhiteSpace(installRoot) &&
-                                 AppGroupKeyBuilder.IsSafeInstallFolderRuleValue(installRoot);
+                                 AppGroupKeyBuilder.IsSafeInstallFolderRuleValue(installRoot) &&
+                                 !(incoming.SignatureStatus == SignatureVerificationStatus.Unsigned &&
+                                   AppGroupKeyBuilder.IsUserWritableInstallFolder(installRoot));
             var requiresMegaWarn = incoming.RequiresMegaPublisherWarning ||
                                    AppGroupKeyBuilder.IsMegaPublisher(incoming.SignerCn);
 
@@ -1849,9 +1845,17 @@ public sealed class PolicyEngine
         string groupKey,
         AppTrustScope scope,
         DateTimeOffset now,
-        bool confirmedMegaPublisher = false)
+        bool confirmedMegaPublisher = false,
+        long? approvedWatermarkUsn = null,
+        ulong? volumeUsnJournalId = null)
     {
         EnsureDefined(scope, nameof(scope));
+
+        // Commitment Lock ALWAYS wins unconditionally — even if BootHealthCircuitBreaker is tripped or Learning Mode is active.
+        if (Configuration.AppBlocker.IsLocked(now))
+        {
+            return (false, $"Cannot approve apps while Commitment Lock is active until {Configuration.AppBlocker.LockedUntil!.Value.ToLocalTime():g}.");
+        }
 
         var list = Configuration.AppBlocker.BlockedAndQuarantinedApps;
         var entry = list.FirstOrDefault(e => string.Equals(e.GroupKey, groupKey, StringComparison.OrdinalIgnoreCase));
@@ -1881,11 +1885,6 @@ public sealed class PolicyEngine
 
         if (!guardAllowsZeroDelay)
         {
-            if (Configuration.AppBlocker.IsLocked(now))
-            {
-                return (false, $"Cannot approve apps while Commitment Lock is active until {Configuration.AppBlocker.LockedUntil!.Value.ToLocalTime():g}.");
-            }
-
             var effectiveReadyAt = entry.ReadyToAllowAtUtc > entry.FirstSeenUtc
                 ? entry.ReadyToAllowAtUtc
                 : entry.FirstSeenUtc + ComputeSmartQuarantineDelay();
@@ -1900,6 +1899,10 @@ public sealed class PolicyEngine
         }
 
         string? ruleValue;
+        string? pinnedSignerCn = null;
+        long? ruleWatermarkUsn = null;
+        ulong? ruleJournalId = null;
+
         switch (scope)
         {
             case AppTrustScope.MsixPackage:
@@ -1916,6 +1919,18 @@ public sealed class PolicyEngine
                 {
                     return (false, "Trust Install Folder is blocked for shared, temporary, or user-drop directories (Downloads, Desktop, Temp, Windows, Common Files).");
                 }
+                if (AppGroupKeyBuilder.IsUserWritableInstallFolder(ruleValue) &&
+                    entry.SignatureStatus != SignatureVerificationStatus.Valid)
+                {
+                    return (false, "Unsigned apps in user-writable folders can only be allowed by exact binary hash (SHA-256).");
+                }
+                if (entry.SignatureStatus == SignatureVerificationStatus.Valid &&
+                    !string.IsNullOrWhiteSpace(entry.SignerCn))
+                {
+                    pinnedSignerCn = AppGroupKeyBuilder.ExtractSignerCommonName(entry.SignerCn);
+                }
+                ruleWatermarkUsn = approvedWatermarkUsn;
+                ruleJournalId = volumeUsnJournalId;
                 break;
 
             case AppTrustScope.PublisherAndProduct:
@@ -1943,9 +1958,12 @@ public sealed class PolicyEngine
                 break;
 
             case AppTrustScope.ExactBinaryHash:
-                ruleValue = !string.IsNullOrWhiteSpace(entry.Sha256Hash)
-                    ? entry.Sha256Hash.Trim().ToLowerInvariant()
-                    : $"path:{AppGroupKeyBuilder.NormalizePath(entry.SampleExecutablePath).ToLowerInvariant()}";
+                if (string.IsNullOrWhiteSpace(entry.Sha256Hash) ||
+                    !AppGroupKeyBuilder.IsValidExactBinaryHashValue(entry.Sha256Hash))
+                {
+                    return (false, "Cannot allow by exact binary hash because the file's SHA-256 hash could not be computed.");
+                }
+                ruleValue = entry.Sha256Hash.Trim().ToLowerInvariant();
                 break;
 
             default:
@@ -1956,10 +1974,6 @@ public sealed class PolicyEngine
         // and the full quarantine cooldown has not elapsed, scope overrides so already-enforcing guards are never bypassed.
         var cooldownElapsed = now >= entry.FirstSeenUtc + ComputeSmartQuarantineDelay();
         var isZeroCooldownLearningApproval = guardAllowsZeroDelay && !cooldownElapsed;
-        var breakerRecoveryForUnsigned = BootCircuitBreaker?.IsTripped == true &&
-                                         entry.MatchedRule == ProcessRuleId.Tier6UnsignedInScope;
-        var breakerRecoveryForWebView = BootCircuitBreaker?.IsTripped == true &&
-                                        entry.MatchedRule is ProcessRuleId.Tier6HeuristicBrowser or ProcessRuleId.Tier6EmbeddedWebView;
 
         var rule = new AppTrustRule
         {
@@ -1967,8 +1981,11 @@ public sealed class PolicyEngine
             Value = ruleValue,
             DisplayName = entry.DisplayName,
             ApprovedAtUtc = now,
-            OverridesHeuristicAndWebView = !isZeroCooldownLearningApproval || !existingWebViewOrHeuristicEnforcing || breakerRecoveryForWebView,
-            OverridesUnsigned = !isZeroCooldownLearningApproval || !existingUnsignedEnforcing || breakerRecoveryForUnsigned
+            OverridesHeuristicAndWebView = !isZeroCooldownLearningApproval || !existingWebViewOrHeuristicEnforcing,
+            OverridesUnsigned = !isZeroCooldownLearningApproval || !existingUnsignedEnforcing,
+            PinnedSignerCn = pinnedSignerCn,
+            ApprovedWatermarkUsn = ruleWatermarkUsn,
+            VolumeUsnJournalId = ruleJournalId
         };
 
         var nextRules = Configuration.AppBlocker.AppTrustRules
@@ -2048,6 +2065,556 @@ public sealed class PolicyEngine
         };
         AppendAudit(now, AuditActionKind.AppliedImmediately, $"Revoked App Trust Rule ({trimmed})");
         return true;
+    }
+
+    // =========================================================================
+    // v1.2.0 Unified 3-Mode App Protection, Hardened Install Window,
+    // Opt-in Developer Workspaces, and Strict Lockdown Auto-Learn
+    // =========================================================================
+
+    public ChangeSubmissionResult SetAppProtectionMode(AppProtectionMode targetMode, DateTimeOffset now)
+    {
+        EnsureDefined(targetMode, nameof(targetMode));
+        PruneExpiredPendingChanges(now);
+
+        var current = Configuration.AppBlocker;
+        var currentMode = current.EffectiveProtectionMode;
+        if (current.ProtectionMode == targetMode)
+        {
+            return new ChangeSubmissionResult(true, null, $"App Protection is already set to {FormatProtectionMode(targetMode)}.");
+        }
+
+        var isLoosening = targetMode < currentMode;
+        if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
+        {
+            ApplyProtectionModeImmediate(targetMode, now);
+            CancelPendingByKey("appBlocker.protectionMode", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Set App Protection Mode to {targetMode}");
+            return new ChangeSubmissionResult(true, null, $"App Protection switched to {FormatProtectionMode(targetMode)}.");
+        }
+
+        if (Configuration.AppBlocker.IsLocked(now))
+        {
+            return new ChangeSubmissionResult(false, null,
+                $"Cannot weaken App Protection while Commitment Lock is active until {Configuration.AppBlocker.LockedUntil!.Value.ToLocalTime():g}.");
+        }
+
+        return QueuePending(
+            "appBlocker.protectionMode",
+            $"Switch App Protection from {FormatProtectionMode(currentMode)} to {FormatProtectionMode(targetMode)}",
+            PolicyChangeSeverity.Critical,
+            JsonSerializer.Serialize(new Ipc.SetAppProtectionModeDto(targetMode), PolicyEngineJson.Options),
+            now);
+    }
+
+    private void ApplyProtectionModeImmediate(AppProtectionMode targetMode, DateTimeOffset now)
+    {
+        var current = Configuration.AppBlocker;
+        var nextInbox = current.BlockedAndQuarantinedApps;
+
+        switch (targetMode)
+        {
+            case AppProtectionMode.Off:
+                Configuration = Configuration with
+                {
+                    AppBlocker = current with
+                    {
+                        ProtectionMode = AppProtectionMode.Off,
+                        NewAppGuard = NewAppGuardMode.Off,
+                        NewAppGuardEnforcementMode = GuardEnforcementMode.Off,
+                        BlockUnsignedOrTamperedApps = false,
+                        UnsignedGuardMode = GuardEnforcementMode.Off,
+                        StrictAutoLearn = new StrictAutoLearnState(),
+                        ActiveInstallWindow = new InstallWindowState()
+                    }
+                };
+                break;
+
+            case AppProtectionMode.SmartProtection:
+                nextInbox = RebaseInboxEntriesOnEnforcePromotion(
+                    current.BlockedAndQuarantinedApps,
+                    current.EffectiveUnsignedGuardMode,
+                    GuardEnforcementMode.Enforce,
+                    current.EffectiveNewAppGuardEnforcementMode,
+                    GuardEnforcementMode.Enforce,
+                    current.LockedUntil,
+                    now);
+                Configuration = Configuration with
+                {
+                    AppBlocker = current with
+                    {
+                        ProtectionMode = AppProtectionMode.SmartProtection,
+                        NewAppGuard = NewAppGuardMode.DelayBeforeLaunch,
+                        NewAppGuardEnforcementMode = GuardEnforcementMode.Enforce,
+                        BlockUnsignedOrTamperedApps = true,
+                        UnsignedGuardMode = GuardEnforcementMode.Enforce,
+                        UnsignedScope = UnsignedEnforcementScope.HighRiskAndMotwOnly,
+                        StrictAutoLearn = new StrictAutoLearnState(),
+                        BlockedAndQuarantinedApps = nextInbox
+                    }
+                };
+                break;
+
+            case AppProtectionMode.StrictLockdown:
+                nextInbox = RebaseInboxEntriesOnEnforcePromotion(
+                    current.BlockedAndQuarantinedApps,
+                    current.EffectiveUnsignedGuardMode,
+                    GuardEnforcementMode.Enforce,
+                    current.EffectiveNewAppGuardEnforcementMode,
+                    GuardEnforcementMode.Enforce,
+                    current.LockedUntil,
+                    now);
+                var nextAutoLearn = current.StrictAutoLearn.IsPromotedToFullStrict
+                    ? current.StrictAutoLearn
+                    : (current.StrictAutoLearn.IsActive
+                        ? current.StrictAutoLearn
+                        : new StrictAutoLearnState
+                        {
+                            IsActive = true,
+                            IsPromotedToFullStrict = false,
+                            StartedAtUtc = now,
+                            LastNewPreBaselineAppSeenUtc = now,
+                            ActiveInteractiveSeconds = 0,
+                            AutoPromotedRuleCount = 0
+                        });
+                Configuration = Configuration with
+                {
+                    AppBlocker = current with
+                    {
+                        ProtectionMode = AppProtectionMode.StrictLockdown,
+                        NewAppGuard = NewAppGuardMode.LockCompletely,
+                        NewAppGuardEnforcementMode = GuardEnforcementMode.Enforce,
+                        BlockUnsignedOrTamperedApps = true,
+                        UnsignedGuardMode = GuardEnforcementMode.Enforce,
+                        UnsignedScope = UnsignedEnforcementScope.AllNonSystemPaths,
+                        StrictAutoLearn = nextAutoLearn,
+                        BlockedAndQuarantinedApps = nextInbox
+                    }
+                };
+                break;
+        }
+    }
+
+    private static string FormatProtectionMode(AppProtectionMode mode) => mode switch
+    {
+        AppProtectionMode.Off => "Off",
+        AppProtectionMode.SmartProtection => "Smart Protection",
+        AppProtectionMode.StrictLockdown => "Strict Lockdown",
+        _ => mode.ToString()
+    };
+
+    /// <summary>
+    /// Requests a hardened temporary Install New App window (15m / 30m / 60m) (Decision 4).
+    /// Completely disabled while Commitment Lock is active, and obeys global Cooldown before activating.
+    /// NEVER advances global WatermarkUsn and NEVER disables Tiers 2-4.
+    /// </summary>
+    public ChangeSubmissionResult RequestInstallWindow(
+        int durationMinutes,
+        DateTimeOffset now,
+        IReadOnlyList<VolumeUsnWatermark>? windowStartUsns = null)
+    {
+        PruneExpiredPendingChanges(now);
+
+        if (Configuration.AppBlocker.IsLocked(now))
+        {
+            return new ChangeSubmissionResult(
+                false,
+                null,
+                $"Install New App window is disabled while Commitment Lock is active until {Configuration.AppBlocker.LockedUntil!.Value.ToLocalTime():g}.");
+        }
+
+        var clamped = durationMinutes switch
+        {
+            <= 15 => 15,
+            <= 30 => 30,
+            _ => 60
+        };
+
+        var delay = Cooldown.EffectiveDelay(PolicyChangeSeverity.Critical);
+        if (delay == TimeSpan.Zero || !Configuration.HasActiveRestrictions)
+        {
+            ActivateInstallWindowImmediate(clamped, now, windowStartUsns);
+            CancelPendingByKey("appBlocker.installWindow", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Started {clamped}m Install New App window");
+            return new ChangeSubmissionResult(true, null, $"Install New App window active for {clamped} minutes.");
+        }
+
+        return QueuePending(
+            "appBlocker.installWindow",
+            $"Open {clamped}-minute Install New App window",
+            PolicyChangeSeverity.Critical,
+            JsonSerializer.Serialize(new Ipc.RequestInstallWindowDto(clamped), PolicyEngineJson.Options),
+            now,
+            autoApplyWhenReady: false);
+    }
+
+    public void ActivateInstallWindowImmediate(
+        int durationMinutes,
+        DateTimeOffset now,
+        IReadOnlyList<VolumeUsnWatermark>? windowStartUsns = null)
+    {
+        var clamped = Math.Clamp(durationMinutes, 15, 60);
+        Configuration = Configuration with
+        {
+            AppBlocker = Configuration.AppBlocker with
+            {
+                ActiveInstallWindow = new InstallWindowState
+                {
+                    StartedAtUtc = now,
+                    ActiveUntilUtc = now.AddMinutes(clamped),
+                    DurationMinutes = clamped,
+                    WindowStartUsns = windowStartUsns is null ? [] : windowStartUsns.ToList()
+                }
+            }
+        };
+    }
+
+    public void StampInstallWindowStartUsns(IReadOnlyList<VolumeUsnWatermark> windowStartUsns)
+    {
+        if (windowStartUsns.Count == 0 || Configuration.AppBlocker.ActiveInstallWindow.ActiveUntilUtc is null)
+        {
+            return;
+        }
+
+        Configuration = Configuration with
+        {
+            AppBlocker = Configuration.AppBlocker with
+            {
+                ActiveInstallWindow = Configuration.AppBlocker.ActiveInstallWindow with
+                {
+                    WindowStartUsns = windowStartUsns.ToList()
+                }
+            }
+        };
+    }
+
+    public (bool Ended, List<VolumeUsnWatermark> StartUsns) EndInstallWindowEarly(DateTimeOffset now)
+    {
+        var currentWindow = Configuration.AppBlocker.ActiveInstallWindow;
+        if (currentWindow.ActiveUntilUtc is null)
+        {
+            return (false, []);
+        }
+
+        var startUsns = currentWindow.WindowStartUsns.ToList();
+        Configuration = Configuration with
+        {
+            AppBlocker = Configuration.AppBlocker with
+            {
+                ActiveInstallWindow = new InstallWindowState()
+            }
+        };
+        CancelPendingByKey("appBlocker.installWindow", now);
+        AppendAudit(now, AuditActionKind.AppliedImmediately, "Ended Install New App window");
+        return (true, startUsns);
+    }
+
+    /// <summary>
+    /// Adds an opt-in Developer Workspace (Decision 7). Hard-rejects drive roots, %USERPROFILE%,
+    /// drop zones, AppData, Program Files, and Windows. Cooldown-protected to add/widen when restrictions are active.
+    /// </summary>
+    public ChangeSubmissionResult AddDeveloperWorkspace(string folderPath, string? displayName, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+
+        if (string.IsNullOrWhiteSpace(folderPath) || !AppGroupKeyBuilder.IsSafeDeveloperWorkspacePath(folderPath))
+        {
+            return new ChangeSubmissionResult(
+                false,
+                null,
+                "Developer Workspace folder is not allowed. Choose a dedicated project folder (not a drive root, user profile root, Downloads, Desktop, Temp, AppData, Program Files, or Windows).");
+        }
+
+        var normPath = AppGroupKeyBuilder.NormalizePath(folderPath).TrimEnd('\\');
+        var existing = Configuration.AppBlocker.DeveloperWorkspaces;
+        if (existing.Any(w => string.Equals(w.FolderPath, normPath, StringComparison.OrdinalIgnoreCase)))
+        {
+            return new ChangeSubmissionResult(true, null, "Developer Workspace is already configured.");
+        }
+
+        if (Configuration.AppBlocker.IsLocked(now))
+        {
+            return new ChangeSubmissionResult(
+                false,
+                null,
+                $"Cannot add Developer Workspaces while Commitment Lock is active until {Configuration.AppBlocker.LockedUntil!.Value.ToLocalTime():g}.");
+        }
+
+        var effectiveName = string.IsNullOrWhiteSpace(displayName)
+            ? Path.GetFileName(normPath)
+            : displayName.Trim();
+        var entry = new DeveloperWorkspaceEntry
+        {
+            FolderPath = normPath,
+            DisplayName = string.IsNullOrWhiteSpace(effectiveName) ? normPath : effectiveName,
+            AddedAtUtc = now
+        };
+
+        var appProtectionActive = Configuration.AppBlocker.EffectiveProtectionMode != AppProtectionMode.Off ||
+                                  Configuration.AppBlocker.EffectiveUnsignedGuardMode != GuardEnforcementMode.Off ||
+                                  Configuration.AppBlocker.EffectiveNewAppGuardEnforcementMode != GuardEnforcementMode.Off;
+
+        if (!appProtectionActive && !Configuration.HasActiveRestrictions)
+        {
+            var nextList = existing.Append(entry).ToList();
+            Configuration = Configuration with
+            {
+                AppBlocker = Configuration.AppBlocker with { DeveloperWorkspaces = nextList }
+            };
+            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Added Developer Workspace ({normPath})");
+            return new ChangeSubmissionResult(true, null, $"Added Developer Workspace: {entry.DisplayName}.");
+        }
+
+        return QueuePending(
+            $"appBlocker.devWorkspace.add.{normPath.ToLowerInvariant()}",
+            $"Add Developer Workspace ({normPath})",
+            PolicyChangeSeverity.Critical,
+            JsonSerializer.Serialize(entry, PolicyEngineJson.Options),
+            now);
+    }
+
+    public bool RemoveDeveloperWorkspace(string idOrPath, DateTimeOffset now)
+    {
+        var trimmed = AppGroupKeyBuilder.NormalizePath(idOrPath ?? string.Empty).TrimEnd('\\');
+        var next = Configuration.AppBlocker.DeveloperWorkspaces
+            .Where(w => !string.Equals(w.Id, trimmed, StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(w.FolderPath, trimmed, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (next.Count == Configuration.AppBlocker.DeveloperWorkspaces.Count)
+        {
+            return false;
+        }
+
+        Configuration = Configuration with
+        {
+            AppBlocker = Configuration.AppBlocker with { DeveloperWorkspaces = next }
+        };
+        AppendAudit(now, AuditActionKind.AppliedImmediately, $"Removed Developer Workspace ({trimmed})");
+        return true;
+    }
+
+    /// <summary>
+    /// Records initial per-volume NTFS USN watermarks without ever advancing an existing volume's watermark
+    /// (even if its USN journal was deleted and recreated, so an attacker can never reset the baseline forward).
+    /// Only adds a new watermark for a drive that has no watermark yet or whose NTFS VolumeSerial changed (replaced disk).
+    /// </summary>
+    public bool RecordVolumeWatermarks(IReadOnlyList<VolumeUsnWatermark> incoming, DateTimeOffset nowUtc)
+    {
+        if (incoming.Count == 0)
+        {
+            return false;
+        }
+
+        var existing = Configuration.AppBlocker.VolumeWatermarks.ToList();
+        var changed = false;
+        foreach (var wm in incoming)
+        {
+            if (string.IsNullOrWhiteSpace(wm.DriveLetter) || wm.UsnJournalId == 0)
+            {
+                continue;
+            }
+
+            var idx = existing.FindIndex(e => string.Equals(e.DriveLetter, wm.DriveLetter, StringComparison.OrdinalIgnoreCase));
+            if (idx < 0)
+            {
+                existing.Add(wm with { CapturedAtUtc = wm.CapturedAtUtc == default ? nowUtc : wm.CapturedAtUtc });
+                changed = true;
+            }
+            else if (existing[idx].VolumeSerial != 0 &&
+                     wm.VolumeSerial != 0 &&
+                     existing[idx].VolumeSerial != wm.VolumeSerial)
+            {
+                existing[idx] = wm with { CapturedAtUtc = wm.CapturedAtUtc == default ? nowUtc : wm.CapturedAtUtc };
+                changed = true;
+            }
+        }
+
+        if (!changed)
+        {
+            return false;
+        }
+
+        Configuration = Configuration with
+        {
+            AppBlocker = Configuration.AppBlocker with { VolumeWatermarks = existing }
+        };
+        return true;
+    }
+
+    /// <summary>
+    /// Registers scoped AppTrustRules auto-discovered by Scoped Installer Inheritance, Install Window USN delta close,
+    /// or Strict Lockdown Auto-Learn (pre-existing verified apps ONLY).
+    /// </summary>
+    public int RegisterScopedAutoDiscoveredRules(
+        IReadOnlyList<AppTrustRule> candidates,
+        DateTimeOffset nowUtc,
+        string sourceLabel,
+        bool isStrictAutoLearnPreBaseline = false)
+    {
+        if (candidates.Count == 0)
+        {
+            return 0;
+        }
+
+        var sanitized = SanitizeAppTrustRules(candidates, nowUtc);
+        if (sanitized.Count == 0)
+        {
+            return 0;
+        }
+
+        var existingRules = Configuration.AppBlocker.AppTrustRules.ToList();
+        var seen = existingRules.Select(r => r.CanonicalKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var added = 0;
+
+        foreach (var rule in sanitized)
+        {
+            // Never auto-discover PublisherGlobal rules; keep auto-discovered rules strictly scoped.
+            if (rule.Scope == AppTrustScope.PublisherGlobal)
+            {
+                continue;
+            }
+
+            if (seen.Add(rule.CanonicalKey))
+            {
+                existingRules.Add(rule);
+                added++;
+            }
+        }
+
+        if (added == 0)
+        {
+            return 0;
+        }
+
+        var nextAutoLearn = Configuration.AppBlocker.StrictAutoLearn;
+        if (isStrictAutoLearnPreBaseline && nextAutoLearn.IsActive && !nextAutoLearn.IsPromotedToFullStrict)
+        {
+            nextAutoLearn = nextAutoLearn with
+            {
+                LastNewPreBaselineAppSeenUtc = nowUtc,
+                AutoPromotedRuleCount = nextAutoLearn.AutoPromotedRuleCount + added
+            };
+        }
+
+        Configuration = Configuration with
+        {
+            AppBlocker = Configuration.AppBlocker with
+            {
+                AppTrustRules = existingRules,
+                StrictAutoLearn = nextAutoLearn
+            }
+        };
+        AppendAudit(nowUtc, AuditActionKind.AppliedImmediately, $"Auto-registered {added} app trust rule(s) via {sourceLabel}");
+        return added;
+    }
+
+    /// <summary>
+    /// Advances Strict Lockdown activity-based Auto-Learn timer and evaluates automatic promotion:
+    /// 48h wall-clock + >= 8h active interactive desktop time + 6h quiet period (extends up to 7-day hard cap),
+    /// requiring a healthy BootHealthCircuitBreaker (Decision 8).
+    /// </summary>
+    public (bool Updated, bool PromotedNow) AdvanceStrictAutoLearn(
+        DateTimeOffset nowUtc,
+        long deltaActiveInteractiveSeconds,
+        bool circuitBreakerHealthy)
+    {
+        var ab = Configuration.AppBlocker;
+        if (ab.EffectiveProtectionMode != AppProtectionMode.StrictLockdown ||
+            !ab.StrictAutoLearn.IsActive ||
+            ab.StrictAutoLearn.IsPromotedToFullStrict)
+        {
+            return (false, false);
+        }
+
+        var started = ab.StrictAutoLearn.StartedAtUtc ?? nowUtc;
+        var lastNewSeen = ab.StrictAutoLearn.LastNewPreBaselineAppSeenUtc ?? started;
+        var nextActiveSeconds = ab.StrictAutoLearn.ActiveInteractiveSeconds + Math.Max(0, deltaActiveInteractiveSeconds);
+        var wallElapsed = nowUtc - started;
+        var quietElapsed = nowUtc - lastNewSeen;
+
+        var meetsStandardCriteria =
+            wallElapsed >= TimeSpan.FromHours(48) &&
+            nextActiveSeconds >= 8 * 3600 &&
+            quietElapsed >= TimeSpan.FromHours(6);
+        var meetsSevenDayCap = wallElapsed >= TimeSpan.FromDays(7);
+        var healthy = circuitBreakerHealthy && BootCircuitBreaker?.IsTripped != true;
+
+        if (healthy && (meetsStandardCriteria || meetsSevenDayCap))
+        {
+            Configuration = Configuration with
+            {
+                AppBlocker = ab with
+                {
+                    StrictAutoLearn = ab.StrictAutoLearn with
+                    {
+                        IsActive = false,
+                        IsPromotedToFullStrict = true,
+                        StartedAtUtc = started,
+                        ActiveInteractiveSeconds = nextActiveSeconds,
+                        PromotedAtUtc = nowUtc
+                    }
+                }
+            };
+            AppendAudit(nowUtc, AuditActionKind.AppliedImmediately,
+                meetsSevenDayCap
+                    ? "Strict Lockdown Auto-Learn promoted to full lockdown (7-day cap reached)"
+                    : "Strict Lockdown Auto-Learn automatically promoted to full lockdown (48h + 8h active + 6h quiet)");
+            return (true, true);
+        }
+
+        if (deltaActiveInteractiveSeconds > 0 || ab.StrictAutoLearn.StartedAtUtc is null)
+        {
+            Configuration = Configuration with
+            {
+                AppBlocker = ab with
+                {
+                    StrictAutoLearn = ab.StrictAutoLearn with
+                    {
+                        StartedAtUtc = started,
+                        ActiveInteractiveSeconds = nextActiveSeconds
+                    }
+                }
+            };
+            return (true, false);
+        }
+
+        return (false, false);
+    }
+
+    /// <summary>
+    /// Allows the user to manually promote Strict Lockdown Auto-Learn early ("Review &amp; Lock Now").
+    /// Tightening action: always immediate!
+    /// </summary>
+    public (bool Succeeded, string Message) PromoteStrictLockdownNow(DateTimeOffset nowUtc)
+    {
+        var ab = Configuration.AppBlocker;
+        if (ab.EffectiveProtectionMode != AppProtectionMode.StrictLockdown)
+        {
+            ApplyProtectionModeImmediate(AppProtectionMode.StrictLockdown, nowUtc);
+            ab = Configuration.AppBlocker;
+        }
+
+        if (ab.StrictAutoLearn.IsPromotedToFullStrict)
+        {
+            return (true, "Strict Lockdown is already fully locked.");
+        }
+
+        Configuration = Configuration with
+        {
+            AppBlocker = ab with
+            {
+                ProtectionMode = AppProtectionMode.StrictLockdown,
+                StrictAutoLearn = ab.StrictAutoLearn with
+                {
+                    IsActive = false,
+                    IsPromotedToFullStrict = true,
+                    StartedAtUtc = ab.StrictAutoLearn.StartedAtUtc ?? nowUtc,
+                    PromotedAtUtc = nowUtc
+                }
+            }
+        };
+        AppendAudit(nowUtc, AuditActionKind.AppliedImmediately, "User promoted Strict Lockdown to full enforcement immediately");
+        return (true, "Strict Lockdown is now fully locked — only approved apps can run.");
     }
 
     /// <summary>
@@ -3732,6 +4299,40 @@ public sealed class PolicyEngine
                 }
                 break;
 
+            case "appBlocker.protectionMode":
+                if (JsonSerializer.Deserialize<Ipc.SetAppProtectionModeDto>(pending.PayloadJson, PolicyEngineJson.Options) is { } modeDto)
+                {
+                    EnsureDefined(modeDto.Mode, nameof(modeDto.Mode));
+                    ApplyProtectionModeImmediate(modeDto.Mode, now);
+                }
+                break;
+
+            case "appBlocker.installWindow":
+                if (JsonSerializer.Deserialize<Ipc.RequestInstallWindowDto>(pending.PayloadJson, PolicyEngineJson.Options) is { } winDto)
+                {
+                    ActivateInstallWindowImmediate(winDto.DurationMinutes, now);
+                }
+                break;
+
+            case var devWsKey when devWsKey.StartsWith("appBlocker.devWorkspace.add.", StringComparison.Ordinal):
+                if (JsonSerializer.Deserialize<DeveloperWorkspaceEntry>(pending.PayloadJson, PolicyEngineJson.Options) is { } devWs &&
+                    AppGroupKeyBuilder.IsSafeDeveloperWorkspacePath(devWs.FolderPath))
+                {
+                    var normWs = AppGroupKeyBuilder.NormalizePath(devWs.FolderPath).TrimEnd('\\');
+                    if (!Configuration.AppBlocker.DeveloperWorkspaces.Any(w =>
+                            string.Equals(w.FolderPath, normWs, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        var nextWs = Configuration.AppBlocker.DeveloperWorkspaces
+                            .Append(devWs with { FolderPath = normWs, AddedAtUtc = now })
+                            .ToList();
+                        Configuration = Configuration with
+                        {
+                            AppBlocker = Configuration.AppBlocker with { DeveloperWorkspaces = nextWs }
+                        };
+                    }
+                }
+                break;
+
             case "appBlocker.rules":
                 if (JsonSerializer.Deserialize<Ipc.AppBlockerUpdateDto>(pending.PayloadJson, PolicyEngineJson.Options) is { } appDto)
                 {
@@ -4417,19 +5018,42 @@ public sealed class PolicyEngine
         {
             EligibleAppIdentifiers = ToIgnoreCaseSet(ab.DailyAllowance?.EligibleAppIdentifiers)
         };
+        var migratedUnsignedMode = ab.UnsignedGuardMode != GuardEnforcementMode.Off
+            ? ab.UnsignedGuardMode
+            : (ab.BlockUnsignedOrTamperedApps ? GuardEnforcementMode.Enforce : GuardEnforcementMode.Off);
+        var migratedNewAppMode = ab.NewAppGuard == NewAppGuardMode.Off
+            ? GuardEnforcementMode.Off
+            : (ab.NewAppGuardEnforcementMode != GuardEnforcementMode.Off
+                ? ab.NewAppGuardEnforcementMode
+                : GuardEnforcementMode.Enforce);
+        var migratedStrictAutoLearn = ab.StrictAutoLearn ?? new StrictAutoLearnState();
+        var migratedProtectionMode = ab.ProtectionMode;
+        if (migratedProtectionMode is null)
+        {
+            if (ab.NewAppGuard == NewAppGuardMode.LockCompletely && migratedNewAppMode == GuardEnforcementMode.Enforce)
+            {
+                migratedProtectionMode = AppProtectionMode.StrictLockdown;
+                if (!migratedStrictAutoLearn.IsActive && !migratedStrictAutoLearn.IsPromotedToFullStrict)
+                {
+                    // Legacy v1.1.1 LockCompletely + Enforce was already locked down — preserve full enforcement.
+                    migratedStrictAutoLearn = migratedStrictAutoLearn with { IsPromotedToFullStrict = true };
+                }
+            }
+            else if (migratedNewAppMode == GuardEnforcementMode.Enforce ||
+                     migratedUnsignedMode == GuardEnforcementMode.Enforce)
+            {
+                migratedProtectionMode = AppProtectionMode.SmartProtection;
+            }
+        }
+
         ab = ab with
         {
-            // Backward-compatible state.json migration from v1.0.6 configs:
-            // preserve existing active protections without silently downgrading them.
-            UnsignedGuardMode = ab.UnsignedGuardMode != GuardEnforcementMode.Off
-                ? ab.UnsignedGuardMode
-                : (ab.BlockUnsignedOrTamperedApps ? GuardEnforcementMode.Enforce : GuardEnforcementMode.Off),
+            // Backward-compatible state.json migration from v1.0.6/v1.1.1 configs:
+            // preserve existing active protections and promote ProtectionMode so unified v1.2.0 guards run immediately.
+            ProtectionMode = migratedProtectionMode,
+            UnsignedGuardMode = migratedUnsignedMode,
             BlockUnsignedOrTamperedApps = ab.UnsignedGuardMode != GuardEnforcementMode.Off || ab.BlockUnsignedOrTamperedApps,
-            NewAppGuardEnforcementMode = ab.NewAppGuard == NewAppGuardMode.Off
-                ? GuardEnforcementMode.Off
-                : (ab.NewAppGuardEnforcementMode != GuardEnforcementMode.Off
-                    ? ab.NewAppGuardEnforcementMode
-                    : GuardEnforcementMode.Enforce),
+            NewAppGuardEnforcementMode = migratedNewAppMode,
             AlwaysBlockedAppIdentifiers = ToIgnoreCaseSet(ab.AlwaysBlockedAppIdentifiers),
             BlockedAppIdentifiers = ToIgnoreCaseSet(ab.BlockedAppIdentifiers),
             ApprovedAppIdentifiers = ToIgnoreCaseSet(ab.ApprovedAppIdentifiers),
@@ -4437,6 +5061,20 @@ public sealed class PolicyEngine
             PendingNewAppApprovals = ab.PendingNewAppApprovals ?? [],
             BlockedAndQuarantinedApps = (ab.BlockedAndQuarantinedApps ?? [])
                 .Select(e => e with { HelperExecutablePaths = e.HelperExecutablePaths ?? [] })
+                .ToList(),
+            ActiveInstallWindow = (ab.ActiveInstallWindow ?? new InstallWindowState()) with
+            {
+                WindowStartUsns = ab.ActiveInstallWindow?.WindowStartUsns ?? []
+            },
+            DeveloperWorkspaces = (ab.DeveloperWorkspaces ?? [])
+                .Where(w => w is not null && AppGroupKeyBuilder.IsSafeDeveloperWorkspacePath(w.FolderPath))
+                .Select(w => w with { FolderPath = AppGroupKeyBuilder.NormalizePath(w.FolderPath).TrimEnd('\\') })
+                .GroupBy(w => w.FolderPath, StringComparer.OrdinalIgnoreCase)
+                .Select(g => g.First())
+                .ToList(),
+            StrictAutoLearn = migratedStrictAutoLearn,
+            VolumeWatermarks = (ab.VolumeWatermarks ?? [])
+                .Where(v => v is not null && !string.IsNullOrWhiteSpace(v.DriveLetter))
                 .ToList(),
             DailySchedule = sched,
             DailyAllowance = allow,

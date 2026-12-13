@@ -62,7 +62,13 @@ public enum IpcCommandType
     RearmBootCircuitBreaker,
     ScanSystemBaseline,
     ApplyBaselineTrustRules,
-    RemoveAppTrustRule
+    RemoveAppTrustRule,
+    SetAppProtectionMode,
+    RequestInstallWindow,
+    EndInstallWindowEarly,
+    AddDeveloperWorkspace,
+    RemoveDeveloperWorkspace,
+    PromoteStrictLockdownNow
 }
 
 public sealed record SubmitGenericChangeDto(
@@ -120,6 +126,12 @@ public sealed record ApproveInboxAppDto(
     string GroupKey,
     AppTrustScope Scope,
     bool ConfirmedMegaPublisher = false);
+
+public sealed record SetAppProtectionModeDto(AppProtectionMode Mode);
+
+public sealed record RequestInstallWindowDto(int DurationMinutes = 15);
+
+public sealed record DeveloperWorkspaceDto(string FolderPath, string? DisplayName = null);
 
 public sealed record ApplyBaselineTrustRulesDto(
     IReadOnlyList<AppTrustRule> Rules,
@@ -221,4 +233,12 @@ public sealed record ServiceStatusSnapshot(
     bool BootCircuitBreakerTripped = false,
     string? BootCircuitBreakerReason = null,
     bool BootGraceWindowActive = false,
-    int InboxAppCount = 0);
+    int InboxAppCount = 0,
+    AppProtectionMode EffectiveAppProtectionMode = AppProtectionMode.Off,
+    DateTimeOffset? InstallWindowActiveUntilUtc = null,
+    bool StrictAutoLearnActive = false,
+    bool StrictAutoLearnPromoted = false,
+    long StrictAutoLearnActiveSeconds = 0,
+    DateTimeOffset? StrictAutoLearnStartedAtUtc = null,
+    int ActiveScopedInstallerCount = 0,
+    int PreBaselineIndexedFileCount = 0);

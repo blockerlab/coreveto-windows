@@ -25,12 +25,12 @@ public sealed class AuthenticodeVerifier
 {
     private const uint WtdUiNone = 2;
     private const uint WtdRevokeNone = 0;
+    private const uint WtdRevokeWholeChain = 1;
     private const uint WtdChoiceFile = 1;
     private const uint WtdChoiceCatalog = 2;
     private const uint WtdStateActionVerify = 1;
     private const uint WtdStateActionClose = 2;
     private const uint WtdCacheOnlyUrlRetrieval = 0x00001000;
-    private const uint WtdRevocationCheckNone = 0x00000010;
 
     // Common WinVerifyTrust / Win32 HRESULT constants
     private const int TrustENoSignature = unchecked((int)0x800B0100);
@@ -42,12 +42,15 @@ public sealed class AuthenticodeVerifier
     private const int TrustEFail = unchecked((int)0x800B010B);
     private const int TrustECounterSigner = unchecked((int)0x80096003);
     private const int CertERevoked = unchecked((int)0x800B010C);
+    private const int CertERevocationFailure = unchecked((int)0x800B010E);
     private const int CertEUntrustedRoot = unchecked((int)0x800B0109);
     private const int CertEUntrustedTestRoot = unchecked((int)0x800B010D);
     private const int CertEChaining = unchecked((int)0x800B010A);
     private const int CertEMalformed = unchecked((int)0x800B0108);
     private const int CertEWrongUsage = unchecked((int)0x800B0110);
     private const int CryptESecuritySettings = unchecked((int)0x80092026);
+    private const int CryptENoRevocationCheck = unchecked((int)0x80092012);
+    private const int CryptERevocationOffline = unchecked((int)0x80092013);
     private const int DigSigECrypto = unchecked((int)0x800B0008);
 
     private const int Win32ErrorAccessDenied = 5;
@@ -62,9 +65,25 @@ public sealed class AuthenticodeVerifier
 
     private static readonly Guid WintrustActionGenericVerifyV2 = new("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
 
-    private readonly ConcurrentDictionary<(string Path, long LastWriteTicks, long FileLength, string Pfn), AuthenticodeCheckResult> _cache = new();
+    private readonly record struct VerificationCacheKey(
+        uint VolumeSerial,
+        ulong VolumeUsnJournalId,
+        ulong FileId,
+        long FileUsn,
+        long LastWriteTicks,
+        long FileSize,
+        string Pfn,
+        string FallbackPath);
 
-    public AuthenticodeCheckResult VerifyFile(string executablePath, string? packageFamilyName = null)
+    private readonly ConcurrentDictionary<VerificationCacheKey, AuthenticodeCheckResult> _cache = new();
+
+    public AuthenticodeCheckResult VerifyFile(string executablePath, string? packageFamilyName = null) =>
+        VerifyFile(executablePath, packageFamilyName, precomputedIdentity: null);
+
+    public AuthenticodeCheckResult VerifyFile(
+        string executablePath,
+        string? packageFamilyName,
+        NtfsFileIdentity? precomputedIdentity)
     {
         if (string.IsNullOrWhiteSpace(executablePath))
         {
@@ -82,7 +101,37 @@ public sealed class AuthenticodeVerifier
 
             var ioFullPath = NormalizeLongIoPath(info.FullName);
             var pfnKey = packageFamilyName?.Trim() ?? string.Empty;
-            var key = (ioFullPath, info.LastWriteTimeUtc.Ticks, info.Length, pfnKey);
+            var fileIdentity = precomputedIdentity ?? NtfsFileIdentityHelper.TryGetFileIdentity(ioFullPath);
+            var key = fileIdentity is { HasUsn: true } ntfs
+                ? new VerificationCacheKey(
+                    ntfs.VolumeSerial,
+                    ntfs.VolumeUsnJournalId ?? 0,
+                    ntfs.FileId,
+                    ntfs.FileUsn,
+                    0,
+                    0,
+                    pfnKey,
+                    string.Empty)
+                : fileIdentity is { } nonUsn && nonUsn.FileId != 0
+                    ? new VerificationCacheKey(
+                        nonUsn.VolumeSerial,
+                        0,
+                        nonUsn.FileId,
+                        0,
+                        nonUsn.LastWriteTicks,
+                        nonUsn.FileSize,
+                        pfnKey,
+                        ioFullPath)
+                    : new VerificationCacheKey(
+                        0,
+                        0,
+                        0,
+                        0,
+                        info.LastWriteTimeUtc.Ticks,
+                        info.Length,
+                        pfnKey,
+                        ioFullPath);
+
             if (_cache.TryGetValue(key, out var cached))
             {
                 return cached;
@@ -93,7 +142,7 @@ public sealed class AuthenticodeVerifier
             // NEVER cache transient I/O errors so async retry re-evaluates cleanly once the lock clears.
             if (result.Status != SignatureVerificationStatus.IndeterminateIoError)
             {
-                if (_cache.Count >= 4096)
+                if (_cache.Count >= 8192)
                 {
                     _cache.Clear();
                 }
@@ -124,6 +173,9 @@ public sealed class AuthenticodeVerifier
         hrOrWin32 is Win32ErrorAccessDenied or Win32ErrorSharingViolation or Win32ErrorLockViolation
             or HResultAccessDenied or HResultSharingViolation or HResultLockViolation
             or HResultFileNotFound or HResultPathNotFound or CryptEFileError;
+
+    private static bool IsOfflineRevocationMiss(int status) =>
+        status is CertERevocationFailure or CryptERevocationOffline or CryptENoRevocationCheck;
 
     private static bool IsTamperedOrUntrustedTrustError(int status) =>
         status is TrustEBadDigest or TrustEExplicitDistrust or TrustESubjectNotTrusted or TrustEFail
@@ -205,20 +257,44 @@ public sealed class AuthenticodeVerifier
 
             data.cbStruct = (uint)Marshal.SizeOf<WINTRUST_DATA>();
             data.dwUIChoice = WtdUiNone;
-            data.fdwRevocationChecks = WtdRevokeNone;
+            data.fdwRevocationChecks = WtdRevokeWholeChain;
             data.dwUnionChoice = WtdChoiceFile;
             data.pFile = fileInfoPtr;
             data.dwStateAction = WtdStateActionVerify;
-            data.dwProvFlags = WtdRevocationCheckNone | WtdCacheOnlyUrlRetrieval;
+            data.dwProvFlags = WtdCacheOnlyUrlRetrieval;
 
             var status = WinVerifyTrust(new nint(-1), ref actionGuid, ref data);
             var lastErr = Marshal.GetLastWin32Error();
             verifiedStateOpen = data.hWVTStateData != nint.Zero;
 
+            // Offline cache-only CRL miss (not revoked): confirm chain & digest + Windows Disallowed CTL without network fetch.
+            if (IsOfflineRevocationMiss(status))
+            {
+                if (verifiedStateOpen)
+                {
+                    data.dwStateAction = WtdStateActionClose;
+                    WinVerifyTrust(new nint(-1), ref actionGuid, ref data);
+                    verifiedStateOpen = false;
+                }
+
+                data.hWVTStateData = nint.Zero;
+                data.fdwRevocationChecks = WtdRevokeNone;
+                data.dwStateAction = WtdStateActionVerify;
+                data.dwProvFlags = WtdCacheOnlyUrlRetrieval;
+                status = WinVerifyTrust(new nint(-1), ref actionGuid, ref data);
+                lastErr = Marshal.GetLastWin32Error();
+                verifiedStateOpen = data.hWVTStateData != nint.Zero;
+            }
+
             if (status == 0)
             {
                 var (subject, thumbprint) = ExtractLeafSignerInfo(data.hWVTStateData);
-                return new AuthenticodeCheckResult(SignatureVerificationStatus.Valid, subject, thumbprint, 0, sourceLabel);
+                return new AuthenticodeCheckResult(
+                    SignatureVerificationStatus.Valid,
+                    string.IsNullOrWhiteSpace(subject) ? "<UnknownSigner>" : subject,
+                    thumbprint,
+                    0,
+                    sourceLabel);
             }
 
             if (IsIoOrAccessError(status) || (status == TrustENoSignature && IsIoOrAccessError(lastErr)))
@@ -498,19 +574,42 @@ public sealed class AuthenticodeVerifier
                 {
                     cbStruct = (uint)Marshal.SizeOf<WINTRUST_DATA>(),
                     dwUIChoice = WtdUiNone,
-                    fdwRevocationChecks = WtdRevokeNone,
+                    fdwRevocationChecks = WtdRevokeWholeChain,
                     dwUnionChoice = WtdChoiceCatalog,
                     pFile = catInfoPtr,
                     dwStateAction = WtdStateActionVerify,
-                    dwProvFlags = WtdRevocationCheckNone | WtdCacheOnlyUrlRetrieval
+                    dwProvFlags = WtdCacheOnlyUrlRetrieval
                 };
 
                 var status = WinVerifyTrust(new nint(-1), ref actionGuid, ref data);
                 verifiedStateOpen = data.hWVTStateData != nint.Zero;
+
+                if (IsOfflineRevocationMiss(status))
+                {
+                    if (verifiedStateOpen)
+                    {
+                        data.dwStateAction = WtdStateActionClose;
+                        WinVerifyTrust(new nint(-1), ref actionGuid, ref data);
+                        verifiedStateOpen = false;
+                    }
+
+                    data.hWVTStateData = nint.Zero;
+                    data.fdwRevocationChecks = WtdRevokeNone;
+                    data.dwStateAction = WtdStateActionVerify;
+                    data.dwProvFlags = WtdCacheOnlyUrlRetrieval;
+                    status = WinVerifyTrust(new nint(-1), ref actionGuid, ref data);
+                    verifiedStateOpen = data.hWVTStateData != nint.Zero;
+                }
+
                 if (status == 0)
                 {
                     var (subject, thumbprint) = ExtractLeafSignerInfo(data.hWVTStateData);
-                    return new AuthenticodeCheckResult(SignatureVerificationStatus.Valid, subject, thumbprint, 0, "Windows Security Catalog");
+                    return new AuthenticodeCheckResult(
+                        SignatureVerificationStatus.Valid,
+                        string.IsNullOrWhiteSpace(subject) ? "<UnknownSigner>" : subject,
+                        thumbprint,
+                        0,
+                        "Windows Security Catalog");
                 }
 
                 if (IsTamperedOrUntrustedTrustError(status))

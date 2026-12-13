@@ -37,6 +37,8 @@ public sealed class NamedPipeIpcServer(
     AuthenticodeVerifier authenticodeVerifier,
     EtwProcessStartMonitor etwProcessMonitor,
     BootHealthCircuitBreaker bootCircuitBreaker,
+    NtfsUsnOriginTracker usnOriginTracker,
+    ScopedInstallerTracker scopedInstallerTracker,
     SystemMachineBaselineBuilder baselineBuilder,
     WindowsAppLockerManager appLockerManager,
     WindowsHostsFileManager hostsFileManager,
@@ -540,7 +542,17 @@ public sealed class NamedPipeIpcServer(
                         BootCircuitBreakerTripped: engine.BootCircuitBreaker.IsTripped || bootCircuitBreaker.IsTripped,
                         BootCircuitBreakerReason: engine.BootCircuitBreaker.TripReason ?? bootCircuitBreaker.TripReason,
                         BootGraceWindowActive: bootCircuitBreaker.IsBootOrLogonGraceActive(now),
-                        InboxAppCount: engine.Configuration.AppBlocker.BlockedAndQuarantinedApps.Count), cancellationToken);
+                        InboxAppCount: engine.Configuration.AppBlocker.BlockedAndQuarantinedApps.Count,
+                        EffectiveAppProtectionMode: engine.Configuration.AppBlocker.EffectiveProtectionMode,
+                        InstallWindowActiveUntilUtc: engine.Configuration.AppBlocker.ActiveInstallWindow.IsActive(now)
+                            ? engine.Configuration.AppBlocker.ActiveInstallWindow.ActiveUntilUtc
+                            : null,
+                        StrictAutoLearnActive: engine.Configuration.AppBlocker.StrictAutoLearn.IsActive,
+                        StrictAutoLearnPromoted: engine.Configuration.AppBlocker.StrictAutoLearn.IsPromotedToFullStrict,
+                        StrictAutoLearnActiveSeconds: engine.Configuration.AppBlocker.StrictAutoLearn.ActiveInteractiveSeconds,
+                        StrictAutoLearnStartedAtUtc: engine.Configuration.AppBlocker.StrictAutoLearn.StartedAtUtc,
+                        ActiveScopedInstallerCount: scopedInstallerTracker.ActiveLeaseCount,
+                        PreBaselineIndexedFileCount: usnOriginTracker.IndexedFileCount), cancellationToken);
 
                     return new IpcResponse(
                         request.RequestId,
@@ -913,7 +925,31 @@ public sealed class NamedPipeIpcServer(
                         DefendClockBeforeAction(e, now);
                         return e.ConfirmPendingChange(changeId, now);
                     }, cancellationToken);
-                    if (res.Succeeded) tamperWatcher.RequestImmediateReconcile("IPC ConfirmPendingChange");
+                    if (res.Succeeded)
+                    {
+                        if (string.Equals(res.ConfirmedChange?.DeduplicationKey, "appBlocker.installWindow", StringComparison.Ordinal))
+                        {
+                            var startUsns = usnOriginTracker.CaptureCurrentVolumeUsnPositions();
+                            if (startUsns.Count > 0)
+                            {
+                                await stateStore.MutateAsync(e =>
+                                {
+                                    e.StampInstallWindowStartUsns(startUsns);
+                                    return true;
+                                }, cancellationToken);
+                            }
+                        }
+                        else if (string.Equals(res.ConfirmedChange?.DeduplicationKey, "appBlocker.protectionMode", StringComparison.Ordinal))
+                        {
+                            var watermarks = usnOriginTracker.EnsureInitialized(stateStore.CurrentSnapshot.Configuration.AppBlocker.VolumeWatermarks);
+                            if (watermarks.Count > 0)
+                            {
+                                await stateStore.MutateAsync(e => e.RecordVolumeWatermarks(watermarks, now), changed => changed, cancellationToken);
+                            }
+                        }
+
+                        tamperWatcher.RequestImmediateReconcile("IPC ConfirmPendingChange");
+                    }
                     return new IpcResponse(
                         request.RequestId,
                         Ok: res.Succeeded,
@@ -1108,12 +1144,53 @@ public sealed class NamedPipeIpcServer(
                     }
 
                     var dto = DeserializePayload<ApproveInboxAppDto>(request.PayloadJson);
+                    var winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                    var targetDrive = winDir.Length >= 2 && char.IsAsciiLetter(winDir[0]) ? winDir[0] : 'C';
+                    var snapshotEntry = stateStore.CurrentSnapshot.Configuration.AppBlocker.BlockedAndQuarantinedApps
+                        .FirstOrDefault(x => string.Equals(x.GroupKey, dto.GroupKey, StringComparison.OrdinalIgnoreCase));
+                    var driveSourcePath = snapshotEntry?.InstallFolderRoot ?? snapshotEntry?.SampleExecutablePath;
+                    if (!string.IsNullOrWhiteSpace(driveSourcePath))
+                    {
+                        var normSource = CoreGuard.Core.Processes.AppGroupKeyBuilder.NormalizePath(driveSourcePath);
+                        if (normSource.Length >= 2 && char.IsAsciiLetter(normSource[0]) && normSource[1] == ':')
+                        {
+                            targetDrive = normSource[0];
+                        }
+                    }
+                    else if (dto.GroupKey.StartsWith("folder:", StringComparison.OrdinalIgnoreCase) &&
+                             dto.GroupKey.Length >= 9 &&
+                             char.IsAsciiLetter(dto.GroupKey[7]) &&
+                             dto.GroupKey[8] == ':')
+                    {
+                        targetDrive = dto.GroupKey[7];
+                    }
+
+                    var usnJournal = dto.Scope == CoreGuard.Core.Processes.AppTrustScope.InstallFolder
+                        ? NtfsFileIdentityHelper.TryQueryVolumeUsnJournal(targetDrive)
+                        : null;
+                    CoreGuard.Core.Processes.BlockedOrQuarantinedAppEntry? approvedEntry = null;
                     var res = await stateStore.MutateAsync(e =>
                     {
                         DefendClockBeforeAction(e, now);
-                        return e.ApproveInboxApp(dto.GroupKey, dto.Scope, now, dto.ConfirmedMegaPublisher);
+                        approvedEntry = e.Configuration.AppBlocker.BlockedAndQuarantinedApps
+                            .FirstOrDefault(x => string.Equals(x.GroupKey, dto.GroupKey, StringComparison.OrdinalIgnoreCase));
+                        return e.ApproveInboxApp(
+                            dto.GroupKey,
+                            dto.Scope,
+                            now,
+                            dto.ConfirmedMegaPublisher,
+                            approvedWatermarkUsn: usnJournal?.NextUsn,
+                            volumeUsnJournalId: usnJournal?.UsnJournalId);
                     }, cancellationToken);
-                    if (res.Succeeded) tamperWatcher.RequestImmediateReconcile("IPC ApproveInboxApp");
+                    if (res.Succeeded)
+                    {
+                        if (approvedEntry is not null)
+                        {
+                            scopedInstallerTracker.ArmForApprovedEntry(approvedEntry, now);
+                        }
+
+                        tamperWatcher.RequestImmediateReconcile("IPC ApproveInboxApp");
+                    }
                     return new IpcResponse(request.RequestId, Ok: res.Succeeded, Message: res.Message);
                 }
 
@@ -1136,6 +1213,121 @@ public sealed class NamedPipeIpcServer(
                         request.RequestId,
                         Ok: removed,
                         Message: removed ? "App trust rule revoked." : "App trust rule not found.");
+                }
+
+                case IpcCommandType.SetAppProtectionMode:
+                {
+                    var dto = DeserializePayload<SetAppProtectionModeDto>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e =>
+                    {
+                        DefendClockBeforeAction(e, now);
+                        return e.SetAppProtectionMode(dto.Mode, now);
+                    }, cancellationToken);
+                    if (res.AppliedImmediately && dto.Mode != CoreGuard.Core.Processes.AppProtectionMode.Off)
+                    {
+                        var existingWms = stateStore.CurrentSnapshot.Configuration.AppBlocker.VolumeWatermarks;
+                        var newWms = await Task.Run(() => usnOriginTracker.EnsureInitialized(existingWms), cancellationToken);
+                        if (newWms.Count > 0)
+                        {
+                            await stateStore.MutateAsync(e => e.RecordVolumeWatermarks(newWms, now), changed => changed, cancellationToken);
+                        }
+                    }
+
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetAppProtectionMode");
+                    return new IpcResponse(
+                        request.RequestId,
+                        Ok: res.AppliedImmediately || res.QueuedChange is not null,
+                        Message: res.Message,
+                        PayloadJson: JsonSerializer.Serialize(res, PolicyEngineJson.Options));
+                }
+
+                case IpcCommandType.RequestInstallWindow:
+                {
+                    if (stateStore.PendingOnlineClockVerification)
+                    {
+                        return new IpcResponse(
+                            request.RequestId,
+                            Ok: false,
+                            Message: "System clock changed while offline; briefly connect to internet time before opening an Install Window.");
+                    }
+
+                    var dto = DeserializePayload<RequestInstallWindowDto>(request.PayloadJson);
+                    var startUsns = usnOriginTracker.CaptureCurrentVolumeUsnPositions();
+                    var res = await stateStore.MutateAsync(e =>
+                    {
+                        DefendClockBeforeAction(e, now);
+                        return e.RequestInstallWindow(dto.DurationMinutes, now, startUsns);
+                    }, cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC RequestInstallWindow");
+                    return new IpcResponse(
+                        request.RequestId,
+                        Ok: res.AppliedImmediately || res.QueuedChange is not null,
+                        Message: res.Message,
+                        PayloadJson: JsonSerializer.Serialize(res, PolicyEngineJson.Options));
+                }
+
+                case IpcCommandType.EndInstallWindowEarly:
+                {
+                    var (ended, startUsns) = await stateStore.MutateAsync(
+                        e => e.EndInstallWindowEarly(now),
+                        r => r.Ended,
+                        cancellationToken);
+                    var discoveredCount = 0;
+                    if (ended && startUsns.Count > 0)
+                    {
+                        var newRules = await Task.Run(() => usnOriginTracker.CollectInstallWindowNewAppRules(startUsns, now), cancellationToken);
+                        if (newRules.Count > 0)
+                        {
+                            discoveredCount = await stateStore.MutateAsync(
+                                e => e.RegisterScopedAutoDiscoveredRules(newRules, now, "Install New App Window"),
+                                added => added > 0,
+                                cancellationToken);
+                        }
+                    }
+
+                    if (ended) tamperWatcher.RequestImmediateReconcile("IPC EndInstallWindowEarly");
+                    return new IpcResponse(
+                        request.RequestId,
+                        Ok: ended,
+                        Message: ended
+                            ? (discoveredCount > 0
+                                ? $"Install window closed. Auto-registered {discoveredCount} newly installed app(s)."
+                                : "Install window closed.")
+                            : "No install window is currently active.");
+                }
+
+                case IpcCommandType.AddDeveloperWorkspace:
+                {
+                    var dto = DeserializePayload<DeveloperWorkspaceDto>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e =>
+                    {
+                        DefendClockBeforeAction(e, now);
+                        return e.AddDeveloperWorkspace(dto.FolderPath, dto.DisplayName, now);
+                    }, cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC AddDeveloperWorkspace");
+                    return new IpcResponse(
+                        request.RequestId,
+                        Ok: res.AppliedImmediately || res.QueuedChange is not null,
+                        Message: res.Message,
+                        PayloadJson: JsonSerializer.Serialize(res, PolicyEngineJson.Options));
+                }
+
+                case IpcCommandType.RemoveDeveloperWorkspace:
+                {
+                    var idOrPath = DeserializePayload<string>(request.PayloadJson);
+                    var removed = await stateStore.MutateAsync(e => e.RemoveDeveloperWorkspace(idOrPath, now), cancellationToken);
+                    if (removed) tamperWatcher.RequestImmediateReconcile("IPC RemoveDeveloperWorkspace");
+                    return new IpcResponse(
+                        request.RequestId,
+                        Ok: removed,
+                        Message: removed ? "Developer Workspace removed." : "Developer Workspace not found.");
+                }
+
+                case IpcCommandType.PromoteStrictLockdownNow:
+                {
+                    var res = await stateStore.MutateAsync(e => e.PromoteStrictLockdownNow(now), cancellationToken);
+                    if (res.Succeeded) tamperWatcher.RequestImmediateReconcile("IPC PromoteStrictLockdownNow");
+                    return new IpcResponse(request.RequestId, Ok: res.Succeeded, Message: res.Message);
                 }
 
                 case IpcCommandType.RearmBootCircuitBreaker:

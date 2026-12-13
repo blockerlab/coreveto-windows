@@ -622,6 +622,127 @@ public partial class MainWindow : Window
         }
     }
 
+    private void OnBrowseDeveloperWorkspaceClick(object sender, RoutedEventArgs e)
+    {
+        using var dlg = new Forms.FolderBrowserDialog
+        {
+            Description = "Select a dedicated local code project folder for a Developer Workspace",
+            UseDescriptionForTitle = true,
+            ShowNewFolderButton = true
+        };
+
+        if (dlg.ShowDialog() == Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath))
+        {
+            _viewModel.NewDeveloperWorkspacePath = dlg.SelectedPath;
+        }
+    }
+
+    private void OnOpenInstallNewAppMenuClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement anchor) return;
+
+        var menu = new System.Windows.Controls.ContextMenu();
+
+        void AddDurationItem(string header, int minutes)
+        {
+            var mi = new System.Windows.Controls.MenuItem { Header = header };
+            mi.Click += async (_, _) =>
+            {
+                try
+                {
+                    await _viewModel.RequestInstallWindowMinutesAsync(minutes);
+                }
+                catch (Exception ex)
+                {
+                    _viewModel.ReportUiError(ex);
+                }
+            };
+            menu.Items.Add(mi);
+        }
+
+        AddDurationItem("15 Minutes — Quick App Install", 15);
+        AddDurationItem("30 Minutes — Standard Suite Install", 30);
+        AddDurationItem("60 Minutes — Large Game or IDE Install", 60);
+
+        menu.PlacementTarget = anchor;
+        menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
+        menu.IsOpen = true;
+    }
+
+    private void OnOpenInboxOverflowMenuClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement anchor || anchor.DataContext is not InboxAppDisplayItem item)
+        {
+            return;
+        }
+
+        var menu = new System.Windows.Controls.ContextMenu();
+
+        var exactItem = new System.Windows.Controls.MenuItem
+        {
+            Header = "Allow Exact File Only (SHA-256)",
+            IsEnabled = item.IsReadyToAllow && item.CanAllowExactBinary
+        };
+        exactItem.Click += async (_, _) =>
+        {
+            try
+            {
+                await _viewModel.AllowInboxExactBinaryCommand.ExecuteAsync(item);
+            }
+            catch (Exception ex)
+            {
+                _viewModel.ReportUiError(ex);
+            }
+        };
+        menu.Items.Add(exactItem);
+
+        if (item.CanTrustInstallFolder)
+        {
+            var folderItem = new System.Windows.Controls.MenuItem
+            {
+                Header = "Allow Dedicated Install Folder",
+                IsEnabled = item.IsReadyToAllow
+            };
+            folderItem.Click += async (_, _) =>
+            {
+                try
+                {
+                    await _viewModel.TrustInboxInstallFolderCommand.ExecuteAsync(item);
+                }
+                catch (Exception ex)
+                {
+                    _viewModel.ReportUiError(ex);
+                }
+            };
+            menu.Items.Add(folderItem);
+        }
+
+        if (item.CanTrustPublisher)
+        {
+            var pubItem = new System.Windows.Controls.MenuItem
+            {
+                Header = $"Trust Publisher Globally ({item.Entry.SignerCn})...",
+                IsEnabled = item.IsReadyToAllow
+            };
+            pubItem.Click += async (_, _) =>
+            {
+                try
+                {
+                    await _viewModel.TrustInboxPublisherCommand.ExecuteAsync(item);
+                }
+                catch (Exception ex)
+                {
+                    _viewModel.ReportUiError(ex);
+                }
+            };
+            menu.Items.Add(pubItem);
+        }
+
+        menu.PlacementTarget = anchor;
+        menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
+        menu.IsOpen = true;
+    }
+
     private async void OnBrowseNetworkBlockedAppClick(object sender, RoutedEventArgs e)
     {
         try
