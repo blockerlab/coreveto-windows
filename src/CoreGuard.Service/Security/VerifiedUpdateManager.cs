@@ -20,10 +20,14 @@ public sealed class VerifiedUpdateManager : IDisposable
     private static readonly TimeSpan PeriodicCheckInterval = TimeSpan.FromHours(6);
     private static readonly TimeSpan StartupCheckGrace = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan MinimumRetryCooldown = TimeSpan.FromMinutes(15);
+    private static readonly TimeSpan HeaderResponseTimeout = TimeSpan.FromSeconds(45);
+    private static readonly TimeSpan ReadInactivityTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan MaxDownloadDuration = TimeSpan.FromMinutes(20);
 
     private readonly ILogger<VerifiedUpdateManager> _logger;
     private readonly HttpClient _httpClient;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly CancellationTokenSource _disposeCts = new();
     private readonly string _currentVersion;
     private readonly string _runtimeId;
     private readonly DateTimeOffset _startedAtUtc = DateTimeOffset.UtcNow;
@@ -41,9 +45,16 @@ public sealed class VerifiedUpdateManager : IDisposable
 
         var handler = dohBootstrapResolver.CreateSocketsHttpHandler();
         handler.AllowAutoRedirect = false;
+        handler.ConnectTimeout = TimeSpan.FromSeconds(20);
+        handler.PooledConnectionLifetime = TimeSpan.FromMinutes(2);
+        handler.PooledConnectionIdleTimeout = TimeSpan.FromSeconds(45);
+        handler.KeepAlivePingPolicy = HttpKeepAlivePingPolicy.Always;
+        handler.KeepAlivePingDelay = TimeSpan.FromSeconds(15);
+        handler.KeepAlivePingTimeout = TimeSpan.FromSeconds(10);
         _httpClient = new HttpClient(handler)
         {
-            Timeout = TimeSpan.FromMinutes(10)
+            // Applies through response headers; body streaming uses per-read inactivity timeouts.
+            Timeout = HeaderResponseTimeout
         };
         _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("CoreGuard-Windows", _currentVersion));
 
@@ -131,7 +142,7 @@ public sealed class VerifiedUpdateManager : IDisposable
             _currentStatus = status;
             return status;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (!(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
         {
             _logger.LogDebug(ex, "Update check failed.");
             _currentStatus = _currentStatus with
@@ -160,18 +171,51 @@ public sealed class VerifiedUpdateManager : IDisposable
 
         if (!await _gate.WaitAsync(TimeSpan.FromSeconds(2), cancellationToken))
         {
-            return (false, "Another update check or installation is already in progress.");
+            return (false, $"Another update operation is already in progress ({_currentStatus.StatusMessage}).");
         }
 
+        _currentStatus = _currentStatus with
+        {
+            IsBusy = true,
+            State = "Downloading",
+            StatusMessage = "Starting verified update download..."
+        };
+
+        var launched = false;
+        try
+        {
+            _ = Task.Run(() => RunOnlineUpdateJobAsync(cancellationToken));
+            launched = true;
+            return (true, "Verified update download started in background. Progress will update automatically.");
+        }
+        finally
+        {
+            if (!launched)
+            {
+                try { _gate.Release(); } catch (ObjectDisposedException) { }
+            }
+        }
+    }
+
+    private async Task RunOnlineUpdateJobAsync(CancellationToken serviceStoppingToken)
+    {
+        using var jobCts = CancellationTokenSource.CreateLinkedTokenSource(serviceStoppingToken, _disposeCts.Token);
+        var jobCt = jobCts.Token;
         string? jobStageDir = null;
         try
         {
-            _currentStatus = _currentStatus with { IsBusy = true, State = "Downloading", StatusMessage = "Verifying latest signed release manifest..." };
-            var (status, resolved) = await ProbeLatestSignedReleaseAsync(cancellationToken);
+            _currentStatus = _currentStatus with
+            {
+                IsBusy = true,
+                State = "Downloading",
+                StatusMessage = "Verifying latest signed release manifest..."
+            };
+
+            var (status, resolved) = await ProbeLatestSignedReleaseAsync(jobCt);
             _currentStatus = status;
             if (resolved is null)
             {
-                return (status.State == "UpToDate", status.StatusMessage ?? "No newer verified release is available.");
+                return;
             }
 
             var (selection, manifest, sigBytes) = resolved.Value;
@@ -180,7 +224,7 @@ public sealed class VerifiedUpdateManager : IDisposable
             var zipPath = Path.Combine(jobStageDir, $"CoreGuard-Windows-{_runtimeId}-{manifest.Version}.zip");
             var payloadDir = Path.Combine(jobStageDir, "payload");
 
-            await File.WriteAllBytesAsync(sigPath, sigBytes, cancellationToken);
+            await File.WriteAllBytesAsync(sigPath, sigBytes, jobCt);
 
             _currentStatus = status with
             {
@@ -189,7 +233,12 @@ public sealed class VerifiedUpdateManager : IDisposable
                 StatusMessage = $"Downloading verified CoreGuard v{manifest.Version} ({_runtimeId})..."
             };
 
-            await DownloadFileAsync(selection.PackageZipUrl, zipPath, UpdatePackageValidator.MaxPackageZipBytes, cancellationToken);
+            await DownloadFileWithRetryAsync(
+                selection.PackageZipUrl,
+                zipPath,
+                UpdatePackageValidator.MaxPackageZipBytes,
+                manifest.Version,
+                jobCt);
 
             _currentStatus = _currentStatus with
             {
@@ -199,13 +248,37 @@ public sealed class VerifiedUpdateManager : IDisposable
             };
 
             // Re-verify sealed signature bytes inside SYSTEM-only staging directory and unpack safely.
-            var sealedSigBytes = await File.ReadAllBytesAsync(sigPath, cancellationToken);
+            var sealedSigBytes = await File.ReadAllBytesAsync(sigPath, jobCt);
             var verifiedManifest = ReleaseSignatureVerifier.VerifyUpgradeEnvelopeBytes(sealedSigBytes, _currentVersion);
             UpdatePackageValidator.ExtractVerifiedZipSafely(zipPath, payloadDir, verifiedManifest, _runtimeId);
 
-            return LaunchStagedApplier(payloadDir, verifiedManifest.Version);
+            var (ok, msg) = LaunchStagedApplier(payloadDir, verifiedManifest.Version);
+            if (!ok)
+            {
+                _currentStatus = _currentStatus with
+                {
+                    IsBusy = false,
+                    State = "Error",
+                    StatusMessage = msg
+                };
+            }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (OperationCanceledException) when (jobCt.IsCancellationRequested)
+        {
+            _logger.LogInformation("Background update cancelled due to service shutdown.");
+            if (jobStageDir is not null)
+            {
+                try { Directory.Delete(jobStageDir, recursive: true); } catch { }
+            }
+
+            _currentStatus = _currentStatus with
+            {
+                IsBusy = false,
+                State = "Idle",
+                StatusMessage = "Update cancelled during service shutdown."
+            };
+        }
+        catch (Exception ex)
         {
             _logger.LogWarning(ex, "Verified online update failed.");
             if (jobStageDir is not null)
@@ -219,11 +292,10 @@ public sealed class VerifiedUpdateManager : IDisposable
                 State = "Error",
                 StatusMessage = $"Verified update failed: {ex.Message}"
             };
-            return (false, $"Verified update failed: {ex.Message}");
         }
         finally
         {
-            _gate.Release();
+            try { _gate.Release(); } catch (ObjectDisposedException) { }
         }
     }
 
@@ -287,7 +359,7 @@ public sealed class VerifiedUpdateManager : IDisposable
 
             return LaunchStagedApplier(payloadDir, manifest.Version);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (!(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
         {
             _logger.LogWarning(ex, "Verified offline update failed.");
             if (jobStageDir is not null)
@@ -521,7 +593,54 @@ public sealed class VerifiedUpdateManager : IDisposable
         return ms.ToArray();
     }
 
-    private async Task DownloadFileAsync(string url, string destinationPath, long maxBytes, CancellationToken ct)
+    private async Task DownloadFileWithRetryAsync(
+        string url,
+        string destinationPath,
+        long maxBytes,
+        string version,
+        CancellationToken ct)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await DownloadFileAsync(url, destinationPath, maxBytes, version, ct);
+                return;
+            }
+            catch (Exception ex) when (attempt < 2 &&
+                                         !ct.IsCancellationRequested &&
+                                         ex is TimeoutException or IOException or HttpRequestException or OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Update download attempt {Attempt}/2 failed or stalled; retrying.", attempt);
+                try
+                {
+                    if (File.Exists(destinationPath))
+                    {
+                        File.Delete(destinationPath);
+                    }
+                }
+                catch
+                {
+                }
+
+                _currentStatus = _currentStatus with
+                {
+                    IsBusy = true,
+                    State = "Downloading",
+                    StatusMessage = $"Download stalled; retrying CoreGuard v{version} (attempt 2/2)..."
+                };
+
+                await Task.Delay(TimeSpan.FromSeconds(2), ct);
+            }
+        }
+    }
+
+    private async Task DownloadFileAsync(
+        string url,
+        string destinationPath,
+        long maxBytes,
+        string version,
+        CancellationToken ct)
     {
         using var resp = await SendGitLabGetWithValidatedRedirectsAsync(url, ct);
         if (!resp.IsSuccessStatusCode)
@@ -529,26 +648,48 @@ public sealed class VerifiedUpdateManager : IDisposable
             throw new HttpRequestException($"HTTP {(int)resp.StatusCode} downloading release package.");
         }
 
-        if (resp.Content.Headers.ContentLength is > 0 and var cl && cl > maxBytes)
+        var totalBytes = resp.Content.Headers.ContentLength;
+        if (totalBytes is > 0 && totalBytes > maxBytes)
         {
-            throw new InvalidOperationException($"Package size ({cl} bytes) exceeds safety limit ({maxBytes} bytes).");
+            throw new InvalidOperationException($"Package size ({totalBytes} bytes) exceeds safety limit ({maxBytes} bytes).");
         }
 
         await using var stream = await resp.Content.ReadAsStreamAsync(ct);
         await using var fs = new FileStream(destinationPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, useAsync: true);
-        var buffer = new byte[65536];
-        long total = 0;
-        int read;
-        while ((read = await stream.ReadAsync(buffer, ct)) > 0)
-        {
-            total += read;
-            if (total > maxBytes)
-            {
-                throw new InvalidOperationException($"Downloaded package exceeded safety limit ({maxBytes} bytes).");
-            }
 
-            await fs.WriteAsync(buffer.AsMemory(0, read), ct);
-        }
+        long lastReportBytes = 0;
+        var lastReportTick = Environment.TickCount64;
+        await UpdatePackageValidator.CopyStreamWithInactivityTimeoutAsync(
+            stream,
+            fs,
+            maxBytes,
+            ReadInactivityTimeout,
+            MaxDownloadDuration,
+            downloadedBytes =>
+            {
+                var nowTick = Environment.TickCount64;
+                var byteDelta = downloadedBytes - lastReportBytes;
+                if (byteDelta < 512 * 1024 && nowTick - lastReportTick < 1000)
+                {
+                    return;
+                }
+
+                lastReportBytes = downloadedBytes;
+                lastReportTick = nowTick;
+
+                var downloadedMb = downloadedBytes / (1024.0 * 1024.0);
+                var message = totalBytes is > 0 and var expectedTotal
+                    ? $"Downloading verified CoreGuard v{version} ({downloadedMb:F1} / {expectedTotal / (1024.0 * 1024.0):F1} MB · {Math.Clamp((int)(downloadedBytes * 100L / expectedTotal), 0, 100)}%)..."
+                    : $"Downloading verified CoreGuard v{version} ({downloadedMb:F1} MB)...";
+
+                _currentStatus = _currentStatus with
+                {
+                    IsBusy = true,
+                    State = "Downloading",
+                    StatusMessage = message
+                };
+            },
+            ct);
     }
 
     private async Task<HttpResponseMessage> SendGitLabGetWithValidatedRedirectsAsync(string url, CancellationToken ct)
@@ -584,6 +725,8 @@ public sealed class VerifiedUpdateManager : IDisposable
 
     public void Dispose()
     {
+        try { _disposeCts.Cancel(); } catch { }
+        _disposeCts.Dispose();
         _httpClient.Dispose();
         _gate.Dispose();
     }

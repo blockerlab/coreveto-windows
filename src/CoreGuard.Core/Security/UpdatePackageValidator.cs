@@ -359,4 +359,75 @@ public static class UpdatePackageValidator
             ReleaseSignatureVerifier.VerifyFileSha256(agentExe, manifest.AgentBinarySha256);
         }
     }
+
+    public static async Task<long> CopyStreamWithInactivityTimeoutAsync(
+        Stream source,
+        Stream destination,
+        long maxBytes,
+        TimeSpan readInactivityTimeout,
+        TimeSpan totalTimeout,
+        Action<long>? onProgressBytes,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(destination);
+        if (maxBytes <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxBytes));
+        }
+
+        if (readInactivityTimeout <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(readInactivityTimeout));
+        }
+
+        if (totalTimeout <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(totalTimeout));
+        }
+
+        using var totalCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        totalCts.CancelAfter(totalTimeout);
+
+        var buffer = new byte[65536];
+        long total = 0;
+
+        while (true)
+        {
+            int read;
+            using var readCts = CancellationTokenSource.CreateLinkedTokenSource(totalCts.Token);
+            readCts.CancelAfter(readInactivityTimeout);
+            try
+            {
+                read = await source.ReadAsync(buffer.AsMemory(), readCts.Token);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                if (totalCts.IsCancellationRequested)
+                {
+                    throw new TimeoutException(
+                        $"Update download exceeded the maximum allowed duration ({Math.Max(1, (int)Math.Ceiling(totalTimeout.TotalMinutes))}m).");
+                }
+
+                throw new TimeoutException(
+                    $"Update download stalled (no data received for {Math.Max(1, (int)Math.Ceiling(readInactivityTimeout.TotalSeconds))}s).");
+            }
+
+            if (read <= 0)
+            {
+                break;
+            }
+
+            total += read;
+            if (total > maxBytes)
+            {
+                throw new InvalidOperationException($"Downloaded package exceeded safety limit ({maxBytes} bytes).");
+            }
+
+            await destination.WriteAsync(buffer.AsMemory(0, read), totalCts.Token);
+            onProgressBytes?.Invoke(total);
+        }
+
+        return total;
+    }
 }

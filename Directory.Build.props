@@ -13,6 +13,6 @@
     <Copyright>Copyright (c) 2026 BlockerLab and CoreGuard Contributors</Copyright>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <RepositoryUrl>https://gitlab.com/blockerlab/coreguard-windows</RepositoryUrl>
-    <Version>1.1.0</Version>
+    <Version>1.1.1</Version>
   </PropertyGroup>
 </Project>

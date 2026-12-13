@@ -3967,7 +3967,12 @@ public sealed partial class MainViewModel : ObservableObject
     {
         IsUpdateAvailable = updateAvailable && !string.IsNullOrWhiteSpace(latestVersion);
         AvailableUpdateVersion = latestVersion ?? string.Empty;
-        CanInstallUpdate = IsUpdateAvailable && !string.Equals(state, "Installing", StringComparison.OrdinalIgnoreCase);
+        var isUpdateBusy =
+            string.Equals(state, "Installing", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(state, "Downloading", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(state, "Verifying", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(state, "Checking", StringComparison.OrdinalIgnoreCase);
+        CanInstallUpdate = IsUpdateAvailable && !isUpdateBusy;
 
         if (IsUpdateAvailable)
         {
@@ -3982,7 +3987,7 @@ public sealed partial class MainViewModel : ObservableObject
 
         if (!string.IsNullOrWhiteSpace(statusMessage))
         {
-            var checkedSuffix = lastCheckedUtc is { } checkedAt
+            var checkedSuffix = !isUpdateBusy && lastCheckedUtc is { } checkedAt
                 ? $" (Last checked: {checkedAt.ToLocalTime():g})"
                 : string.Empty;
             UpdateStatusText = statusMessage.Contains("Last checked:", StringComparison.OrdinalIgnoreCase)
@@ -4060,8 +4065,9 @@ public sealed partial class MainViewModel : ObservableObject
                 return;
             }
 
-            SetFeedback(resp.Message ?? "Verified update staged; CoreGuardService is restarting...", "Success");
-            UpdateStatusText = resp.Message ?? "Verified update staged; restarting CoreGuardService...";
+            SetFeedback(resp.Message ?? "Verified update download started in background...", "Success");
+            UpdateStatusText = resp.Message ?? "Verified update download started in background...";
+            await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
         }
         catch (Exception ex)
         {
