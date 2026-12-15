@@ -53,6 +53,7 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
     [
         "DnsOverHttpsMode",
         "DnsOverHttpsTemplates",
+        "ProxyMode",
         "ExtensionSettings"
     ];
 

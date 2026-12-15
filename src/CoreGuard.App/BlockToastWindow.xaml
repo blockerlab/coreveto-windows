@@ -9,8 +9,10 @@
         ShowActivated="False"
         Focusable="False"
         ResizeMode="NoResize"
-        Width="350"
-        SizeToContent="Height">
+        Width="390"
+        SizeToContent="Height"
+        MouseEnter="OnToastMouseEnter"
+        MouseLeave="OnToastMouseLeave">
     <Border Background="#F2181C24"
             BorderBrush="#3B4252"
             BorderThickness="1"
@@ -22,7 +24,8 @@
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
 
-            <Border Grid.Column="0"
+            <Border x:Name="AccentBar"
+                    Grid.Column="0"
                     Background="#EF4444"
                     CornerRadius="10,0,0,10" />
 
@@ -37,7 +40,8 @@
                             FontSize="12"
                             Padding="4,0"
                             Cursor="Hand" />
-                    <TextBlock Text="CoreGuard Blocked"
+                    <TextBlock x:Name="HeaderTitleText"
+                               Text="CoreGuard Blocked"
                                Foreground="#F8FAFC"
                                FontWeight="SemiBold"
                                FontSize="13" />
@@ -70,7 +74,20 @@
                             Margin="0,0,8,0"
                             Cursor="Hand"
                             Visibility="Collapsed" />
-                    <Button Content="View Audit Log"
+                    <Button x:Name="KeepOfflineButton"
+                            Content="Keep Offline"
+                            Click="OnKeepOfflineClick"
+                            Background="#252B37"
+                            BorderBrush="#4B5563"
+                            BorderThickness="1"
+                            Foreground="#E2E8F0"
+                            FontSize="11"
+                            Padding="9,3"
+                            Margin="0,0,8,0"
+                            Cursor="Hand"
+                            Visibility="Collapsed" />
+                    <Button x:Name="AuditLogButton"
+                            Content="View Audit Log"
                             Click="OnOpenAuditLogClick"
                             Background="#252B37"
                             BorderBrush="#3B4252"

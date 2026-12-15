@@ -63,7 +63,8 @@ public enum BlockedEventKind
     ProcessTerminated,
     KeywordMatch,
     TamperAttempt,
-    DnsBlocked
+    DnsBlocked,
+    AppNetworkBlocked
 }
 
 public sealed record BlockedEventRecord(
@@ -71,7 +72,8 @@ public sealed record BlockedEventRecord(
     DateTimeOffset Timestamp,
     BlockedEventKind Kind,
     string Target,
-    string Reason);
+    string Reason,
+    string? GroupKey = null);
 
 public sealed class EnforcementStats
 {
@@ -81,6 +83,7 @@ public sealed class EnforcementStats
     public int TotalKeywordBlocks { get; set; }
     public int TotalTamperBlocks { get; set; }
     public int TotalDnsBlocks { get; set; }
+    public int TotalNetworkSandboxBlocks { get; set; }
     public List<BlockedEventRecord> RecentBlockedEvents { get; init; } = [];
 
     public void Record(BlockedEventRecord record)
@@ -88,7 +91,8 @@ public sealed class EnforcementStats
         var sanitized = record with
         {
             Target = Truncate(record.Target, 256),
-            Reason = Truncate(record.Reason, 512)
+            Reason = Truncate(record.Reason, 512),
+            GroupKey = string.IsNullOrWhiteSpace(record.GroupKey) ? null : Truncate(record.GroupKey.Trim(), 256)
         };
 
         switch (sanitized.Kind)
@@ -104,6 +108,9 @@ public sealed class EnforcementStats
                 break;
             case BlockedEventKind.DnsBlocked:
                 TotalDnsBlocks++;
+                break;
+            case BlockedEventKind.AppNetworkBlocked:
+                TotalNetworkSandboxBlocks++;
                 break;
         }
 

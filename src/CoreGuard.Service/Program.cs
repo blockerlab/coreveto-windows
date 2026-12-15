@@ -52,6 +52,8 @@ builder.Services.AddSingleton<ScopedInstallerTracker>();
 builder.Services.AddSingleton<ProcessArtifactInspector>();
 builder.Services.AddSingleton<BootHealthCircuitBreaker>();
 builder.Services.AddSingleton<SystemMachineBaselineBuilder>();
+builder.Services.AddSingleton<WfpOfflineSandboxManager>();
+builder.Services.AddSingleton<PreEmptiveUsnSandboxWatcher>();
 builder.Services.AddSingleton<EtwProcessStartMonitor>();
 builder.Services.AddSingleton<WindowsProcessEnforcer>();
 builder.Services.AddSingleton<WindowsSettingsVisibilityWriter>();

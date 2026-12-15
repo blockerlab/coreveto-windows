@@ -36,7 +36,7 @@ public static class SafeSelfUpdateEvaluator
 
         var norm = AppGroupKeyBuilder.NormalizePath(proc.ExecutablePath);
         if (norm.StartsWith(@"\\", StringComparison.Ordinal) ||
-            proc.DriveKind is ProcessDriveKind.Removable or ProcessDriveKind.Remote)
+            proc.DriveKind is ProcessDriveKind.Removable or ProcessDriveKind.Remote or ProcessDriveKind.CdRom or ProcessDriveKind.RamDisk)
         {
             return SafeSelfUpdateChannel.None;
         }

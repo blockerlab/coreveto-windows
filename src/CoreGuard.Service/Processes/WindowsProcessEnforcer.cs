@@ -4,8 +4,10 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using CoreGuard.Core.Models;
 using CoreGuard.Core.Processes;
+using CoreGuard.Service.Network;
 using CoreGuard.Service.Security;
 using Microsoft.Extensions.Logging;
+using Microsoft.Win32.SafeHandles;
 using Windows.Win32;
 using Windows.Win32.System.Threading;
 
@@ -36,7 +38,8 @@ public sealed class WindowsProcessEnforcer(
     ProcessOriginInspector originInspector,
     BootHealthCircuitBreaker circuitBreaker,
     NtfsUsnOriginTracker usnOriginTracker,
-    ScopedInstallerTracker scopedInstallerTracker)
+    ScopedInstallerTracker scopedInstallerTracker,
+    WfpOfflineSandboxManager wfpOfflineSandboxManager)
 {
     private sealed record CachedVersionInfo(
         string? FileDescription,
@@ -58,7 +61,8 @@ public sealed class WindowsProcessEnforcer(
         bool PathResolutionFailed,
         NtfsFileIdentity? FileIdentity,
         bool HasExternalHardlink,
-        IReadOnlyList<string>? HardlinkPaths);
+        IReadOnlyList<string>? HardlinkPaths,
+        bool HasMultipleHardlinks = false);
 
     private readonly record struct PebProcessParameters(
         string? CommandLine,
@@ -511,6 +515,7 @@ public sealed class WindowsProcessEnforcer(
                 tier6DemotedToAudit: demoteTier6);
 
             var isTrustedSignedApp = !decision.ShouldTerminate &&
+                                     !decision.ShouldOfflineSandbox &&
                                      info.EffectiveSignatureStatus == SignatureVerificationStatus.Valid &&
                                      !string.IsNullOrWhiteSpace(signerCnForCache) &&
                                      (info.IsPreBaselineVerified || info.IsSafeSelfUpdate || decision.MatchedRule is ProcessRuleId.Tier5UnifiedTrustAllowlist or ProcessRuleId.Tier0OsSafetyWall);
@@ -528,8 +533,163 @@ public sealed class WindowsProcessEnforcer(
                     Environment.TickCount64);
             }
 
+            // Signed-Only WFP Offline Sandbox (Decisions Q1, Q3, Q4):
+            // Commit the 4 Sublayer-2 WFP filters BEFORE calling NtResumeProcess so zero first-packet race can occur.
+            // Fails closed to Process-Kill if WFP sandboxing fails for any reason.
+            if (decision.ShouldOfflineSandbox && !decision.ShouldTerminate)
+            {
+                var sandboxInfo = info;
+                if (string.IsNullOrWhiteSpace(sandboxInfo.Sha256Hash) &&
+                    !string.IsNullOrWhiteSpace(ioPath) &&
+                    !string.IsNullOrWhiteSpace(sandboxInfo.ExecutablePath) &&
+                    lastWriteUtc != default)
+                {
+                    var computedHash = TryComputeCachedSha256(ioPath, sandboxInfo.ExecutablePath, lastWriteUtc);
+                    if (!string.IsNullOrWhiteSpace(computedHash))
+                    {
+                        sandboxInfo = sandboxInfo with { Sha256Hash = computedHash };
+                        groupKey = AppGroupKeyBuilder.ComputeGroupKey(sandboxInfo);
+                    }
+                }
+
+                string? sandboxParentDisplay = null;
+                if (sandboxInfo.ParentProcessId is { } sParentPid &&
+                    TryGetVerifiedParentIdentity(sParentPid, createTimeTicks) is { } sParentIdent)
+                {
+                    sandboxParentDisplay = sParentIdent.DisplayName;
+                }
+
+                var sandboxSignerCn = AppGroupKeyBuilder.ExtractSignerCommonName(sandboxInfo.AuthenticodeSigner);
+                var sandboxInstallRoot = AppGroupKeyBuilder.TryGetDedicatedInstallFolderRoot(sandboxInfo.ExecutablePath);
+                var sandboxCanTrustFolder = !string.IsNullOrWhiteSpace(sandboxInstallRoot) &&
+                                            AppGroupKeyBuilder.IsSafeInstallFolderRuleValue(sandboxInstallRoot) &&
+                                            !sandboxInfo.HasExternalHardlink &&
+                                            !sandboxInfo.PathResolutionFailed;
+                var sandboxShadowWarn = ProcessPolicyEvaluator.DetectTier3ShadowingWarning(sandboxInfo, config, localNow);
+
+                var runtimeMeta = new SandboxedAppRuntimeMeta(
+                    GroupKey: groupKey,
+                    DisplayName: displayName,
+                    ExecutablePath: sandboxInfo.ExecutablePath ?? sandboxInfo.ProcessName,
+                    SignerCn: sandboxSignerCn,
+                    ProductName: sandboxInfo.ProductName?.Trim(),
+                    PackageFamilyName: AppGroupKeyBuilder.TryResolvePackageFamilyName(sandboxInfo.PackageFamilyName, sandboxInfo.ExecutablePath),
+                    SignatureStatus: sandboxInfo.EffectiveSignatureStatus,
+                    MotwZoneId: sandboxInfo.MotwZoneId,
+                    MotwHostUrl: sandboxInfo.MotwHostUrl,
+                    Sha256Hash: sandboxInfo.Sha256Hash,
+                    LiveProcessId: proc.Id,
+                    LiveCreateTimeTicks: createTimeTicks,
+                    ParentAppGroupKey: sandboxInfo.ParentAppGroupKey,
+                    ParentDisplayName: sandboxParentDisplay,
+                    CanTrustInstallFolder: sandboxCanTrustFolder,
+                    InstallFolderRoot: sandboxCanTrustFolder ? sandboxInstallRoot : null,
+                    RequiresMegaPublisherWarning: AppGroupKeyBuilder.IsMegaPublisher(sandboxSignerCn),
+                    ShadowedByExplicitRuleWarning: sandboxShadowWarn);
+
+                var sandboxCommitted = !string.IsNullOrWhiteSpace(sandboxInfo.ExecutablePath) &&
+                                       wfpOfflineSandboxManager.EnsureAppSandboxed(
+                                           sandboxInfo.ExecutablePath,
+                                           sandboxInfo.HardlinkPaths,
+                                           fileIdentity,
+                                           runtimeMeta,
+                                           isPreEmptive: false);
+
+                if (sandboxCommitted)
+                {
+                    // Release bounded suspend ONLY AFTER Sublayer-2 WFP filters are committed in kernel BFE!
+                    suspendGuard?.ResumeIfNeeded();
+
+                    // Zero popups / zero Inbox noise while app stays offline (Decision Q1/Q4/Q6) when WFP NetEvent
+                    // monitor is active. If NetEvent monitor failed to start on this host, surface once in Inbox so
+                    // the user can still click "Allow Internet Access".
+                    if (!wfpOfflineSandboxManager.IsNetEventMonitorActive)
+                    {
+                        var throttleKey = (proc.Id, groupKey);
+                        var nowTick = Environment.TickCount64;
+                        if (!_recentDryRunAuditTick.TryGetValue(throttleKey, out var prevTick) ||
+                            nowTick - prevTick >= 300_000)
+                        {
+                            _recentDryRunAuditTick[throttleKey] = nowTick;
+                            inboxEntries.Add(new BlockedOrQuarantinedAppEntry
+                            {
+                                GroupKey = groupKey,
+                                DisplayName = displayName,
+                                MatchedRule = ProcessRuleId.Tier6OfflineSandbox,
+                                RuleBadge = "Blocked from internet",
+                                RuleExplanation = decision.Reason ?? $"Kept offline in CoreGuard WFP Sandbox ({sandboxInfo.ProcessName}).",
+                                WasDryRunAudit = false,
+                                IsReversibleViaAllow = true,
+                                SampleExecutablePath = sandboxInfo.ExecutablePath ?? sandboxInfo.ProcessName,
+                                ParentAppGroupKey = sandboxInfo.ParentAppGroupKey,
+                                ParentDisplayName = sandboxParentDisplay,
+                                SignerCn = sandboxSignerCn,
+                                ProductName = sandboxInfo.ProductName?.Trim(),
+                                PackageFamilyName = runtimeMeta.PackageFamilyName,
+                                SignatureStatus = sandboxInfo.EffectiveSignatureStatus,
+                                MotwZoneId = sandboxInfo.MotwZoneId,
+                                MotwHostUrl = sandboxInfo.MotwHostUrl,
+                                Sha256Hash = sandboxInfo.Sha256Hash,
+                                HitCount = 1,
+                                FirstSeenUtc = utcNow,
+                                LastSeenUtc = utcNow,
+                                ReadyToAllowAtUtc = utcNow,
+                                CanTrustInstallFolder = sandboxCanTrustFolder,
+                                InstallFolderRoot = sandboxCanTrustFolder ? sandboxInstallRoot : null,
+                                RequiresMegaPublisherWarning = runtimeMeta.RequiresMegaPublisherWarning,
+                                ShadowedByExplicitRuleWarning = sandboxShadowWarn,
+                                IsOfflineSandboxed = true,
+                                LiveProcessId = proc.Id
+                            });
+                        }
+                    }
+
+                    return;
+                }
+
+                // Fail-closed: if WFP Offline Sandbox could not commit filters, fall back to Process-Kill!
+                logger.LogWarning(
+                    "WFP Offline Sandbox could not commit filters for PID={Pid} ({Name}); failing closed to Process-Kill.",
+                    proc.Id, sandboxInfo.ProcessName);
+                decision = new ProcessEnforcementDecision(
+                    ShouldTerminate: true,
+                    Reason: $"WFP Offline Sandbox unavailable for {sandboxInfo.ProcessName}; terminated fail-closed.",
+                    EventKind: BlockedEventKind.ProcessTerminated,
+                    MatchedRule: ProcessRuleId.Tier6NewAppQuarantine,
+                    ShouldQueuePendingApproval: true,
+                    ShouldRecordInInbox: true,
+                    IsReversibleViaAllow: true,
+                    RuleBadge: sandboxInfo.MotwZoneId >= 3 ? "Downloaded App" : "New App",
+                    ShouldOfflineSandbox: false);
+            }
+
             if (!decision.ShouldTerminate)
             {
+                // If Pre-Emptive USN Watcher previously added Sublayer-2 filters for a file (or its hardlink aliases)
+                // that turned out to be allowed (Scoped Installer child, Safe Self-Update, approved AppTrustRule,
+                // Install Window, Dev Workspace), release those filters BEFORE resuming the process!
+                if (!string.IsNullOrWhiteSpace(info.ExecutablePath) &&
+                    wfpOfflineSandboxManager.IsPathSandboxed(info.ExecutablePath))
+                {
+                    wfpOfflineSandboxManager.RemoveAppSandbox(
+                        info.ExecutablePath,
+                        $"Allowed by policy ({decision.MatchedRule})");
+                }
+
+                if (info.HardlinkPaths is { Count: > 1 })
+                {
+                    foreach (var alias in info.HardlinkPaths)
+                    {
+                        if (!string.IsNullOrWhiteSpace(alias) &&
+                            wfpOfflineSandboxManager.IsPathSandboxed(alias))
+                        {
+                            wfpOfflineSandboxManager.RemoveAppSandbox(
+                                alias,
+                                $"Allowed by policy hardlink ({decision.MatchedRule})");
+                        }
+                    }
+                }
+
                 // Release bounded suspend immediately once allowed!
                 suspendGuard?.ResumeIfNeeded();
 
@@ -711,7 +871,8 @@ public sealed class WindowsProcessEnforcer(
                     localNow,
                     decision.EventKind,
                     enrichedInfo.ProcessName,
-                    decision.Reason ?? "Terminated by CoreGuard Process Enforcer.");
+                    decision.Reason ?? "Terminated by CoreGuard Process Enforcer.",
+                    GroupKey: groupKey);
                 events.Add(record);
                 logger.LogInformation("Terminated process tree PID={Pid} ({Name}) [{Rule}]: {Reason}",
                     proc.Id, enrichedInfo.ProcessName, decision.MatchedRule, record.Reason);
@@ -831,6 +992,8 @@ public sealed class WindowsProcessEnforcer(
         var hasBrowserEngine = false;
         var hasWebView2 = false;
         string? suspiciousSideloadDllPath = null;
+        string? suspiciousSideloadReason = null;
+        bool? isElevated = null;
         string? sha256Hash = null;
         string? commandLine = null;
         string? currentDirectory = null;
@@ -839,6 +1002,7 @@ public sealed class WindowsProcessEnforcer(
         string? motwHostUrl = null;
         var driveKind = ProcessDriveKind.Unknown;
         var hasExternalHardlink = false;
+        var hasMultipleHardlinks = false;
         IReadOnlyList<string>? hardlinkPaths = null;
         var pathResolutionFailed = false;
 
@@ -848,6 +1012,7 @@ public sealed class WindowsProcessEnforcer(
             pathResolutionFailed = preRes.PathResolutionFailed;
             fileIdentity = preRes.FileIdentity;
             hasExternalHardlink = preRes.HasExternalHardlink;
+            hasMultipleHardlinks = preRes.HasMultipleHardlinks;
             hardlinkPaths = preRes.HardlinkPaths;
             driveKind = originInspector.ResolveDriveKind(exePath);
         }
@@ -882,6 +1047,7 @@ public sealed class WindowsProcessEnforcer(
                 pathResolutionFailed = resolved.PathResolutionFailed;
                 fileIdentity = resolved.FileIdentity;
                 hasExternalHardlink = resolved.HasExternalHardlink;
+                hasMultipleHardlinks = resolved.HasMultipleHardlinks;
                 hardlinkPaths = resolved.HardlinkPaths;
                 driveKind = originInspector.ResolveDriveKind(exePath);
             }
@@ -950,7 +1116,7 @@ public sealed class WindowsProcessEnforcer(
             }
         }
 
-        var unifiedProtectionActive = config.AppBlocker.ProtectionMode is AppProtectionMode.SmartProtection or AppProtectionMode.StrictLockdown;
+        var unifiedProtectionActive = config.AppBlocker.EffectiveProtectionMode is AppProtectionMode.SmartProtection or AppProtectionMode.StrictLockdown;
         var unsignedActive = config.AppBlocker.EffectiveUnsignedGuardMode != GuardEnforcementMode.Off;
         var newAppActive = config.AppBlocker.EffectiveNewAppGuardEnforcementMode != GuardEnforcementMode.Off;
         var webViewOrHeuristicActive =
@@ -1002,25 +1168,68 @@ public sealed class WindowsProcessEnforcer(
             }
 
             var checkDllSideloads = unifiedProtectionActive && !isSystemWindowsBinary;
+            var hostSignerCn = sigStatus == SignatureVerificationStatus.Valid
+                ? AppGroupKeyBuilder.ExtractSignerCommonName(authenticodeSigner)
+                : null;
+
+            // Fail-closed elevation check (Decision Q1) for signed-only Offline Sandbox eligibility.
+            if (!isSystemWindowsBinary &&
+                unifiedProtectionActive &&
+                sigStatus == SignatureVerificationStatus.Valid &&
+                config.AppBlocker.EffectiveProtectionMode == AppProtectionMode.SmartProtection &&
+                config.AppBlocker.EffectiveUnknownSignedAppBehavior == UnknownSignedAppHandling.KeepOffline)
+            {
+                isElevated = TryIsProcessElevated(proc.Id);
+            }
+
+            // Hybrid Pre-Resume Static DLL Sideload & Static Browser/WebView2 Gate (Decision Q2):
+            // Runs BEFORE NtResumeProcess while suspended, inspecting PE imports + exeDir hijack/drop-zone DLLs.
+            if (!isSystemWindowsBinary && (checkDllSideloads || webViewOrHeuristicActive))
+            {
+                try
+                {
+                    var staticArtifacts = artifactInspector.InspectStaticPreResumeArtifacts(
+                        exePath,
+                        lastWriteUtc,
+                        isHostSigned: sigStatus == SignatureVerificationStatus.Valid,
+                        hostSignerCn: hostSignerCn,
+                        developerWorkspaces: config.AppBlocker.DeveloperWorkspaces);
+                    if (staticArtifacts.HasEmbeddedBrowserEngine) hasBrowserEngine = true;
+                    if (staticArtifacts.HasWebView2Engine) hasWebView2 = true;
+                    if (checkDllSideloads && !string.IsNullOrWhiteSpace(staticArtifacts.SuspiciousSideloadDllPath))
+                    {
+                        suspiciousSideloadDllPath = staticArtifacts.SuspiciousSideloadDllPath;
+                        suspiciousSideloadReason = staticArtifacts.SuspiciousSideloadReason;
+                    }
+                }
+                catch (Exception)
+                {
+                    // Ignore static artifact probe errors.
+                }
+            }
+
             if (!isSystemWindowsBinary &&
                 (webViewOrHeuristicActive || unsignedActive || newAppActive || unifiedProtectionActive ||
                  config.AppBlocker.AppTrustRules.Any(r => r.Scope == AppTrustScope.MsixPackage)))
             {
                 try
                 {
-                    var hostSignerCn = sigStatus == SignatureVerificationStatus.Valid
-                        ? AppGroupKeyBuilder.ExtractSignerCommonName(authenticodeSigner)
-                        : null;
                     var artifacts = artifactInspector.InspectRuntimeArtifacts(
                         proc,
                         exePath,
-                        checkDllSideloads: checkDllSideloads,
+                        checkDllSideloads: checkDllSideloads && suspiciousSideloadDllPath is null,
                         developerWorkspaces: config.AppBlocker.DeveloperWorkspaces,
-                        hostSignerCn: hostSignerCn);
+                        hostSignerCn: hostSignerCn,
+                        hostLastWriteUtc: lastWriteUtc == default ? null : lastWriteUtc,
+                        isHostSigned: sigStatus == SignatureVerificationStatus.Valid);
                     packageFamilyName = artifacts.PackageFamilyName;
-                    hasBrowserEngine = artifacts.HasEmbeddedBrowserEngine;
-                    hasWebView2 = artifacts.HasWebView2Engine;
-                    suspiciousSideloadDllPath = artifacts.SuspiciousSideloadDllPath;
+                    if (artifacts.HasEmbeddedBrowserEngine) hasBrowserEngine = true;
+                    if (artifacts.HasWebView2Engine) hasWebView2 = true;
+                    if (suspiciousSideloadDllPath is null && !string.IsNullOrWhiteSpace(artifacts.SuspiciousSideloadDllPath))
+                    {
+                        suspiciousSideloadDllPath = artifacts.SuspiciousSideloadDllPath;
+                        suspiciousSideloadReason = artifacts.SuspiciousSideloadReason;
+                    }
 
                     // If GetPackageFamilyName revealed a PFN for a WindowsApps binary and initial sig check missed it, re-verify with PFN.
                     if (!string.IsNullOrWhiteSpace(packageFamilyName) &&
@@ -1039,6 +1248,20 @@ public sealed class WindowsProcessEnforcer(
                         };
                         authenticodeSigner = msixSig.SignerSubject;
                         authenticodeThumbprint = msixSig.ThumbprintSha1;
+
+                        // Refresh hostSignerCn and run the fail-closed elevation check now that MSIX signature verified Valid,
+                        // otherwise isElevated would remain null and cause signed Store apps to be killed instead of sandboxed!
+                        if (sigStatus == SignatureVerificationStatus.Valid)
+                        {
+                            hostSignerCn = AppGroupKeyBuilder.ExtractSignerCommonName(authenticodeSigner);
+                            if (isElevated is null &&
+                                unifiedProtectionActive &&
+                                config.AppBlocker.EffectiveProtectionMode == AppProtectionMode.SmartProtection &&
+                                config.AppBlocker.EffectiveUnknownSignedAppBehavior == UnknownSignedAppHandling.KeepOffline)
+                            {
+                                isElevated = TryIsProcessElevated(proc.Id);
+                            }
+                        }
                     }
                 }
                 catch (Exception)
@@ -1137,9 +1360,12 @@ public sealed class WindowsProcessEnforcer(
             !string.IsNullOrWhiteSpace(exePath) &&
             usnOriginTracker.IsPreBaselineVerified(exePath, fileIdentity, motwZoneId);
 
-        var isInInstallWindow =
-            config.AppBlocker.ActiveInstallWindow.IsActive(utcNow) &&
-            !config.AppBlocker.IsLocked(localNow);
+        var isInInstallWindow = ProcessPolicyEvaluator.IsProcessLaunchedDuringInstallWindow(
+            config.AppBlocker.ActiveInstallWindow,
+            utcNow,
+            config.AppBlocker.IsLocked(localNow),
+            createTimeTicks,
+            isAlreadySandboxed: !string.IsNullOrWhiteSpace(exePath) && wfpOfflineSandboxManager.IsPathSandboxed(exePath));
 
         var baseInfo = new ProcessInspectionInfo(
             ProcessId: proc.Id,
@@ -1178,7 +1404,10 @@ public sealed class WindowsProcessEnforcer(
             ParentExecutablePath: parentExecutablePath,
             ParentSignerCn: parentSignerCn,
             ParentProductName: parentProductName,
-            ParentIsTrustedSignedApp: parentIsTrustedSignedApp);
+            ParentIsTrustedSignedApp: parentIsTrustedSignedApp,
+            IsElevated: isElevated,
+            SuspiciousSideloadReason: suspiciousSideloadReason,
+            HasMultipleHardlinks: hasMultipleHardlinks);
 
         var isSafeSelfUpdate =
             !isPreBaselineVerified &&
@@ -1282,7 +1511,17 @@ public sealed class WindowsProcessEnforcer(
         }
     }
 
-    internal static long TryQueryProcessCreateTimeUtcTicks(int pid)
+    internal static long TryQueryProcessCreateTimeUtcTicks(int pid) =>
+        TryQueryProcessCreateTimeUtcTicks(pid, requireAlive: false);
+
+    /// <summary>
+    /// Returns the process creation time ONLY if the process is STILL ALIVE (GetProcessTimes exitTime == 0).
+    /// Returns 0 for exited zombie processes whose kernel EPROCESS still exists due to lingering handles.
+    /// </summary>
+    internal static long TryQueryLiveProcessCreateTimeUtcTicks(int pid) =>
+        TryQueryProcessCreateTimeUtcTicks(pid, requireAlive: true);
+
+    private static long TryQueryProcessCreateTimeUtcTicks(int pid, bool requireAlive)
     {
         if (!OperatingSystem.IsWindows() || pid <= 4)
         {
@@ -1300,8 +1539,13 @@ public sealed class WindowsProcessEnforcer(
                 return 0;
             }
 
-            if (GetProcessTimes(handle.DangerousGetHandle(), out var createTime, out _, out _, out _))
+            if (GetProcessTimes(handle.DangerousGetHandle(), out var createTime, out var exitTime, out _, out _))
             {
+                if (requireAlive && exitTime != 0)
+                {
+                    return 0;
+                }
+
                 return createTime;
             }
         }
@@ -1463,7 +1707,8 @@ public sealed class WindowsProcessEnforcer(
         "cscript", "wscript", "mshta", "python", "python3", "pythonw", "py", "pyw",
         "node", "deno", "bun", "dotnet", "java", "javaw", "ruby", "perl", "bash", "sh", "mintty", "wsl",
         "regsvr32", "msiexec", "msbuild", "certutil", "bitsadmin", "forfiles", "pcalua",
-        "schtasks", "wevtutil", "diskpart"
+        "schtasks", "wevtutil", "diskpart",
+        "curl", "ssh", "hh", "winget", "appinstallercli"
     };
 
     private static bool ShouldInspectCommandLine(
@@ -1490,8 +1735,215 @@ public sealed class WindowsProcessEnforcer(
             }
         }
 
+        // Decision Q5: Managed Browser Launch-Flag Guard requires PEB CommandLine for Chrome/Edge/Brave/Firefox.
+        if (BrowserLaunchFlagGuard.IsGuardActive(config) &&
+            BrowserLaunchFlagGuard.IsBrowserFlagGuardTarget(processName, originalFilename))
+        {
+            return true;
+        }
+
         return false;
     }
+
+    /// <summary>
+    /// Locates ALL currently running processes matching <paramref name="executablePath"/> (used by Decision Q7
+    /// live ScopedInstallerTracker PID attachment when approving an already-running multi-process signed installer).
+    /// </summary>
+    public List<(int Pid, long CreateTimeTicks)> TryFindLiveProcessesForExecutable(string? executablePath)
+    {
+        var results = new List<(int Pid, long CreateTimeTicks)>();
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(executablePath))
+        {
+            return results;
+        }
+
+        var seen = new HashSet<(int, long)>();
+        var normTarget = AppGroupKeyBuilder.NormalizePath(executablePath);
+        foreach (var kv in _pidIdentityCache)
+        {
+            if (!string.IsNullOrWhiteSpace(kv.Value.ExecutablePath) &&
+                string.Equals(AppGroupKeyBuilder.NormalizePath(kv.Value.ExecutablePath), normTarget, StringComparison.OrdinalIgnoreCase))
+            {
+                var actualCreate = TryQueryLiveProcessCreateTimeUtcTicks(kv.Key.Pid);
+                if (actualCreate > 0 && actualCreate == kv.Key.CreateTimeTicks && seen.Add((kv.Key.Pid, actualCreate)))
+                {
+                    results.Add((kv.Key.Pid, actualCreate));
+                }
+            }
+        }
+
+        try
+        {
+            var targetName = Path.GetFileNameWithoutExtension(normTarget);
+            if (!string.IsNullOrWhiteSpace(targetName))
+            {
+                foreach (var p in Process.GetProcessesByName(targetName))
+                {
+                    using (p)
+                    {
+                        var rawPath = TryQueryProcessImagePath(p.Id);
+                        if (!string.IsNullOrWhiteSpace(rawPath))
+                        {
+                            var resolved = TryResolveFinalPath(rawPath);
+                            if (!resolved.PathResolutionFailed &&
+                                string.Equals(AppGroupKeyBuilder.NormalizePath(resolved.Path), normTarget, StringComparison.OrdinalIgnoreCase))
+                            {
+                                var createTicks = TryQueryLiveProcessCreateTimeUtcTicks(p.Id);
+                                if (createTicks > 0 && seen.Add((p.Id, createTicks)))
+                                {
+                                    results.Add((p.Id, createTicks));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Ignore transient process enumeration errors.
+        }
+
+        return results;
+    }
+
+    public (int Pid, long CreateTimeTicks)? TryFindLiveProcessForExecutable(string? executablePath)
+    {
+        var live = TryFindLiveProcessesForExecutable(executablePath);
+        return live.Count > 0 ? live[0] : null;
+    }
+
+    private const uint TokenQueryAccess = 0x0008;
+    private const int TokenElevationInfoClass = 20;
+    private const int TokenIntegrityLevelInfoClass = 25;
+
+    /// <summary>
+    /// Fail-closed elevation + integrity level check (Decision Q1):
+    /// Returns false ONLY when BOTH TokenElevation == 0 AND TokenIntegrityLevel &lt;= MEDIUM (0x2000).
+    /// Returns true if elevated or MediumPlus/UIAccess (0x2100)+ / High / System IL; returns null if token cannot be queried (fails closed).
+    /// </summary>
+    internal static bool? TryIsProcessElevated(int pid)
+    {
+        if (!OperatingSystem.IsWindows() || pid <= 4)
+        {
+            return null;
+        }
+
+        try
+        {
+            using var procHandle = PInvoke.OpenProcess_SafeHandle(
+                PROCESS_ACCESS_RIGHTS.PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                (uint)pid);
+            if (procHandle is null || procHandle.IsInvalid)
+            {
+                return null;
+            }
+
+            if (!OpenProcessToken(procHandle.DangerousGetHandle(), TokenQueryAccess, out var tokenHandle) ||
+                tokenHandle.IsInvalid)
+            {
+                return null;
+            }
+
+            using (tokenHandle)
+            {
+                var rawToken = tokenHandle.DangerousGetHandle();
+
+                // 1. Check TokenElevation (20) -> DWORD TokenIsElevated
+                var elevBuf = Marshal.AllocHGlobal(4);
+                try
+                {
+                    if (!GetTokenInformation(rawToken, TokenElevationInfoClass, elevBuf, 4, out var retLen) || retLen < 4)
+                    {
+                        return null;
+                    }
+
+                    if (Marshal.ReadInt32(elevBuf) != 0)
+                    {
+                        return true;
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(elevBuf);
+                }
+
+                // 2. Check TokenIntegrityLevel (25) -> TOKEN_MANDATORY_LABEL { SID_AND_ATTRIBUTES Label { PSID Sid; DWORD Attributes; } }
+                _ = GetTokenInformation(rawToken, TokenIntegrityLevelInfoClass, nint.Zero, 0, out var ilNeeded);
+                if (ilNeeded < (uint)nint.Size || ilNeeded > 4096)
+                {
+                    return null;
+                }
+
+                var ilBuf = Marshal.AllocHGlobal((int)ilNeeded);
+                try
+                {
+                    if (!GetTokenInformation(rawToken, TokenIntegrityLevelInfoClass, ilBuf, ilNeeded, out _))
+                    {
+                        return null;
+                    }
+
+                    var sidPtr = Marshal.ReadIntPtr(ilBuf, 0);
+                    if (sidPtr == nint.Zero)
+                    {
+                        return null;
+                    }
+
+                    var subAuthCountPtr = GetSidSubAuthorityCount(sidPtr);
+                    if (subAuthCountPtr == nint.Zero)
+                    {
+                        return null;
+                    }
+
+                    var subAuthCount = Marshal.ReadByte(subAuthCountPtr);
+                    if (subAuthCount == 0)
+                    {
+                        return null;
+                    }
+
+                    var ridPtr = GetSidSubAuthority(sidPtr, (uint)(subAuthCount - 1));
+                    if (ridPtr == nint.Zero)
+                    {
+                        return null;
+                    }
+
+                    var rid = unchecked((uint)Marshal.ReadInt32(ridPtr));
+                    return PreEmptiveSandboxScopeEvaluator.IsIntegrityLevelElevated(rid);
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(ilBuf);
+                }
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenProcessToken(
+        nint processHandle,
+        uint desiredAccess,
+        out SafeAccessTokenHandle tokenHandle);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetTokenInformation(
+        nint tokenHandle,
+        int tokenInformationClass,
+        nint tokenInformation,
+        uint tokenInformationLength,
+        out uint returnLength);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern nint GetSidSubAuthorityCount(nint pSid);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern nint GetSidSubAuthority(nint pSid, uint nSubAuthority);
 
     private static int? TryQueryParentProcessId(int pid)
     {
@@ -1832,10 +2284,12 @@ public sealed class WindowsProcessEnforcer(
             var fileIdentity = NtfsFileIdentityHelper.TryGetFileIdentity(handle, driveLetter);
 
             var hasExternalHardlink = false;
+            var hasMultipleHardlinks = false;
             IReadOnlyList<string>? hardlinkPaths = null;
             if (fileIdentity is { NumberOfLinks: > 1 } &&
                 !ProcessPolicyEvaluator.IsWindowsSystemExecutablePath(finalPath))
             {
+                hasMultipleHardlinks = true;
                 var (enumOk, links) = NtfsFileIdentityHelper.TryEnumerateHardlinks(finalPath);
                 if (!enumOk || links.Count == 0)
                 {
@@ -1870,7 +2324,8 @@ public sealed class WindowsProcessEnforcer(
                 PathResolutionFailed: false,
                 FileIdentity: fileIdentity,
                 HasExternalHardlink: hasExternalHardlink,
-                HardlinkPaths: hardlinkPaths);
+                HardlinkPaths: hardlinkPaths,
+                HasMultipleHardlinks: hasMultipleHardlinks);
         }
         catch
         {

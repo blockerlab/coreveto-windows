@@ -387,6 +387,46 @@ public sealed class NtfsUsnOriginTracker(
     }
 
     /// <summary>
+    /// Fast O(1) membership check returning true when a file's (VolumeSerial, FileId) or dedicated
+    /// install/self-update/MSIX location belongs to a known pre-baseline executable or app root,
+    /// regardless of whether the file was subsequently modified after the watermark.
+    /// </summary>
+    public bool IsKnownPreBaselineOrTrackedFile(string? canonicalPath, NtfsFileIdentity? fileIdentity)
+    {
+        if (fileIdentity is { VolumeSerial: > 0 } fi &&
+            _preBaselineFileIds.ContainsKey((fi.VolumeSerial, fi.FileId)))
+        {
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(canonicalPath))
+        {
+            return false;
+        }
+
+        var norm = AppGroupKeyBuilder.NormalizePath(canonicalPath);
+        var pfn = AppGroupKeyBuilder.TryResolvePackageFamilyName(null, norm);
+        if (!string.IsNullOrWhiteSpace(pfn) && _preBaselineMsixPfns.ContainsKey(pfn))
+        {
+            return true;
+        }
+
+        var selfUpdateRoot = AppGroupKeyBuilder.TryGetSelfUpdateAppFolderRoot(norm);
+        if (!string.IsNullOrWhiteSpace(selfUpdateRoot) && _preBaselineFolderSigners.ContainsKey(selfUpdateRoot))
+        {
+            return true;
+        }
+
+        var dedicatedRoot = AppGroupKeyBuilder.TryGetDedicatedInstallFolderRoot(norm);
+        if (!string.IsNullOrWhiteSpace(dedicatedRoot) && _preBaselineFolderSigners.ContainsKey(dedicatedRoot))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Lazily records verified pre-baseline binary metadata (SHA-256, SignerCn, ProductName, PFN, InstallFolder)
     /// when a pre-baseline app runs, enabling Safe Self-Update &amp; journal-wrap resilience without eager startup hashing.
     /// </summary>

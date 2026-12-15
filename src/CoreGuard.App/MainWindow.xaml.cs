@@ -1187,10 +1187,14 @@ public partial class MainWindow : Window
                     RestoreFromTray();
                     SelectAuditLogTab();
                 },
-                InspectInInboxRequested = target =>
+                InspectInInboxRequested = (groupKey, target) =>
                 {
                     RestoreFromTray();
-                    _viewModel.SelectInboxAppByTarget(target);
+                    _viewModel.SelectInboxAppByTarget(target, groupKey);
+                },
+                KeepOfflineRequested = (groupKey, target) =>
+                {
+                    _ = _viewModel.KeepOfflineInboxAppByTargetAsync(target, groupKey);
                 }
             };
 

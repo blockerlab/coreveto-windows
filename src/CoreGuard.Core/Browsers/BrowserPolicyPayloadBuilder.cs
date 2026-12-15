@@ -76,6 +76,13 @@ public static class BrowserPolicyPayloadBuilder
             bh.ForceBrowserDoH ||
             config.Dns.BlockQuicAndDohBypassIps ||
             config.Dns.FirewallMode >= FirewallMode.StrictAntiBypass;
+        var enforceDirectProxy =
+            config.Shields.BlockVpnAndProxyAppsWhenLocked ||
+            config.Dns.BlockVpnTunnelPorts;
+        var enforceProxyPolicy =
+            bh.ManagedBrowsersEnabled ||
+            config.Dns.Enabled ||
+            enforceDirectProxy;
 
         if (!bh.ManagedBrowsersEnabled)
         {
@@ -96,6 +103,11 @@ public static class BrowserPolicyPayloadBuilder
             {
                 dwords["QuicAllowed"] = 0;
                 dwords["EncryptedClientHelloEnabled"] = 0;
+            }
+
+            if (enforceProxyPolicy)
+            {
+                strings["ProxyMode"] = enforceDirectProxy ? "direct" : "system";
             }
 
             return new ChromiumPolicyPlan(dwords, strings, [], [], [], [], [], null, []);
@@ -162,6 +174,13 @@ public static class BrowserPolicyPayloadBuilder
         {
             dwords["QuicAllowed"] = 0;
             dwords["EncryptedClientHelloEnabled"] = 0;
+        }
+
+        // Decision Q5: Chromium ProxyMode defaults to "system" and tightens automatically to "direct"
+        // when the Block VPNs & Proxies shield (or VPN tunnel port block) is enabled.
+        if (enforceProxyPolicy)
+        {
+            strings["ProxyMode"] = enforceDirectProxy ? "direct" : "system";
         }
 
         if (bh.BlockInternalBrowserEscapeRoutes)
@@ -418,6 +437,19 @@ public static class BrowserPolicyPayloadBuilder
                 ProviderURL = config.Dns.Provider.ServerUrl,
                 Locked = true,
                 Fallback = false
+            };
+        }
+
+        // Decision Q5: Firefox Proxy policy ("system" by default, tightened to "none" when Block VPNs & Proxies is on).
+        var firefoxDirectProxy =
+            config.Shields.BlockVpnAndProxyAppsWhenLocked ||
+            config.Dns.BlockVpnTunnelPorts;
+        if (bh.ManagedBrowsersEnabled || config.Dns.Enabled || firefoxDirectProxy)
+        {
+            policies["Proxy"] = new
+            {
+                Mode = firefoxDirectProxy ? "none" : "system",
+                Locked = true
             };
         }
 

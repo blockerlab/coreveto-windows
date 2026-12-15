@@ -77,6 +77,10 @@ public sealed class PolicyEngine
                     SafeModeRegistrationEnabled = true,
                     SystemTimeAndAuthProtectionEnabled = true,
                     LockEnforcementFilesImmutable = true
+                },
+                AppBlocker = baseConfig.AppBlocker with
+                {
+                    UnknownSignedAppBehavior = UnknownSignedAppHandling.KeepOffline
                 }
             }
         };
@@ -1765,6 +1769,31 @@ public sealed class PolicyEngine
                 }
             }
 
+            var destinations = new List<string>(existing.BlockedNetworkDestinations);
+            void AddDestination(string? dest)
+            {
+                if (string.IsNullOrWhiteSpace(dest)) return;
+                var trimmedDest = dest.Trim();
+                if (!destinations.Contains(trimmedDest, StringComparer.OrdinalIgnoreCase))
+                {
+                    if (destinations.Count >= 24)
+                    {
+                        destinations.RemoveAt(0);
+                    }
+
+                    destinations.Add(trimmedDest);
+                }
+            }
+
+            foreach (var d in incoming.BlockedNetworkDestinations)
+            {
+                AddDestination(d);
+            }
+
+            var nextIsOfflineSandboxed = incoming.MatchedRule == ProcessRuleId.Tier6OfflineSandbox || incoming.IsOfflineSandboxed
+                ? true
+                : (incoming.MatchedRule != ProcessRuleId.None ? false : existing.IsOfflineSandboxed);
+
             list[existingIdx] = existing with
             {
                 DisplayName = string.IsNullOrWhiteSpace(incoming.DisplayName) ? existing.DisplayName : incoming.DisplayName.Trim(),
@@ -1790,7 +1819,10 @@ public sealed class PolicyEngine
                 CanTrustInstallFolder = existing.CanTrustInstallFolder || incoming.CanTrustInstallFolder,
                 InstallFolderRoot = existing.InstallFolderRoot ?? incoming.InstallFolderRoot,
                 RequiresMegaPublisherWarning = existing.RequiresMegaPublisherWarning || incoming.RequiresMegaPublisherWarning,
-                ShadowedByExplicitRuleWarning = incoming.ShadowedByExplicitRuleWarning
+                ShadowedByExplicitRuleWarning = incoming.ShadowedByExplicitRuleWarning,
+                IsOfflineSandboxed = nextIsOfflineSandboxed,
+                BlockedNetworkDestinations = destinations,
+                LiveProcessId = incoming.LiveProcessId ?? existing.LiveProcessId
             };
         }
         else
@@ -1814,6 +1846,13 @@ public sealed class PolicyEngine
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .Take(16)
                     .ToList(),
+                BlockedNetworkDestinations = incoming.BlockedNetworkDestinations
+                    .Where(d => !string.IsNullOrWhiteSpace(d))
+                    .Select(d => d.Trim())
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Take(24)
+                    .ToList(),
+                IsOfflineSandboxed = incoming.IsOfflineSandboxed || incoming.MatchedRule == ProcessRuleId.Tier6OfflineSandbox,
                 HitCount = Math.Max(1, incoming.HitCount),
                 FirstSeenUtc = incoming.FirstSeenUtc == default ? now : incoming.FirstSeenUtc,
                 LastSeenUtc = now,
@@ -2144,6 +2183,10 @@ public sealed class PolicyEngine
                     AppBlocker = current with
                     {
                         ProtectionMode = AppProtectionMode.SmartProtection,
+                        UnknownSignedAppBehavior = current.UnknownSignedAppBehavior
+                            ?? (current.EffectiveProtectionMode == AppProtectionMode.Off
+                                ? UnknownSignedAppHandling.KeepOffline
+                                : UnknownSignedAppHandling.BlockCompletely),
                         NewAppGuard = NewAppGuardMode.DelayBeforeLaunch,
                         NewAppGuardEnforcementMode = GuardEnforcementMode.Enforce,
                         BlockUnsignedOrTamperedApps = true,
@@ -2201,6 +2244,75 @@ public sealed class PolicyEngine
         AppProtectionMode.SmartProtection => "Smart Protection",
         AppProtectionMode.StrictLockdown => "Strict Lockdown",
         _ => mode.ToString()
+    };
+
+    /// <summary>
+    /// Configures how Smart Protection handles eligible unknown validly signed non-elevated apps (Decision Q6):
+    /// Offline -> BlockCompletely is immediate tightening; BlockCompletely -> KeepOffline obeys Commitment Lock,
+    /// Critical Cooldown, and Emergency Passcode override.
+    /// </summary>
+    public ChangeSubmissionResult SetUnknownSignedAppBehavior(UnknownSignedAppHandling targetBehavior, DateTimeOffset now)
+    {
+        EnsureDefined(targetBehavior, nameof(targetBehavior));
+        PruneExpiredPendingChanges(now);
+
+        var current = Configuration.AppBlocker;
+        var currentStored = current.UnknownSignedAppBehavior ?? UnknownSignedAppHandling.BlockCompletely;
+        if (currentStored == targetBehavior)
+        {
+            if (current.UnknownSignedAppBehavior != targetBehavior)
+            {
+                Configuration = Configuration with
+                {
+                    AppBlocker = current with { UnknownSignedAppBehavior = targetBehavior }
+                };
+            }
+
+            return new ChangeSubmissionResult(
+                true,
+                null,
+                $"Unknown signed app behavior is already set to {FormatUnknownSignedBehavior(targetBehavior)}.");
+        }
+
+        var isLoosening = currentStored == UnknownSignedAppHandling.BlockCompletely &&
+                          targetBehavior == UnknownSignedAppHandling.KeepOffline;
+        var smartActive = current.EffectiveProtectionMode != AppProtectionMode.Off;
+
+        if ((!isLoosening && Cooldown.PermitDirectTightening) || !smartActive || !Configuration.HasActiveRestrictions)
+        {
+            Configuration = Configuration with
+            {
+                AppBlocker = current with { UnknownSignedAppBehavior = targetBehavior }
+            };
+            CancelPendingByKey("appBlocker.unknownSignedBehavior", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Set Unknown Signed App Behavior to {targetBehavior}");
+            return new ChangeSubmissionResult(
+                true,
+                null,
+                $"Unknown signed app handling switched to {FormatUnknownSignedBehavior(targetBehavior)}.");
+        }
+
+        if (Configuration.AppBlocker.IsLocked(now))
+        {
+            return new ChangeSubmissionResult(
+                false,
+                null,
+                $"Cannot weaken Unknown Signed App handling while Commitment Lock is active until {Configuration.AppBlocker.LockedUntil!.Value.ToLocalTime():g}.");
+        }
+
+        return QueuePending(
+            "appBlocker.unknownSignedBehavior",
+            $"Switch Unknown Signed Apps from {FormatUnknownSignedBehavior(currentStored)} to {FormatUnknownSignedBehavior(targetBehavior)}",
+            PolicyChangeSeverity.Critical,
+            JsonSerializer.Serialize(new Ipc.SetUnknownSignedAppBehaviorDto(targetBehavior), PolicyEngineJson.Options),
+            now);
+    }
+
+    private static string FormatUnknownSignedBehavior(UnknownSignedAppHandling behavior) => behavior switch
+    {
+        UnknownSignedAppHandling.KeepOffline => "Keep Unknown Signed Apps Offline",
+        UnknownSignedAppHandling.BlockCompletely => "Block All Unknown Apps Completely",
+        _ => behavior.ToString()
     };
 
     /// <summary>
@@ -3443,6 +3555,16 @@ public sealed class PolicyEngine
             Track(SetDailyAllowance(incomingAb.DailyAllowance, now));
         }
 
+        var effectiveIncomingUnknownBehavior = incomingAb.UnknownSignedAppBehavior
+            ?? (incomingAb.EffectiveProtectionMode is AppProtectionMode.SmartProtection or AppProtectionMode.StrictLockdown
+                ? UnknownSignedAppHandling.BlockCompletely
+                : (UnknownSignedAppHandling?)null);
+        if (effectiveIncomingUnknownBehavior is { } incomingUnknownBehavior &&
+            incomingUnknownBehavior != (Configuration.AppBlocker.UnknownSignedAppBehavior ?? UnknownSignedAppHandling.BlockCompletely))
+        {
+            Track(SetUnknownSignedAppBehavior(incomingUnknownBehavior, now));
+        }
+
         var inSh = incomingCfg.Shields;
         var curSh = Configuration.Shields;
         if (inSh.ServiceDaclHardeningEnabled != curSh.ServiceDaclHardeningEnabled ||
@@ -4307,6 +4429,17 @@ public sealed class PolicyEngine
                 }
                 break;
 
+            case "appBlocker.unknownSignedBehavior":
+                if (JsonSerializer.Deserialize<Ipc.SetUnknownSignedAppBehaviorDto>(pending.PayloadJson, PolicyEngineJson.Options) is { } unknownDto)
+                {
+                    EnsureDefined(unknownDto.Behavior, nameof(unknownDto.Behavior));
+                    Configuration = Configuration with
+                    {
+                        AppBlocker = Configuration.AppBlocker with { UnknownSignedAppBehavior = unknownDto.Behavior }
+                    };
+                }
+                break;
+
             case "appBlocker.installWindow":
                 if (JsonSerializer.Deserialize<Ipc.RequestInstallWindowDto>(pending.PayloadJson, PolicyEngineJson.Options) is { } winDto)
                 {
@@ -4961,6 +5094,7 @@ public sealed class PolicyEngine
                 TotalKeywordBlocks = Stats.TotalKeywordBlocks,
                 TotalTamperBlocks = Stats.TotalTamperBlocks,
                 TotalDnsBlocks = Stats.TotalDnsBlocks,
+                TotalNetworkSandboxBlocks = Stats.TotalNetworkSandboxBlocks,
                 RecentBlockedEvents = []
             };
         }
@@ -5046,11 +5180,21 @@ public sealed class PolicyEngine
             }
         }
 
+        var migratedUnknownSignedBehavior = ab.UnknownSignedAppBehavior;
+        if (migratedUnknownSignedBehavior is null &&
+            migratedProtectionMode is AppProtectionMode.SmartProtection or AppProtectionMode.StrictLockdown)
+        {
+            // Decision Q6 upgrade migration: preserve "Block All Unknown Apps Completely" when upgrading from
+            // prior versions that had active Smart Quarantine / Block Unsigned / Strict Lockdown without sandbox config.
+            migratedUnknownSignedBehavior = UnknownSignedAppHandling.BlockCompletely;
+        }
+
         ab = ab with
         {
             // Backward-compatible state.json migration from v1.0.6/v1.1.1 configs:
             // preserve existing active protections and promote ProtectionMode so unified v1.2.0 guards run immediately.
             ProtectionMode = migratedProtectionMode,
+            UnknownSignedAppBehavior = migratedUnknownSignedBehavior,
             UnsignedGuardMode = migratedUnsignedMode,
             BlockUnsignedOrTamperedApps = ab.UnsignedGuardMode != GuardEnforcementMode.Off || ab.BlockUnsignedOrTamperedApps,
             NewAppGuardEnforcementMode = migratedNewAppMode,
@@ -5060,7 +5204,11 @@ public sealed class PolicyEngine
             AppTrustRules = SanitizeAppTrustRules(ab.AppTrustRules, DateTimeOffset.UtcNow),
             PendingNewAppApprovals = ab.PendingNewAppApprovals ?? [],
             BlockedAndQuarantinedApps = (ab.BlockedAndQuarantinedApps ?? [])
-                .Select(e => e with { HelperExecutablePaths = e.HelperExecutablePaths ?? [] })
+                .Select(e => e with
+                {
+                    HelperExecutablePaths = e.HelperExecutablePaths ?? [],
+                    BlockedNetworkDestinations = e.BlockedNetworkDestinations ?? []
+                })
                 .ToList(),
             ActiveInstallWindow = (ab.ActiveInstallWindow ?? new InstallWindowState()) with
             {

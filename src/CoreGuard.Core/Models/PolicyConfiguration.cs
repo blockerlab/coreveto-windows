@@ -621,6 +621,7 @@ public sealed record AppBlockerPolicy
     public DateTimeOffset? UnsignedLearningEndsUtc { get; init; }
     public DateTimeOffset? NewAppLearningEndsUtc { get; init; }
     public AppProtectionMode? ProtectionMode { get; init; }
+    public UnknownSignedAppHandling? UnknownSignedAppBehavior { get; init; }
     public InstallWindowState ActiveInstallWindow { get; init; } = new();
     public List<DeveloperWorkspaceEntry> DeveloperWorkspaces { get; init; } = [];
     public StrictAutoLearnState StrictAutoLearn { get; init; } = new();
@@ -660,6 +661,16 @@ public sealed record AppBlockerPolicy
             return AppProtectionMode.Off;
         }
     }
+
+    /// <summary>
+    /// Effective handling for eligible unknown validly signed non-elevated apps in Smart Protection:
+    /// StrictLockdown always enforces BlockCompletely; SmartProtection defaults to KeepOffline on new installs
+    /// while preserving BlockCompletely on upgrades from prior versions.
+    /// </summary>
+    public UnknownSignedAppHandling EffectiveUnknownSignedAppBehavior =>
+        EffectiveProtectionMode == AppProtectionMode.StrictLockdown
+            ? UnknownSignedAppHandling.BlockCompletely
+            : (UnknownSignedAppBehavior ?? UnknownSignedAppHandling.BlockCompletely);
 
     /// <summary>
     /// Backward-compatible effective enforcement mode for Block Unsigned / Tampered protection.
@@ -727,6 +738,7 @@ public sealed record AppBlockerPolicy
                UnsignedLearningEndsUtc == other.UnsignedLearningEndsUtc &&
                NewAppLearningEndsUtc == other.NewAppLearningEndsUtc &&
                ProtectionMode == other.ProtectionMode &&
+               UnknownSignedAppBehavior == other.UnknownSignedAppBehavior &&
                Equals(ActiveInstallWindow, other.ActiveInstallWindow) &&
                DeveloperWorkspaces.SequenceEqual(other.DeveloperWorkspaces) &&
                Equals(StrictAutoLearn, other.StrictAutoLearn) &&
@@ -740,7 +752,7 @@ public sealed record AppBlockerPolicy
     }
 
     public override int GetHashCode() => HashCode.Combine(
-        FocusModeEnabled, LockedUntil, DailySchedule, NewAppGuard, EffectiveUnsignedGuardMode, UnsignedScope, EffectiveNewAppGuardEnforcementMode, EffectiveProtectionMode);
+        FocusModeEnabled, LockedUntil, DailySchedule, NewAppGuard, EffectiveUnsignedGuardMode, UnsignedScope, EffectiveProtectionMode, EffectiveUnknownSignedAppBehavior);
 }
 
 public sealed record ShieldProtectionPolicy

@@ -12,7 +12,14 @@ public sealed record ProcessRuntimeArtifacts(
     string? PackageFamilyName,
     bool HasEmbeddedBrowserEngine,
     bool HasWebView2Engine,
-    string? SuspiciousSideloadDllPath = null);
+    string? SuspiciousSideloadDllPath = null,
+    string? SuspiciousSideloadReason = null);
+
+public sealed record StaticPreResumeArtifacts(
+    bool HasEmbeddedBrowserEngine,
+    bool HasWebView2Engine,
+    string? SuspiciousSideloadDllPath = null,
+    string? SuspiciousSideloadReason = null);
 
 /// <summary>
 /// Inspects loaded DLL modules and MSIX/UWP package identity for running processes so disguised browsers
@@ -27,6 +34,8 @@ public sealed class ProcessArtifactInspector(
     private sealed record CachedArtifacts(ProcessRuntimeArtifacts Artifacts, long CapturedTickMs, bool CheckedDllSideloads);
 
     private const uint ListModulesAll = 0x03;
+    private const int MaxDropZoneStaticDllScans = 64;
+    private const int MaxImportDescriptors = 128;
 
     private static readonly HashSet<string> BrowserEngineModules = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -45,13 +54,303 @@ public sealed class ProcessArtifactInspector(
     };
 
     private readonly ConcurrentDictionary<(int Pid, long StartTicks), CachedArtifacts> _cache = new();
+    private readonly ConcurrentDictionary<(string ExePath, long ExeWriteTicks), HashSet<string>> _peImportCache = new();
+
+    /// <summary>
+    /// Decision Q2 Hybrid Pre-Resume Static DLL Sideload &amp; Browser/WebView2 Gate:
+    /// Runs BEFORE NtResumeProcess while the newly launched process is suspended.
+    /// Inspects PE static imports, PE delay-load imports, Windows system-DLL hijack names present in exeDir,
+    /// and (in High-Risk Drop Zones) all side-by-side DLLs, evaluating every candidate with StaticDllSideloadGate.
+    /// </summary>
+    public StaticPreResumeArtifacts InspectStaticPreResumeArtifacts(
+        string? executablePath,
+        DateTime exeLastWriteUtc,
+        bool isHostSigned,
+        string? hostSignerCn,
+        IReadOnlyList<DeveloperWorkspaceEntry>? developerWorkspaces = null)
+    {
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(executablePath))
+        {
+            return new StaticPreResumeArtifacts(false, false);
+        }
+
+        var normExe = AppGroupKeyBuilder.NormalizePath(executablePath);
+        if (ProcessPolicyEvaluator.IsWindowsSystemExecutablePath(normExe))
+        {
+            return new StaticPreResumeArtifacts(false, false);
+        }
+
+        var exeDir = Path.GetDirectoryName(normExe);
+        if (string.IsNullOrWhiteSpace(exeDir))
+        {
+            return new StaticPreResumeArtifacts(false, false);
+        }
+
+        // Only cache the parsed PE import table by (ExePath, ExeWriteTicks) — never cache side-by-side DLL
+        // verdicts by directory LastWriteTime, because in-place NTFS DLL overwrites do NOT update directory mtime!
+        // Side-by-side DLL Authenticode/MOTW checks are already cached per-DLL by (VolumeSerial, FileId, FileUsn).
+        return RunStaticPreResumeScan(normExe, exeDir, exeLastWriteUtc, isHostSigned, hostSignerCn, developerWorkspaces);
+    }
+
+    private StaticPreResumeArtifacts RunStaticPreResumeScan(
+        string normExe,
+        string exeDir,
+        DateTime exeLastWriteUtc,
+        bool isHostSigned,
+        string? hostSignerCn,
+        IReadOnlyList<DeveloperWorkspaceEntry>? developerWorkspaces)
+    {
+        var hasBrowserEngine = false;
+        var hasWebView2 = false;
+        string? suspiciousDll = null;
+        string? suspiciousReason = null;
+
+        var hostInDevWs = ScriptAndLolBinInspector.IsPathInsideDeveloperWorkspaces(normExe, developerWorkspaces);
+        var hostCtx = StaticDllSideloadGate.BuildHostContext(
+            normExe,
+            hostSignerCn,
+            exeLastWriteUtc == default ? null : exeLastWriteUtc,
+            isHostSigned,
+            hostInDevWs,
+            usnOriginTracker.IsInitialized);
+
+        // 1. Parse PE static + delay-load import DLL names from the executable (cached soundly by ExePath + ExeWriteTicks).
+        HashSet<string> importedDllNames;
+        var importCacheKey = (normExe, exeLastWriteUtc.Ticks);
+        if (exeLastWriteUtc != default && _peImportCache.TryGetValue(importCacheKey, out var cachedImports))
+        {
+            importedDllNames = cachedImports;
+        }
+        else
+        {
+            importedDllNames = ExtractPeImportedDllNames(normExe);
+            if (exeLastWriteUtc != default)
+            {
+                if (_peImportCache.Count >= 2048)
+                {
+                    _peImportCache.Clear();
+                }
+
+                _peImportCache[importCacheKey] = importedDllNames;
+            }
+        }
+
+        foreach (var imp in importedDllNames)
+        {
+            var normalizedImp = StaticDllSideloadGate.NormalizePeImportFileName(imp) ?? imp;
+            if (BrowserEngineModules.Contains(normalizedImp))
+            {
+                hasBrowserEngine = true;
+            }
+            else if (WebView2Modules.Contains(normalizedImp))
+            {
+                hasWebView2 = true;
+            }
+        }
+
+        // 2. Collect concrete side-by-side candidate DLL paths in exeDir with deterministic priority tiers:
+        //    Tier 0 = Windows system-DLL hijack names, Tier 1 = direct PE static/delay-load imports,
+        //    Tier 2 = other side-by-side DLLs (so decoy DLLs in drop-zone subfolders can never push PE imports past the cap).
+        var candidatePaths = new List<(int Priority, int Order, string Path)>(32);
+        var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void TryQueueSideBySide(string fileName, int priority)
+        {
+            if (string.IsNullOrWhiteSpace(fileName) || !seenNames.Add(fileName))
+            {
+                return;
+            }
+
+            try
+            {
+                var full = Path.Combine(exeDir, fileName);
+                var ioFull = AppGroupKeyBuilder.ToExtendedLengthIoPath(full);
+                if (File.Exists(ioFull))
+                {
+                    if (BrowserEngineModules.Contains(fileName))
+                    {
+                        hasBrowserEngine = true;
+                    }
+                    else if (WebView2Modules.Contains(fileName))
+                    {
+                        hasWebView2 = true;
+                    }
+
+                    var effectivePriority = StaticDllSideloadGate.SystemDllHijackNames.Contains(fileName) ? 0 : priority;
+                    candidatePaths.Add((effectivePriority, candidatePaths.Count, AppGroupKeyBuilder.NormalizePath(full)));
+                }
+            }
+            catch
+            {
+                // Ignore invalid path characters in malformed PE import entries.
+            }
+        }
+
+        // In shared root drop zones (Downloads\, Desktop\, %TEMP%\, Public\), unrelated stray DLLs coexist
+        // alongside benign installers; check PE-imported/delay-imported DLLs + system-DLL hijack names pre-resume
+        // (leaving dynamic LoadLibrary of unimported DLLs to the runtime K32EnumProcessModulesEx check).
+        // Inside dedicated folders or drop-zone subfolders (e.g. Downloads\ExtractedApp\), scan all side-by-side DLLs too.
+        var isSharedRootDropZone = StaticDllSideloadGate.IsSharedRootDropZoneDirectory(exeDir);
+
+        // Always check any PE-imported or delay-imported DLL that exists side-by-side in exeDir FIRST (Tier 1)
+        // (including extensionless imports like "version" -> "version.dll", matching LdrpLoadDll).
+        foreach (var imp in importedDllNames)
+        {
+            if (StaticDllSideloadGate.NormalizePeImportFileName(imp) is { } normalizedImp)
+            {
+                TryQueueSideBySide(normalizedImp, priority: 1);
+            }
+        }
+
+        if (!isSharedRootDropZone)
+        {
+            // Check browser/WebView2 DLLs beside executable in dedicated folders / drop-zone subfolders.
+            foreach (var mod in BrowserEngineModules) TryQueueSideBySide(mod, priority: 2);
+            foreach (var mod in WebView2Modules) TryQueueSideBySide(mod, priority: 2);
+        }
+
+        // Enumerate exeDir for Windows system-DLL hijack names (catches transitive hijacks like version.dll/dbghelp.dll/dxgi.dll),
+        // AND in non-shared High-Risk Drop Zone subfolders enumerate ALL side-by-side DLLs/DRVs (up to cap).
+        try
+        {
+            var ioDir = AppGroupKeyBuilder.ToExtendedLengthIoPath(exeDir);
+            if (Directory.Exists(ioDir))
+            {
+                var scanned = 0;
+                foreach (var entry in Directory.EnumerateFiles(ioDir))
+                {
+                    var fileName = Path.GetFileName(entry);
+                    if (string.IsNullOrWhiteSpace(fileName))
+                    {
+                        continue;
+                    }
+
+                    var isDllOrDrv = fileName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+                                     fileName.EndsWith(".drv", StringComparison.OrdinalIgnoreCase);
+                    if (!isDllOrDrv)
+                    {
+                        continue;
+                    }
+
+                    if (!isSharedRootDropZone)
+                    {
+                        if (BrowserEngineModules.Contains(fileName))
+                        {
+                            hasBrowserEngine = true;
+                        }
+                        else if (WebView2Modules.Contains(fileName))
+                        {
+                            hasWebView2 = true;
+                        }
+                    }
+
+                    if (StaticDllSideloadGate.SystemDllHijackNames.Contains(fileName))
+                    {
+                        if (seenNames.Add(fileName))
+                        {
+                            candidatePaths.Add((0, candidatePaths.Count, AppGroupKeyBuilder.NormalizePath(Path.Combine(exeDir, fileName))));
+                        }
+                    }
+                    else if (hostCtx.HostInHighRiskDropZone && !isSharedRootDropZone && scanned < MaxDropZoneStaticDllScans)
+                    {
+                        scanned++;
+                        if (seenNames.Add(fileName))
+                        {
+                            candidatePaths.Add((2, candidatePaths.Count, AppGroupKeyBuilder.NormalizePath(Path.Combine(exeDir, fileName))));
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Ignore unreadable directory.
+        }
+
+        // 3. Evaluate side-by-side candidates via StaticDllSideloadGate (Tier 0 hijack names -> Tier 1 PE imports -> Tier 2 other).
+        candidatePaths.Sort(static (a, b) =>
+        {
+            var pCmp = a.Priority.CompareTo(b.Priority);
+            return pCmp != 0 ? pCmp : a.Order.CompareTo(b.Order);
+        });
+
+        var evalCount = 0;
+        foreach (var (_, _, dllPath) in candidatePaths)
+        {
+            if (evalCount++ >= 80)
+            {
+                break;
+            }
+
+            var verdict = EvaluateDllCandidateAgainstGate(dllPath, hostCtx, developerWorkspaces);
+            if (verdict.ShouldBlock)
+            {
+                suspiciousDll = dllPath;
+                suspiciousReason = verdict.Reason;
+                break;
+            }
+        }
+
+        return new StaticPreResumeArtifacts(hasBrowserEngine, hasWebView2, suspiciousDll, suspiciousReason);
+    }
+
+    private static HashSet<string> ExtractPeImportedDllNames(string normExePath)
+    {
+        try
+        {
+            var ioPath = AppGroupKeyBuilder.ToExtendedLengthIoPath(normExePath);
+            using var fs = new FileStream(ioPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return StaticDllSideloadGate.ExtractPeImportedDllNames(fs, MaxImportDescriptors);
+        }
+        catch
+        {
+            // Non-PE, truncated, or locked file — fall back cleanly to directory scan.
+            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    private DllSideloadVerdict EvaluateDllCandidateAgainstGate(
+        string dllPath,
+        StaticDllHostContext hostCtx,
+        IReadOnlyList<DeveloperWorkspaceEntry>? developerWorkspaces)
+    {
+        var ioDll = AppGroupKeyBuilder.ToExtendedLengthIoPath(dllPath);
+        var fi = NtfsFileIdentityHelper.TryGetFileIdentity(dllPath);
+        var motw = originInspector.ReadMarkOfTheWeb(dllPath, fi?.LastWriteTicks ?? 0);
+        var sig = authenticodeVerifier.VerifyFile(ioDll, null, fi);
+        DateTime? dllWriteUtc = null;
+        if (fi is { LastWriteTicks: > 0 } validFi)
+        {
+            dllWriteUtc = new DateTime(validFi.LastWriteTicks, DateTimeKind.Utc);
+        }
+        else
+        {
+            try { dllWriteUtc = File.GetLastWriteTimeUtc(ioDll); } catch { /* ignore */ }
+        }
+
+        var isPreBaseline = fi is not null && usnOriginTracker.IsPreBaselineVerified(dllPath, fi, motw.ZoneId);
+        var dllInDevWs = ScriptAndLolBinInspector.IsPathInsideDeveloperWorkspaces(dllPath, developerWorkspaces);
+
+        var candidate = new DllSideloadCandidate(
+            FullPath: dllPath,
+            SignatureStatus: sig.Status,
+            SignerCn: sig.SignerSubject,
+            MotwZoneId: motw.ZoneId,
+            LastWriteUtc: dllWriteUtc,
+            IsPreBaselineVerified: isPreBaseline,
+            IsInDeveloperWorkspace: dllInDevWs);
+
+        return StaticDllSideloadGate.EvaluateCandidate(candidate, hostCtx);
+    }
 
     public ProcessRuntimeArtifacts InspectRuntimeArtifacts(
         Process proc,
         string? executablePath,
         bool checkDllSideloads = false,
         IReadOnlyList<DeveloperWorkspaceEntry>? developerWorkspaces = null,
-        string? hostSignerCn = null)
+        string? hostSignerCn = null,
+        DateTime? hostLastWriteUtc = null,
+        bool isHostSigned = false)
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -84,7 +383,7 @@ public sealed class ProcessArtifactInspector(
             }
         }
 
-        var artifacts = ReadUncached(proc.Id, executablePath, checkDllSideloads, developerWorkspaces, hostSignerCn);
+        var artifacts = ReadUncached(proc.Id, executablePath, checkDllSideloads, developerWorkspaces, hostSignerCn, hostLastWriteUtc, isHostSigned);
         if (_cache.Count >= 2048)
         {
             _cache.Clear();
@@ -99,16 +398,28 @@ public sealed class ProcessArtifactInspector(
         string? executablePath,
         bool checkDllSideloads,
         IReadOnlyList<DeveloperWorkspaceEntry>? developerWorkspaces,
-        string? hostSignerCn)
+        string? hostSignerCn,
+        DateTime? hostLastWriteUtc,
+        bool isHostSigned)
     {
         string? packageFamily = null;
         var hasBrowserEngine = false;
         var hasWebView2 = false;
         string? suspiciousSideloadDll = null;
+        string? suspiciousSideloadReason = null;
         var exeDir = !string.IsNullOrWhiteSpace(executablePath)
             ? Path.GetDirectoryName(AppGroupKeyBuilder.NormalizePath(executablePath))
             : null;
         var hostInDevWorkspace = ScriptAndLolBinInspector.IsPathInsideDeveloperWorkspaces(executablePath, developerWorkspaces);
+        StaticDllHostContext? hostCtx = !string.IsNullOrWhiteSpace(executablePath)
+            ? StaticDllSideloadGate.BuildHostContext(
+                executablePath,
+                hostSignerCn,
+                hostLastWriteUtc,
+                isHostSigned || !string.IsNullOrWhiteSpace(hostSignerCn),
+                hostInDevWorkspace,
+                usnOriginTracker.IsInitialized)
+            : null;
 
         try
         {
@@ -212,9 +523,14 @@ public sealed class ProcessArtifactInspector(
                                                         IsSideBySideOrDropZoneDll(modPath, exeDir))
                                                     {
                                                         sideloadChecksDone++;
-                                                        if (IsPostWatermarkSuspiciousSideloadDll(modPath, hostSignerCn, hostInDevWorkspace, developerWorkspaces))
+                                                        if (hostCtx is not null)
                                                         {
-                                                            suspiciousSideloadDll = modPath;
+                                                            var verdict = EvaluateDllCandidateAgainstGate(modPath, hostCtx, developerWorkspaces);
+                                                            if (verdict.ShouldBlock)
+                                                            {
+                                                                suspiciousSideloadDll = modPath;
+                                                                suspiciousSideloadReason = verdict.Reason;
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -268,7 +584,7 @@ public sealed class ProcessArtifactInspector(
             }
         }
 
-        return new ProcessRuntimeArtifacts(packageFamily, hasBrowserEngine, hasWebView2, suspiciousSideloadDll);
+        return new ProcessRuntimeArtifacts(packageFamily, hasBrowserEngine, hasWebView2, suspiciousSideloadDll, suspiciousSideloadReason);
     }
 
     private static bool IsSideBySideOrDropZoneDll(string modPath, string? exeDir)
@@ -286,80 +602,6 @@ public sealed class ProcessArtifactInspector(
         var modDir = Path.GetDirectoryName(modPath);
         return !string.IsNullOrWhiteSpace(modDir) &&
                string.Equals(modDir.TrimEnd('\\'), exeDir.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
-    }
-
-    private bool IsPostWatermarkSuspiciousSideloadDll(
-        string dllPath,
-        string? hostSignerCn,
-        bool hostInDevWorkspace,
-        IReadOnlyList<DeveloperWorkspaceEntry>? developerWorkspaces)
-    {
-        var fi = NtfsFileIdentityHelper.TryGetFileIdentity(dllPath);
-        var motw = originInspector.ReadMarkOfTheWeb(dllPath, fi?.LastWriteTicks ?? 0);
-        var sig = authenticodeVerifier.VerifyFile(dllPath, null, fi);
-
-        // Tampered DLLs are ALWAYS blocked everywhere (even inside Developer Workspaces).
-        if (sig.Status == SignatureVerificationStatus.Tampered)
-        {
-            return true;
-        }
-
-        var inDropZone = ProcessPolicyEvaluator.IsHighRiskDropZonePath(dllPath);
-        var hasInternetMark = motw.ZoneId >= 3;
-
-        // Internet-marked (ZoneId >= 3) unsigned or mismatched-publisher side-by-side DLLs are ALWAYS blocked
-        // (even inside Developer Workspaces or pre-baseline).
-        if (hasInternetMark)
-        {
-            if (sig.Status == SignatureVerificationStatus.Unsigned)
-            {
-                return true;
-            }
-
-            if (sig.Status == SignatureVerificationStatus.Valid)
-            {
-                var dllSignerMotw = AppGroupKeyBuilder.ExtractSignerCommonName(sig.SignerSubject);
-                var matchesTrustedPublisher =
-                    ProcessPolicyEvaluator.IsMicrosoftSigner(dllSignerMotw) ||
-                    (!string.IsNullOrWhiteSpace(hostSignerCn) &&
-                     string.Equals(dllSignerMotw, hostSignerCn, StringComparison.OrdinalIgnoreCase));
-                if (!matchesTrustedPublisher)
-                {
-                    return true;
-                }
-            }
-        }
-
-        if (hostInDevWorkspace ||
-            !usnOriginTracker.IsInitialized ||
-            ScriptAndLolBinInspector.IsPathInsideDeveloperWorkspaces(dllPath, developerWorkspaces))
-        {
-            return false;
-        }
-
-        if (fi is null || usnOriginTracker.IsPreBaselineVerified(dllPath, fi, motw.ZoneId))
-        {
-            return false;
-        }
-
-        if (sig.Status == SignatureVerificationStatus.Valid)
-        {
-            // A validly signed DLL by Microsoft or by the same publisher as the host exe is legitimate (e.g. app update).
-            var dllSigner = AppGroupKeyBuilder.ExtractSignerCommonName(sig.SignerSubject);
-            if (ProcessPolicyEvaluator.IsMicrosoftSigner(dllSigner) ||
-                (!string.IsNullOrWhiteSpace(hostSignerCn) &&
-                 string.Equals(dllSigner, hostSignerCn, StringComparison.OrdinalIgnoreCase)))
-            {
-                return false;
-            }
-
-            // Flag a post-watermark foreign-signed DLL loaded directly out of a High-Risk drop zone (Downloads/Temp/Desktop).
-            return inDropZone;
-        }
-
-        // Flag post-watermark unsigned side-by-side DLLs loaded by a signed/system executable (or from a drop zone).
-        return sig.Status == SignatureVerificationStatus.Unsigned &&
-               (inDropZone || !string.IsNullOrWhiteSpace(hostSignerCn));
     }
 
     private static unsafe string? TryReadPackageFamilyName(nint processHandle)

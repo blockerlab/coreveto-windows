@@ -589,7 +589,9 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
                     for (uint i = 0; i < returned; i++)
                     {
                         var f = entries[i];
-                        if (f->providerKey is not null && *f->providerKey == CoreGuardProviderKey)
+                        if (f->providerKey is not null &&
+                            *f->providerKey == CoreGuardProviderKey &&
+                            f->subLayerKey == CoreGuardSubLayerKey)
                         {
                             var delRes = PInvoke.FwpmFilterDeleteById0(engine, f->filterId);
                             if (delRes == ErrorSuccess)

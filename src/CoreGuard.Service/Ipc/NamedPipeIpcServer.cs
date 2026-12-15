@@ -39,6 +39,9 @@ public sealed class NamedPipeIpcServer(
     BootHealthCircuitBreaker bootCircuitBreaker,
     NtfsUsnOriginTracker usnOriginTracker,
     ScopedInstallerTracker scopedInstallerTracker,
+    WfpOfflineSandboxManager wfpOfflineSandboxManager,
+    PreEmptiveUsnSandboxWatcher preEmptiveUsnWatcher,
+    WindowsProcessEnforcer processEnforcer,
     SystemMachineBaselineBuilder baselineBuilder,
     WindowsAppLockerManager appLockerManager,
     WindowsHostsFileManager hostsFileManager,
@@ -552,7 +555,11 @@ public sealed class NamedPipeIpcServer(
                         StrictAutoLearnActiveSeconds: engine.Configuration.AppBlocker.StrictAutoLearn.ActiveInteractiveSeconds,
                         StrictAutoLearnStartedAtUtc: engine.Configuration.AppBlocker.StrictAutoLearn.StartedAtUtc,
                         ActiveScopedInstallerCount: scopedInstallerTracker.ActiveLeaseCount,
-                        PreBaselineIndexedFileCount: usnOriginTracker.IndexedFileCount), cancellationToken);
+                        PreBaselineIndexedFileCount: usnOriginTracker.IndexedFileCount,
+                        EffectiveUnknownSignedAppBehavior: engine.Configuration.AppBlocker.EffectiveUnknownSignedAppBehavior,
+                        OfflineSandboxedAppCount: wfpOfflineSandboxManager.SandboxedAppCount,
+                        WfpNetEventMonitorActive: wfpOfflineSandboxManager.IsNetEventMonitorActive,
+                        PreEmptiveUsnWatcherActive: preEmptiveUsnWatcher.IsActive), cancellationToken);
 
                     return new IpcResponse(
                         request.RequestId,
@@ -1037,7 +1044,10 @@ public sealed class NamedPipeIpcServer(
                     var record = DeserializePayload<BlockedEventRecord>(request.PayloadJson);
                     var target = record.Target.Length > 256 ? record.Target[..256] : record.Target;
                     var reason = record.Reason.Length > 512 ? record.Reason[..512] : record.Reason;
-                    var sanitized = record with { Target = target, Reason = reason };
+                    var groupKey = string.IsNullOrWhiteSpace(record.GroupKey)
+                        ? null
+                        : (record.GroupKey.Trim().Length > 256 ? record.GroupKey.Trim()[..256] : record.GroupKey.Trim());
+                    var sanitized = record with { Target = target, Reason = reason, GroupKey = groupKey };
                     await stateStore.RecordBlockedEventAsync(sanitized, cancellationToken);
                     return new IpcResponse(request.RequestId, Ok: true, Message: "Event recorded.");
                 }
@@ -1186,7 +1196,48 @@ public sealed class NamedPipeIpcServer(
                     {
                         if (approvedEntry is not null)
                         {
+                            // Decision Q7: Capture live sandboxed PIDs (across SampleExecutablePath AND HelperExecutablePaths)
+                            // and attach/arm ScopedInstallerTracker BEFORE ReleaseApprovedApp deletes the 4 Sublayer-2 WFP filters,
+                            // eliminating any race window where a newly un-sandboxed installer spawns a child before the lease binds.
+                            wfpOfflineSandboxManager.ClearOfflineDismissMute(approvedEntry.GroupKey);
+
+                            var liveTargets = wfpOfflineSandboxManager.GetLiveSandboxedPidsForApprovedEntry(approvedEntry);
+                            var liveTargetSet = new HashSet<(int Pid, long CreateTimeTicks)>(liveTargets);
+                            foreach (var discovered in processEnforcer.TryFindLiveProcessesForExecutable(approvedEntry.SampleExecutablePath))
+                            {
+                                if (liveTargetSet.Add(discovered))
+                                {
+                                    liveTargets.Add(discovered);
+                                }
+                            }
+
+                            foreach (var helperPath in approvedEntry.HelperExecutablePaths)
+                            {
+                                foreach (var discovered in processEnforcer.TryFindLiveProcessesForExecutable(helperPath))
+                                {
+                                    if (liveTargetSet.Add(discovered))
+                                    {
+                                        liveTargets.Add(discovered);
+                                    }
+                                }
+                            }
+
+                            foreach (var liveProc in liveTargets)
+                            {
+                                _ = scopedInstallerTracker.AttachToLiveProcess(approvedEntry, liveProc.Pid, liveProc.CreateTimeTicks, now);
+                            }
+
                             scopedInstallerTracker.ArmForApprovedEntry(approvedEntry, now);
+
+                            var releasedFilters = wfpOfflineSandboxManager.ReleaseApprovedApp(
+                                approvedEntry,
+                                stateStore.CurrentSnapshot.Configuration);
+                            if (releasedFilters > 0)
+                            {
+                                logger.LogInformation(
+                                    "Live Allow Internet Access immediately released {Count} sandboxed path(s) for '{Name}' (livePids={PidCount}).",
+                                    releasedFilters, approvedEntry.DisplayName, liveTargets.Count);
+                            }
                         }
 
                         tamperWatcher.RequestImmediateReconcile("IPC ApproveInboxApp");
@@ -1197,7 +1248,23 @@ public sealed class NamedPipeIpcServer(
                 case IpcCommandType.DismissInboxApp:
                 {
                     var groupKey = DeserializePayload<string>(request.PayloadJson);
-                    var dismissed = await stateStore.MutateAsync(e => e.DismissInboxApp(groupKey, now), cancellationToken);
+                    CoreGuard.Core.Processes.BlockedOrQuarantinedAppEntry? dismissedEntry = null;
+                    var dismissed = await stateStore.MutateAsync(e =>
+                    {
+                        dismissedEntry = e.Configuration.AppBlocker.BlockedAndQuarantinedApps
+                            .FirstOrDefault(x => string.Equals(x.GroupKey, groupKey, StringComparison.OrdinalIgnoreCase));
+                        return e.DismissInboxApp(groupKey, now);
+                    }, cancellationToken);
+                    if (dismissed &&
+                        dismissedEntry is not null &&
+                        (dismissedEntry.IsOfflineSandboxed || dismissedEntry.MatchedRule == CoreGuard.Core.Processes.ProcessRuleId.Tier6OfflineSandbox))
+                    {
+                        // User clicked "Keep Offline": keep WFP Sublayer-2 filters active and mute repeat Inbox/Toast
+                        // nagging for this running process so background retry loops do not immediately re-pop the toast.
+                        var mutePid = dismissedEntry.LiveProcessId ??
+                                      wfpOfflineSandboxManager.TryGetLiveSandboxedPid(dismissedEntry.SampleExecutablePath, dismissedEntry.GroupKey)?.Pid;
+                        wfpOfflineSandboxManager.MuteOfflineInboxResurface(dismissedEntry.GroupKey, mutePid, now);
+                    }
                     return new IpcResponse(
                         request.RequestId,
                         Ok: dismissed,
@@ -1234,6 +1301,22 @@ public sealed class NamedPipeIpcServer(
                     }
 
                     if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetAppProtectionMode");
+                    return new IpcResponse(
+                        request.RequestId,
+                        Ok: res.AppliedImmediately || res.QueuedChange is not null,
+                        Message: res.Message,
+                        PayloadJson: JsonSerializer.Serialize(res, PolicyEngineJson.Options));
+                }
+
+                case IpcCommandType.SetUnknownSignedAppBehavior:
+                {
+                    var dto = DeserializePayload<SetUnknownSignedAppBehaviorDto>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e =>
+                    {
+                        DefendClockBeforeAction(e, now);
+                        return e.SetUnknownSignedAppBehavior(dto.Behavior, now);
+                    }, cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetUnknownSignedAppBehavior");
                     return new IpcResponse(
                         request.RequestId,
                         Ok: res.AppliedImmediately || res.QueuedChange is not null,

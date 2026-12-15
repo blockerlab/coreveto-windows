@@ -29,7 +29,9 @@ public enum ProcessDriveKind
     FixedOsVolume = 1,
     FixedNonOsVolume = 2,
     Removable = 3,
-    Remote = 4
+    Remote = 4,
+    CdRom = 5,
+    RamDisk = 6
 }
 
 /// <summary>
@@ -99,6 +101,18 @@ public enum AppProtectionMode
     Off = 0,
     SmartProtection = 1,
     StrictLockdown = 2
+}
+
+/// <summary>
+/// Controls how Smart Protection handles eligible unknown validly signed non-elevated apps:
+/// KeepOffline (default on new installs: 0ms WFP kernel network sandbox, loopback-only) vs.
+/// BlockCompletely (process-kill immediately; preserved on upgrades from prior versions).
+/// Strict Lockdown always enforces BlockCompletely.
+/// </summary>
+public enum UnknownSignedAppHandling
+{
+    KeepOffline = 0,
+    BlockCompletely = 1
 }
 
 /// <summary>
@@ -199,6 +213,7 @@ public enum ProcessRuleId
     Tier3ExplicitCategoryPack = 33,
     Tier3ExplicitUnmanagedBrowser = 34,
     Tier3ExplicitDisallowedManagedBrowser = 35,
+    Tier3BrowserLaunchFlagBypass = 36,
     Tier4TamperedSignature = 40,
     Tier5UnifiedTrustAllowlist = 50,
     Tier6HeuristicBrowser = 60,
@@ -206,7 +221,8 @@ public enum ProcessRuleId
     Tier6UnsignedInScope = 62,
     Tier6NewAppQuarantine = 63,
     Tier6ScriptOrLolBinPayload = 64,
-    Tier6DllSideload = 65
+    Tier6DllSideload = 65,
+    Tier6OfflineSandbox = 66
 }
 
 /// <summary>
@@ -299,6 +315,9 @@ public sealed record BlockedOrQuarantinedAppEntry
     public string? InstallFolderRoot { get; init; }
     public bool RequiresMegaPublisherWarning { get; init; }
     public string? ShadowedByExplicitRuleWarning { get; init; }
+    public bool IsOfflineSandboxed { get; init; }
+    public List<string> BlockedNetworkDestinations { get; init; } = [];
+    public int? LiveProcessId { get; init; }
 
     public bool Equals(BlockedOrQuarantinedAppEntry? other)
     {
@@ -331,7 +350,10 @@ public sealed record BlockedOrQuarantinedAppEntry
                CanTrustInstallFolder == other.CanTrustInstallFolder &&
                string.Equals(InstallFolderRoot, other.InstallFolderRoot, StringComparison.OrdinalIgnoreCase) &&
                RequiresMegaPublisherWarning == other.RequiresMegaPublisherWarning &&
-               string.Equals(ShadowedByExplicitRuleWarning, other.ShadowedByExplicitRuleWarning, StringComparison.Ordinal);
+               string.Equals(ShadowedByExplicitRuleWarning, other.ShadowedByExplicitRuleWarning, StringComparison.Ordinal) &&
+               IsOfflineSandboxed == other.IsOfflineSandboxed &&
+               BlockedNetworkDestinations.SequenceEqual(other.BlockedNetworkDestinations, StringComparer.OrdinalIgnoreCase) &&
+               LiveProcessId == other.LiveProcessId;
     }
 
     public override int GetHashCode() => HashCode.Combine(
@@ -339,7 +361,8 @@ public sealed record BlockedOrQuarantinedAppEntry
         MatchedRule,
         WasDryRunAudit,
         HitCount,
-        ReadyToAllowAtUtc);
+        ReadyToAllowAtUtc,
+        IsOfflineSandboxed);
 }
 
 /// <summary>
@@ -882,6 +905,58 @@ public static partial class AppGroupKeyBuilder
             var fileStem = dotIdx > 0 ? fileName[..dotIdx] : fileName;
             var fileToken = PolicyConfiguration.CanonicalAppToken(fileStem);
             if (!string.IsNullOrEmpty(fileToken) && BrowserLauncherTokens.Contains(fileToken))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static readonly string[] InstallerNameIndicators =
+    [
+        "setup", "install", "installer", "bootstrap", "bootstrapper",
+        "updater", "update", "deploy", "squirrel", "nsis", "inno", "wix", "burn"
+    ];
+
+    /// <summary>
+    /// Determines whether an approved validly signed entry is a software installer eligible for
+    /// live PID ScopedInstallerTracker attachment (Decision Q7).
+    /// Explicitly rejects general-purpose launchers (shells, browsers, archivers, downloaders, package managers).
+    /// </summary>
+    public static bool IsLikelySignedInstaller(
+        SignatureVerificationStatus signatureStatus,
+        string? displayName,
+        string? executablePath,
+        string? productName = null,
+        int? motwZoneId = null)
+    {
+        if (signatureStatus != SignatureVerificationStatus.Valid)
+        {
+            return false;
+        }
+
+        if (IsGeneralPurposeLauncher(displayName, executablePath))
+        {
+            return false;
+        }
+
+        var fileName = !string.IsNullOrWhiteSpace(executablePath)
+            ? ExtractWindowsFileName(executablePath)
+            : string.Empty;
+        var combined = $"{fileName} {displayName} {productName}";
+        if (InstallerNameIndicators.Any(ind => combined.Contains(ind, StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        // Signed executables launched from Downloads/Desktop/Temp/Public or carrying MOTW outside dedicated install roots
+        // frequently act as Squirrel/NSIS/single-file installers (e.g. Obsidian-1.7.7.exe, ZoomWorkplace.exe).
+        if (!string.IsNullOrWhiteSpace(executablePath))
+        {
+            var norm = NormalizePath(executablePath);
+            if ((motwZoneId >= 3 || ProcessPolicyEvaluator.IsHighRiskDropZonePath(norm)) &&
+                string.IsNullOrWhiteSpace(TryGetDedicatedInstallFolderRoot(norm)))
             {
                 return true;
             }

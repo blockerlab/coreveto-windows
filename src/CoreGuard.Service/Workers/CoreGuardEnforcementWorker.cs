@@ -1,10 +1,13 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using CoreGuard.Core;
 using CoreGuard.Core.Models;
+using CoreGuard.Core.Processes;
 using CoreGuard.Core.Security;
 using CoreGuard.Service.Browsers;
 using CoreGuard.Service.Ipc;
@@ -32,6 +35,10 @@ public sealed class CoreGuardEnforcementWorker(
     ILocalDnsServer localDnsServer,
     WindowsInterfaceDnsManager interfaceDnsManager,
     IWfpFirewallManager wfpFirewallManager,
+    WfpOfflineSandboxManager wfpOfflineSandboxManager,
+    PreEmptiveUsnSandboxWatcher preEmptiveUsnWatcher,
+    AuthenticodeVerifier authenticodeVerifier,
+    ProcessOriginInspector originInspector,
     CaptivePortalDetector captivePortalDetector,
     IBrowserPolicyWriter browserPolicyWriter,
     WindowsHostsFileManager hostsFileManager,
@@ -65,6 +72,8 @@ public sealed class CoreGuardEnforcementWorker(
     private bool _pendingOnlineClockVerification;
     private bool _watchdogDeletedForUninstall;
     private readonly ConcurrentDictionary<string, DateTimeOffset> _recentDnsBlockLogUtc = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _recentSandboxInboxDropUtc = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _recentSandboxToastUtc = new(StringComparer.OrdinalIgnoreCase);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -97,6 +106,20 @@ public sealed class CoreGuardEnforcementWorker(
         // so strict WFP port-53 blocks never cause boot-time DNS deadlocks.
         await EnsureLocalDnsStartedEarlyAsync(stoppingToken);
 
+        // Start WFP Offline Sandbox startup GC & NetEvent monitor early so real-time blocked connection
+        // events are captured immediately after service startup.
+        RunIsolated("WfpOfflineSandboxManager(EarlyStartup)", () =>
+        {
+            var snap = stateStore.CurrentSnapshot;
+            if (!snap.IsUninstallAuthorized &&
+                snap.Configuration.AppBlocker.EffectiveProtectionMode == AppProtectionMode.SmartProtection &&
+                snap.Configuration.AppBlocker.EffectiveUnknownSignedAppBehavior == UnknownSignedAppHandling.KeepOffline)
+            {
+                wfpOfflineSandboxManager.ReconcileAndGc(snap.Configuration, usnOriginTracker, isUninstallAuthorized: false);
+                wfpOfflineSandboxManager.EnsureNetEventMonitorRunning(shouldRun: true);
+            }
+        });
+
         // Initialize Hybrid MFT-USN pre-baseline tracker in background so Smart Protection works day-1
         // without blocking Session 0 service startup.
         _ = Task.Run(() => EnsureUsnOriginTrackerInitializedAsync(stoppingToken), stoppingToken);
@@ -109,10 +132,12 @@ public sealed class CoreGuardEnforcementWorker(
         var processLoopTask = RunProcessLoopAsync(stoppingToken);
         var etwConsumerTask = RunEtwProcessWorkerPoolAsync(stoppingToken);
         var reconcileLoopTask = RunReconcileLoopAsync(stoppingToken);
+        var usnPreEmptiveTask = preEmptiveUsnWatcher.RunAsync(stoppingToken);
+        var sandboxDropConsumerTask = RunSandboxNetEventConsumerAsync(stoppingToken);
 
         try
         {
-            await Task.WhenAll(processLoopTask, etwConsumerTask, reconcileLoopTask);
+            await Task.WhenAll(processLoopTask, etwConsumerTask, reconcileLoopTask, usnPreEmptiveTask, sandboxDropConsumerTask);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
@@ -121,6 +146,7 @@ public sealed class CoreGuardEnforcementWorker(
         finally
         {
             NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
+            RunIsolated("WfpOfflineSandboxManager(StopNetEvents)", wfpOfflineSandboxManager.StopNetEventMonitor);
             RunIsolated("NtfsUsnOriginTracker(FlushOnShutdown)", usnOriginTracker.FlushPersistedIndex);
         }
 
@@ -248,6 +274,7 @@ public sealed class CoreGuardEnforcementWorker(
                 ipv6DnsActive: false));
         await RunIsolatedAsync("WfpFirewallManager(ShutdownUninstall)", async () =>
         {
+            wfpOfflineSandboxManager.ReconcileAndGc(config, usnOriginTracker, isUninstallAuthorized: true);
             await wfpFirewallManager.ClearAllFiltersAsync(CancellationToken.None);
             stateStore.WfpActive = false;
         }, CancellationToken.None);
@@ -500,6 +527,273 @@ public sealed class CoreGuardEnforcementWorker(
                     logger.LogDebug(ex, "Async IndeterminateIoError retry failed for PID={Pid}.", capturedPid);
                 }
             }, stoppingToken);
+        }
+    }
+
+    private async Task RunSandboxNetEventConsumerAsync(CancellationToken stoppingToken)
+    {
+        try
+        {
+            await foreach (var drop in wfpOfflineSandboxManager.NetworkDropEvents.ReadAllAsync(stoppingToken))
+            {
+                try
+                {
+                    await HandleSandboxNetworkDropAsync(drop, stoppingToken);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    logger.LogDebug(ex, "Failed handling WFP Offline Sandbox drop event for {Path}.", drop.CanonicalPath);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // Clean shutdown.
+        }
+    }
+
+    private async Task HandleSandboxNetworkDropAsync(SandboxNetworkDropEvent drop, CancellationToken stoppingToken)
+    {
+        var snap = stateStore.CurrentSnapshot;
+        if (snap.IsUninstallAuthorized)
+        {
+            return;
+        }
+
+        var nowUtc = drop.TimestampUtc;
+        var localNow = DateTimeOffset.Now;
+
+        // Enrich blocked destination using LocalDnsServer's reverse IP->hostname cache (Decision Q4).
+        var destLabel = FormatSandboxDropDestination(drop);
+        var dedupKey = $"{drop.CanonicalPath}|{destLabel}";
+        if (_recentSandboxInboxDropUtc.TryGetValue(dedupKey, out var prevInboxUtc) &&
+            nowUtc - prevInboxUtc < TimeSpan.FromSeconds(10))
+        {
+            return;
+        }
+
+        _recentSandboxInboxDropUtc[dedupKey] = nowUtc;
+        if (_recentSandboxInboxDropUtc.Count > 512)
+        {
+            foreach (var old in _recentSandboxInboxDropUtc.Where(kv => nowUtc - kv.Value > TimeSpan.FromMinutes(5)).Select(kv => kv.Key).ToList())
+            {
+                _recentSandboxInboxDropUtc.TryRemove(old, out _);
+            }
+        }
+
+        var meta = wfpOfflineSandboxManager.TryGetRuntimeMeta(drop.CanonicalPath);
+        if (meta is null)
+        {
+            meta = TryBuildFallbackSandboxMeta(drop.CanonicalPath, snap.Configuration, localNow);
+            if (meta is not null)
+            {
+                wfpOfflineSandboxManager.TryCacheFallbackRuntimeMeta(drop.CanonicalPath, meta);
+            }
+        }
+        if (meta is null)
+        {
+            return;
+        }
+
+        // If the user explicitly clicked "Keep Offline", keep WFP filters active without nagging in Inbox/Toast.
+        if (wfpOfflineSandboxManager.IsOfflineDismissMuted(meta.GroupKey, meta.LiveProcessId, nowUtc))
+        {
+            return;
+        }
+
+        var emitToastEvent = !_recentSandboxToastUtc.TryGetValue(meta.GroupKey, out var prevToastUtc) ||
+                             nowUtc - prevToastUtc >= TimeSpan.FromMinutes(2);
+        if (emitToastEvent)
+        {
+            _recentSandboxToastUtc[meta.GroupKey] = nowUtc;
+            if (_recentSandboxToastUtc.Count > 256)
+            {
+                foreach (var old in _recentSandboxToastUtc.Where(kv => nowUtc - kv.Value > TimeSpan.FromMinutes(10)).Select(kv => kv.Key).ToList())
+                {
+                    _recentSandboxToastUtc.TryRemove(old, out _);
+                }
+            }
+        }
+
+        var inboxEntry = new BlockedOrQuarantinedAppEntry
+        {
+            GroupKey = meta.GroupKey,
+            DisplayName = meta.DisplayName,
+            MatchedRule = ProcessRuleId.Tier6OfflineSandbox,
+            RuleBadge = "Blocked from internet",
+            RuleExplanation = $"Running offline in CoreGuard WFP Sandbox — blocked attempt to contact {destLabel}.",
+            WasDryRunAudit = false,
+            IsReversibleViaAllow = true,
+            SampleExecutablePath = meta.ExecutablePath,
+            ParentAppGroupKey = meta.ParentAppGroupKey,
+            ParentDisplayName = meta.ParentDisplayName,
+            SignerCn = meta.SignerCn,
+            ProductName = meta.ProductName,
+            PackageFamilyName = meta.PackageFamilyName,
+            SignatureStatus = meta.SignatureStatus,
+            MotwZoneId = meta.MotwZoneId,
+            MotwHostUrl = meta.MotwHostUrl,
+            Sha256Hash = meta.Sha256Hash,
+            HitCount = 1,
+            FirstSeenUtc = nowUtc,
+            LastSeenUtc = nowUtc,
+            ReadyToAllowAtUtc = nowUtc,
+            CanTrustInstallFolder = meta.CanTrustInstallFolder,
+            InstallFolderRoot = meta.InstallFolderRoot,
+            RequiresMegaPublisherWarning = meta.RequiresMegaPublisherWarning,
+            ShadowedByExplicitRuleWarning = meta.ShadowedByExplicitRuleWarning,
+            IsOfflineSandboxed = true,
+            BlockedNetworkDestinations = [destLabel],
+            LiveProcessId = meta.LiveProcessId
+        };
+
+        var toastReason = FormatSandboxDropToastReason(drop);
+
+        await stateStore.MutateAsync(
+            engine =>
+            {
+                var updated = engine.RecordBlockedOrQuarantinedApp(inboxEntry, nowUtc);
+                if (emitToastEvent)
+                {
+                    engine.Stats.Record(new BlockedEventRecord(
+                        Guid.NewGuid(),
+                        localNow,
+                        BlockedEventKind.AppNetworkBlocked,
+                        meta.DisplayName,
+                        toastReason,
+                        GroupKey: meta.GroupKey));
+                    updated = true;
+                }
+
+                return updated;
+            },
+            changed => changed,
+            stoppingToken);
+    }
+
+    private string FormatSandboxDropDestination(SandboxNetworkDropEvent drop)
+    {
+        if (drop.RemoteAddress is null)
+        {
+            return "external network";
+        }
+
+        var baseHost = ResolveSandboxDropHost(drop);
+        return drop.RemotePort > 0 ? $"{baseHost}:{drop.RemotePort}" : baseHost;
+    }
+
+    private string FormatSandboxDropToastReason(SandboxNetworkDropEvent drop)
+    {
+        if (drop.RemoteAddress is null)
+        {
+            return "Blocked external network connection — app is still running locally.";
+        }
+
+        var baseHost = ResolveSandboxDropHost(drop);
+        return drop.RemotePort > 0
+            ? $"Blocked connection to {baseHost} (port {drop.RemotePort}) — app is still running locally."
+            : $"Blocked connection to {baseHost} — app is still running locally.";
+    }
+
+    private string ResolveSandboxDropHost(SandboxNetworkDropEvent drop)
+    {
+        var host = localDnsServer.TryResolveRecentHostname(drop.RemoteAddress!);
+        return !string.IsNullOrWhiteSpace(host)
+            ? host
+            : (drop.RemoteAddress!.AddressFamily == AddressFamily.InterNetworkV6
+                ? $"[{drop.RemoteAddress}]"
+                : drop.RemoteAddress.ToString());
+    }
+
+    private SandboxedAppRuntimeMeta? TryBuildFallbackSandboxMeta(
+        string canonicalPath,
+        PolicyConfiguration config,
+        DateTimeOffset localNow)
+    {
+        try
+        {
+            var norm = AppGroupKeyBuilder.NormalizePath(canonicalPath);
+            var ioPath = AppGroupKeyBuilder.ToExtendedLengthIoPath(norm);
+            var fi = NtfsFileIdentityHelper.TryGetFileIdentity(norm);
+            var pfn = AppGroupKeyBuilder.TryResolvePackageFamilyName(null, norm);
+            var sig = File.Exists(ioPath)
+                ? authenticodeVerifier.VerifyFile(ioPath, pfn, fi)
+                : new AuthenticodeCheckResult(SignatureVerificationStatus.Unknown, null, null, 0, "Missing");
+            var signerCn = sig.Status == SignatureVerificationStatus.Valid
+                ? AppGroupKeyBuilder.ExtractSignerCommonName(sig.SignerSubject)
+                : null;
+            var motw = originInspector.ReadMarkOfTheWeb(norm, fi?.LastWriteTicks ?? 0);
+
+            string? fileDesc = null;
+            string? productName = null;
+            if (File.Exists(ioPath))
+            {
+                try
+                {
+                    var vi = FileVersionInfo.GetVersionInfo(ioPath);
+                    fileDesc = vi.FileDescription;
+                    productName = vi.ProductName?.Trim();
+                }
+                catch { /* ignore */ }
+            }
+
+            string? sha256 = null;
+            if (File.Exists(ioPath))
+            {
+                try
+                {
+                    using var fs = new FileStream(ioPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    if (fs.Length is > 0 and <= 250L * 1024 * 1024)
+                    {
+                        sha256 = Convert.ToHexStringLower(SHA256.HashData(fs));
+                    }
+                }
+                catch { /* ignore */ }
+            }
+
+            var procName = Path.GetFileNameWithoutExtension(norm);
+            var probe = new ProcessInspectionInfo(
+                ProcessId: 0,
+                ProcessName: procName,
+                ExecutablePath: norm,
+                FileDescription: fileDesc,
+                ProductName: productName,
+                AuthenticodeSigner: sig.SignerSubject,
+                PackageFamilyName: pfn,
+                Sha256Hash: sha256,
+                SignatureStatus: sig.Status,
+                MotwZoneId: motw.ZoneId,
+                MotwHostUrl: motw.HostUrl);
+            var groupKey = AppGroupKeyBuilder.ComputeGroupKey(probe);
+            var displayName = AppGroupKeyBuilder.ResolveFriendlyDisplayName(probe);
+            var installRoot = AppGroupKeyBuilder.TryGetDedicatedInstallFolderRoot(norm);
+            var canTrustFolder = !string.IsNullOrWhiteSpace(installRoot) &&
+                                 AppGroupKeyBuilder.IsSafeInstallFolderRuleValue(installRoot);
+            var liveProc = processEnforcer.TryFindLiveProcessForExecutable(norm);
+
+            return new SandboxedAppRuntimeMeta(
+                GroupKey: groupKey,
+                DisplayName: displayName,
+                ExecutablePath: norm,
+                SignerCn: signerCn,
+                ProductName: productName,
+                PackageFamilyName: pfn,
+                SignatureStatus: sig.Status,
+                MotwZoneId: motw.ZoneId,
+                MotwHostUrl: motw.HostUrl,
+                Sha256Hash: sha256,
+                LiveProcessId: liveProc?.Pid,
+                LiveCreateTimeTicks: liveProc?.CreateTimeTicks ?? 0,
+                ParentAppGroupKey: null,
+                ParentDisplayName: null,
+                CanTrustInstallFolder: canTrustFolder,
+                InstallFolderRoot: canTrustFolder ? installRoot : null,
+                RequiresMegaPublisherWarning: AppGroupKeyBuilder.IsMegaPublisher(signerCn),
+                ShadowedByExplicitRuleWarning: ProcessPolicyEvaluator.DetectTier3ShadowingWarning(probe, config, localNow));
+        }
+        catch
+        {
+            return null;
         }
     }
 
@@ -828,7 +1122,9 @@ public sealed class CoreGuardEnforcementWorker(
                 config.AppBlocker.StrictAutoLearn.IsActive &&
                 !config.AppBlocker.StrictAutoLearn.IsPromotedToFullStrict)
             {
-                if (stateStore.IsAgentConnected(utcNow) && elapsedSec > 0)
+                if (stateStore.IsAgentConnected(utcNow) &&
+                    WindowsSessionLockInspector.IsActiveConsoleSessionUnlocked() &&
+                    elapsedSec > 0)
                 {
                     Interlocked.Add(ref _bufferedStrictAutoLearnSeconds, elapsedSec);
                 }
@@ -965,6 +1261,7 @@ public sealed class CoreGuardEnforcementWorker(
                 interfaceDnsManager.Reconcile(config.Dns, captivePortalGraceActive: false, isUninstallAuthorized: true, ipv4DnsActive: false, ipv6DnsActive: false));
             await RunIsolatedAsync("WfpFirewallManager(Clear)", async () =>
             {
+                wfpOfflineSandboxManager.ReconcileAndGc(config, usnOriginTracker, isUninstallAuthorized: true);
                 await wfpFirewallManager.ClearAllFiltersAsync(cancellationToken);
                 stateStore.WfpActive = false;
             }, cancellationToken);
@@ -1055,6 +1352,24 @@ public sealed class CoreGuardEnforcementWorker(
                 cancellationToken,
                 localDnsServer.GetAllowlistResolvedIps());
             stateStore.WfpActive = wfpFirewallManager.IsActive;
+
+            // Reconcile WFP Sublayer-2 Offline Sandbox (startup GC, deleted/trusted app GC, and real-time NetEvent monitor).
+            var sandboxActive =
+                config.AppBlocker.EffectiveProtectionMode == AppProtectionMode.SmartProtection &&
+                config.AppBlocker.EffectiveUnknownSignedAppBehavior == UnknownSignedAppHandling.KeepOffline;
+
+            // Security ordering invariant: when tightening KeepOffline -> BlockCompletely or StrictLockdown,
+            // run an immediate process enforcement pass to terminate previously sandboxed apps BEFORE deleting
+            // their Sublayer-2 WFP filters (eliminating any 2-second internet-leak window).
+            if (!sandboxActive &&
+                wfpOfflineSandboxManager.SandboxedAppCount > 0 &&
+                config.AppBlocker.EffectiveProtectionMode != AppProtectionMode.Off)
+            {
+                await EnforceProcessesTickAsync(localNow, cancellationToken);
+            }
+
+            wfpOfflineSandboxManager.ReconcileAndGc(config, usnOriginTracker, isUninstallAuthorized: false);
+            wfpOfflineSandboxManager.EnsureNetEventMonitorRunning(sandboxActive);
         }, cancellationToken);
 
         await RunIsolatedAsync("WindowsBrowserPolicyWriter", () => browserPolicyWriter.ApplyAsync(config, cancellationToken), cancellationToken);

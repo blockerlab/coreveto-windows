@@ -132,6 +132,11 @@ public sealed partial class InboxAppDisplayItem : ObservableObject
         : (!string.IsNullOrWhiteSpace(Entry.ParentAppGroupKey) ? $"Parent group: {Entry.ParentAppGroupKey}" : string.Empty);
     public string HitCountText => Entry.HitCount <= 1 ? "1 hit" : $"{Entry.HitCount} hits";
     public bool WasDryRunAudit => Entry.WasDryRunAudit;
+    public bool IsOfflineSandboxed => Entry.IsOfflineSandboxed || Entry.MatchedRule == ProcessRuleId.Tier6OfflineSandbox;
+    public bool HasBlockedNetworkDestinations => Entry.BlockedNetworkDestinations.Count > 0;
+    public string BlockedNetworkDestinationsSummary => Entry.BlockedNetworkDestinations.Count == 0
+        ? string.Empty
+        : $"Tried to contact: {string.Join(", ", Entry.BlockedNetworkDestinations.Take(5))}{(Entry.BlockedNetworkDestinations.Count > 5 ? $" (+{Entry.BlockedNetworkDestinations.Count - 5} more)" : string.Empty)}";
     public bool IsTampered => Entry.SignatureStatus == SignatureVerificationStatus.Tampered ||
                               Entry.MatchedRule == ProcessRuleId.Tier4TamperedSignature;
     public bool IsReversibleViaAllow => Entry.IsReversibleViaAllow && !IsTampered;
@@ -180,7 +185,8 @@ public sealed partial class InboxAppDisplayItem : ObservableObject
         }
     }
 
-    public string AllowAppButtonLabel => "Allow App";
+    public string AllowAppButtonLabel => IsOfflineSandboxed ? "Allow Internet Access" : "Allow App";
+    public string KeepBlockedButtonLabel => IsOfflineSandboxed ? "Keep Offline" : "Keep Blocked";
 
     public bool CanAllowExactBinary => IsReversibleViaAllow &&
                                        !string.IsNullOrWhiteSpace(Entry.Sha256Hash) &&
@@ -217,9 +223,11 @@ public sealed partial class InboxAppDisplayItem : ObservableObject
 
     public string BadgeColorHex => IsTampered
         ? "#E74C3C"
-        : (WasDryRunAudit
-            ? "#4F8CFF"
-            : (!IsReversibleViaAllow ? "#F5A623" : "#F5A623"));
+        : (IsOfflineSandboxed
+            ? "#2DD4BF"
+            : (WasDryRunAudit
+                ? "#4F8CFF"
+                : (!IsReversibleViaAllow ? "#F5A623" : "#F5A623")));
 
     [ObservableProperty]
     private string _countdownText = string.Empty;
@@ -1258,6 +1266,7 @@ public sealed partial class MainViewModel : ObservableObject
 
     // App Blocker & Schedules (Tabs 7 & 8)
     private bool _isSyncingNewAppControls;
+    private string? _pendingInboxHighlightGroupKey;
     private string? _pendingInboxHighlightTarget;
 
     [ObservableProperty]
@@ -1408,6 +1417,44 @@ public sealed partial class MainViewModel : ObservableObject
     public bool IsProtectionModeOff => EffectiveAppProtectionMode == AppProtectionMode.Off;
     public bool IsProtectionModeSmart => EffectiveAppProtectionMode == AppProtectionMode.SmartProtection;
     public bool IsProtectionModeStrict => EffectiveAppProtectionMode == AppProtectionMode.StrictLockdown;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsUnknownSignedKeepOffline))]
+    [NotifyPropertyChangedFor(nameof(IsUnknownSignedBlockCompletely))]
+    private UnknownSignedAppHandling _effectiveUnknownSignedAppBehavior = UnknownSignedAppHandling.KeepOffline;
+
+    public bool IsUnknownSignedKeepOffline => EffectiveUnknownSignedAppBehavior == UnknownSignedAppHandling.KeepOffline;
+    public bool IsUnknownSignedBlockCompletely => EffectiveUnknownSignedAppBehavior == UnknownSignedAppHandling.BlockCompletely;
+
+    [ObservableProperty]
+    private int _offlineSandboxedAppCount;
+
+    partial void OnOfflineSandboxedAppCountChanged(int value) => UpdateOfflineSandboxStatusSummary();
+
+    [ObservableProperty]
+    private string _offlineSandboxStatusSummary = "Unknown signed apps run offline in a kernel WFP sandbox (loopback only, zero popups until they try to go online). Unsigned binaries are still terminated.";
+
+    private void UpdateOfflineSandboxStatusSummary()
+    {
+        if (EffectiveAppProtectionMode != AppProtectionMode.SmartProtection)
+        {
+            return;
+        }
+
+        if (EffectiveUnknownSignedAppBehavior == UnknownSignedAppHandling.KeepOffline)
+        {
+            var liveOfflineNote = OfflineSandboxedAppCount > 0
+                ? $" ({OfflineSandboxedAppCount} app(s) currently sandboxed offline)"
+                : string.Empty;
+            OfflineSandboxStatusSummary =
+                $"Validly signed non-elevated unknown apps stay offline (loopback only, Internet & LAN blocked){liveOfflineNote}. Unsigned binaries, elevated apps, WebView2 apps, and risky scripts are still terminated immediately.";
+        }
+        else
+        {
+            OfflineSandboxStatusSummary =
+                "All unknown apps (signed and unsigned) are terminated immediately and held in the Inbox. Switching back to Keep Offline obeys your Cooldown and Commitment Lock.";
+        }
+    }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsInstallWindowInactive))]
@@ -1724,6 +1771,7 @@ public sealed partial class MainViewModel : ObservableObject
             IsServiceConnected = status.ServiceHealthy;
             ServiceStatusBadge = status.ServiceHealthy ? $"Connected (v{status.Version})" : "Degraded";
             WfpStatusText = status.WfpActive ? "Active (IPv4 + IPv6)" : "Inactive";
+            OfflineSandboxedAppCount = status.OfflineSandboxedAppCount;
 
             if (status.LocalDnsActive)
             {
@@ -3366,6 +3414,20 @@ public sealed partial class MainViewModel : ObservableObject
     private Task SelectProtectionModeStrictAsync(CancellationToken cancellationToken) =>
         SendMutationAsync(IpcCommandType.SetAppProtectionMode, new SetAppProtectionModeDto(AppProtectionMode.StrictLockdown), cancellationToken);
 
+    [RelayCommand]
+    private Task SelectUnknownSignedKeepOfflineAsync(CancellationToken cancellationToken) =>
+        SendMutationAsync(
+            IpcCommandType.SetUnknownSignedAppBehavior,
+            new SetUnknownSignedAppBehaviorDto(UnknownSignedAppHandling.KeepOffline),
+            cancellationToken);
+
+    [RelayCommand]
+    private Task SelectUnknownSignedBlockCompletelyAsync(CancellationToken cancellationToken) =>
+        SendMutationAsync(
+            IpcCommandType.SetUnknownSignedAppBehavior,
+            new SetUnknownSignedAppBehaviorDto(UnknownSignedAppHandling.BlockCompletely),
+            cancellationToken);
+
     public Task RequestInstallWindowMinutesAsync(int minutes, CancellationToken cancellationToken = default) =>
         SendMutationAsync(IpcCommandType.RequestInstallWindow, new RequestInstallWindowDto(minutes), cancellationToken);
 
@@ -3487,32 +3549,67 @@ public sealed partial class MainViewModel : ObservableObject
         SelectedTabIndex = 7;
     }
 
-    public void SelectInboxAppByTarget(string? target)
+    public void SelectInboxAppByTarget(string? target, string? groupKey = null)
     {
         SelectedTabIndex = 7;
-        if (string.IsNullOrWhiteSpace(target))
+        if (string.IsNullOrWhiteSpace(groupKey) && string.IsNullOrWhiteSpace(target))
         {
             return;
         }
 
-        var match = FindInboxAppByTarget(target);
+        var match = FindInboxApp(groupKey, target, preferOfflineSandboxed: false);
         if (match is not null)
         {
             SelectedInboxApp = match;
+            _pendingInboxHighlightGroupKey = null;
             _pendingInboxHighlightTarget = null;
             return;
         }
 
         // Toast clicked before the 5s refresh cycle pulled the new Inbox item — trigger an immediate refresh and select on arrival.
-        _pendingInboxHighlightTarget = target.Trim();
+        _pendingInboxHighlightGroupKey = string.IsNullOrWhiteSpace(groupKey) ? null : groupKey.Trim();
+        _pendingInboxHighlightTarget = string.IsNullOrWhiteSpace(target) ? null : target.Trim();
         _ = RefreshInternalAsync(isAutoRefresh: true, CancellationToken.None);
     }
 
-    private InboxAppDisplayItem? FindInboxAppByTarget(string target) =>
-        BlockedAndQuarantinedApps.FirstOrDefault(a =>
-            a.DisplayName.Contains(target, StringComparison.OrdinalIgnoreCase) ||
-            a.SampleExecutablePath.Contains(target, StringComparison.OrdinalIgnoreCase) ||
-            a.GroupKey.Contains(target, StringComparison.OrdinalIgnoreCase));
+    public async Task KeepOfflineInboxAppByTargetAsync(string? target, string? groupKey = null)
+    {
+        if (string.IsNullOrWhiteSpace(groupKey) && string.IsNullOrWhiteSpace(target))
+        {
+            return;
+        }
+
+        try
+        {
+            var match = FindInboxApp(groupKey, target, preferOfflineSandboxed: true);
+            if (match is null)
+            {
+                await RefreshInternalAsync(isAutoRefresh: true, CancellationToken.None);
+                match = FindInboxApp(groupKey, target, preferOfflineSandboxed: true);
+            }
+
+            var resolvedGroupKey = match?.GroupKey ?? (string.IsNullOrWhiteSpace(groupKey) ? null : groupKey.Trim());
+            if (!string.IsNullOrWhiteSpace(resolvedGroupKey))
+            {
+                await SendMutationAsync(IpcCommandType.DismissInboxApp, resolvedGroupKey, CancellationToken.None);
+            }
+        }
+        catch (Exception ex)
+        {
+            ReportUiError(ex);
+        }
+    }
+
+    private InboxAppDisplayItem? FindInboxApp(string? groupKey, string? target, bool preferOfflineSandboxed) =>
+        InboxAppLookup.FindBestMatch(
+            BlockedAndQuarantinedApps,
+            a => a.GroupKey,
+            a => a.DisplayName,
+            a => a.SampleExecutablePath,
+            a => a.IsOfflineSandboxed,
+            groupKey,
+            target,
+            preferOfflineSandboxed);
 
     [RelayCommand]
     private Task RemoveAppTrustRuleAsync(AppTrustRuleDisplayItem? item, CancellationToken cancellationToken)
@@ -4432,7 +4529,8 @@ public sealed partial class MainViewModel : ObservableObject
         IpcCommandType.SetBrowserHardening => "BrowserHardening",
         IpcCommandType.SetBlockNotificationMode => "BlockNotifications",
         IpcCommandType.SetAppBlocker or IpcCommandType.ApplyBaselineTrustRules or
-        IpcCommandType.SetAppProtectionMode or IpcCommandType.RequestInstallWindow or
+        IpcCommandType.SetAppProtectionMode or IpcCommandType.SetUnknownSignedAppBehavior or
+        IpcCommandType.RequestInstallWindow or
         IpcCommandType.EndInstallWindowEarly or IpcCommandType.AddDeveloperWorkspace or
         IpcCommandType.RemoveDeveloperWorkspace or IpcCommandType.PromoteStrictLockdownNow => "AppBlocker",
         IpcCommandType.SetDailySchedule => "DailySchedule",
@@ -4601,10 +4699,12 @@ public sealed partial class MainViewModel : ObservableObject
             .OrderByDescending(e => e.LastSeenUtc)
             .ToList();
         SyncInboxCollectionInPlace(orderedInbox, nowUtc);
-        if (!string.IsNullOrWhiteSpace(_pendingInboxHighlightTarget) &&
-            FindInboxAppByTarget(_pendingInboxHighlightTarget) is { } pendingMatch)
+        if ((!string.IsNullOrWhiteSpace(_pendingInboxHighlightGroupKey) ||
+             !string.IsNullOrWhiteSpace(_pendingInboxHighlightTarget)) &&
+            FindInboxApp(_pendingInboxHighlightGroupKey, _pendingInboxHighlightTarget, preferOfflineSandboxed: false) is { } pendingMatch)
         {
             SelectedInboxApp = pendingMatch;
+            _pendingInboxHighlightGroupKey = null;
             _pendingInboxHighlightTarget = null;
         }
         else if (selectedInboxKey is not null)
@@ -4631,8 +4731,10 @@ public sealed partial class MainViewModel : ObservableObject
             .ToList();
         SyncCollection(ActiveAppTrustRules, trustDisplay, r => r.CanonicalKey, StringComparer.OrdinalIgnoreCase);
 
-        // Sync v1.2.0 unified App Protection mode, Hardened Install Window, Strict Auto-Learn, and Developer Workspaces.
+        // Sync v1.2.0 unified App Protection mode, Offline Sandbox handling, Hardened Install Window, Strict Auto-Learn, and Developer Workspaces.
         EffectiveAppProtectionMode = ab.EffectiveProtectionMode;
+        EffectiveUnknownSignedAppBehavior = ab.EffectiveUnknownSignedAppBehavior;
+        UpdateOfflineSandboxStatusSummary();
         var isCommittedLocked = ab.IsLocked(nowUtc);
         var winActive = ab.ActiveInstallWindow.IsActive(nowUtc) && !isCommittedLocked;
         IsInstallWindowActive = winActive;

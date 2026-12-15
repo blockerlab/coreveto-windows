@@ -40,7 +40,10 @@ public sealed record ProcessInspectionInfo(
     string? ParentExecutablePath = null,
     string? ParentSignerCn = null,
     string? ParentProductName = null,
-    bool ParentIsTrustedSignedApp = false)
+    bool ParentIsTrustedSignedApp = false,
+    bool? IsElevated = null,
+    string? SuspiciousSideloadReason = null,
+    bool HasMultipleHardlinks = false)
 {
     public SignatureVerificationStatus EffectiveSignatureStatus =>
         SignatureStatus ?? AuthenticodeValid switch
@@ -90,7 +93,8 @@ public sealed record ProcessEnforcementDecision(
     bool ShouldRecordInInbox = false,
     bool IsReversibleViaAllow = false,
     string? DeepLinkSection = null,
-    string? RuleBadge = null);
+    string? RuleBadge = null,
+    bool ShouldOfflineSandbox = false);
 
 /// <summary>
 /// Pure deterministic Tier 0-6 policy evaluator deciding whether a running Windows process should be terminated,
@@ -148,6 +152,51 @@ public static class ProcessPolicyEvaluator
         "python", "pythonw", "py", "node", "deno", "bun", "perl", "ruby",
         "cscript", "wscript", "mshta", "bash", "sh", "mintty", "gitbash",
         "certutil", "bitsadmin"
+    };
+
+    // Disqualified from Signed-Only Offline Sandbox (Decision Q1): interpreters, script hosts, shells,
+    // debuggers, reverse-engineering tools, automation/RPA/browser-drivers, tunnels, and remote control tools
+    // are ALWAYS process-killed rather than permitted to run offline.
+    private static readonly HashSet<string> OfflineSandboxDisqualifiedTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        // Interpreters, shells, script hosts, compilers & network CLI tools
+        "cmd", "powershell", "pwsh", "powershellise", "windowsterminal", "wt", "conhost", "openconsole",
+        "wscript", "cscript", "mshta", "python", "python3", "pythonw", "py", "pyw",
+        "node", "deno", "bun", "dotnet", "java", "javaw", "perl", "ruby", "lua", "php", "rscript", "julia",
+        "tclsh", "wish", "awk", "gawk", "sed", "bash", "sh", "zsh", "fish", "ksh", "csh", "tcsh", "mintty",
+        "gitbash", "wsl", "wslhost", "ubuntu", "debian", "kali",
+        "rundll32", "regsvr32", "msiexec", "msbuild", "csc", "vbc", "ilasm", "jsc", "installutil", "regasm", "regsvcs",
+        "certutil", "bitsadmin", "forfiles", "pcalua", "pcwrun", "odbcconf", "cmstp", "infdefaultinstall",
+        "mavinject", "scriptrunner", "presentationhost", "verclsid", "hh", "esentutl", "makecab", "extrac32",
+        "curl", "wget", "aria2c", "ssh", "scp", "sftp", "plink", "putty", "nc", "ncat", "netcat", "socat",
+        "telnet", "ftp", "tftp", "schtasks", "at", "wmic", "sc", "reg", "regedit", "regedt32", "net", "net1",
+        "netsh", "vssadmin", "wbadmin", "bcdedit", "reagentc", "diskpart", "takeown", "icacls", "taskkill",
+        "fltmc", "pnputil", "wevtutil", "control", "mmc", "taskmgr",
+        // Debuggers, injection, process & packet inspection tools
+        "windbg", "windbgx", "cdb", "ntsd", "kd", "livekd", "dbgview", "x64dbg", "x32dbg", "ollydbg",
+        "ida", "ida64", "idaq", "idaq64", "ghidra", "radare2", "r2", "frida", "fridaserver",
+        "cheatengine", "cheatenginex8664", "processhacker", "systeminformer", "procexp", "procexp64",
+        "procmon", "procmon64", "apimonitor", "gdb", "lldb", "vsdbg", "msvsmon", "dnspy", "ilspy", "dotpeek",
+        "procdump", "procdump64", "handle", "handle64", "autoruns", "autorunsc",
+        "wireshark", "tshark", "dumpcap", "fiddler", "charles", "proxyman", "mitmproxy", "burpsuite",
+        // Automation, RPA, macro, WebDriver, tunneling & remote-control tools
+        "autohotkey", "autohotkeyu64", "autohotkey64", "autohotkey32", "ahk", "autoit3", "autoit3x64",
+        "chromedriver", "msedgedriver", "geckodriver", "iedriverserver", "safaridriver",
+        "playwright", "selenium", "appium", "puppeteer", "sikulix", "uipath", "nircmd", "nircmdc",
+        "psexec", "psexec64", "winrs", "winrm", "anydesk", "teamviewer", "rustdesk", "parsec",
+        "ultravnc", "tightvnc", "realvnc", "vncviewer", "mstsc", "ammyy", "supremo", "splashtop",
+        "screenconnect", "logmein", "ngrok", "cloudflared", "chisel", "frpc", "frps", "rathole", "bore",
+        // Dual-use privilege/service/ACL/Sysinternals (including ARM64 *64a binaries), hex/PE editors, local proxies, firewall/DNS/clock & runtime bypass tools
+        "nsudo", "nsudolc", "nsudolg", "runasti", "execti", "advancedrun", "paexec", "nssm",
+        "setacl", "subinacl", "accesschk", "accesschk64", "accesschk64a",
+        "autoruns64", "autoruns64a", "autorunsc64", "autorunsc64a", "winobj", "winobj64", "winobj64a",
+        "pskill", "pskill64", "pskill64a", "pssuspend", "pssuspend64", "pssuspend64a",
+        "psservice", "psservice64", "psservice64a", "tcpview", "tcpview64", "tcpview64a",
+        "procexp64a", "procmon64a", "procdump64a", "handle64a", "psexec64a", "dbgview64", "dbgview64a",
+        "processlasso", "dcontrol", "hxd", "pebear", "cffexplorer", "xenos",
+        "proxifier", "privoxy", "tinyproxy", "ccproxy", "3proxy", "stunnel", "gost",
+        "simplewall", "glasswire", "tinywall", "dnsjumper", "hostsman",
+        "runasdate", "nettime", "go", "busybox", "winget", "appinstallercli", "tar"
     };
 
     private static readonly Dictionary<ManagedBrowserKind, string[]> ManagedBrowserTokens = new()
@@ -530,6 +579,13 @@ public static class ProcessPolicyEvaluator
             }
         }
 
+        // Managed Browser Launch-Flag Guard (Decision Q5): blocks proxy/DNS/extension/debug/Safe-Mode CLI overrides
+        // while cleanly exempting verified browser child processes (--type=* / -contentproc spawned by same browser).
+        if (BrowserLaunchFlagGuard.Evaluate(proc, config) is { } browserFlagDecision)
+        {
+            return browserFlagDecision;
+        }
+
         var allowanceActive = config.AppBlocker.IsAllowanceTemporarilyActive(rawCandidates, localNow) &&
                               sigStatus != SignatureVerificationStatus.Tampered;
 
@@ -624,7 +680,7 @@ public static class ProcessPolicyEvaluator
         if (isUnifiedMode)
         {
             var cradleReason = ScriptAndLolBinInspector.DetectMaliciousCradle(
-                proc.ProcessName, proc.OriginalFileName, proc.CommandLine);
+                proc.ProcessName, proc.OriginalFileName, proc.CommandLine, inActiveInstallWindow);
             if (!string.IsNullOrWhiteSpace(cradleReason))
             {
                 if (demoteTier6ToAudit)
@@ -688,11 +744,14 @@ public static class ProcessPolicyEvaluator
             !proc.IsScopedInstallerChild)
         {
             var dllName = AppGroupKeyBuilder.ExtractWindowsFileName(proc.SuspiciousSideloadDllPath);
+            var sideloadDetail = !string.IsNullOrWhiteSpace(proc.SuspiciousSideloadReason)
+                ? proc.SuspiciousSideloadReason
+                : $"Blocked untrusted side-by-side library '{dllName}' loaded by {proc.ProcessName}.";
             if (demoteTier6ToAudit)
             {
                 return new ProcessEnforcementDecision(
                     ShouldTerminate: false,
-                    Reason: $"[Safe Mode] Would block untrusted side-by-side library '{dllName}' loaded by {proc.ProcessName}.",
+                    Reason: $"[Safe Mode] {sideloadDetail}",
                     EventKind: BlockedEventKind.TamperAttempt,
                     MatchedRule: ProcessRuleId.Tier6DllSideload,
                     IsDryRunAudit: true,
@@ -704,7 +763,7 @@ public static class ProcessPolicyEvaluator
 
             return new ProcessEnforcementDecision(
                 ShouldTerminate: true,
-                Reason: $"Blocked untrusted side-by-side library '{dllName}' loaded by {proc.ProcessName}.",
+                Reason: sideloadDetail,
                 EventKind: BlockedEventKind.TamperAttempt,
                 MatchedRule: ProcessRuleId.Tier6DllSideload,
                 ShouldRecordInInbox: true,
@@ -834,7 +893,7 @@ public static class ProcessPolicyEvaluator
                 ? (isStrictFullyPromoted ||
                    !proc.IsPreBaselineVerified ||
                    proc.MotwZoneId >= 3 ||
-                   proc.DriveKind is ProcessDriveKind.Removable or ProcessDriveKind.Remote ||
+                   proc.DriveKind is ProcessDriveKind.Removable or ProcessDriveKind.Remote or ProcessDriveKind.CdRom or ProcessDriveKind.RamDisk ||
                    (!string.IsNullOrWhiteSpace(proc.ExecutablePath) &&
                     (AppGroupKeyBuilder.NormalizePath(proc.ExecutablePath).StartsWith(@"\\", StringComparison.Ordinal) ||
                      IsHighRiskDropperPath(AppGroupKeyBuilder.NormalizePath(proc.ExecutablePath)))))
@@ -883,7 +942,7 @@ public static class ProcessPolicyEvaluator
                 isSmartOrPrePromoteStrict &&
                 proc.IsPreBaselineVerified &&
                 !(proc.MotwZoneId >= 3) &&
-                proc.DriveKind is not (ProcessDriveKind.Removable or ProcessDriveKind.Remote);
+                proc.DriveKind is not (ProcessDriveKind.Removable or ProcessDriveKind.Remote or ProcessDriveKind.CdRom or ProcessDriveKind.RamDisk);
 
             if (!allowedByPreBaseline)
             {
@@ -898,6 +957,25 @@ public static class ProcessPolicyEvaluator
                         ShouldRecordInInbox: true,
                         IsReversibleViaAllow: true,
                         RuleBadge: "Would Block · Learning");
+                }
+
+                // Signed-Only WFP Offline Sandbox (Decision Q1 & Q6):
+                // In SmartProtection with KeepOffline enabled, validly signed, verified non-elevated,
+                // non-WebView2, non-embedded-browser, non-interpreter/debugger/automation unknown apps
+                // run offline in a kernel WFP Sublayer-2 sandbox (loopback-only, 0ms drop, zero popups until online).
+                if (protectionMode == AppProtectionMode.SmartProtection &&
+                    config.AppBlocker.EffectiveUnknownSignedAppBehavior == UnknownSignedAppHandling.KeepOffline &&
+                    IsEligibleForOfflineSandbox(proc, canonicalTokens, out _))
+                {
+                    return new ProcessEnforcementDecision(
+                        ShouldTerminate: false,
+                        Reason: $"Kept offline in CoreGuard WFP Sandbox ({proc.ProcessName}) — internet and LAN access blocked until allowed.",
+                        EventKind: BlockedEventKind.AppNetworkBlocked,
+                        MatchedRule: ProcessRuleId.Tier6OfflineSandbox,
+                        ShouldRecordInInbox: false,
+                        IsReversibleViaAllow: true,
+                        RuleBadge: "Blocked from internet",
+                        ShouldOfflineSandbox: true);
                 }
 
                 var badge = proc.MotwZoneId >= 3
@@ -925,6 +1003,118 @@ public static class ProcessPolicyEvaluator
             MatchedRule: (tier5AllowsNewApp || tier5AllowsHeuristicAndWebView || tier5AllowsUnsigned)
                 ? ProcessRuleId.Tier5UnifiedTrustAllowlist
                 : ProcessRuleId.None);
+    }
+
+    /// <summary>
+    /// Determines whether a process was legitimately launched during an active, unlocked Install New App window.
+    /// Prevents already-running offline-sandboxed apps (started BEFORE the Install Window opened) from being
+    /// silently un-sandboxed on the 2-second periodic enforcement sweep when the user opens an Install Window.
+    /// </summary>
+    public static bool IsProcessLaunchedDuringInstallWindow(
+        InstallWindowState window,
+        DateTimeOffset nowUtc,
+        bool isPolicyLocked,
+        long processCreateFileTimeUtc,
+        bool isAlreadySandboxed = false)
+    {
+        if (isPolicyLocked || !window.IsActive(nowUtc))
+        {
+            return false;
+        }
+
+        if (window.StartedAtUtc is { } startedUtc)
+        {
+            if (processCreateFileTimeUtc > 0)
+            {
+                return processCreateFileTimeUtc >= startedUtc.ToFileTime();
+            }
+
+            // Fail closed for an already-sandboxed process whose creation timestamp could not be queried.
+            if (isAlreadySandboxed)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Evaluates Decision Q1 eligibility for the Signed-Only WFP Offline Sandbox:
+    /// requires validly signed, positively verified non-elevated (IsElevated == false), non-WebView2,
+    /// non-embedded-browser, non-interpreter/debugger/automation/browser/VPN, and resolvable local path.
+    /// Fails closed (returns false -> Process-Kill) on any ambiguity.
+    /// </summary>
+    public static bool IsEligibleForOfflineSandbox(
+        ProcessInspectionInfo proc,
+        IReadOnlySet<string> canonicalTokens,
+        out string disqualificationReason)
+    {
+        if (proc.EffectiveSignatureStatus != SignatureVerificationStatus.Valid)
+        {
+            disqualificationReason = "Binary does not have a valid Authenticode signature.";
+            return false;
+        }
+
+        // Fail-closed elevation gate: must be positively verified non-elevated (IsElevated == false).
+        if (proc.IsElevated != false)
+        {
+            disqualificationReason = proc.IsElevated == true
+                ? "Elevated / high-integrity processes cannot enter Offline Sandbox."
+                : "Process elevation state could not be verified (failing closed).";
+            return false;
+        }
+
+        if (proc.PathResolutionFailed || string.IsNullOrWhiteSpace(proc.ExecutablePath))
+        {
+            disqualificationReason = "Executable path could not be canonically resolved.";
+            return false;
+        }
+
+        var normPath = AppGroupKeyBuilder.NormalizePath(proc.ExecutablePath);
+        if (proc.DriveKind is ProcessDriveKind.Remote or ProcessDriveKind.Removable or ProcessDriveKind.CdRom or ProcessDriveKind.RamDisk ||
+            normPath.StartsWith(@"\\", StringComparison.Ordinal))
+        {
+            disqualificationReason = "Remote, removable, optical/ISO, or RAM-disk executables cannot enter Offline Sandbox.";
+            return false;
+        }
+
+        if (proc.HasExternalHardlink ||
+            proc.HasMultipleHardlinks ||
+            proc.HardlinkPaths is { Count: > 1 })
+        {
+            disqualificationReason = "Multi-hardlink executables are disqualified from Offline Sandbox (ALE_APP_ID alias bypass risk).";
+            return false;
+        }
+
+        if (proc.HasWebView2Engine || proc.HasEmbeddedBrowserEngine)
+        {
+            disqualificationReason = "WebView2 and embedded browser engines are disqualified from Offline Sandbox.";
+            return false;
+        }
+
+        if (AppGroupKeyBuilder.IsBrowserLauncher(proc.ProcessName, proc.ExecutablePath) ||
+            ScriptAndLolBinInspector.IsScriptHostOrLolBin(proc.ProcessName, proc.OriginalFileName))
+        {
+            disqualificationReason = "Browsers, script hosts, and LOLBins are disqualified from Offline Sandbox.";
+            return false;
+        }
+
+        foreach (var tok in canonicalTokens)
+        {
+            if (OfflineSandboxDisqualifiedTokens.Contains(tok) ||
+                VpnAndProxyTokens.Contains(tok) ||
+                VirtualizationAndWslTokens.Contains(tok) ||
+                UsbBootAndDiskToolTokens.Contains(tok) ||
+                RecoveryEscapeToolTokens.Contains(tok))
+            {
+                disqualificationReason = $"High-risk tool/interpreter/debugger/automation/VPN '{tok}' is disqualified from Offline Sandbox.";
+                return false;
+            }
+        }
+
+        disqualificationReason = string.Empty;
+        return true;
     }
 
     /// <summary>
@@ -1025,7 +1215,7 @@ public static class ProcessPolicyEvaluator
         // Tier 1 triggers MUST run BEFORE Fixed OS Program Files exemptions so an Internet-downloaded
         // unsigned binary (MOTW ZoneId >= 3) or USB/UNC binary can never bypass enforcement by being moved/extracted there.
         if (proc.MotwZoneId >= 3 ||
-            proc.DriveKind is ProcessDriveKind.Removable or ProcessDriveKind.Remote ||
+            proc.DriveKind is ProcessDriveKind.Removable or ProcessDriveKind.Remote or ProcessDriveKind.CdRom or ProcessDriveKind.RamDisk ||
             isUnc)
         {
             return true;
@@ -1058,6 +1248,16 @@ public static class ProcessPolicyEvaluator
         if (proc.DriveKind == ProcessDriveKind.Removable)
         {
             return "Unsigned on USB Drive";
+        }
+
+        if (proc.DriveKind == ProcessDriveKind.CdRom)
+        {
+            return "Unsigned on Optical/ISO Drive";
+        }
+
+        if (proc.DriveKind == ProcessDriveKind.RamDisk)
+        {
+            return "Unsigned on RAM Disk";
         }
 
         if (proc.DriveKind == ProcessDriveKind.Remote ||
@@ -1374,7 +1574,7 @@ public static class ProcessPolicyEvaluator
 
         var norm = AppGroupKeyBuilder.NormalizePath(proc.ExecutablePath);
         if (norm.StartsWith(@"\\", StringComparison.Ordinal) ||
-            proc.DriveKind is ProcessDriveKind.Removable or ProcessDriveKind.Remote ||
+            proc.DriveKind is ProcessDriveKind.Removable or ProcessDriveKind.Remote or ProcessDriveKind.CdRom or ProcessDriveKind.RamDisk ||
             IsHighRiskDropperPath(norm))
         {
             return false;
@@ -1402,7 +1602,7 @@ public static class ProcessPolicyEvaluator
         return false;
     }
 
-    internal static bool IsAuthenticBrowserSigner(ManagedBrowserKind kind, string signerCn) => kind switch
+    public static bool IsAuthenticBrowserSigner(ManagedBrowserKind kind, string signerCn) => kind switch
     {
         ManagedBrowserKind.Chrome =>
             signerCn.Equals("Google LLC", StringComparison.OrdinalIgnoreCase) ||
@@ -1417,7 +1617,7 @@ public static class ProcessPolicyEvaluator
         _ => false
     };
 
-    internal static bool IsAuthenticBrowserInstallPath(ManagedBrowserKind kind, string norm) => kind switch
+    public static bool IsAuthenticBrowserInstallPath(ManagedBrowserKind kind, string norm) => kind switch
     {
         ManagedBrowserKind.Chrome =>
             IsDrivePrefix(norm, @":\Program Files\Google\Chrome\") ||

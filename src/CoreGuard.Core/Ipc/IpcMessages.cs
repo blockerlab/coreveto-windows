@@ -68,7 +68,8 @@ public enum IpcCommandType
     EndInstallWindowEarly,
     AddDeveloperWorkspace,
     RemoveDeveloperWorkspace,
-    PromoteStrictLockdownNow
+    PromoteStrictLockdownNow,
+    SetUnknownSignedAppBehavior
 }
 
 public sealed record SubmitGenericChangeDto(
@@ -128,6 +129,8 @@ public sealed record ApproveInboxAppDto(
     bool ConfirmedMegaPublisher = false);
 
 public sealed record SetAppProtectionModeDto(AppProtectionMode Mode);
+
+public sealed record SetUnknownSignedAppBehaviorDto(UnknownSignedAppHandling Behavior);
 
 public sealed record RequestInstallWindowDto(int DurationMinutes = 15);
 
@@ -241,4 +244,8 @@ public sealed record ServiceStatusSnapshot(
     long StrictAutoLearnActiveSeconds = 0,
     DateTimeOffset? StrictAutoLearnStartedAtUtc = null,
     int ActiveScopedInstallerCount = 0,
-    int PreBaselineIndexedFileCount = 0);
+    int PreBaselineIndexedFileCount = 0,
+    UnknownSignedAppHandling EffectiveUnknownSignedAppBehavior = UnknownSignedAppHandling.KeepOffline,
+    int OfflineSandboxedAppCount = 0,
+    bool WfpNetEventMonitorActive = false,
+    bool PreEmptiveUsnWatcherActive = false);

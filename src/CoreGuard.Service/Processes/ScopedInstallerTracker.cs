@@ -101,6 +101,65 @@ public sealed class ScopedInstallerTracker(ILogger<ScopedInstallerTracker> logge
     }
 
     /// <summary>
+    /// Decision Q7: Immediately binds an active Scoped Installer Lease directly to an ALREADY-RUNNING
+    /// live signed installer PID when the user clicks "Allow Internet Access" from the Inbox.
+    /// Rejects general-purpose launchers, tampered binaries, and non-installer apps.
+    /// </summary>
+    public bool AttachToLiveProcess(
+        BlockedOrQuarantinedAppEntry entry,
+        int livePid,
+        long createTimeTicks,
+        DateTimeOffset nowUtc)
+    {
+        PruneExpired(nowUtc);
+
+        if (livePid <= 4 || createTimeTicks <= 0 || entry.SignatureStatus == SignatureVerificationStatus.Tampered)
+        {
+            return false;
+        }
+
+        if (!AppGroupKeyBuilder.IsLikelySignedInstaller(
+                entry.SignatureStatus,
+                entry.DisplayName,
+                entry.SampleExecutablePath,
+                entry.ProductName,
+                entry.MotwZoneId))
+        {
+            return false;
+        }
+
+        var memberKey = (livePid, createTimeTicks);
+        if (_activeLeasesByRoot.ContainsKey(memberKey) || _leaseByMemberPid.ContainsKey(memberKey))
+        {
+            return true;
+        }
+
+        var lease = new ActiveInstallerLease
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            DisplayName = entry.DisplayName,
+            RootPid = livePid,
+            RootCreateTimeTicks = createTimeTicks,
+            SignerCn = entry.SignatureStatus == SignatureVerificationStatus.Valid
+                ? AppGroupKeyBuilder.ExtractSignerCommonName(entry.SignerCn)
+                : null,
+            ProductName = !string.IsNullOrWhiteSpace(entry.ProductName) && !AppGroupKeyBuilder.IsGenericProductName(entry.ProductName)
+                ? entry.ProductName.Trim()
+                : null,
+            StartedAtUtc = nowUtc,
+            HardCapUtc = nowUtc + HardLeaseCap
+        };
+        lease.TreeMembers[memberKey] = 1;
+        _activeLeasesByRoot[memberKey] = lease;
+        _leaseByMemberPid[memberKey] = lease;
+
+        logger.LogInformation(
+            "Attached live Scoped Installer Lease '{Name}' directly to running PID={Pid} (15m hard cap).",
+            lease.DisplayName, livePid);
+        return true;
+    }
+
+    /// <summary>
     /// Evaluates whether a launching process either binds an armed installer lease OR belongs to an active
     /// scoped installer lease (via process tree, same-signer UAC/MSI continuity, or strict Microsoft runtime redist).
     /// </summary>

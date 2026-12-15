@@ -23,8 +23,11 @@ public sealed class LocalDnsServer : ILocalDnsServer
 {
     private sealed record CachedTargetIps(IReadOnlyList<IPAddress> Addresses, DateTimeOffset ExpiresUtc);
     private sealed record CachedDnsResponse(byte[] WireBytes, DateTimeOffset ExpiresUtc);
+    private sealed record CachedReverseHostname(string Hostname, DateTimeOffset ExpiresUtc);
 
     private const int MaxResponseCacheEntries = 4096;
+    private const int MaxReverseHostnameEntries = 4096;
+    private static readonly TimeSpan ReverseHostnameTtl = TimeSpan.FromMinutes(30);
     private const int MaxConcurrentUdpQueries = 64;
     private const int MaxConcurrentTcpClients = 64;
     private const int MaxUpstreamDohResponseBytes = 65_535;
@@ -36,6 +39,7 @@ public sealed class LocalDnsServer : ILocalDnsServer
     private readonly DnsFilterEngine _filterEngine = new();
     private readonly ConcurrentDictionary<string, CachedTargetIps> _safeSearchTargetCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CachedDnsResponse> _responseCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<IPAddress, CachedReverseHostname> _reverseHostnameCache = new();
     private readonly ConcurrentDictionary<IPAddress, DateTimeOffset> _allowlistResolvedIps = new();
     private readonly SemaphoreSlim _udpConcurrency = new(MaxConcurrentUdpQueries, MaxConcurrentUdpQueries);
     private readonly SemaphoreSlim _tcpConcurrency = new(MaxConcurrentTcpClients, MaxConcurrentTcpClients);
@@ -96,6 +100,70 @@ public sealed class LocalDnsServer : ILocalDnsServer
         }
 
         return results;
+    }
+
+    public string? TryResolveRecentHostname(IPAddress address)
+    {
+        if (address.IsIPv4MappedToIPv6)
+        {
+            address = address.MapToIPv4();
+        }
+
+        if (_reverseHostnameCache.TryGetValue(address, out var entry))
+        {
+            if (entry.ExpiresUtc > DateTimeOffset.UtcNow)
+            {
+                return entry.Hostname;
+            }
+
+            _reverseHostnameCache.TryRemove(address, out _);
+        }
+
+        return null;
+    }
+
+    internal void RecordResolvedHostnames(string hostname, IReadOnlyList<IPAddress> addresses)
+    {
+        if (string.IsNullOrWhiteSpace(hostname) || addresses.Count == 0)
+        {
+            return;
+        }
+
+        var normalizedHost = hostname.Trim().TrimEnd('.').ToLowerInvariant();
+        if (normalizedHost.Length == 0 || normalizedHost.Length > 253)
+        {
+            return;
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        if (_reverseHostnameCache.Count >= MaxReverseHostnameEntries)
+        {
+            var removed = 0;
+            foreach (var kv in _reverseHostnameCache)
+            {
+                if (kv.Value.ExpiresUtc <= now && _reverseHostnameCache.TryRemove(kv.Key, out _))
+                {
+                    removed++;
+                }
+            }
+
+            if (removed < MaxReverseHostnameEntries / 4)
+            {
+                _reverseHostnameCache.Clear();
+            }
+        }
+
+        var expires = now + ReverseHostnameTtl;
+        foreach (var rawIp in addresses)
+        {
+            var ip = rawIp.IsIPv4MappedToIPv6 ? rawIp.MapToIPv4() : rawIp;
+            if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any))
+            {
+                continue;
+            }
+
+            _reverseHostnameCache[ip] = new CachedReverseHostname(normalizedHost, expires);
+        }
     }
 
     public async Task StartAsync(
@@ -570,6 +638,7 @@ public sealed class LocalDnsServer : ILocalDnsServer
                     RecordAllowlistResolvedIps(matching);
                 }
 
+                RecordResolvedHostnames(query.Question.Name, matching);
                 return DnsWireCodec.BuildAddressResponse(query, matching, ttlSeconds: 60);
             }
 
@@ -596,6 +665,11 @@ public sealed class LocalDnsServer : ILocalDnsServer
                     RecordAllowlistResolvedIps(targetIps);
                 }
 
+                if (targetIps.Count > 0)
+                {
+                    RecordResolvedHostnames(query.Question.Name, targetIps);
+                }
+
                 return DnsWireCodec.BuildCnameAndAddressResponse(query, decision.SafeSearchTarget, targetIps);
             }
 
@@ -615,10 +689,11 @@ public sealed class LocalDnsServer : ILocalDnsServer
                         }
                     }
 
-                    if (_allowlistOnlyActive)
+                    var addrs = DnsWireCodec.ExtractResponseAddresses(raw);
+                    if (addrs.Count > 0)
                     {
-                        var addrs = DnsWireCodec.ExtractResponseAddresses(raw);
-                        if (addrs.Count > 0)
+                        RecordResolvedHostnames(query.Question.Name, addrs);
+                        if (_allowlistOnlyActive)
                         {
                             RecordAllowlistResolvedIps(addrs);
                         }

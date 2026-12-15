@@ -22,7 +22,8 @@ public static partial class ScriptAndLolBinInspector
         "powershell", "pwsh", "powershellise", "cmd", "wscript", "cscript", "mshta",
         "python", "python3", "pythonw", "py", "pyw", "node", "deno", "bun", "dotnet",
         "java", "javaw", "rundll32", "regsvr32", "msiexec", "msbuild",
-        "certutil", "bitsadmin", "forfiles", "pcalua", "perl", "ruby", "bash", "sh", "mintty", "wsl"
+        "certutil", "bitsadmin", "forfiles", "pcalua", "perl", "ruby", "bash", "sh", "mintty", "wsl",
+        "curl", "ssh", "hh", "winget", "appinstallercli"
     };
 
     public static readonly IReadOnlySet<string> MonitoredScriptAndPayloadExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -68,19 +69,37 @@ public static partial class ScriptAndLolBinInspector
     }
 
     /// <summary>
-    /// Detects high-confidence download/execute cradles and obfuscated inline payloads across
-    /// PowerShell, Python, Node/Deno/Bun, MSHTA, Regsvr32, Certutil, Bitsadmin, and Rundll32.
+    /// Detects high-confidence download/execute cradles, obfuscated inline payloads, and inbox LOLBin bypasses
+    /// across PowerShell, Python, Node/Deno/Bun, MSHTA, Regsvr32, Certutil, Bitsadmin, Rundll32, Msiexec,
+    /// Curl (--proxy/--doh-url/--resolve), SSH (-D/-L/-R/-W), HTML Help Viewer (hh.exe), and WinGet (outside Install Window).
     /// Returns a plain-English block explanation if matched, or null if benign.
     /// </summary>
-    public static string? DetectMaliciousCradle(string? processName, string? originalFileName, string? commandLine)
+    public static string? DetectMaliciousCradle(
+        string? processName,
+        string? originalFileName,
+        string? commandLine,
+        bool inActiveInstallWindow = false)
     {
-        if (string.IsNullOrWhiteSpace(commandLine))
+        var token = ResolvePrimaryHostToken(processName, originalFileName);
+        if (string.IsNullOrEmpty(token))
         {
             return null;
         }
 
-        var token = ResolvePrimaryHostToken(processName, originalFileName);
-        if (string.IsNullOrEmpty(token))
+        // Inbox Microsoft-signed binaries that bypass browser or app-installation controls even without arguments:
+        if (token == "hh")
+        {
+            return "Blocked HTML Help Viewer (hh.exe) because it embeds the legacy Internet Explorer/Trident browser engine.";
+        }
+
+        if (token is "winget" or "appinstallercli")
+        {
+            return inActiveInstallWindow
+                ? null
+                : "Blocked Windows Package Manager (winget.exe) outside an active Install New App window.";
+        }
+
+        if (string.IsNullOrWhiteSpace(commandLine))
         {
             return null;
         }
@@ -208,9 +227,272 @@ public static partial class ScriptAndLolBinInspector
                     return "Blocked remote Windows Installer URL launch.";
                 }
                 break;
+
+            case "curl":
+                if (HasCurlBypassFlag(cmd))
+                {
+                    return "Blocked curl proxy, DoH, or DNS-override bypass command.";
+                }
+                break;
+
+            case "ssh":
+                if (HasSshTunnelOrForwardFlag(cmd))
+                {
+                    return "Blocked SSH port forwarding, SOCKS proxy, or tunnel command.";
+                }
+                break;
         }
 
         return null;
+    }
+
+    private static bool HasCurlBypassFlag(string commandLine)
+    {
+        var tokens = TokenizeCommandLine(commandLine);
+        var startIndex = tokens.Count > 0 && !tokens[0].StartsWith('-') ? 1 : 0;
+        var skipNextArg = false;
+
+        for (var i = startIndex; i < tokens.Count; i++)
+        {
+            var tok = tokens[i];
+            if (skipNextArg)
+            {
+                skipNextArg = false;
+                continue;
+            }
+
+            if (tok == "--")
+            {
+                break;
+            }
+
+            if (tok.StartsWith("--", StringComparison.Ordinal))
+            {
+                var eq = tok.IndexOf('=');
+                var flagName = eq > 0 ? tok[..eq] : tok;
+                if (flagName.Equals("--proxy", StringComparison.OrdinalIgnoreCase) ||
+                    flagName.Equals("--proxy1.0", StringComparison.OrdinalIgnoreCase) ||
+                    flagName.Equals("--preproxy", StringComparison.OrdinalIgnoreCase) ||
+                    flagName.Equals("--doh-url", StringComparison.OrdinalIgnoreCase) ||
+                    flagName.Equals("--resolve", StringComparison.OrdinalIgnoreCase) ||
+                    flagName.Equals("--connect-to", StringComparison.OrdinalIgnoreCase) ||
+                    flagName.Equals("--dns-servers", StringComparison.OrdinalIgnoreCase) ||
+                    flagName.Equals("--dns-interface", StringComparison.OrdinalIgnoreCase) ||
+                    flagName.Equals("--dns-ipv4-addr", StringComparison.OrdinalIgnoreCase) ||
+                    flagName.Equals("--dns-ipv6-addr", StringComparison.OrdinalIgnoreCase) ||
+                    flagName.Equals("--socks4", StringComparison.OrdinalIgnoreCase) ||
+                    flagName.Equals("--socks4a", StringComparison.OrdinalIgnoreCase) ||
+                    flagName.Equals("--socks5", StringComparison.OrdinalIgnoreCase) ||
+                    flagName.Equals("--socks5-hostname", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+
+                continue;
+            }
+
+            if (tok.Length >= 2 && tok[0] == '-')
+            {
+                for (var j = 1; j < tok.Length; j++)
+                {
+                    var ch = tok[j];
+                    if (ch == 'x')
+                    {
+                        // Case-sensitive -x is curl's short alias for --proxy (uppercase -X is HTTP method).
+                        return true;
+                    }
+
+                    // Short options in curl that consume an argument (either attached or the next token):
+                    if (ch is 'A' or 'b' or 'c' or 'd' or 'D' or 'e' or 'E' or 'F' or 'H' or 'K' or
+                        'm' or 'o' or 'Q' or 'r' or 't' or 'T' or 'u' or 'U' or 'w' or 'X' or 'y' or 'Y' or 'z')
+                    {
+                        if (j == tok.Length - 1)
+                        {
+                            skipNextArg = true;
+                        }
+
+                        break;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasSshTunnelOrForwardFlag(string commandLine)
+    {
+        var tokens = TokenizeCommandLine(commandLine);
+        var startIndex = tokens.Count > 0 && !tokens[0].StartsWith('-') ? 1 : 0;
+        var skipNextArg = false;
+        var expectOptionValue = false;
+
+        for (var i = startIndex; i < tokens.Count; i++)
+        {
+            var tok = tokens[i];
+            if (expectOptionValue)
+            {
+                if (IsBlockedSshConfigOption(tok))
+                {
+                    return true;
+                }
+
+                expectOptionValue = false;
+                continue;
+            }
+
+            if (skipNextArg)
+            {
+                skipNextArg = false;
+                continue;
+            }
+
+            if (tok == "--" || !tok.StartsWith('-') || tok == "-")
+            {
+                // OpenSSH stops parsing local flags at "--" or the first positional destination host.
+                break;
+            }
+
+            if (tok.StartsWith("--", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            for (var j = 1; j < tok.Length; j++)
+            {
+                var ch = tok[j];
+                // Case-sensitive OpenSSH forwarding/proxy/VPN-tunnel flags (-D, -L, -R, -W, -w, -J).
+                // Lowercase -l (login username) is explicitly NOT matched!
+                if (ch is 'D' or 'L' or 'R' or 'W' or 'w' or 'J')
+                {
+                    return true;
+                }
+
+                if (ch == 'o')
+                {
+                    if (j + 1 < tok.Length)
+                    {
+                        if (IsBlockedSshConfigOption(tok[(j + 1)..]))
+                        {
+                            return true;
+                        }
+                    }
+                    else
+                    {
+                        expectOptionValue = true;
+                    }
+
+                    break;
+                }
+
+                // Other OpenSSH short options that take a value (attached or next token):
+                if (ch is 'B' or 'b' or 'c' or 'E' or 'e' or 'F' or 'I' or 'i' or 'l' or 'm' or 'O' or 'p' or 'Q' or 'S')
+                {
+                    if (j == tok.Length - 1)
+                    {
+                        skipNextArg = true;
+                    }
+
+                    break;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsBlockedSshConfigOption(string rawOption)
+    {
+        var trimmed = rawOption.Trim().Trim('"', '\'');
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            return false;
+        }
+
+        var sep = trimmed.IndexOfAny(['=', ' ', '\t']);
+        var key = sep > 0 ? trimmed[..sep].Trim() : trimmed;
+        return key.Equals("DynamicForward", StringComparison.OrdinalIgnoreCase) ||
+               key.Equals("LocalForward", StringComparison.OrdinalIgnoreCase) ||
+               key.Equals("RemoteForward", StringComparison.OrdinalIgnoreCase) ||
+               key.Equals("ProxyCommand", StringComparison.OrdinalIgnoreCase) ||
+               key.Equals("ProxyJump", StringComparison.OrdinalIgnoreCase) ||
+               key.Equals("Tunnel", StringComparison.OrdinalIgnoreCase) ||
+               key.Equals("TunnelDevice", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static List<string> TokenizeCommandLine(string commandLine)
+    {
+        var tokens = new List<string>();
+        var current = new System.Text.StringBuilder();
+        var inQuotes = false;
+        var hasToken = false;
+
+        for (var i = 0; i < commandLine.Length; i++)
+        {
+            var ch = commandLine[i];
+
+            if (ch == '\\')
+            {
+                var slashCount = 1;
+                while (i + slashCount < commandLine.Length && commandLine[i + slashCount] == '\\')
+                {
+                    slashCount++;
+                }
+
+                if (i + slashCount < commandLine.Length && commandLine[i + slashCount] == '"')
+                {
+                    // Win32 CommandLineToArgvW rule: 2n backslashes + '"' => n backslashes + toggle quotes;
+                    // 2n+1 backslashes + '"' => n backslashes + literal '"'.
+                    current.Append('\\', slashCount / 2);
+                    hasToken = true;
+                    if ((slashCount & 1) == 1)
+                    {
+                        current.Append('"');
+                    }
+                    else
+                    {
+                        inQuotes = !inQuotes;
+                    }
+
+                    i += slashCount;
+                    continue;
+                }
+
+                current.Append('\\', slashCount);
+                hasToken = true;
+                i += slashCount - 1;
+                continue;
+            }
+
+            if (ch == '"')
+            {
+                inQuotes = !inQuotes;
+                hasToken = true;
+                continue;
+            }
+
+            if (!inQuotes && char.IsWhiteSpace(ch))
+            {
+                if (hasToken)
+                {
+                    tokens.Add(current.ToString());
+                    current.Clear();
+                    hasToken = false;
+                }
+
+                continue;
+            }
+
+            current.Append(ch);
+            hasToken = true;
+        }
+
+        if (hasToken)
+        {
+            tokens.Add(current.ToString());
+        }
+
+        return tokens;
     }
 
     /// <summary>

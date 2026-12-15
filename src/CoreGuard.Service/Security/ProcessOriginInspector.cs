@@ -24,6 +24,7 @@ public sealed class ProcessOriginInspector
     private const uint DriveFixed = 3;
     private const uint DriveRemote = 4;
     private const uint DriveCdRom = 5;
+    private const uint DriveRamDisk = 6;
 
     private const int MaxZoneIdentifierBytes = 4096;
     private const long MotwCacheTtlMs = 30_000;
@@ -106,8 +107,10 @@ public sealed class ProcessOriginInspector
             var rawType = GetDriveTypeW(root);
             kind = rawType switch
             {
-                DriveRemovable or DriveCdRom => ProcessDriveKind.Removable,
+                DriveRemovable => ProcessDriveKind.Removable,
+                DriveCdRom => ProcessDriveKind.CdRom,
                 DriveRemote => ProcessDriveKind.Remote,
+                DriveRamDisk => ProcessDriveKind.RamDisk,
                 DriveFixed => char.ToUpperInvariant(norm[0]) == OsDriveLetter
                     ? ProcessDriveKind.FixedOsVolume
                     : ProcessDriveKind.FixedNonOsVolume,

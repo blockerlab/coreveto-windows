@@ -2409,7 +2409,7 @@
                                                         <TextBlock Text="Smart Protection" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,6,0" />
                                                         <Border Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
                                                     </WrapPanel>
-                                                    <TextBlock Text="Works on day 1. Your existing apps keep running and auto-update cleanly. Newly downloaded apps and risky scripts wait in the Inbox."
+                                                    <TextBlock Text="Works on day 1. Existing apps keep running and auto-update cleanly. Unknown signed apps stay offline in a WFP sandbox (or can be blocked completely); unsigned apps and risky scripts are stopped."
                                                                FontSize="11.5" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" />
                                                 </StackPanel>
                                             </DockPanel>
@@ -2444,6 +2444,54 @@
                                             </DockPanel>
                                         </Border>
                                     </UniformGrid>
+
+                                    <!-- Signed-Only WFP Offline Sandbox Toggle (Smart Protection) -->
+                                    <Border Visibility="{Binding IsProtectionModeSmart, Converter={StaticResource BoolToVis}}"
+                                            Background="{StaticResource CoreGuardWindowBackground}"
+                                            BorderBrush="{StaticResource CoreGuardBorderBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="6"
+                                            Padding="10,8"
+                                            Margin="0,0,0,10">
+                                        <StackPanel>
+                                            <DockPanel Margin="0,0,0,6">
+                                                <TextBlock Text="Unknown Signed Apps" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" VerticalAlignment="Center" Margin="0,0,10,0" />
+                                                <WrapPanel HorizontalAlignment="Right">
+                                                    <ui:Button Content="Keep Unknown Signed Apps Offline"
+                                                               Margin="0,0,6,0"
+                                                               Command="{Binding SelectUnknownSignedKeepOfflineCommand}">
+                                                        <ui:Button.Style>
+                                                            <Style TargetType="ui:Button" BasedOn="{StaticResource {x:Type ui:Button}}">
+                                                                <Setter Property="Appearance" Value="Secondary" />
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding IsUnknownSignedKeepOffline}" Value="True">
+                                                                        <Setter Property="Appearance" Value="Primary" />
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </ui:Button.Style>
+                                                    </ui:Button>
+                                                    <ui:Button Content="Block All Unknown Apps Completely"
+                                                               Command="{Binding SelectUnknownSignedBlockCompletelyCommand}">
+                                                        <ui:Button.Style>
+                                                            <Style TargetType="ui:Button" BasedOn="{StaticResource {x:Type ui:Button}}">
+                                                                <Setter Property="Appearance" Value="Secondary" />
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding IsUnknownSignedBlockCompletely}" Value="True">
+                                                                        <Setter Property="Appearance" Value="Primary" />
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </ui:Button.Style>
+                                                    </ui:Button>
+                                                </WrapPanel>
+                                            </DockPanel>
+                                            <TextBlock Text="{Binding OfflineSandboxStatusSummary}"
+                                                       Foreground="{StaticResource CoreGuardTextSecondary}"
+                                                       FontSize="11.5"
+                                                       TextWrapping="Wrap" />
+                                        </StackPanel>
+                                    </Border>
 
                                     <!-- Strict Auto-Learn Status Banner -->
                                     <Border Visibility="{Binding IsStrictAutoLearnActive, Converter={StaticResource BoolToVis}}"
@@ -2546,6 +2594,10 @@
                                                                                 <Setter Property="Background" Value="#4A1A22" />
                                                                                 <Setter Property="BorderBrush" Value="{StaticResource CoreGuardDangerBrush}" />
                                                                             </DataTrigger>
+                                                                            <DataTrigger Binding="{Binding IsOfflineSandboxed, Mode=OneWay}" Value="True">
+                                                                                <Setter Property="Background" Value="#0E3238" />
+                                                                                <Setter Property="BorderBrush" Value="#2DD4BF" />
+                                                                            </DataTrigger>
                                                                             <DataTrigger Binding="{Binding WasDryRunAudit, Mode=OneWay}" Value="True">
                                                                                 <Setter Property="Background" Value="#1A2740" />
                                                                                 <Setter Property="BorderBrush" Value="{StaticResource CoreGuardAccentBrush}" />
@@ -2560,6 +2612,9 @@
                                                                             <Style.Triggers>
                                                                                 <DataTrigger Binding="{Binding IsTampered, Mode=OneWay}" Value="True">
                                                                                     <Setter Property="Foreground" Value="#FF8A80" />
+                                                                                </DataTrigger>
+                                                                                <DataTrigger Binding="{Binding IsOfflineSandboxed, Mode=OneWay}" Value="True">
+                                                                                    <Setter Property="Foreground" Value="#5EEAD4" />
                                                                                 </DataTrigger>
                                                                                 <DataTrigger Binding="{Binding WasDryRunAudit, Mode=OneWay}" Value="True">
                                                                                     <Setter Property="Foreground" Value="#7BB0FF" />
@@ -2603,6 +2658,9 @@
                                                                    Visibility="{Binding HasParentApp, Converter={StaticResource BoolToVis}}"
                                                                    FontSize="11" Foreground="#93C5FD" Margin="0,0,0,2" />
                                                         <TextBlock Text="{Binding RuleExplanation, Mode=OneWay}" FontSize="11.5" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" Margin="0,0,0,2" />
+                                                        <TextBlock Text="{Binding BlockedNetworkDestinationsSummary, Mode=OneWay}"
+                                                                   Visibility="{Binding HasBlockedNetworkDestinations, Converter={StaticResource BoolToVis}}"
+                                                                   FontSize="11" FontWeight="SemiBold" Foreground="#5EEAD4" TextWrapping="Wrap" Margin="0,0,0,2" />
                                                         <TextBlock Text="{Binding SampleExecutablePath, Mode=OneWay}" FontSize="10.5" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" />
 
                                                         <Border Visibility="{Binding HasShadowWarning, Converter={StaticResource BoolToVis}}"
@@ -2624,14 +2682,14 @@
                                                         </Expander>
 
                                                         <WrapPanel Margin="0,6,0,0">
-                                                            <ui:Button Content="Allow App"
+                                                            <ui:Button Content="{Binding AllowAppButtonLabel, Mode=OneWay}"
                                                                        Appearance="Primary"
                                                                        IsEnabled="{Binding IsReadyToAllow, Mode=OneWay}"
                                                                        Visibility="{Binding IsReversibleViaAllow, Converter={StaticResource BoolToVis}}"
                                                                        Command="{Binding DataContext.AllowInboxAppCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                                                        CommandParameter="{Binding}"
                                                                        Margin="0,0,6,4" />
-                                                            <ui:Button Content="Keep Blocked"
+                                                            <ui:Button Content="{Binding KeepBlockedButtonLabel, Mode=OneWay}"
                                                                        Appearance="Secondary"
                                                                        Command="{Binding DataContext.DismissInboxAppCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                                                        CommandParameter="{Binding}"

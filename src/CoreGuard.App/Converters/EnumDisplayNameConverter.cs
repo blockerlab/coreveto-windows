@@ -38,6 +38,9 @@ public sealed class EnumDisplayNameConverter : IValueConverter
         AppProtectionMode.SmartProtection => "Smart Protection (Recommended)",
         AppProtectionMode.StrictLockdown => "Strict Lockdown (Approved Apps Only)",
 
+        UnknownSignedAppHandling.KeepOffline => "Keep Unknown Signed Apps Offline (Recommended)",
+        UnknownSignedAppHandling.BlockCompletely => "Block All Unknown Apps Completely",
+
         NewAppGuardMode.Off => "Off (Allow Unblocked Apps Immediately)",
         NewAppGuardMode.DelayBeforeLaunch => "Quarantine & Approve New Apps (Recommended)",
         NewAppGuardMode.LockCompletely => "Block All Unknown New Apps Immediately",
@@ -111,6 +114,12 @@ public sealed class EnumDisplayNameConverter : IValueConverter
         AuditActionKind.TamperDefended => "Tamper Attempt Defended",
         AuditActionKind.TamperAttempt => "Tamper Attempt",
         AuditActionKind.UninstallAuthorized => "Uninstall Authorized",
+
+        BlockedEventKind.ProcessTerminated => "App Blocked",
+        BlockedEventKind.KeywordMatch => "Content Blocked",
+        BlockedEventKind.TamperAttempt => "Tamper Blocked",
+        BlockedEventKind.DnsBlocked => "DNS Blocked",
+        BlockedEventKind.AppNetworkBlocked => "Blocked from internet",
 
         null => string.Empty,
         _ => value.ToString() ?? string.Empty
