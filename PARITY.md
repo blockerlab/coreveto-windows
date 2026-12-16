@@ -32,7 +32,7 @@
 - [ ] **Sibling issue/PR logged** for any intentional OS divergence in the Live Parity Ledger below.
 
 ## Live Parity Ledger
-| ID | Category | Feature / Fix | Windows (`v1.2.0` → W2) | macOS (`v1.2.0` → M3) | Priority | Notes / Native Trade-off |
+| ID | Category | Feature / Fix | Windows (`v1.3.0`) | macOS (`v1.3.0`) | Priority | Notes / Native Trade-off |
 |---|---|---|---|---|---|---|
 | `SEC-01` | Integrity | 4-state sigs + anchor + cache-only revocation | Shipped | Shipped (M1) | P0 | Support Apple + MAS (`.9`) + DevID (`.13`) + pinned local signer |
 | `SEC-02` | Integrity | Browser Team/CN pinning + remove path-suffix `isProtected` | Shipped | Shipped (M1) | P0 | Enforce Team ID on normal valid path |
