@@ -405,10 +405,34 @@ public sealed record WebFilterPolicy
         return string.IsNullOrWhiteSpace(normalized) ? null : normalized;
     }
 
-    public static bool IsTrustedScannerProcess(string processName, string? executablePath, WebFilterPolicy webFilter)
+    private static readonly HashSet<string> ScannerNeverExemptBrowserTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "chrome", "msedge", "brave", "firefox", "opera", "vivaldi",
+        "arc", "zen", "waterfox", "librewolf", "iexplore", "copilot", "copilotapp"
+    };
+
+    public static bool IsTrustedScannerProcess(
+        string processName,
+        string? executablePath,
+        WebFilterPolicy webFilter,
+        bool? hasValidSignature = null,
+        bool? isMicrosoftSigned = null,
+        bool? isCanonicalNonReparsePath = null)
     {
         var token = PolicyConfiguration.CanonicalAppToken(processName);
         if (string.IsNullOrWhiteSpace(token) && string.IsNullOrWhiteSpace(executablePath))
+        {
+            return false;
+        }
+
+        // Browsers are NEVER exempted from UI Keyword Scanner or safe-app rules regardless of path or list entries.
+        if (!string.IsNullOrEmpty(token) && ScannerNeverExemptBrowserTokens.Contains(token))
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(executablePath) &&
+            executablePath.Contains("..", StringComparison.Ordinal))
         {
             return false;
         }
@@ -433,10 +457,14 @@ public sealed record WebFilterPolicy
                 (norm.StartsWith($@"{winRoot}\System32\", StringComparison.OrdinalIgnoreCase) ||
                  norm.StartsWith($@"{winRoot}\SystemApps\", StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(norm, $@"{winRoot}\explorer.exe", StringComparison.OrdinalIgnoreCase));
-            var isBrowserToken = token is "chrome" or "msedge" or "brave" or "firefox" or "opera" or "vivaldi" or "iexplore";
-            if (isSafeWin && !isBrowserToken)
+            if (isSafeWin)
             {
-                return true;
+                var sigOk = isMicrosoftSigned ?? true;
+                var pathOk = isCanonicalNonReparsePath ?? true;
+                if (sigOk && pathOk)
+                {
+                    return true;
+                }
             }
         }
 
@@ -447,10 +475,21 @@ public sealed record WebFilterPolicy
 
         var fileName = string.IsNullOrWhiteSpace(executablePath)
             ? string.Empty
-            : Path.GetFileName(executablePath.Trim());
-        var fileStem = string.IsNullOrWhiteSpace(fileName)
-            ? string.Empty
-            : Path.GetFileNameWithoutExtension(fileName);
+            : AppGroupKeyBuilder.ExtractWindowsFileName(executablePath.Trim());
+        var lastDot = fileName.LastIndexOf('.');
+        var fileStem = lastDot > 0 ? fileName[..lastDot] : fileName;
+
+        var fileToken = string.IsNullOrEmpty(fileStem) ? string.Empty : PolicyConfiguration.CanonicalAppToken(fileStem);
+        if (!string.IsNullOrEmpty(fileToken) && ScannerNeverExemptBrowserTokens.Contains(fileToken))
+        {
+            return false;
+        }
+
+        var cryptoTrustSatisfied = (hasValidSignature ?? true) && (isCanonicalNonReparsePath ?? true);
+        if (!cryptoTrustSatisfied)
+        {
+            return false;
+        }
 
         foreach (var raw in webFilter.TrustedScannerAppIdentifiers)
         {
@@ -470,8 +509,8 @@ public sealed record WebFilterPolicy
             var trustedCanon = PolicyConfiguration.CanonicalAppToken(trimmed);
             if (!string.IsNullOrEmpty(trustedCanon) &&
                 (string.Equals(token, trustedCanon, StringComparison.OrdinalIgnoreCase) ||
-                 (!string.IsNullOrEmpty(fileStem) &&
-                  string.Equals(PolicyConfiguration.CanonicalAppToken(fileStem), trustedCanon, StringComparison.OrdinalIgnoreCase))))
+                 (!string.IsNullOrEmpty(fileToken) &&
+                  string.Equals(fileToken, trustedCanon, StringComparison.OrdinalIgnoreCase))))
             {
                 return true;
             }

@@ -130,6 +130,10 @@ public sealed record ApproveInboxAppDto(
 
 public sealed record SetAppProtectionModeDto(AppProtectionMode Mode);
 
+public sealed record BackupCustomDelaysDto(
+    TimeSpan? AdminPrivilegeCustomDelay,
+    IReadOnlyDictionary<string, TimeSpan> SettingsRuleCustomDelays);
+
 public sealed record SetUnknownSignedAppBehaviorDto(UnknownSignedAppHandling Behavior);
 
 public sealed record RequestInstallWindowDto(int DurationMinutes = 15);

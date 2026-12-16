@@ -4,6 +4,7 @@ using CoreGuard.Core;
 using CoreGuard.Core.Engine;
 using CoreGuard.Core.Models;
 using CoreGuard.Core.Network;
+using CoreGuard.Core.Security;
 using CoreGuard.Core.Services;
 using Microsoft.Extensions.Logging;
 
@@ -34,6 +35,7 @@ public sealed class RemoteBlocklistSyncManager(
     private bool _hasSeededManifest;
     private bool _hasCompiledOnce;
     private long _keywordsVersion;
+    private SyncManifestState _manifestState = new();
 
     public string CacheDirectory { get; init; } = CoreGuardConstants.Paths.RemoteListsDirectory;
 
@@ -69,8 +71,8 @@ public sealed class RemoteBlocklistSyncManager(
         if (!_hasSeededManifest)
         {
             _hasSeededManifest = true;
-            var manifestSyncedAt = await TryReadManifestSyncTimeAsync(cancellationToken);
-            if (manifestSyncedAt is { } synced)
+            _manifestState = TryReadManifestState();
+            if (_manifestState.LastSyncedUtc is { } synced)
             {
                 CurrentSnapshot = CurrentSnapshot with { LastSyncedUtc = synced };
             }
@@ -85,12 +87,26 @@ public sealed class RemoteBlocklistSyncManager(
             {
                 var dohPath = Path.Combine(CacheDirectory, "doh_bypass_ips.txt");
                 var nowDisabled = DateTimeOffset.UtcNow;
+                var dohInterval = TimeSpan.FromHours(Math.Clamp(policy.AutoSyncIntervalHours, 1, 168));
+                var lastDohSync = _manifestState.DohBypassLastSyncedUtc
+                    ?? (File.Exists(dohPath) ? File.GetLastWriteTimeUtc(dohPath) : (DateTimeOffset?)null);
                 var dohDue = forceRefresh || !File.Exists(dohPath) ||
-                             (nowDisabled - File.GetLastWriteTimeUtc(dohPath)) >= TimeSpan.FromHours(Math.Clamp(policy.AutoSyncIntervalHours, 1, 168));
-                if (dohDue && (nowDisabled - _lastAttemptUtc >= FailedRetryBackoff || forceRefresh))
+                             lastDohSync is null || (nowDisabled - lastDohSync.Value) >= dohInterval;
+                if (dohDue &&
+                    !HttpRateLimitBackoff.IsRateLimited(_manifestState.RateLimitedUntilUtc, nowDisabled, out _) &&
+                    (nowDisabled - _lastAttemptUtc >= FailedRetryBackoff || forceRefresh))
                 {
                     _lastAttemptUtc = nowDisabled;
-                    await TryDownloadFeedAsync(new Uri(CoreGuardConstants.HageziDohBypassIpsUrl), dohPath, cancellationToken);
+                    if (await TryDownloadFeedAsync(new Uri(CoreGuardConstants.HageziDohBypassIpsUrl), dohPath, cancellationToken))
+                    {
+                        _manifestState = _manifestState with
+                        {
+                            RateLimitedUntilUtc = null,
+                            ConsecutiveRateLimits = 0,
+                            DohBypassLastSyncedUtc = DateTimeOffset.UtcNow
+                        };
+                        PersistManifestState();
+                    }
                 }
 
                 dohOnlyIps = await ReadDohBypassIpsAsync(dohPath, cancellationToken);
@@ -137,42 +153,40 @@ public sealed class RemoteBlocklistSyncManager(
         return CurrentSnapshot;
     }
 
-    private async Task<DateTimeOffset?> TryReadManifestSyncTimeAsync(CancellationToken cancellationToken)
+    private SyncManifestState TryReadManifestState()
     {
         try
         {
             var manifestPath = Path.Combine(CacheDirectory, "manifest.json");
-            if (!File.Exists(manifestPath))
-            {
-                return null;
-            }
-
-            using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(manifestPath, cancellationToken));
-            if (doc.RootElement.TryGetProperty("lastSyncedUtc", out var prop) &&
-                prop.TryGetDateTimeOffset(out var dt))
-            {
-                return dt;
-            }
+            return HttpRateLimitBackoff.TryLoadJson<SyncManifestState>(manifestPath) ?? new SyncManifestState();
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
             logger.LogDebug(ex, "Could not read remote-lists manifest.json.");
+            return new SyncManifestState();
         }
-
-        return null;
     }
 
-    private DateTimeOffset _rateLimitedUntilUtc = DateTimeOffset.MinValue;
+    private void PersistManifestState()
+    {
+        var manifestPath = Path.Combine(CacheDirectory, "manifest.json");
+        HttpRateLimitBackoff.TrySaveJsonAtomic(manifestPath, _manifestState);
+    }
 
     private async Task<bool> FetchEnabledFeedsAsync(RemoteBlocklistsPolicy policy, CancellationToken cancellationToken)
     {
-        if (DateTimeOffset.UtcNow < _rateLimitedUntilUtc)
+        if (HttpRateLimitBackoff.IsRateLimited(_manifestState.RateLimitedUntilUtc, DateTimeOffset.UtcNow, out var remainingWait))
         {
-            logger.LogDebug("Skipping remote feed sync while honoring HTTP 429 Retry-After until {Until:O}.", _rateLimitedUntilUtc);
+            logger.LogDebug(
+                "Skipping remote feed sync while honoring persisted HTTP 429 backoff for {Remaining} (until {Until:O}).",
+                remainingWait,
+                _manifestState.RateLimitedUntilUtc);
             return false;
         }
 
         var succeeded = 0;
+        var hitRateLimit = false;
+        var dohSynced = false;
         var first = true;
         foreach (var feed in SelectEnabledFeeds(policy))
         {
@@ -189,13 +203,14 @@ public sealed class RemoteBlocklistSyncManager(
                 succeeded++;
             }
 
-            if (DateTimeOffset.UtcNow < _rateLimitedUntilUtc)
+            if (HttpRateLimitBackoff.IsRateLimited(_manifestState.RateLimitedUntilUtc, DateTimeOffset.UtcNow, out _))
             {
+                hitRateLimit = true;
                 break;
             }
         }
 
-        if (policy.SyncHageziDohBypassIps && DateTimeOffset.UtcNow >= _rateLimitedUntilUtc)
+        if (policy.SyncHageziDohBypassIps && !hitRateLimit)
         {
             if (!first)
             {
@@ -206,21 +221,26 @@ public sealed class RemoteBlocklistSyncManager(
             if (await TryDownloadFeedAsync(new Uri(CoreGuardConstants.HageziDohBypassIpsUrl), dohPath, cancellationToken))
             {
                 succeeded++;
+                dohSynced = true;
+            }
+            else if (HttpRateLimitBackoff.IsRateLimited(_manifestState.RateLimitedUntilUtc, DateTimeOffset.UtcNow, out _))
+            {
+                hitRateLimit = true;
             }
         }
 
         if (succeeded > 0)
         {
-            try
+            var completedAt = DateTimeOffset.UtcNow;
+            _manifestState = _manifestState with
             {
-                var manifestPath = Path.Combine(CacheDirectory, "manifest.json");
-                var manifestJson = JsonSerializer.Serialize(new { lastSyncedUtc = DateTimeOffset.UtcNow, feedsSynced = succeeded });
-                await File.WriteAllTextAsync(manifestPath, manifestJson, cancellationToken);
-            }
-            catch (Exception ex)
-            {
-                logger.LogDebug(ex, "Could not write remote-lists manifest.json.");
-            }
+                LastSyncedUtc = completedAt,
+                FeedsSynced = succeeded,
+                RateLimitedUntilUtc = hitRateLimit ? _manifestState.RateLimitedUntilUtc : null,
+                ConsecutiveRateLimits = hitRateLimit ? _manifestState.ConsecutiveRateLimits : 0,
+                DohBypassLastSyncedUtc = dohSynced ? completedAt : _manifestState.DohBypassLastSyncedUtc
+            };
+            PersistManifestState();
         }
 
         return succeeded > 0;
@@ -260,16 +280,52 @@ public sealed class RemoteBlocklistSyncManager(
             using var resp = await httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             if (resp.StatusCode == HttpStatusCode.NotModified && File.Exists(destinationPath))
             {
+                var returnedEtag = resp.Headers.ETag?.ToString();
+                var returnedLastMod = resp.Content.Headers.LastModified;
+                if (!string.IsNullOrWhiteSpace(returnedEtag) || returnedLastMod is not null)
+                {
+                    try
+                    {
+                        FeedCacheMeta? existingMeta = File.Exists(metaPath)
+                            ? JsonSerializer.Deserialize<FeedCacheMeta>(await File.ReadAllTextAsync(metaPath, cancellationToken))
+                            : null;
+                        var refreshedMeta = new FeedCacheMeta(
+                            returnedEtag ?? existingMeta?.ETag,
+                            returnedLastMod ?? existingMeta?.LastModified);
+                        await File.WriteAllTextAsync(metaPath, JsonSerializer.Serialize(refreshedMeta), cancellationToken);
+                    }
+                    catch
+                    {
+                        // Metadata refresh is best-effort.
+                    }
+                }
+
                 return true;
             }
 
             if (resp.StatusCode == HttpStatusCode.TooManyRequests)
             {
-                var retryAfter = resp.Headers.RetryAfter?.Delta ?? TimeSpan.FromMinutes(10);
-                if (retryAfter < TimeSpan.FromSeconds(30)) retryAfter = TimeSpan.FromSeconds(30);
-                if (retryAfter > TimeSpan.FromHours(6)) retryAfter = TimeSpan.FromHours(6);
-                _rateLimitedUntilUtc = DateTimeOffset.UtcNow + retryAfter;
-                logger.LogWarning("Remote feed rate-limited (HTTP 429) for {Uri}; backing off for {Backoff}.", uri, retryAfter);
+                var nowUtc = DateTimeOffset.UtcNow;
+                var hint = HttpRateLimitBackoff.ParseRetryAfter(
+                    resp.Headers.RetryAfter?.Delta,
+                    resp.Headers.RetryAfter?.Date,
+                    nowUtc);
+                var (untilUtc, nextCount, appliedDelay) = HttpRateLimitBackoff.ComputeNextRateLimit(
+                    _manifestState.ConsecutiveRateLimits,
+                    hint,
+                    nowUtc);
+                _manifestState = _manifestState with
+                {
+                    RateLimitedUntilUtc = untilUtc,
+                    ConsecutiveRateLimits = nextCount
+                };
+                PersistManifestState();
+                logger.LogWarning(
+                    "Remote feed rate-limited (HTTP 429) for {Uri}; persisted backoff #{Count} for {Backoff} (until {Until:O}).",
+                    uri,
+                    nextCount,
+                    appliedDelay,
+                    untilUtc);
                 return false;
             }
 

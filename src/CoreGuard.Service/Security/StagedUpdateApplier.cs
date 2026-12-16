@@ -1,9 +1,11 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.ServiceProcess;
 using CoreGuard.Core;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 namespace CoreGuard.Service.Security;
 
@@ -17,6 +19,55 @@ public static class StagedUpdateApplier
     private const string InnoUninstallKeyPath =
         @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8E7B42A1-4D9C-4E12-9B3C-6F1C9D4A2E71}_is1";
     private const string UpdateInProgressMutexName = @"Global\CoreGuardStagedUpdateInProgress";
+    private const uint FileReadAttributes = 0x0080;
+    private const uint FileFlagBackupSemantics = 0x02000000;
+    private const uint FileFlagOpenReparsePoint = 0x00200000;
+    private const uint VolumeNameDos = 0x0;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        nint lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        nint hTemplateFile);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileTimeRaw
+    {
+        public uint dwLowDateTime;
+        public uint dwHighDateTime;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ByHandleFileInformation
+    {
+        public uint dwFileAttributes;
+        public FileTimeRaw ftCreationTime;
+        public FileTimeRaw ftLastAccessTime;
+        public FileTimeRaw ftLastWriteTime;
+        public uint dwVolumeSerialNumber;
+        public uint nFileSizeHigh;
+        public uint nFileSizeLow;
+        public uint nNumberOfLinks;
+        public uint nFileIndexHigh;
+        public uint nFileIndexLow;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandle(
+        SafeFileHandle hFile,
+        out ByHandleFileInformation lpFileInformation);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(
+        SafeFileHandle hFile,
+        [Out] char[] lpszFilePath,
+        uint cchFilePath,
+        uint dwFlags);
 
     public static int Run(string[] args)
     {
@@ -103,14 +154,65 @@ public static class StagedUpdateApplier
             Directory.CreateDirectory(backupRoot);
             ApplySystemOnlyDirectoryAcl(backupRoot);
 
+            var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            var mutexSecurity = new MutexSecurity();
+            mutexSecurity.SetOwner(systemSid);
+            mutexSecurity.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            mutexSecurity.AddAccessRule(new MutexAccessRule(systemSid, MutexRights.FullControl, AccessControlType.Allow));
+
             Mutex? updateMutex = null;
+            var mutexOwned = false;
+            FileStream? lockFileStream = null;
+            var lockFilePath = Path.Combine(updatesRoot, ".staged-update.lock");
             try
             {
-                updateMutex = new Mutex(initiallyOwned: true, UpdateInProgressMutexName, out _);
+                updateMutex = MutexAcl.Create(
+                    initiallyOwned: false,
+                    UpdateInProgressMutexName,
+                    out _,
+                    mutexSecurity);
+                var existingOwner = updateMutex.GetAccessControl().GetOwner(typeof(SecurityIdentifier));
+                if (existingOwner is not null && !existingOwner.Equals(systemSid))
+                {
+                    Log($"Warning: ignoring non-SYSTEM squatted mutex owner '{existingOwner}'; relying on SYSTEM update lock file.");
+                    updateMutex.Dispose();
+                    updateMutex = null;
+                }
+                else
+                {
+                    mutexOwned = updateMutex.WaitOne(0);
+                    if (!mutexOwned)
+                    {
+                        Log("Refused: another SYSTEM staged update is already in progress.");
+                        return 7;
+                    }
+                }
             }
-            catch
+            catch (AbandonedMutexException)
             {
-                // Best-effort cross-process watchdog suppression mutex.
+                mutexOwned = true;
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException)
+            {
+                Log($"Warning: SYSTEM mutex unavailable ({ex.Message}); relying on exclusive SYSTEM lock file.");
+                updateMutex?.Dispose();
+                updateMutex = null;
+            }
+
+            try
+            {
+                EnsureNoReparsePoint(lockFilePath);
+                lockFileStream = new FileStream(lockFilePath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (IOException)
+            {
+                Log("Refused: another SYSTEM staged update holds the exclusive update lock.");
+                if (mutexOwned)
+                {
+                    try { updateMutex?.ReleaseMutex(); } catch { }
+                }
+                updateMutex?.Dispose();
+                return 7;
             }
 
             Log($"Starting atomic staged update to v{versionArg}: '{sourceFull}' -> '{targetFull}'.");
@@ -235,8 +337,16 @@ public static class StagedUpdateApplier
                     try { if (Directory.Exists(newTempDir)) Directory.Delete(newTempDir, recursive: true); } catch { }
                 }
 
-                try { updateMutex?.ReleaseMutex(); } catch { }
+                if (mutexOwned)
+                {
+                    try { updateMutex?.ReleaseMutex(); } catch { }
+                }
                 updateMutex?.Dispose();
+                if (lockFileStream is not null)
+                {
+                    try { lockFileStream.Dispose(); } catch { }
+                    try { File.Delete(lockFilePath); } catch { }
+                }
             }
         }
         catch (Exception ex)
@@ -254,15 +364,75 @@ public static class StagedUpdateApplier
 
     public static void EnsureNoReparsePoint(string path)
     {
-        if (!Directory.Exists(path) && !File.Exists(path))
+        if (string.IsNullOrWhiteSpace(path) || path.Contains("..", StringComparison.Ordinal))
         {
-            return;
+            throw new InvalidOperationException($"Refused invalid or traversal path '{path}'.");
         }
 
-        var attrs = File.GetAttributes(path);
-        if ((attrs & FileAttributes.ReparsePoint) != 0)
+        var full = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var root = Path.GetPathRoot(full);
+        if (string.IsNullOrEmpty(root))
         {
-            throw new InvalidOperationException($"Refused reparse point / symlink at '{path}'.");
+            throw new InvalidOperationException($"Refused unrooted path '{path}'.");
+        }
+
+        var current = full;
+        var rootLen = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Length;
+        while (!string.IsNullOrEmpty(current) && current.Length > rootLen)
+        {
+            if (Directory.Exists(current) || File.Exists(current))
+            {
+                var attrs = File.GetAttributes(current);
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new InvalidOperationException($"Refused reparse point / symlink at '{current}'.");
+                }
+            }
+
+            current = Path.GetDirectoryName(current) ?? string.Empty;
+        }
+
+        if (OperatingSystem.IsWindows() && (Directory.Exists(full) || File.Exists(full)))
+        {
+            var isDir = Directory.Exists(full);
+            var flags = (isDir ? FileFlagBackupSemantics : 0) | FileFlagOpenReparsePoint;
+            using var handle = CreateFileW(
+                full,
+                FileReadAttributes,
+                7,
+                nint.Zero,
+                3,
+                flags,
+                nint.Zero);
+            if (handle.IsInvalid)
+            {
+                throw new InvalidOperationException($"Failed to verify non-reparse handle for '{full}' (Win32={Marshal.GetLastWin32Error()}).");
+            }
+
+            if (!GetFileInformationByHandle(handle, out var handleInfo) ||
+                (handleInfo.dwFileAttributes & 0x0400u) != 0)
+            {
+                throw new InvalidOperationException($"Refused reparse point / symlink handle at '{full}'.");
+            }
+
+            var buf = new char[1024];
+            var len = GetFinalPathNameByHandleW(handle, buf, (uint)buf.Length, VolumeNameDos);
+            if (len == 0 || len >= buf.Length)
+            {
+                throw new InvalidOperationException($"Failed to resolve canonical path for '{full}'.");
+            }
+
+            var finalPath = new string(buf, 0, (int)len);
+            if (finalPath.StartsWith(@"\\?\", StringComparison.Ordinal))
+            {
+                finalPath = finalPath[4..];
+            }
+
+            finalPath = finalPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (!string.Equals(finalPath, full, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException($"Refused redirected path '{full}' -> '{finalPath}'.");
+            }
         }
     }
 
@@ -276,6 +446,7 @@ public static class StagedUpdateApplier
         var info = new DirectoryInfo(path);
         var sec = info.GetAccessControl();
         var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+        sec.SetOwner(systemSid);
         sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
         foreach (FileSystemAccessRule existing in sec.GetAccessRules(true, false, typeof(SecurityIdentifier)))
         {
@@ -301,18 +472,25 @@ public static class StagedUpdateApplier
             {
                 var trimmed = imagePath.Trim().Trim('"');
                 var expectedExe = Path.Combine(targetFull, "Service", "CoreGuard.Service.exe");
-                if (string.Equals(Path.GetFullPath(trimmed), Path.GetFullPath(expectedExe), StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
+                return string.Equals(Path.GetFullPath(trimmed), Path.GetFullPath(expectedExe), StringComparison.OrdinalIgnoreCase);
             }
         }
         catch
         {
-            // Fallback below.
+            // Registry unavailable; fail closed unless contained inside Program Files.
         }
 
-        return File.Exists(Path.Combine(targetFull, "Service", "CoreGuard.Service.exe"));
+        var programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        if (string.IsNullOrWhiteSpace(programFiles))
+        {
+            return false;
+        }
+
+        var pfPrefix = Path.GetFullPath(programFiles)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        var normTarget = Path.GetFullPath(targetFull);
+        return normTarget.StartsWith(pfPrefix, StringComparison.OrdinalIgnoreCase) &&
+               File.Exists(Path.Combine(normTarget, "Service", "CoreGuard.Service.exe"));
     }
 
     private static void CopyDirectoryPreservingTargetInheritance(string sourceDir, string destDir)
@@ -383,6 +561,71 @@ public static class StagedUpdateApplier
         throw last ?? new IOException($"Failed to move '{src}' to '{dst}'.");
     }
 
+    private static bool IsSystemUpdateInProgress()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+        try
+        {
+            if (MutexAcl.TryOpenExisting(
+                    UpdateInProgressMutexName,
+                    MutexRights.ReadPermissions | MutexRights.Synchronize,
+                    out var activeUpdateMutex) &&
+                activeUpdateMutex is not null)
+            {
+                using (activeUpdateMutex)
+                {
+                    var owner = activeUpdateMutex.GetAccessControl().GetOwner(typeof(SecurityIdentifier));
+                    if (owner is not null && owner.Equals(systemSid))
+                    {
+                        try
+                        {
+                            if (!activeUpdateMutex.WaitOne(0))
+                            {
+                                return true;
+                            }
+
+                            try { activeUpdateMutex.ReleaseMutex(); } catch { }
+                        }
+                        catch (AbandonedMutexException)
+                        {
+                            try { activeUpdateMutex.ReleaseMutex(); } catch { }
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Fall through to SYSTEM-only lock file check.
+        }
+
+        var lockPath = Path.Combine(GetUpdatesRootPath(), ".staged-update.lock");
+        if (!File.Exists(lockPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            EnsureNoReparsePoint(lockPath);
+            using var probe = new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            return false;
+        }
+        catch (IOException)
+        {
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public static int EnsureServiceRunning()
     {
         if (!OperatingSystem.IsWindows())
@@ -390,9 +633,8 @@ public static class StagedUpdateApplier
             return 0;
         }
 
-        if (Mutex.TryOpenExisting(UpdateInProgressMutexName, out var activeUpdateMutex))
+        if (IsSystemUpdateInProgress())
         {
-            activeUpdateMutex.Dispose();
             return 0;
         }
 

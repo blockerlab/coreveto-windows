@@ -325,6 +325,12 @@ public static class BrowserLaunchFlagGuard
             return false;
         }
 
+        // Anti-spoofing invariant: never exempt an explicitly unsigned or tampered child helper.
+        if (proc.EffectiveSignatureStatus is SignatureVerificationStatus.Unsigned or SignatureVerificationStatus.Tampered)
+        {
+            return false;
+        }
+
         if (!string.IsNullOrWhiteSpace(proc.ExecutablePath))
         {
             var selfNorm = AppGroupKeyBuilder.NormalizePath(proc.ExecutablePath);

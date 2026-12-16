@@ -386,7 +386,7 @@ public static class ProcessPolicyEvaluator
                 MatchedRule: ProcessRuleId.Tier0OsSafetyWall);
         }
 
-        var isTrustedVmGuest = IsTrustedVmOrClipboardAgentPath(proc.ExecutablePath, canonicalTokens);
+        var isTrustedVmGuest = IsTrustedVmOrClipboardAgentPath(proc, canonicalTokens);
 
         // =========================================================================
         // TIER 1: BootHealthCircuitBreaker / 90s Boot & Logon Grace Window
@@ -2617,6 +2617,47 @@ public static class ProcessPolicyEvaluator
         // like Oracle/VMware/Broadcom outside their DriverStore or Guest Tools paths).
         return TrustedOemHardwareSignerCnPrefixes.Any(s =>
             signerCn.StartsWith(s, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static readonly string[] TrustedVmVendorMarkers =
+    [
+        "VMware", "Broadcom", "Oracle", "Parallels", "Red Hat", "RedHat", "Microsoft", "QEMU", "Spice", "VirtIO", "UTM", "OSY"
+    ];
+
+    private static bool IsTrustedVmOrClipboardAgentPath(
+        ProcessInspectionInfo proc,
+        IReadOnlySet<string> canonicalTokens)
+    {
+        if (proc.EffectiveSignatureStatus == SignatureVerificationStatus.Tampered)
+        {
+            return false;
+        }
+
+        if (proc.EffectiveSignatureStatus == SignatureVerificationStatus.Valid &&
+            (string.IsNullOrWhiteSpace(proc.AuthenticodeSigner) ||
+             !TrustedVmVendorMarkers.Any(m => proc.AuthenticodeSigner.Contains(m, StringComparison.OrdinalIgnoreCase))))
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(proc.ExecutablePath))
+        {
+            return false;
+        }
+
+        var norm = AppGroupKeyBuilder.NormalizePath(proc.ExecutablePath);
+        var isCommercialHypervisorPath =
+            IsDrivePrefix(norm, @":\Program Files\VMware\VMware Tools\") ||
+            IsDrivePrefix(norm, @":\Program Files (x86)\VMware\VMware Tools\") ||
+            IsDrivePrefix(norm, @":\Program Files\Oracle\VirtualBox Guest Additions\") ||
+            IsDrivePrefix(norm, @":\Program Files\Parallels\Parallels Tools\") ||
+            IsDrivePrefix(norm, @":\Program Files (x86)\Parallels\Parallels Tools\");
+        if (isCommercialHypervisorPath && proc.EffectiveSignatureStatus == SignatureVerificationStatus.Unsigned)
+        {
+            return false;
+        }
+
+        return IsTrustedVmOrClipboardAgentPath(proc.ExecutablePath, canonicalTokens);
     }
 
     private static bool IsTrustedVmOrClipboardAgentPath(

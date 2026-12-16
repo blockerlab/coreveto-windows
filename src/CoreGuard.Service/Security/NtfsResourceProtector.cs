@@ -22,7 +22,27 @@ public sealed class NtfsResourceProtector(
 {
     private const uint FileReadAttributes = 0x0080;
     private const uint FileFlagBackupSemantics = 0x02000000;
+    private const uint FileFlagOpenReparsePoint = 0x00200000;
     private const uint VolumeNameDos = 0x0;
+    private const uint TokenAdjustPrivileges = 0x0020;
+    private const uint TokenQuery = 0x0008;
+    private const uint SePrivilegeEnabled = 0x00000002;
+    private const int MaxChildResetEntries = 10_000;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Luid
+    {
+        public uint LowPart;
+        public int HighPart;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TokenPrivileges
+    {
+        public uint PrivilegeCount;
+        public Luid Luid;
+        public uint Attributes;
+    }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateFileW(
@@ -34,12 +54,65 @@ public sealed class NtfsResourceProtector(
         uint dwFlagsAndAttributes,
         nint hTemplateFile);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileTimeRaw
+    {
+        public uint dwLowDateTime;
+        public uint dwHighDateTime;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ByHandleFileInformation
+    {
+        public uint dwFileAttributes;
+        public FileTimeRaw ftCreationTime;
+        public FileTimeRaw ftLastAccessTime;
+        public FileTimeRaw ftLastWriteTime;
+        public uint dwVolumeSerialNumber;
+        public uint nFileSizeHigh;
+        public uint nFileSizeLow;
+        public uint nNumberOfLinks;
+        public uint nFileIndexHigh;
+        public uint nFileIndexLow;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandle(
+        SafeFileHandle hFile,
+        out ByHandleFileInformation lpFileInformation);
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern uint GetFinalPathNameByHandleW(
         SafeFileHandle hFile,
         [Out] char[] lpszFilePath,
         uint cchFilePath,
         uint dwFlags);
+
+    [DllImport("kernel32.dll")]
+    private static extern nint GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(nint hObject);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenProcessToken(nint processHandle, uint desiredAccess, out nint tokenHandle);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool LookupPrivilegeValueW(string? lpSystemName, string lpName, out Luid lpLuid);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AdjustTokenPrivileges(
+        nint tokenHandle,
+        [MarshalAs(UnmanagedType.Bool)] bool disableAllPrivileges,
+        ref TokenPrivileges newState,
+        uint bufferLength,
+        nint previousState,
+        nint returnLength);
     private const string ManagedStatePath = @"SOFTWARE\CoreGuard\ManagedState";
     private const string ProtectedFoldersValueName = "ProtectedFolders";
     private const string ProtectedExecutablesValueName = "ProtectedExecutables";
@@ -48,8 +121,10 @@ public sealed class NtfsResourceProtector(
     private readonly Dictionary<string, (FolderProtectionMode Mode, DateTimeOffset AppliedAtUtc)> _appliedFolderModes = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTimeOffset> _appliedExecutableLocks = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _trackedProtectedApps = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, SecurityIdentifier> _originalOwners = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _lastTamperEventUtc = new(StringComparer.OrdinalIgnoreCase);
     private bool _hasLoadedPersisted;
+    private bool _privilegesEnabled;
 
     public void Reconcile(
         ResourceProtectionPolicy policy,
@@ -66,8 +141,22 @@ public sealed class NtfsResourceProtector(
         // Automatically clear NTFS protection rules for any folder removed from ProtectedFolders.
         foreach (var removed in _trackedProtectedFolders.Where(p => !currentFolderPaths.Contains(p)).ToList())
         {
-            var cleared = !Directory.Exists(removed) || TryClearFolderDenyRules(removed);
-            if (cleared)
+            if (!Directory.Exists(removed))
+            {
+                _trackedProtectedFolders.Remove(removed);
+                _appliedFolderModes.Remove(removed);
+                continue;
+            }
+
+            if (!IsSafeNonReparseTarget(removed, isDirectory: true, out var canonicalRemoved))
+            {
+                logger.LogWarning("Refused NTFS folder restore on unsafe or reparse target {Path}.", removed);
+                _trackedProtectedFolders.Remove(removed);
+                _appliedFolderModes.Remove(removed);
+                continue;
+            }
+
+            if (TryClearFolderDenyRules(canonicalRemoved))
             {
                 _trackedProtectedFolders.Remove(removed);
                 _appliedFolderModes.Remove(removed);
@@ -120,8 +209,22 @@ public sealed class NtfsResourceProtector(
 
         foreach (var removedApp in _trackedProtectedApps.Where(p => !currentAppPaths.Contains(p)).ToList())
         {
-            var cleared = !File.Exists(removedApp) || TryClearFileDenyRules(removedApp);
-            if (cleared)
+            if (!File.Exists(removedApp))
+            {
+                _trackedProtectedApps.Remove(removedApp);
+                _appliedExecutableLocks.Remove(removedApp);
+                continue;
+            }
+
+            if (!IsSafeNonReparseTarget(removedApp, isDirectory: false, out var canonicalRemovedApp))
+            {
+                logger.LogWarning("Refused NTFS executable restore on unsafe or reparse target {Path}.", removedApp);
+                _trackedProtectedApps.Remove(removedApp);
+                _appliedExecutableLocks.Remove(removedApp);
+                continue;
+            }
+
+            if (TryClearFileDenyRules(canonicalRemovedApp))
             {
                 _trackedProtectedApps.Remove(removedApp);
                 _appliedExecutableLocks.Remove(removedApp);
@@ -318,15 +421,50 @@ public sealed class NtfsResourceProtector(
         }
     }
 
+    private static bool IsSafeProtectableExecutablePath(string rawPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath) || rawPath.Contains("..", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        try
+        {
+            var full = Path.GetFullPath(rawPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (full.Length < 4 || !char.IsAsciiLetter(full[0]) || full[1] != ':' || full[2] != '\\')
+            {
+                return false;
+            }
+
+            var windowsRoot = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            if (!string.IsNullOrWhiteSpace(windowsRoot) &&
+                full.StartsWith(windowsRoot.TrimEnd('\\') + @"\", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            return !full.Contains(@"\CoreGuard\", StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static bool IsSafeNonReparseTarget(string rawPath, bool isDirectory, out string canonicalPath)
     {
         canonicalPath = rawPath;
-        if (string.IsNullOrWhiteSpace(rawPath))
+        if (string.IsNullOrWhiteSpace(rawPath) || rawPath.Contains("..", StringComparison.Ordinal))
         {
             return false;
         }
 
         if (isDirectory && !ResourceProtectionPolicy.IsSafeProtectableFolderPath(rawPath))
+        {
+            return false;
+        }
+
+        if (!isDirectory && !IsSafeProtectableExecutablePath(rawPath))
         {
             return false;
         }
@@ -358,35 +496,58 @@ public sealed class NtfsResourceProtector(
 
             if (OperatingSystem.IsWindows())
             {
+                // Open with FILE_FLAG_OPEN_REPARSE_POINT first so a race to a reparse target fails immediately.
+                var flags = (isDirectory ? FileFlagBackupSemantics : 0) | FileFlagOpenReparsePoint;
                 using var handle = CreateFileW(
                     full,
                     FileReadAttributes,
                     7, // FILE_SHARE_READ | WRITE | DELETE
                     nint.Zero,
                     3, // OPEN_EXISTING
-                    isDirectory ? FileFlagBackupSemantics : 0,
+                    flags,
                     nint.Zero);
-                if (!handle.IsInvalid)
+                if (handle.IsInvalid)
                 {
-                    var buf = new char[1024];
-                    var len = GetFinalPathNameByHandleW(handle, buf, (uint)buf.Length, VolumeNameDos);
-                    if (len > 0 && len < buf.Length)
-                    {
-                        var finalPath = new string(buf, 0, (int)len);
-                        if (finalPath.StartsWith(@"\\?\", StringComparison.Ordinal))
-                        {
-                            finalPath = finalPath[4..];
-                        }
-
-                        if (isDirectory && !ResourceProtectionPolicy.IsSafeProtectableFolderPath(finalPath))
-                        {
-                            return false;
-                        }
-
-                        canonicalPath = finalPath;
-                        return true;
-                    }
+                    return false;
                 }
+
+                if (!GetFileInformationByHandle(handle, out var handleInfo) ||
+                    (handleInfo.dwFileAttributes & 0x0400u) != 0)
+                {
+                    return false;
+                }
+
+                var buf = new char[1024];
+                var len = GetFinalPathNameByHandleW(handle, buf, (uint)buf.Length, VolumeNameDos);
+                if (len == 0 || len >= buf.Length)
+                {
+                    return false;
+                }
+
+                var finalPath = new string(buf, 0, (int)len);
+                if (finalPath.StartsWith(@"\\?\", StringComparison.Ordinal))
+                {
+                    finalPath = finalPath[4..];
+                }
+
+                finalPath = finalPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (!string.Equals(finalPath, full, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                if (isDirectory && !ResourceProtectionPolicy.IsSafeProtectableFolderPath(finalPath))
+                {
+                    return false;
+                }
+
+                if (!isDirectory && !IsSafeProtectableExecutablePath(finalPath))
+                {
+                    return false;
+                }
+
+                canonicalPath = finalPath;
+                return true;
             }
 
             canonicalPath = full;
@@ -398,18 +559,85 @@ public sealed class NtfsResourceProtector(
         }
     }
 
+    private void TryEnableTakeOwnershipAndRestorePrivileges()
+    {
+        if (_privilegesEnabled || !OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        nint token = nint.Zero;
+        try
+        {
+            if (!OpenProcessToken(GetCurrentProcess(), TokenAdjustPrivileges | TokenQuery, out token) || token == nint.Zero)
+            {
+                return;
+            }
+
+            var okTakeOwnership = EnablePrivilege(token, "SeTakeOwnershipPrivilege");
+            var okRestore = EnablePrivilege(token, "SeRestorePrivilege");
+            _privilegesEnabled = okTakeOwnership && okRestore;
+        }
+        catch
+        {
+            // Best effort when not running as LocalSystem.
+        }
+        finally
+        {
+            if (token != nint.Zero)
+            {
+                CloseHandle(token);
+            }
+        }
+    }
+
+    private static bool EnablePrivilege(nint token, string privilegeName)
+    {
+        if (!LookupPrivilegeValueW(null, privilegeName, out var luid))
+        {
+            return false;
+        }
+
+        var tp = new TokenPrivileges
+        {
+            PrivilegeCount = 1,
+            Luid = luid,
+            Attributes = SePrivilegeEnabled
+        };
+        if (!AdjustTokenPrivileges(token, disableAllPrivileges: false, ref tp, 0, nint.Zero, nint.Zero))
+        {
+            return false;
+        }
+
+        return Marshal.GetLastWin32Error() == 0;
+    }
+
     private void TryApplyFolderProtection(string folderPath, FolderProtectionMode mode)
     {
         try
         {
-            var dirInfo = new DirectoryInfo(folderPath);
+            if (!IsSafeNonReparseTarget(folderPath, isDirectory: true, out var canonicalFolder))
+            {
+                return;
+            }
+
+            TryEnableTakeOwnershipAndRestorePrivileges();
+            var dirInfo = new DirectoryInfo(canonicalFolder);
             var acl = dirInfo.GetAccessControl();
             var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
             var usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
             var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
 
+            if (acl.GetOwner(typeof(SecurityIdentifier)) is SecurityIdentifier existingOwner &&
+                !existingOwner.Equals(systemSid) &&
+                !_originalOwners.ContainsKey(canonicalFolder))
+            {
+                _originalOwners[canonicalFolder] = existingOwner;
+            }
+
             RemoveExistingDenyRules(acl, usersSid);
             RemoveExistingDenyRules(acl, adminsSid);
+            acl.SetOwner(systemSid);
             acl.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
             foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
             {
@@ -458,6 +686,7 @@ public sealed class NtfsResourceProtector(
             }
 
             dirInfo.SetAccessControl(acl);
+            ResetNonReparseChildrenToInherit(canonicalFolder, systemSid, restoreOwner: null);
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException or PrivilegeNotHeldException)
         {
@@ -473,10 +702,27 @@ public sealed class NtfsResourceProtector(
     {
         try
         {
-            var dirInfo = new DirectoryInfo(folderPath);
+            if (!IsSafeNonReparseTarget(folderPath, isDirectory: true, out var canonicalFolder))
+            {
+                return false;
+            }
+
+            TryEnableTakeOwnershipAndRestorePrivileges();
+            var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            var restoreOwner = _originalOwners.TryGetValue(canonicalFolder, out var trackedOwner)
+                ? trackedOwner
+                : adminsSid;
+
+            var dirInfo = new DirectoryInfo(canonicalFolder);
             var acl = dirInfo.GetAccessControl();
+            if (acl.GetOwner(typeof(SecurityIdentifier)) is SecurityIdentifier curOwner && curOwner.Equals(systemSid))
+            {
+                acl.SetOwner(restoreOwner);
+            }
+
             RemoveExistingDenyRules(acl, new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null));
-            RemoveExistingDenyRules(acl, new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
+            RemoveExistingDenyRules(acl, adminsSid);
             acl.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
             foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
             {
@@ -484,6 +730,8 @@ public sealed class NtfsResourceProtector(
             }
 
             dirInfo.SetAccessControl(acl);
+            ResetNonReparseChildrenToInherit(canonicalFolder, systemSid, restoreOwner);
+            _originalOwners.Remove(canonicalFolder);
             return true;
         }
         catch (Exception ex)
@@ -493,18 +741,129 @@ public sealed class NtfsResourceProtector(
         }
     }
 
+    private void ResetNonReparseChildrenToInherit(string rootFolder, SecurityIdentifier systemSid, SecurityIdentifier? restoreOwner)
+    {
+        var queue = new Queue<string>();
+        queue.Enqueue(rootFolder);
+        var processed = 0;
+
+        while (queue.Count > 0 && processed < MaxChildResetEntries)
+        {
+            var dir = queue.Dequeue();
+            IEnumerable<string> children;
+            try
+            {
+                children = Directory.EnumerateFileSystemEntries(dir);
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (var child in children)
+            {
+                if (processed >= MaxChildResetEntries)
+                {
+                    break;
+                }
+
+                try
+                {
+                    var attrs = File.GetAttributes(child);
+                    if ((attrs & FileAttributes.ReparsePoint) != 0)
+                    {
+                        continue;
+                    }
+
+                    processed++;
+                    if ((attrs & FileAttributes.Directory) != 0)
+                    {
+                        var childDir = new DirectoryInfo(child);
+                        var childAcl = childDir.GetAccessControl();
+                        if (restoreOwner is null)
+                        {
+                            childAcl.SetOwner(systemSid);
+                            childAcl.SetAccessRuleProtection(isProtected: false, preserveInheritance: false);
+                        }
+                        else
+                        {
+                            if (childAcl.GetOwner(typeof(SecurityIdentifier)) is SecurityIdentifier co && co.Equals(systemSid))
+                            {
+                                childAcl.SetOwner(restoreOwner);
+                            }
+
+                            childAcl.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
+                        }
+
+                        foreach (FileSystemAccessRule rule in childAcl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+                        {
+                            childAcl.RemoveAccessRule(rule);
+                        }
+
+                        childDir.SetAccessControl(childAcl);
+                        queue.Enqueue(child);
+                    }
+                    else
+                    {
+                        var childFile = new FileInfo(child);
+                        var childAcl = childFile.GetAccessControl();
+                        if (restoreOwner is null)
+                        {
+                            childAcl.SetOwner(systemSid);
+                            childAcl.SetAccessRuleProtection(isProtected: false, preserveInheritance: false);
+                        }
+                        else
+                        {
+                            if (childAcl.GetOwner(typeof(SecurityIdentifier)) is SecurityIdentifier co && co.Equals(systemSid))
+                            {
+                                childAcl.SetOwner(restoreOwner);
+                            }
+
+                            childAcl.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
+                        }
+
+                        foreach (FileSystemAccessRule rule in childAcl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+                        {
+                            childAcl.RemoveAccessRule(rule);
+                        }
+
+                        childFile.SetAccessControl(childAcl);
+                    }
+                }
+                catch
+                {
+                    // Skip individual locked/inaccessible child entries without aborting the folder lock.
+                }
+            }
+        }
+    }
+
     private void TryApplyExecutableProtection(string executablePath)
     {
         try
         {
-            var fileInfo = new FileInfo(executablePath);
+            if (!IsSafeNonReparseTarget(executablePath, isDirectory: false, out var canonicalExe))
+            {
+                return;
+            }
+
+            TryEnableTakeOwnershipAndRestorePrivileges();
+            var fileInfo = new FileInfo(canonicalExe);
             var acl = fileInfo.GetAccessControl();
             var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
             var usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
             var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
 
+            if (acl.GetOwner(typeof(SecurityIdentifier)) is SecurityIdentifier existingOwner &&
+                !existingOwner.Equals(systemSid) &&
+                !_originalOwners.ContainsKey(canonicalExe))
+            {
+                _originalOwners[canonicalExe] = existingOwner;
+            }
+
             RemoveExistingDenyRules(acl, usersSid);
             RemoveExistingDenyRules(acl, adminsSid);
+            acl.SetOwner(systemSid);
             acl.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
             foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
             {
@@ -531,10 +890,27 @@ public sealed class NtfsResourceProtector(
     {
         try
         {
-            var fileInfo = new FileInfo(executablePath);
+            if (!IsSafeNonReparseTarget(executablePath, isDirectory: false, out var canonicalExe))
+            {
+                return false;
+            }
+
+            TryEnableTakeOwnershipAndRestorePrivileges();
+            var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            var restoreOwner = _originalOwners.TryGetValue(canonicalExe, out var trackedOwner)
+                ? trackedOwner
+                : adminsSid;
+
+            var fileInfo = new FileInfo(canonicalExe);
             var acl = fileInfo.GetAccessControl();
+            if (acl.GetOwner(typeof(SecurityIdentifier)) is SecurityIdentifier curOwner && curOwner.Equals(systemSid))
+            {
+                acl.SetOwner(restoreOwner);
+            }
+
             RemoveExistingDenyRules(acl, new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null));
-            RemoveExistingDenyRules(acl, new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
+            RemoveExistingDenyRules(acl, adminsSid);
             acl.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
             foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, false, typeof(SecurityIdentifier)))
             {
@@ -542,6 +918,7 @@ public sealed class NtfsResourceProtector(
             }
 
             fileInfo.SetAccessControl(acl);
+            _originalOwners.Remove(canonicalExe);
             return true;
         }
         catch (Exception ex)

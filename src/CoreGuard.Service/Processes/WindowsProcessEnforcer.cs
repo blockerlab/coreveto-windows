@@ -68,9 +68,17 @@ public sealed class WindowsProcessEnforcer(
         string? CommandLine,
         string? CurrentDirectory);
 
+    private readonly record struct Sha256CacheKey(
+        uint VolumeSerial,
+        ulong FileId,
+        long FileUsn,
+        string? FallbackPath,
+        long FallbackWriteTicks,
+        long Length);
+
     private static readonly ConcurrentDictionary<int, byte> ServiceOwnedChildPids = new();
     private static readonly ConcurrentDictionary<(string Path, DateTime LastWriteUtc), CachedVersionInfo> VersionInfoCache = new();
-    private static readonly ConcurrentDictionary<(string Path, DateTime LastWriteUtc, long Length), string> Sha256Cache = new();
+    private static readonly ConcurrentDictionary<Sha256CacheKey, string> Sha256Cache = new();
     private const long MaxHashableFileBytes = 250L * 1024 * 1024;
     private const int ErrorAccessDenied = 5;
     private const int ErrorSharingViolation = 32;
@@ -297,8 +305,8 @@ public sealed class WindowsProcessEnforcer(
                 PolicyConfiguration.IsProtectedFromBlocking(procToken))
             {
                 // Only skip bounded suspend for Tier 0 protected tokens when their image path is genuinely in an
-                // authentic protected OS / CoreGuard / Defender location — never for malware named svchost.exe in Downloads!
-                if (string.IsNullOrWhiteSpace(rawImagePath) || IsAuthenticTier0PathForSuspendSkip(rawImagePath))
+                // authentic protected OS / CoreGuard / Defender location — never for malware named svchost.exe or empty paths!
+                if (!string.IsNullOrWhiteSpace(rawImagePath) && IsAuthenticTier0PathForSuspendSkip(rawImagePath))
                 {
                     return new BoundedProcessSuspendGuard(null, null);
                 }
@@ -1617,6 +1625,18 @@ public sealed class WindowsProcessEnforcer(
     private static bool IsAuthenticTier0PathForSuspendSkip(string rawImagePath)
     {
         var norm = AppGroupKeyBuilder.NormalizePath(rawImagePath);
+        try
+        {
+            if (File.Exists(norm) && (File.GetAttributes(norm) & FileAttributes.ReparsePoint) != 0)
+            {
+                return false;
+            }
+        }
+        catch
+        {
+            return false;
+        }
+
         if (ProcessPolicyEvaluator.IsWindowsSystemExecutablePath(norm))
         {
             return true;
@@ -1670,7 +1690,10 @@ public sealed class WindowsProcessEnforcer(
                 return null;
             }
 
-            var key = (exePath, lastWriteUtc, length);
+            var ntfsId = NtfsFileIdentityHelper.TryGetFileIdentity(ioPath);
+            var key = ntfsId is { HasUsn: true } id
+                ? new Sha256CacheKey(id.VolumeSerial, id.FileId, id.FileUsn, null, 0, length)
+                : new Sha256CacheKey(0, 0, 0, exePath, lastWriteUtc.Ticks, length);
             if (Sha256Cache.TryGetValue(key, out var cached))
             {
                 return cached;

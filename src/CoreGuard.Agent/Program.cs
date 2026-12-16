@@ -348,15 +348,13 @@ internal static class Program
                         policy.WebFilter.KeywordScope == KeywordBlockingScope.BrowsersAndWindowContent;
                     var fg = scanner.CaptureForegroundWindow(
                         includeFocusedText,
-                        shouldSkipUia: (name, exePath) =>
-                            PolicyConfiguration.IsProtectedFromBlocking(name) ||
-                            WebFilterPolicy.IsTrustedScannerProcess(name, exePath, policy.WebFilter),
+                        shouldSkipUia: (pid, name, exePath) =>
+                            scanner.TrustVerifier.IsScannerExemptProcess(pid, name, exePath, policy.WebFilter),
                         scanBrowserAddressBar: true,
                         includeFocusedTextForBrowsers: policy.WebFilter.ScanTypedTextFields);
 
                     if (fg is not null &&
-                        !PolicyConfiguration.IsProtectedFromBlocking(fg.ProcessName) &&
-                        !WebFilterPolicy.IsTrustedScannerProcess(fg.ProcessName, fg.ExecutablePath, policy.WebFilter))
+                        !scanner.TrustVerifier.IsScannerExemptProcess(fg.ProcessId, fg.ProcessName, fg.ExecutablePath, policy.WebFilter))
                     {
                         var isBrowser = ComUiAutomationScanner.BrowserProcessNames.Contains(fg.ProcessName);
                         if (policy.WebFilter.KeywordScope != KeywordBlockingScope.BrowsersOnly || isBrowser)

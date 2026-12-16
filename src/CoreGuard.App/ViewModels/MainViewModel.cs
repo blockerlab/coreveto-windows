@@ -469,7 +469,11 @@ public sealed record StarterSetupSelection(
     bool EnableBrowserHardening = true,
     bool EnableHostsAndImmutability = true,
     bool EnableSafeModeAndTimeSync = true,
-    bool EnableServicePermissionsLock = true);
+    bool EnableServicePermissionsLock = true,
+    QuickSetupDelayPreset DelayPreset = QuickSetupDelayPreset.BalancedRecommended,
+    AppProtectionMode ProtectionMode = AppProtectionMode.SmartProtection,
+    YouTubeRestrictionMode YouTubeMode = YouTubeRestrictionMode.Moderate,
+    bool EnableOsTamperLocks = false);
 
 public sealed partial class MainViewModel : ObservableObject
 {
@@ -549,6 +553,14 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     public event Action<BlockedEventRecord, BlockNotificationMode>? NewBlockedEventToast;
+    public event Action<TrayFlyoutSummary>? TraySummaryUpdated;
+    public event Action<TrayTransitionAlert>? TrayTransitionAlertRaised;
+
+    private ServiceStatusSnapshot? _latestServiceStatus;
+    private TrayLockAlertSnapshot? _lastTrayAlertSnapshot;
+
+    public TrayFlyoutSummary CurrentTraySummary { get; private set; } =
+        TrayFlyoutSummaryBuilder.Build(null, null, DateTimeOffset.UtcNow);
 
     public Func<string, string, bool>? ConfirmAction { get; set; }
 
@@ -1855,6 +1867,9 @@ public sealed partial class MainViewModel : ObservableObject
                 status.LastUpdateCheckUtc,
                 status.UpdateState,
                 status.UpdateStatusMessage);
+
+            _latestServiceStatus = status;
+            UpdateTraySummaryAndAlerts(status);
         }
         catch (Exception ex)
         {
@@ -1871,6 +1886,45 @@ public sealed partial class MainViewModel : ObservableObject
         DnsStatusText = "Unknown (Offline)";
         AgentStatusText = "Unknown (Offline)";
         CommitmentLockStatusText = "Service Offline";
+        _latestServiceStatus = null;
+        UpdateTraySummaryAndAlerts(null);
+    }
+
+    private void UpdateTraySummaryAndAlerts(ServiceStatusSnapshot? status)
+    {
+        var nowUtc = DateTimeOffset.UtcNow;
+        var summary = TrayFlyoutSummaryBuilder.Build(status, status is null ? null : _localPolicy, nowUtc);
+        CurrentTraySummary = summary;
+
+        if (status is not null)
+        {
+            var ab = _localPolicy.Configuration.AppBlocker;
+            var currentAlertState = new TrayLockAlertSnapshot(
+                IsConnected: status.ServiceHealthy,
+                BootCircuitBreakerTripped: status.BootCircuitBreakerTripped,
+                BootCircuitBreakerReason: status.BootCircuitBreakerReason,
+                IsCommitmentLocked: ab.IsLocked(nowUtc) || (status.LockedUntil is { } lu && lu > nowUtc),
+                FocusModeEnabled: ab.FocusModeEnabled,
+                IsInstallWindowActive: summary.IsInstallWindowActive,
+                ReadyToConfirmCount: summary.ReadyToConfirmCount);
+
+            if (_lastTrayAlertSnapshot is not null &&
+                _localPolicy.Configuration.BlockNotificationMode != BlockNotificationMode.Off)
+            {
+                foreach (var alert in TrayLockAlertDetector.DetectTransitionAlerts(_lastTrayAlertSnapshot, currentAlertState))
+                {
+                    TrayTransitionAlertRaised?.Invoke(alert);
+                }
+            }
+
+            _lastTrayAlertSnapshot = currentAlertState;
+        }
+        else if (_lastTrayAlertSnapshot is not null)
+        {
+            _lastTrayAlertSnapshot = _lastTrayAlertSnapshot with { IsConnected = false };
+        }
+
+        TraySummaryUpdated?.Invoke(summary);
     }
 
     private static string FormatRemaining(TimeSpan ts)
@@ -2322,7 +2376,9 @@ public sealed partial class MainViewModel : ObservableObject
             !selection.EnableBrowserHardening &&
             !selection.EnableHostsAndImmutability &&
             !selection.EnableSafeModeAndTimeSync &&
-            !selection.EnableServicePermissionsLock)
+            !selection.EnableServicePermissionsLock &&
+            selection.ProtectionMode == AppProtectionMode.Off &&
+            !selection.EnableOsTamperLocks)
         {
             SetFeedback("Select at least one protection layer in the Setup Wizard to apply.", "Warning");
             return;
@@ -2339,7 +2395,19 @@ public sealed partial class MainViewModel : ObservableObject
             var curBh = cur.BrowserHardening;
             var curShields = cur.Shields;
 
+            var curCooldown = _localPolicy.Cooldown;
             var commands = new List<(IpcCommandType Command, object Payload)>();
+            var (stdDelay, critDelay, _) = QuickSetupPresetCatalog.ResolveDelays(selection.DelayPreset);
+            if (curCooldown.StandardDelay != stdDelay || curCooldown.CriticalMinimumDelay != critDelay)
+            {
+                commands.Add((IpcCommandType.SetCooldownSettings, new CooldownSettings
+                {
+                    StandardDelay = stdDelay,
+                    CriticalMinimumDelay = critDelay,
+                    PermitDirectTightening = true
+                }));
+            }
+
             if (selection.EnableDns || selection.EnableRemoteLists)
             {
                 if (selection.EnableDns)
@@ -2373,21 +2441,22 @@ public sealed partial class MainViewModel : ObservableObject
                 }));
             }
 
-            if (selection.EnableBrowserHardening)
+            if (selection.EnableBrowserHardening || selection.YouTubeMode != curBh.YouTubeMode)
             {
                 commands.Add((IpcCommandType.SetBrowserHardening, curBh with
                 {
-                    ManagedBrowsersEnabled = true,
-                    DisableIncognito = true,
-                    DisableGuestAndProfileCreation = true,
-                    DisableDeveloperTools = true,
-                    BlockInternalBrowserEscapeRoutes = true,
+                    ManagedBrowsersEnabled = selection.EnableBrowserHardening || curBh.ManagedBrowsersEnabled,
+                    DisableIncognito = selection.EnableBrowserHardening || curBh.DisableIncognito,
+                    DisableGuestAndProfileCreation = selection.EnableBrowserHardening || curBh.DisableGuestAndProfileCreation,
+                    DisableDeveloperTools = selection.EnableBrowserHardening || curBh.DisableDeveloperTools,
+                    BlockInternalBrowserEscapeRoutes = selection.EnableBrowserHardening || curBh.BlockInternalBrowserEscapeRoutes,
                     ForceBrowserDoH = curBh.ForceBrowserDoH,
-                    LockSafeSearchUrlParameters = true,
+                    LockSafeSearchUrlParameters = selection.EnableBrowserHardening || curBh.LockSafeSearchUrlParameters,
                     ProtectForcedExtensionSettingsOnDisk = selection.EnableHostsAndImmutability || curBh.ProtectForcedExtensionSettingsOnDisk,
-                    ForcedExtensions = curBh.ForcedExtensions
-                        .Append("uBlock Origin Lite")
-                        .ToHashSet(StringComparer.OrdinalIgnoreCase)
+                    YouTubeMode = selection.YouTubeMode,
+                    ForcedExtensions = selection.EnableBrowserHardening
+                        ? curBh.ForcedExtensions.Append("uBlock Origin Lite").ToHashSet(StringComparer.OrdinalIgnoreCase)
+                        : curBh.ForcedExtensions
                 }));
             }
 
@@ -2409,6 +2478,22 @@ public sealed partial class MainViewModel : ObservableObject
                     BlockUsbBootAndDiskToolsWhenLocked: curShields.BlockUsbBootAndDiskToolsWhenLocked,
                     BlockRemovableUsbStorageWhenLocked: curShields.BlockRemovableUsbStorageWhenLocked,
                     ProtectRecoveryAndBootEntryWhenLocked: selection.EnableSafeModeAndTimeSync || curShields.ProtectRecoveryAndBootEntryWhenLocked)));
+            }
+
+            if (selection.EnableOsTamperLocks)
+            {
+                commands.Add((IpcCommandType.SetOsTamperLocks, curShields.OsTamperLocks with
+                {
+                    DisableTaskManager = true,
+                    DisableRegistryTools = true,
+                    HideRunDialog = true
+                }));
+            }
+
+            if (selection.ProtectionMode != AppProtectionMode.Off &&
+                selection.ProtectionMode != cur.AppBlocker.EffectiveProtectionMode)
+            {
+                commands.Add((IpcCommandType.SetAppProtectionMode, new SetAppProtectionModeDto(selection.ProtectionMode)));
             }
 
             foreach (var (cmd, payload) in commands)
@@ -2638,6 +2723,32 @@ public sealed partial class MainViewModel : ObservableObject
             PermitDirectTightening = PermitDirectTightening
         };
         return await SendMutationAsync(IpcCommandType.SetCooldownSettings, settings, cancellationToken);
+    }
+
+    public Task ConfirmPendingChangeByIdAsync(Guid changeId, CancellationToken cancellationToken = default) =>
+        SendMutationAsync(IpcCommandType.ConfirmPendingChange, changeId, cancellationToken);
+
+    public Task EnableFocusModeNowAsync(CancellationToken cancellationToken = default)
+    {
+        var curAb = _localPolicy.Configuration.AppBlocker;
+        var nextUnsignedMode = curAb.EffectiveUnsignedGuardMode;
+        var nextNewAppMode = curAb.EffectiveNewAppGuardEnforcementMode;
+        var nextNewAppGuard = nextNewAppMode == GuardEnforcementMode.Off
+            ? NewAppGuardMode.Off
+            : (curAb.NewAppGuard == NewAppGuardMode.Off ? NewAppGuardMode.DelayBeforeLaunch : curAb.NewAppGuard);
+
+        var dto = new AppBlockerUpdateDto(
+            NewAppGuard: nextNewAppGuard,
+            AlwaysBlockedAppIdentifiers: curAb.AlwaysBlockedAppIdentifiers.ToList(),
+            BlockedAppIdentifiers: curAb.BlockedAppIdentifiers.ToList(),
+            ApprovedAppIdentifiers: curAb.ApprovedAppIdentifiers.ToList(),
+            FocusModeEnabled: true,
+            BlockUnsignedOrTamperedApps: nextUnsignedMode != GuardEnforcementMode.Off,
+            UnsignedGuardMode: nextUnsignedMode,
+            UnsignedScope: curAb.UnsignedScope,
+            NewAppGuardEnforcementMode: nextNewAppMode,
+            LearningWindowPreset: curAb.LearningWindowPreset);
+        return SendMutationAsync(IpcCommandType.SetAppBlocker, dto, cancellationToken);
     }
 
     public void UpdateSelectedPendingChanges(IEnumerable<PendingChangeDisplayItem> items)

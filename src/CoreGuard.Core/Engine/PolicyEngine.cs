@@ -1375,13 +1375,57 @@ public sealed class PolicyEngine
         var normalizedPath = executablePath.Trim().Replace('/', '\\');
         if (string.IsNullOrWhiteSpace(normalizedPath) ||
             normalizedPath.Length < 4 ||
+            !char.IsAsciiLetter(normalizedPath[0]) ||
             normalizedPath[1] != ':' ||
-            normalizedPath[2] != '\\')
+            normalizedPath[2] != '\\' ||
+            normalizedPath.Contains("..", StringComparison.Ordinal) ||
+            !normalizedPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
         {
-            throw new ArgumentException($"Executable path must be a rooted Windows path: {executablePath}", nameof(executablePath));
+            throw new ArgumentException($"Executable path must be a canonical rooted .exe path: {executablePath}", nameof(executablePath));
+        }
+
+        if (normalizedPath.Contains(@"\Temp\", StringComparison.OrdinalIgnoreCase) ||
+            normalizedPath.Contains(@"\Downloads\", StringComparison.OrdinalIgnoreCase) ||
+            normalizedPath.Contains(@"\AppData\Local\Temp\", StringComparison.OrdinalIgnoreCase) ||
+            normalizedPath.Contains(@"\INetCache\", StringComparison.OrdinalIgnoreCase) ||
+            normalizedPath.Contains(@"\Windows\", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException($"Unsafe system or transient executable path cannot be protected: {executablePath}", nameof(executablePath));
         }
 
         var id = normalizedPath.ToLowerInvariant();
+        var fileName = AppGroupKeyBuilder.ExtractWindowsFileName(normalizedPath);
+        var lastDot = fileName.LastIndexOf('.');
+        var fileStem = lastDot > 0 ? fileName[..lastDot] : fileName;
+        var fileToken = PolicyConfiguration.CanonicalAppToken(fileStem);
+        var activeBlocked = new HashSet<string>(
+            Configuration.AppBlocker.AlwaysBlockedAppIdentifiers
+                .Concat(Configuration.AppBlocker.BlockedAppIdentifiers)
+                .Concat(Configuration.BrowserHardening.BlockedBrowserNames),
+            StringComparer.OrdinalIgnoreCase);
+        var isExplicitlyBlocked = activeBlocked.Any(b =>
+        {
+            var trimmed = b.Trim();
+            if (string.IsNullOrEmpty(trimmed))
+            {
+                return false;
+            }
+
+            if (string.Equals(trimmed, normalizedPath, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(trimmed, fileName, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(trimmed, fileStem, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            var blockedToken = PolicyConfiguration.CanonicalAppToken(trimmed);
+            return !string.IsNullOrEmpty(fileToken) &&
+                   string.Equals(blockedToken, fileToken, StringComparison.OrdinalIgnoreCase);
+        });
+        if (isExplicitlyBlocked)
+        {
+            throw new InvalidOperationException($"Actively blocked executable '{normalizedPath}' cannot be added to Protected Apps.");
+        }
         var existing = Configuration.ResourceProtection.ProtectedApps.FirstOrDefault(
             a => string.Equals(a.Id, id, StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(a.ExecutablePath, normalizedPath, StringComparison.OrdinalIgnoreCase));
@@ -2860,7 +2904,9 @@ public sealed class PolicyEngine
             return new ChangeSubmissionResult(true, null, "Temporary Standard-User Demotion enabled.");
         }
 
-        var minDelay = Configuration.Shields.AdminPrivilegeCustomDelay;
+        var minDelay = Configuration.Shields.AdminPrivilegeCustomDelay is { } adminDelay
+            ? CooldownSettings.Clamp(adminDelay)
+            : (TimeSpan?)null;
         return QueuePending(
             "shields.demoteAdmin",
             enabled ? "Enable Temporary Standard-User Demotion" : "Disable Temporary Standard-User Demotion",
@@ -2966,13 +3012,16 @@ public sealed class PolicyEngine
         }
 
         var clamped = Math.Clamp(durationMinutes, 5, 120);
+        var minDelay = Configuration.Shields.AdminPrivilegeCustomDelay is { } adminDelay
+            ? CooldownSettings.Clamp(adminDelay)
+            : (TimeSpan?)null;
         return QueuePending(
             "shields.tempAdminWindow",
             $"Grant {clamped}-minute temporary Administrator window",
             PolicyChangeSeverity.Critical,
             JsonSerializer.Serialize(clamped, PolicyEngineJson.Options),
             now,
-            Configuration.Shields.AdminPrivilegeCustomDelay,
+            minDelay,
             autoApplyWhenReady: true);
     }
 
@@ -3373,10 +3422,21 @@ public sealed class PolicyEngine
 
         if (incomingDns.WfpPortBlockEnabled != currentDns.WfpPortBlockEnabled)
         {
-            if (incomingDns.WfpPortBlockEnabled || !Configuration.HasActiveRestrictions)
+            if ((incomingDns.WfpPortBlockEnabled && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
             {
                 Configuration = Configuration with { Dns = Configuration.Dns with { WfpPortBlockEnabled = incomingDns.WfpPortBlockEnabled } };
                 applied++;
+            }
+            else
+            {
+                Track(QueuePending(
+                    "backup.dns.wfpPortBlock",
+                    incomingDns.WfpPortBlockEnabled
+                        ? "Enable WFP DNS/QUIC port block from backup import"
+                        : "Disable WFP DNS/QUIC port block from backup import",
+                    PolicyChangeSeverity.Critical,
+                    JsonSerializer.Serialize(incomingDns.WfpPortBlockEnabled, PolicyEngineJson.Options),
+                    now));
             }
         }
 
@@ -3440,8 +3500,20 @@ public sealed class PolicyEngine
             };
             if (tightenedRemote != curRemote)
             {
-                Configuration = Configuration with { RemoteLists = tightenedRemote };
-                applied++;
+                if (Cooldown.PermitDirectTightening || !Configuration.HasActiveRestrictions)
+                {
+                    Configuration = Configuration with { RemoteLists = tightenedRemote };
+                    applied++;
+                }
+                else if (!remoteLoosened)
+                {
+                    Track(QueuePending(
+                        "backup.remoteLists",
+                        "Update remote blocklist feed settings from backup import",
+                        PolicyChangeSeverity.Standard,
+                        JsonSerializer.Serialize(tightenedRemote, PolicyEngineJson.Options),
+                        now));
+                }
             }
         }
 
@@ -3459,12 +3531,20 @@ public sealed class PolicyEngine
                 SyncUnmanagedProxyBrowsers = incRemote.SyncUnmanagedProxyBrowsers,
                 SyncHageziDohBypassIps = incRemote.SyncHageziDohBypassIps
             };
-            Track(QueuePending(
-                "backup.remoteLists",
-                "Relax remote blocklist feed settings from backup import",
-                PolicyChangeSeverity.Critical,
-                JsonSerializer.Serialize(targetRemote, PolicyEngineJson.Options),
-                now));
+            if (!Configuration.HasActiveRestrictions)
+            {
+                Configuration = Configuration with { RemoteLists = targetRemote };
+                applied++;
+            }
+            else
+            {
+                Track(QueuePending(
+                    "backup.remoteLists",
+                    "Relax remote blocklist feed settings from backup import",
+                    PolicyChangeSeverity.Critical,
+                    JsonSerializer.Serialize(targetRemote, PolicyEngineJson.Options),
+                    now));
+            }
         }
 
         if (incomingCfg.Shields.DemoteAdminWhileLocked != Configuration.Shields.DemoteAdminWhileLocked)
@@ -3473,19 +3553,31 @@ public sealed class PolicyEngine
         }
 
         // Preserve existing per-domain import behavior for WebFilter.BlockedDomains while also
-        // importing remaining WebFilter settings when changed.
+        // honoring PermitDirectTightening and HasActiveRestrictions.
         var addedDomains = incomingCfg.WebFilter.BlockedDomains
             .Where(d => !Configuration.WebFilter.BlockedDomains.Contains(d))
             .ToList();
         if (addedDomains.Count > 0)
         {
-            var merged = new HashSet<string>(Configuration.WebFilter.BlockedDomains, StringComparer.OrdinalIgnoreCase);
-            merged.UnionWith(addedDomains);
-            Configuration = Configuration with
+            if (Cooldown.PermitDirectTightening || !Configuration.HasActiveRestrictions)
             {
-                WebFilter = Configuration.WebFilter with { BlockedDomains = merged }
-            };
-            applied++;
+                var merged = new HashSet<string>(Configuration.WebFilter.BlockedDomains, StringComparer.OrdinalIgnoreCase);
+                merged.UnionWith(addedDomains);
+                Configuration = Configuration with
+                {
+                    WebFilter = Configuration.WebFilter with { BlockedDomains = merged }
+                };
+                applied++;
+            }
+            else
+            {
+                Track(QueuePending(
+                    "backup.webFilter.addDomains",
+                    $"Add {addedDomains.Count} blocked domain(s) from backup import",
+                    PolicyChangeSeverity.Standard,
+                    JsonSerializer.Serialize(addedDomains, PolicyEngineJson.Options),
+                    now));
+            }
         }
 
         var removedDomains = Configuration.WebFilter.BlockedDomains
@@ -3493,12 +3585,25 @@ public sealed class PolicyEngine
             .ToList();
         if (removedDomains.Count > 0)
         {
-            Track(QueuePending(
-                "backup.webFilter.removeDomains",
-                $"Remove {removedDomains.Count} blocked domain(s) from backup import",
-                PolicyChangeSeverity.Critical,
-                JsonSerializer.Serialize(removedDomains, PolicyEngineJson.Options),
-                now));
+            if (!Configuration.HasActiveRestrictions)
+            {
+                var remaining = new HashSet<string>(Configuration.WebFilter.BlockedDomains, StringComparer.OrdinalIgnoreCase);
+                remaining.ExceptWith(removedDomains);
+                Configuration = Configuration with
+                {
+                    WebFilter = Configuration.WebFilter with { BlockedDomains = remaining }
+                };
+                applied++;
+            }
+            else
+            {
+                Track(QueuePending(
+                    "backup.webFilter.removeDomains",
+                    $"Remove {removedDomains.Count} blocked domain(s) from backup import",
+                    PolicyChangeSeverity.Critical,
+                    JsonSerializer.Serialize(removedDomains, PolicyEngineJson.Options),
+                    now));
+            }
         }
 
         var incomingWfNoDomains = incomingCfg.WebFilter with
@@ -3517,6 +3622,25 @@ public sealed class PolicyEngine
 
         var incomingAb = incomingCfg.AppBlocker;
         var curAb = Configuration.AppBlocker;
+
+        foreach (var existingWs in curAb.DeveloperWorkspaces.ToList())
+        {
+            if (!incomingAb.DeveloperWorkspaces.Any(w => string.Equals(w.FolderPath, existingWs.FolderPath, StringComparison.OrdinalIgnoreCase)) &&
+                RemoveDeveloperWorkspace(existingWs.FolderPath, now))
+            {
+                applied++;
+            }
+        }
+
+        foreach (var incomingWs in incomingAb.DeveloperWorkspaces)
+        {
+            if (AppGroupKeyBuilder.IsSafeDeveloperWorkspacePath(incomingWs.FolderPath) &&
+                !Configuration.AppBlocker.DeveloperWorkspaces.Any(w => string.Equals(w.FolderPath, incomingWs.FolderPath, StringComparison.OrdinalIgnoreCase)))
+            {
+                Track(AddDeveloperWorkspace(incomingWs.FolderPath, incomingWs.DisplayName, now));
+            }
+        }
+
         if (incomingAb.NewAppGuard != curAb.NewAppGuard ||
             incomingAb.FocusModeEnabled != curAb.FocusModeEnabled ||
             incomingAb.BlockUnsignedOrTamperedApps != curAb.BlockUnsignedOrTamperedApps ||
@@ -3529,6 +3653,29 @@ public sealed class PolicyEngine
             !incomingAb.ApprovedAppIdentifiers.SetEquals(curAb.ApprovedAppIdentifiers) ||
             !incomingAb.AppTrustRules.SequenceEqual(curAb.AppTrustRules))
         {
+            // When tightening into LockCompletely from an unenforced New-App Guard state, stage incoming AppTrustRules
+            // first so trusted baseline/inbox entries survive before the LockCompletely gate closes.
+            if (incomingAb.NewAppGuard == NewAppGuardMode.LockCompletely &&
+                curAb.NewAppGuard != NewAppGuardMode.LockCompletely &&
+                curAb.EffectiveNewAppGuardEnforcementMode != GuardEnforcementMode.Enforce &&
+                !incomingAb.AppTrustRules.SequenceEqual(curAb.AppTrustRules))
+            {
+                Track(SetAppBlocker(
+                    new Ipc.AppBlockerUpdateDto(
+                        curAb.NewAppGuard,
+                        [.. incomingAb.AlwaysBlockedAppIdentifiers],
+                        [.. incomingAb.BlockedAppIdentifiers],
+                        [.. incomingAb.ApprovedAppIdentifiers],
+                        incomingAb.FocusModeEnabled,
+                        incomingAb.BlockUnsignedOrTamperedApps,
+                        incomingAb.EffectiveUnsignedGuardMode,
+                        incomingAb.UnsignedScope,
+                        curAb.EffectiveNewAppGuardEnforcementMode,
+                        incomingAb.LearningWindowPreset,
+                        incomingAb.AppTrustRules.ToList()),
+                    now));
+            }
+
             Track(SetAppBlocker(
                 new Ipc.AppBlockerUpdateDto(
                     incomingAb.NewAppGuard,
@@ -3543,6 +3690,12 @@ public sealed class PolicyEngine
                     incomingAb.LearningWindowPreset,
                     incomingAb.AppTrustRules.ToList()),
                 now));
+        }
+
+        if (incomingAb.ProtectionMode is { } targetProtectionMode &&
+            targetProtectionMode != Configuration.AppBlocker.ProtectionMode)
+        {
+            Track(SetAppProtectionMode(targetProtectionMode, now));
         }
 
         if (incomingAb.DailySchedule != curAb.DailySchedule)
@@ -3599,30 +3752,51 @@ public sealed class PolicyEngine
                 now));
         }
 
-        if (inSh.AdminPrivilegeCustomDelay is { } inAdminDelay &&
-            (Configuration.Shields.AdminPrivilegeCustomDelay is null || inAdminDelay > Configuration.Shields.AdminPrivilegeCustomDelay))
+        var clampedAdminDelay = inSh.AdminPrivilegeCustomDelay is { } rawAdminDelay
+            ? CooldownSettings.Clamp(rawAdminDelay)
+            : (TimeSpan?)null;
+        var nextAdminDelay = Configuration.Shields.AdminPrivilegeCustomDelay;
+        if (clampedAdminDelay is { } inAdminDelay &&
+            (nextAdminDelay is null || inAdminDelay > CooldownSettings.Clamp(nextAdminDelay.Value)))
         {
-            Configuration = Configuration with
-            {
-                Shields = Configuration.Shields with { AdminPrivilegeCustomDelay = inAdminDelay }
-            };
+            nextAdminDelay = inAdminDelay;
         }
 
-        if (inSh.SettingsRuleCustomDelays.Count > 0)
+        var mergedDelays = new Dictionary<string, TimeSpan>(Configuration.Shields.SettingsRuleCustomDelays, StringComparer.OrdinalIgnoreCase);
+        var settingsDelaysChanged = false;
+        foreach (var (k, v) in inSh.SettingsRuleCustomDelays)
         {
-            var mergedDelays = new Dictionary<string, TimeSpan>(Configuration.Shields.SettingsRuleCustomDelays, StringComparer.OrdinalIgnoreCase);
-            foreach (var (k, v) in inSh.SettingsRuleCustomDelays)
+            var clampedV = CooldownSettings.Clamp(v);
+            if (!mergedDelays.TryGetValue(k, out var existingDelay) || clampedV > CooldownSettings.Clamp(existingDelay))
             {
-                if (!mergedDelays.TryGetValue(k, out var existingDelay) || v > existingDelay)
-                {
-                    mergedDelays[k] = v;
-                }
+                mergedDelays[k] = clampedV;
+                settingsDelaysChanged = true;
             }
+        }
 
-            Configuration = Configuration with
+        if (nextAdminDelay != Configuration.Shields.AdminPrivilegeCustomDelay || settingsDelaysChanged)
+        {
+            if (Cooldown.PermitDirectTightening || !Configuration.HasActiveRestrictions)
             {
-                Shields = Configuration.Shields with { SettingsRuleCustomDelays = mergedDelays }
-            };
+                Configuration = Configuration with
+                {
+                    Shields = Configuration.Shields with
+                    {
+                        AdminPrivilegeCustomDelay = nextAdminDelay,
+                        SettingsRuleCustomDelays = mergedDelays
+                    }
+                };
+                applied++;
+            }
+            else
+            {
+                Track(QueuePending(
+                    "backup.shields.customDelays",
+                    "Apply custom cooldown delays from backup import",
+                    PolicyChangeSeverity.Standard,
+                    JsonSerializer.Serialize(new Ipc.BackupCustomDelaysDto(nextAdminDelay, mergedDelays), PolicyEngineJson.Options),
+                    now));
+            }
         }
 
         if (inSh.OsTamperLocks != curSh.OsTamperLocks)
@@ -4654,6 +4828,23 @@ public sealed class PolicyEngine
                 }
                 break;
 
+            case "backup.dns.wfpPortBlock":
+                var targetWfpBlock = JsonSerializer.Deserialize<bool>(pending.PayloadJson, PolicyEngineJson.Options);
+                Configuration = Configuration with { Dns = Configuration.Dns with { WfpPortBlockEnabled = targetWfpBlock } };
+                break;
+
+            case "backup.webFilter.addDomains":
+                if (JsonSerializer.Deserialize<List<string>>(pending.PayloadJson, PolicyEngineJson.Options) is { } toAdd)
+                {
+                    var expanded = new HashSet<string>(Configuration.WebFilter.BlockedDomains, StringComparer.OrdinalIgnoreCase);
+                    expanded.UnionWith(toAdd);
+                    Configuration = Configuration with
+                    {
+                        WebFilter = Configuration.WebFilter with { BlockedDomains = expanded }
+                    };
+                }
+                break;
+
             case "backup.webFilter.removeDomains":
                 if (JsonSerializer.Deserialize<List<string>>(pending.PayloadJson, PolicyEngineJson.Options) is { } toRemove)
                 {
@@ -4662,6 +4853,25 @@ public sealed class PolicyEngine
                     Configuration = Configuration with
                     {
                         WebFilter = Configuration.WebFilter with { BlockedDomains = remaining }
+                    };
+                }
+                break;
+
+            case "backup.shields.customDelays":
+                if (JsonSerializer.Deserialize<Ipc.BackupCustomDelaysDto>(pending.PayloadJson, PolicyEngineJson.Options) is { } customDelays)
+                {
+                    Configuration = Configuration with
+                    {
+                        Shields = Configuration.Shields with
+                        {
+                            AdminPrivilegeCustomDelay = customDelays.AdminPrivilegeCustomDelay is { } cd
+                                ? CooldownSettings.Clamp(cd)
+                                : null,
+                            SettingsRuleCustomDelays = customDelays.SettingsRuleCustomDelays.ToDictionary(
+                                kv => kv.Key,
+                                kv => CooldownSettings.Clamp(kv.Value),
+                                StringComparer.OrdinalIgnoreCase)
+                        }
                     };
                 }
                 break;
@@ -5257,9 +5467,15 @@ public sealed class PolicyEngine
             BlockedSettingsItems = sh.BlockedSettingsItems is null
                 ? new HashSet<string>(ShieldProtectionPolicy.DefaultBlockedSettingsItems, StringComparer.OrdinalIgnoreCase)
                 : ToIgnoreCaseSet(sh.BlockedSettingsItems),
+            AdminPrivilegeCustomDelay = sh.AdminPrivilegeCustomDelay is { } rawAdminDelayNorm
+                ? CooldownSettings.Clamp(rawAdminDelayNorm)
+                : null,
             SettingsRuleCustomDelays = sh.SettingsRuleCustomDelays is null
                 ? new Dictionary<string, TimeSpan>(StringComparer.OrdinalIgnoreCase)
-                : new Dictionary<string, TimeSpan>(sh.SettingsRuleCustomDelays, StringComparer.OrdinalIgnoreCase)
+                : sh.SettingsRuleCustomDelays.ToDictionary(
+                    kv => kv.Key,
+                    kv => CooldownSettings.Clamp(kv.Value),
+                    StringComparer.OrdinalIgnoreCase)
         };
 
         var rp = cfg.ResourceProtection ?? new ResourceProtectionPolicy();

@@ -55,18 +55,14 @@ public sealed class ComUiAutomationScanner
         ["chrome", "msedge", "brave", "firefox", "opera", "vivaldi", "arc", "zen", "waterfox", "librewolf", "copilot", "copilotapp"],
         StringComparer.OrdinalIgnoreCase);
 
-    private static readonly HashSet<string> ElementGuardExemptTokens = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "coreguard", "coreguardapp", "coreguardservice", "coreguardagent",
-        "explorer", "shellhost", "lockapp", "logonui", "credentialuibroker",
-        "textinputhost", "searchhost", "startmenuexperiencehost", "shellexperiencehost"
-    };
+    private readonly AgentProcessTrustVerifier _trustVerifier = new();
+    internal AgentProcessTrustVerifier TrustVerifier => _trustVerifier;
 
     [ThreadStatic]
     private static IUIAutomation? t_automation;
 
     private readonly ConcurrentDictionary<int, (string Name, string? FullPath, long TickMs)> _processNameCache = new();
-    private readonly ConcurrentDictionary<nint, (string Name, string? FullPath, long TickMs)> _appFrameCache = new();
+    private readonly ConcurrentDictionary<nint, (int ChildPid, string Name, string? FullPath, long TickMs)> _appFrameCache = new();
     private readonly ConcurrentDictionary<nint, CachedLockedWindowSnapshot> _lockedWindowCache = new();
     private readonly ConcurrentDictionary<nint, (IReadOnlyList<LockedControlHitBox> Boxes, long UpdatedTickMs)> _hoverHitCache = new();
 
@@ -209,15 +205,14 @@ public sealed class ComUiAutomationScanner
         return null;
     }
 
-    private static bool IsElementGuardExempt(string? processName)
+    private bool IsElementGuardExempt(int pid, string? processName, string? executablePath = null)
     {
         if (string.IsNullOrWhiteSpace(processName) || IsSettingsHostProcess(processName))
         {
             return false;
         }
 
-        var token = PolicyConfiguration.CanonicalAppToken(processName);
-        return !string.IsNullOrEmpty(token) && ElementGuardExemptTokens.Contains(token);
+        return _trustVerifier.IsAuthenticElementGuardExempt(pid, processName, executablePath);
     }
 
     private static bool IsCustomMonitoredOrPairedWebView(string processName, IReadOnlySet<string>? customMonitoredProcesses)
@@ -259,7 +254,7 @@ public sealed class ComUiAutomationScanner
 
     public unsafe ForegroundWindowSnapshot? CaptureForegroundWindow(
         bool includeFocusedText = true,
-        Func<string, string?, bool>? shouldSkipUia = null,
+        Func<int, string, string?, bool>? shouldSkipUia = null,
         bool scanBrowserAddressBar = false,
         bool includeFocusedTextForBrowsers = true)
     {
@@ -277,10 +272,12 @@ public sealed class ComUiAutomationScanner
         }
 
         var title = ReadWindowTitle(hwnd);
-        var (processName, exePath) = ResolveProcessIdentity((int)pid);
+        var effectivePid = (int)pid;
+        var (processName, exePath) = ResolveProcessIdentity(effectivePid);
         if (string.Equals(processName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase) &&
             ResolveHostedUwpChildProcess(hwnd) is { } hosted)
         {
+            effectivePid = hosted.ChildPid;
             processName = hosted.Name;
             exePath = hosted.FullPath;
         }
@@ -290,7 +287,7 @@ public sealed class ComUiAutomationScanner
         string? addressBarUrl = null;
         var shouldReadFocused = includeFocusedText || (includeFocusedTextForBrowsers && isBrowser);
 
-        if ((shouldReadFocused || (scanBrowserAddressBar && isBrowser)) && shouldSkipUia?.Invoke(processName, exePath) != true)
+        if ((shouldReadFocused || (scanBrowserAddressBar && isBrowser)) && shouldSkipUia?.Invoke(effectivePid, processName, exePath) != true)
         {
             IUIAutomationElement? focused = null;
             try
@@ -330,7 +327,7 @@ public sealed class ComUiAutomationScanner
             }
         }
 
-        return new ForegroundWindowSnapshot((nint)hwnd.Value, (int)pid, processName, title, focusedText, exePath, addressBarUrl);
+        return new ForegroundWindowSnapshot((nint)hwnd.Value, effectivePid, processName, title, focusedText, exePath, addressBarUrl);
     }
 
     private static string? TryReadBrowserAddressBar(IUIAutomation uia, HWND hwnd)
@@ -481,17 +478,21 @@ public sealed class ComUiAutomationScanner
             return false;
         }
 
-        processName = ResolveProcessName((int)pid);
+        var effectivePid = (int)pid;
+        var (resolvedProcName, resolvedExePath) = ResolveProcessIdentity(effectivePid);
+        processName = resolvedProcName;
         windowTitle = ReadWindowTitle(hwnd);
 
         if (string.Equals(processName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase) &&
             ResolveHostedUwpChildProcess(hwnd) is { } hosted &&
             !string.IsNullOrEmpty(hosted.Name))
         {
+            effectivePid = hosted.ChildPid;
             processName = hosted.Name;
+            resolvedExePath = hosted.FullPath;
         }
 
-        if (IsElementGuardExempt(processName))
+        if (IsElementGuardExempt(effectivePid, processName, resolvedExePath))
         {
             return false;
         }
@@ -507,14 +508,15 @@ public sealed class ComUiAutomationScanner
         return true;
     }
 
-    private unsafe (string Name, string? FullPath)? ResolveHostedUwpChildProcess(HWND frameHwnd)
+    private unsafe (int ChildPid, string Name, string? FullPath)? ResolveHostedUwpChildProcess(HWND frameHwnd)
     {
         var now = Environment.TickCount64;
         if (_appFrameCache.TryGetValue((nint)frameHwnd.Value, out var cached) && now - cached.TickMs < 5_000)
         {
-            return string.IsNullOrEmpty(cached.Name) ? null : (cached.Name, cached.FullPath);
+            return string.IsNullOrEmpty(cached.Name) ? null : (cached.ChildPid, cached.Name, cached.FullPath);
         }
 
+        int resolvedChildPid = 0;
         string resolvedName = string.Empty;
         string? resolvedPath = null;
         var visited = 0;
@@ -533,6 +535,7 @@ public sealed class ComUiAutomationScanner
                 if (!string.IsNullOrEmpty(name) &&
                     !string.Equals(name, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase))
                 {
+                    resolvedChildPid = (int)childPid;
                     resolvedName = name;
                     resolvedPath = fullPath;
                     return false;
@@ -547,8 +550,8 @@ public sealed class ComUiAutomationScanner
             _appFrameCache.Clear();
         }
 
-        _appFrameCache[(nint)frameHwnd.Value] = (resolvedName, resolvedPath, now);
-        return string.IsNullOrEmpty(resolvedName) ? null : (resolvedName, resolvedPath);
+        _appFrameCache[(nint)frameHwnd.Value] = (resolvedChildPid, resolvedName, resolvedPath, now);
+        return string.IsNullOrEmpty(resolvedName) ? null : (resolvedChildPid, resolvedName, resolvedPath);
     }
 
     public unsafe SettingsUiElementInfo? InspectFocusedSettingsElement(string processName, string windowTitle)
@@ -774,11 +777,7 @@ public sealed class ComUiAutomationScanner
         PInvoke.GetWindowThreadProcessId(new HWND(hwndValue), &pid);
         if (pid != 0)
         {
-            var procName = ResolveProcessName((int)pid);
-            if (PolicyConfiguration.IsProtectedFromBlocking(procName))
-            {
-                return true;
-            }
+            return _trustVerifier.IsAuthenticProtectedWindowOwner((int)pid);
         }
 
         return false;
@@ -882,10 +881,7 @@ public sealed class ComUiAutomationScanner
             return null;
         }
 
-        if (IsElementGuardExempt(procName))
-        {
-            return null;
-        }
+        // TryResolveSettingsWindow already rejects cryptographically unverified ElementGuardExempt windows.
 
         // Immediate window-level TrapClose check (closes on open/focus, no click needed).
         var pageDecision = SettingsGuardRules.EvaluateUiInteraction(

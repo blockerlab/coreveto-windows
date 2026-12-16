@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
+using CoreGuard.Core.Processes;
+using CoreGuard.Service.Security;
 using CoreGuard.Service.Storage;
 using Microsoft.Extensions.Logging;
 using Windows.Win32;
@@ -17,11 +19,13 @@ namespace CoreGuard.Service.Workers;
 /// </summary>
 public sealed class SessionAgentWatchdog(
     StateStore stateStore,
+    AuthenticodeVerifier authenticodeVerifier,
     ILogger<SessionAgentWatchdog> logger)
 {
     private const uint NoActiveSession = 0xFFFFFFFF;
     private static readonly TimeSpan RestartThrottle = TimeSpan.FromSeconds(30);
     private readonly ConcurrentDictionary<uint, DateTimeOffset> _lastLaunchAttemptBySession = new();
+    private readonly object _launchGate = new();
 
     private enum WtsConnectStateClass
     {
@@ -63,41 +67,90 @@ public sealed class SessionAgentWatchdog(
             return;
         }
 
-        var agentExePath = ResolveAgentExecutablePath();
-        if (agentExePath is null)
+        lock (_launchGate)
         {
-            logger.LogDebug("CoreGuard.Agent.exe not found alongside CoreGuard.Service; skipping Session 1+ launch.");
-            return;
-        }
-
-        try
-        {
-            var sessions = EnumerateActiveUserSessionIds();
-            foreach (var sessionId in sessions)
+            var agentExePath = ResolveAgentExecutablePath();
+            if (agentExePath is null)
             {
-                if (stateStore.IsAgentConnectedForSession(sessionId, nowUtc))
-                {
-                    continue;
-                }
+                logger.LogDebug("CoreGuard.Agent.exe not found alongside CoreGuard.Service; skipping Session 1+ launch.");
+                return;
+            }
 
-                if (_lastLaunchAttemptBySession.TryGetValue(sessionId, out var lastAttempt) &&
-                    nowUtc - lastAttempt < RestartThrottle)
-                {
-                    continue;
-                }
+            if (!IsVerifiedAgentExecutable(agentExePath))
+            {
+                return;
+            }
 
-                _lastLaunchAttemptBySession[sessionId] = nowUtc;
-                LaunchAgentInSession(sessionId, agentExePath);
+            try
+            {
+                var sessions = EnumerateActiveUserSessionIds();
+                foreach (var sessionId in sessions)
+                {
+                    if (stateStore.IsAgentConnectedForSession(sessionId, nowUtc))
+                    {
+                        continue;
+                    }
+
+                    if (_lastLaunchAttemptBySession.TryGetValue(sessionId, out var lastAttempt) &&
+                        nowUtc - lastAttempt < RestartThrottle)
+                    {
+                        continue;
+                    }
+
+                    _lastLaunchAttemptBySession[sessionId] = nowUtc;
+                    LaunchAgentInSession(sessionId, agentExePath);
+                }
+            }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or PlatformNotSupportedException)
+            {
+                logger.LogDebug(ex, "WTS session launch unavailable on non-Windows host.");
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Failed to respawn CoreGuard.Agent in interactive user session.");
             }
         }
-        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or PlatformNotSupportedException)
+    }
+
+    private bool IsVerifiedAgentExecutable(string agentExePath)
+    {
+        try
         {
-            logger.LogDebug(ex, "WTS session launch unavailable on non-Windows host.");
+            StagedUpdateApplier.EnsureNoReparsePoint(agentExePath);
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "Failed to respawn CoreGuard.Agent in interactive user session.");
+            logger.LogWarning(ex, "Refused launching CoreGuard.Agent from unsafe/reparse path '{Path}'.", agentExePath);
+            return false;
         }
+
+        var agentSig = authenticodeVerifier.VerifyFile(agentExePath);
+        if (agentSig.Status == SignatureVerificationStatus.Tampered)
+        {
+            logger.LogWarning("Refused launching tampered CoreGuard.Agent at '{Path}'.", agentExePath);
+            return false;
+        }
+
+        var servicePath = Environment.ProcessPath;
+        if (!string.IsNullOrWhiteSpace(servicePath) && File.Exists(servicePath))
+        {
+            var serviceSig = authenticodeVerifier.VerifyFile(servicePath);
+            if (serviceSig.IsValidSignature)
+            {
+                if (!agentSig.IsValidSignature ||
+                    !string.Equals(agentSig.ThumbprintSha1, serviceSig.ThumbprintSha1, StringComparison.OrdinalIgnoreCase))
+                {
+                    logger.LogWarning(
+                        "Refused launching CoreGuard.Agent at '{Path}': signer thumbprint '{AgentThumb}' does not match CoreGuard.Service '{SvcThumb}'.",
+                        agentExePath,
+                        agentSig.ThumbprintSha1 ?? "<none>",
+                        serviceSig.ThumbprintSha1 ?? "<none>");
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     private static List<uint> EnumerateActiveUserSessionIds()

@@ -424,10 +424,14 @@ public static class BrowserPolicyPayloadBuilder
         var wf = config.WebFilter;
         var policies = new Dictionary<string, object>(StringComparer.Ordinal);
 
+        var lockedPrefs = new Dictionary<string, object>(StringComparer.Ordinal);
+        void SetLockedPref(string name, object val) =>
+            lockedPrefs[name] = new { Value = val, Status = "locked" };
+
         // Enforce DNSOverHTTPS regardless of ManagedBrowsersEnabled so Firefox honors CoreGuard DNS Lock or DoH template.
         if (config.Dns.Enabled)
         {
-            policies["DNSOverHTTPS"] = new { Enabled = false, Locked = true };
+            policies["DNSOverHTTPS"] = new { Enabled = false, Locked = true, Fallback = false };
         }
         else if (bh.ForceBrowserDoH && !string.IsNullOrWhiteSpace(config.Dns.Provider.ServerUrl))
         {
@@ -438,6 +442,13 @@ public static class BrowserPolicyPayloadBuilder
                 Locked = true,
                 Fallback = false
             };
+        }
+
+        if (config.Dns.BlockQuicAndDohBypassIps || config.Dns.Enabled)
+        {
+            SetLockedPref("network.http.http3.enable", false);
+            SetLockedPref("network.dns.echconfig.enabled", false);
+            SetLockedPref("network.dns.http3_echconfig.enabled", false);
         }
 
         // Decision Q5: Firefox Proxy policy ("system" by default, tightened to "none" when Block VPNs & Proxies is on).
@@ -464,7 +475,13 @@ public static class BrowserPolicyPayloadBuilder
             {
                 policies["BlockAboutConfig"] = true;
                 policies["BlockAboutProfiles"] = true;
+                policies["BlockAboutSupport"] = true;
                 policies["BlockAboutAddons"] = bh.BlockUnapprovedExtensions;
+            }
+
+            if (bh.DisableGuestAndProfileCreation)
+            {
+                policies["DisableFirefoxAccounts"] = true;
             }
 
             if (bh.BlockUnapprovedExtensions || bh.BlockInternalBrowserEscapeRoutes)
@@ -482,9 +499,52 @@ public static class BrowserPolicyPayloadBuilder
             if (bh.DisableHistoryDeletion)
             {
                 policies["DisableForgetButton"] = true;
+                policies["SanitizeOnShutdown"] = false;
+                SetLockedPref("places.history.enabled", true);
+                SetLockedPref("privacy.sanitize.sanitizeOnShutdown", false);
+                SetLockedPref("privacy.clearOnShutdown.history", false);
+                SetLockedPref("privacy.clearOnShutdown_v2.browsingHistoryAndDownloads", false);
+            }
+
+            if (bh.TextOnlyNoImagesMode)
+            {
+                SetLockedPref("permissions.default.image", 2);
             }
 
             var blockPatterns = new List<string>();
+            if (wf.SafeSearchEnforced && bh.LockSafeSearchUrlParameters)
+            {
+                foreach (var pattern in SearchEngineCatalog.SafeSearchBypassUrlPatterns)
+                {
+                    if (pattern.Contains("://", StringComparison.Ordinal))
+                    {
+                        blockPatterns.Add(pattern);
+                    }
+                }
+            }
+
+            if (bh.BlockInstallerDownloads)
+            {
+                foreach (var pattern in InstallerBlockPatterns)
+                {
+                    blockPatterns.Add(pattern);
+                }
+            }
+
+            if (wf.BlockedKeywords.Count > 0)
+            {
+                foreach (var rawKw in wf.BlockedKeywords.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+                {
+                    var trimmed = rawKw.Trim().ToLowerInvariant();
+                    if (trimmed.Length < 3 || trimmed.Any(ch => !char.IsLetterOrDigit(ch) && ch is not ('-' or '_')))
+                    {
+                        continue;
+                    }
+
+                    blockPatterns.Add($"*://*/*{trimmed}*");
+                }
+            }
+
             foreach (var domain in wf.EffectiveBlockedDomains().OrderBy(x => x, StringComparer.OrdinalIgnoreCase).Take(1000))
             {
                 if (domain == "*")
@@ -516,7 +576,11 @@ public static class BrowserPolicyPayloadBuilder
             {
                 policies["WebsiteFilter"] = new
                 {
-                    Block = blockPatterns.Distinct(StringComparer.OrdinalIgnoreCase).Take(1000).ToArray(),
+                    Block = blockPatterns
+                        .Where(p => !p.StartsWith("about:", StringComparison.OrdinalIgnoreCase))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .Take(1000)
+                        .ToArray(),
                     Exceptions = exceptions.Distinct(StringComparer.OrdinalIgnoreCase).Take(1000).ToArray()
                 };
             }
@@ -617,6 +681,11 @@ public static class BrowserPolicyPayloadBuilder
             {
                 policies["ExtensionSettings"] = extSettings;
             }
+        }
+
+        if (lockedPrefs.Count > 0)
+        {
+            policies["Preferences"] = lockedPrefs;
         }
 
         var root = new Dictionary<string, object> { ["policies"] = policies };

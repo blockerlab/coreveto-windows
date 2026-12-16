@@ -20,9 +20,12 @@ public sealed class VerifiedUpdateManager : IDisposable
     private static readonly TimeSpan PeriodicCheckInterval = TimeSpan.FromHours(6);
     private static readonly TimeSpan StartupCheckGrace = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan MinimumRetryCooldown = TimeSpan.FromMinutes(15);
+    private static readonly TimeSpan VerifiedEnvelopeCacheWindow = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan HeaderResponseTimeout = TimeSpan.FromSeconds(45);
     private static readonly TimeSpan ReadInactivityTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan MaxDownloadDuration = TimeSpan.FromMinutes(20);
+
+    private sealed class UpdateRateLimitedException(string message) : Exception(message);
 
     private readonly ILogger<VerifiedUpdateManager> _logger;
     private readonly HttpClient _httpClient;
@@ -31,7 +34,10 @@ public sealed class VerifiedUpdateManager : IDisposable
     private readonly string _currentVersion;
     private readonly string _runtimeId;
     private readonly DateTimeOffset _startedAtUtc = DateTimeOffset.UtcNow;
+    private readonly object _cacheLock = new();
+    private readonly string _cacheFilePath;
 
+    private ReleaseCheckCacheState _cacheState;
     private DateTimeOffset _lastPeriodicAttemptUtc = DateTimeOffset.MinValue;
     private volatile UpdateStatusDto _currentStatus;
 
@@ -58,12 +64,73 @@ public sealed class VerifiedUpdateManager : IDisposable
         };
         _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("CoreGuard-Windows", _currentVersion));
 
+        _cacheFilePath = Path.Combine(StagedUpdateApplier.GetUpdatesRootPath(), "update-check-cache.json");
+        _cacheState = HttpRateLimitBackoff.TryLoadJson<ReleaseCheckCacheState>(_cacheFilePath) ?? new ReleaseCheckCacheState();
+
         _currentStatus = new UpdateStatusDto(
             CurrentVersion: _currentVersion,
             RuntimeIdentifier: _runtimeId,
             UpdateAvailable: false,
             State: "Idle",
             StatusMessage: $"Up to date check pending (installed v{_currentVersion}, {_runtimeId}).");
+    }
+
+    private ReleaseCheckCacheState SnapshotCacheState()
+    {
+        lock (_cacheLock)
+        {
+            return _cacheState;
+        }
+    }
+
+    private void UpdateAndPersistCacheState(Func<ReleaseCheckCacheState, ReleaseCheckCacheState> updater)
+    {
+        ReleaseCheckCacheState updated;
+        lock (_cacheLock)
+        {
+            _cacheState = updater(_cacheState);
+            updated = _cacheState;
+        }
+
+        HttpRateLimitBackoff.TrySaveJsonAtomic(_cacheFilePath, updated);
+    }
+
+    private UpdateRateLimitedException RecordRateLimitAndBuildException(HttpResponseMessage resp, string resourceName)
+    {
+        var nowUtc = DateTimeOffset.UtcNow;
+        var hint = HttpRateLimitBackoff.ParseRetryAfter(
+            resp.Headers.RetryAfter?.Delta,
+            resp.Headers.RetryAfter?.Date,
+            nowUtc);
+
+        int nextCount;
+        TimeSpan appliedDelay;
+        DateTimeOffset untilUtc;
+        ReleaseCheckCacheState updated;
+        lock (_cacheLock)
+        {
+            (untilUtc, nextCount, appliedDelay) = HttpRateLimitBackoff.ComputeNextRateLimit(
+                _cacheState.ConsecutiveRateLimits,
+                hint,
+                nowUtc);
+            _cacheState = _cacheState with
+            {
+                RateLimitedUntilUtc = untilUtc,
+                ConsecutiveRateLimits = nextCount
+            };
+            updated = _cacheState;
+        }
+
+        HttpRateLimitBackoff.TrySaveJsonAtomic(_cacheFilePath, updated);
+        var mins = Math.Max(1, (int)Math.Ceiling(appliedDelay.TotalMinutes));
+        _logger.LogWarning(
+            "GitLab rate-limited update check for {Resource} (HTTP 429 #{Count}); backing off for ~{Mins} min (until {Until:O}).",
+            resourceName,
+            nextCount,
+            mins,
+            untilUtc);
+        return new UpdateRateLimitedException(
+            $"GitLab temporarily rate-limited update requests from this IP (HTTP 429). Next retry allowed in ~{mins} min.");
     }
 
     public UpdateStatusDto CurrentStatus => _currentStatus;
@@ -108,6 +175,12 @@ public sealed class VerifiedUpdateManager : IDisposable
             return;
         }
 
+        var cacheSnapshot = SnapshotCacheState();
+        if (HttpRateLimitBackoff.IsRateLimited(cacheSnapshot.RateLimitedUntilUtc, now, out _))
+        {
+            return;
+        }
+
         var current = _currentStatus;
         var interval = current.State == "Error" ? MinimumRetryCooldown : PeriodicCheckInterval;
         if (now - _lastPeriodicAttemptUtc < interval)
@@ -129,6 +202,21 @@ public sealed class VerifiedUpdateManager : IDisposable
             };
         }
 
+        var nowBeforeWait = DateTimeOffset.UtcNow;
+        var preCheckCache = SnapshotCacheState();
+        if (HttpRateLimitBackoff.IsRateLimited(preCheckCache.RateLimitedUntilUtc, nowBeforeWait, out var rateRemaining))
+        {
+            var mins = Math.Max(1, (int)Math.Ceiling(rateRemaining.TotalMinutes));
+            _currentStatus = _currentStatus with
+            {
+                IsBusy = false,
+                LastCheckedUtc = nowBeforeWait,
+                State = "RateLimited",
+                StatusMessage = $"GitLab temporarily rate-limited update checks from this IP (HTTP 429). Next retry allowed in ~{mins} min."
+            };
+            return _currentStatus;
+        }
+
         if (!await _gate.WaitAsync(0, cancellationToken))
         {
             return _currentStatus;
@@ -141,6 +229,17 @@ public sealed class VerifiedUpdateManager : IDisposable
             var (status, _) = await ProbeLatestSignedReleaseAsync(cancellationToken);
             _currentStatus = status;
             return status;
+        }
+        catch (UpdateRateLimitedException rateEx)
+        {
+            _currentStatus = _currentStatus with
+            {
+                IsBusy = false,
+                LastCheckedUtc = DateTimeOffset.UtcNow,
+                State = "RateLimited",
+                StatusMessage = rateEx.Message
+            };
+            return _currentStatus;
         }
         catch (Exception ex) when (!(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
         {
@@ -276,6 +375,20 @@ public sealed class VerifiedUpdateManager : IDisposable
                 IsBusy = false,
                 State = "Idle",
                 StatusMessage = "Update cancelled during service shutdown."
+            };
+        }
+        catch (UpdateRateLimitedException rateEx)
+        {
+            if (jobStageDir is not null)
+            {
+                try { Directory.Delete(jobStageDir, recursive: true); } catch { }
+            }
+
+            _currentStatus = _currentStatus with
+            {
+                IsBusy = false,
+                State = "RateLimited",
+                StatusMessage = rateEx.Message
             };
         }
         catch (Exception ex)
@@ -446,10 +559,44 @@ public sealed class VerifiedUpdateManager : IDisposable
         ProbeLatestSignedReleaseAsync(CancellationToken cancellationToken)
     {
         var checkedAt = DateTimeOffset.UtcNow;
-        var releaseJson = await DownloadBoundedStringAsync(
-            UpdatePackageValidator.GitLabLatestReleaseApiUrl,
-            UpdatePackageValidator.MaxReleaseJsonBytes,
-            cancellationToken);
+        var cache = SnapshotCacheState();
+        if (HttpRateLimitBackoff.IsRateLimited(cache.RateLimitedUntilUtc, checkedAt, out var remainingRate))
+        {
+            var mins = Math.Max(1, (int)Math.Ceiling(remainingRate.TotalMinutes));
+            throw new UpdateRateLimitedException(
+                $"GitLab temporarily rate-limited update requests from this IP (HTTP 429). Next retry allowed in ~{mins} min.");
+        }
+
+        var canUseReleaseCache = !string.IsNullOrWhiteSpace(cache.CachedReleaseJson) &&
+                                 cache.LastCheckedUtc is { } lastOk &&
+                                 checkedAt - lastOk < VerifiedEnvelopeCacheWindow &&
+                                 !string.IsNullOrWhiteSpace(cache.CachedSignatureBase64);
+
+        string releaseJson;
+        string? newReleaseETag = cache.ReleaseApiETag;
+        DateTimeOffset? newReleaseLastMod = cache.ReleaseApiLastModified;
+
+        if (canUseReleaseCache)
+        {
+            releaseJson = cache.CachedReleaseJson!;
+        }
+        else
+        {
+            var cachedBytes = !string.IsNullOrWhiteSpace(cache.CachedReleaseJson)
+                ? System.Text.Encoding.UTF8.GetBytes(cache.CachedReleaseJson)
+                : null;
+            var releaseFetch = await DownloadBoundedBytesConditionalAsync(
+                UpdatePackageValidator.GitLabLatestReleaseApiUrl,
+                UpdatePackageValidator.MaxReleaseJsonBytes,
+                cachedBytes is not null ? cache.ReleaseApiETag : null,
+                cachedBytes is not null ? cache.ReleaseApiLastModified : null,
+                cachedBytes,
+                "GitLab Releases API",
+                cancellationToken);
+            releaseJson = System.Text.Encoding.UTF8.GetString(releaseFetch.Bytes);
+            newReleaseETag = releaseFetch.ETag ?? cache.ReleaseApiETag;
+            newReleaseLastMod = releaseFetch.LastModified ?? cache.ReleaseApiLastModified;
+        }
 
         if (!UpdatePackageValidator.TryParseGitLabLatestReleaseAssets(releaseJson, _runtimeId, out var selection, out var parseErr) ||
             selection is null)
@@ -463,16 +610,48 @@ public sealed class VerifiedUpdateManager : IDisposable
                 StatusMessage: parseErr ?? "Unable to parse GitLab Releases metadata."), null);
         }
 
-        var sigBytes = await DownloadBoundedBytesAsync(
-            selection.SignatureUrl,
-            UpdatePackageValidator.MaxSignatureBytes,
-            cancellationToken);
+        byte[] sigBytes;
+        string? newSigETag = cache.SignatureETag;
+        DateTimeOffset? newSigLastMod = cache.SignatureLastModified;
+        if (canUseReleaseCache && TryDecodeBase64(cache.CachedSignatureBase64, out var freshSigBytes))
+        {
+            sigBytes = freshSigBytes!;
+        }
+        else
+        {
+            _ = TryDecodeBase64(cache.CachedSignatureBase64, out var cachedSigBytes);
+            var sigFetch = await DownloadBoundedBytesConditionalAsync(
+                selection.SignatureUrl,
+                UpdatePackageValidator.MaxSignatureBytes,
+                cachedSigBytes is not null ? cache.SignatureETag : null,
+                cachedSigBytes is not null ? cache.SignatureLastModified : null,
+                cachedSigBytes,
+                "ReleaseSignature.json",
+                cancellationToken);
+            sigBytes = sigFetch.Bytes;
+            newSigETag = sigFetch.ETag ?? cache.SignatureETag;
+            newSigLastMod = sigFetch.LastModified ?? cache.SignatureLastModified;
+        }
 
         // Always verify against the hardcoded pinned Ed25519 public key before trusting anything.
         var manifest = ReleaseSignatureVerifier.VerifyEnvelopeBytes(
             sigBytes,
             CoreGuardConstants.ReleaseSigningPublicKeyBase64,
             _currentVersion);
+
+        var encodedSigBase64 = Convert.ToBase64String(sigBytes);
+        UpdateAndPersistCacheState(prev => prev with
+        {
+            ReleaseApiETag = newReleaseETag,
+            ReleaseApiLastModified = newReleaseLastMod,
+            CachedReleaseJson = releaseJson,
+            SignatureETag = newSigETag,
+            SignatureLastModified = newSigLastMod,
+            CachedSignatureBase64 = encodedSigBase64,
+            LastCheckedUtc = checkedAt,
+            RateLimitedUntilUtc = null,
+            ConsecutiveRateLimits = 0
+        });
 
         if (!SemanticVersion.TryParse(_currentVersion, out var installedVer) ||
             !SemanticVersion.TryParse(manifest.Version, out var latestVer))
@@ -557,15 +736,51 @@ public sealed class VerifiedUpdateManager : IDisposable
         return installRoot;
     }
 
-    private async Task<string> DownloadBoundedStringAsync(string url, int maxBytes, CancellationToken ct)
+    private static bool TryDecodeBase64(string? value, out byte[]? bytes)
     {
-        var bytes = await DownloadBoundedBytesAsync(url, maxBytes, ct);
-        return System.Text.Encoding.UTF8.GetString(bytes);
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            bytes = null;
+            return false;
+        }
+
+        try
+        {
+            bytes = Convert.FromBase64String(value);
+            return bytes.Length > 0;
+        }
+        catch
+        {
+            bytes = null;
+            return false;
+        }
     }
 
-    private async Task<byte[]> DownloadBoundedBytesAsync(string url, int maxBytes, CancellationToken ct)
+    private sealed record ConditionalBytesResult(byte[] Bytes, string? ETag, DateTimeOffset? LastModified);
+
+    private async Task<ConditionalBytesResult> DownloadBoundedBytesConditionalAsync(
+        string url,
+        int maxBytes,
+        string? ifNoneMatch,
+        DateTimeOffset? ifModifiedSince,
+        byte[]? cachedFallbackBytes,
+        string resourceName,
+        CancellationToken ct)
     {
-        using var resp = await SendGitLabGetWithValidatedRedirectsAsync(url, ct);
+        using var resp = await SendGitLabGetWithValidatedRedirectsAsync(url, ct, ifNoneMatch, ifModifiedSince);
+        if (resp.StatusCode == HttpStatusCode.NotModified && cachedFallbackBytes is { Length: > 0 })
+        {
+            return new ConditionalBytesResult(
+                cachedFallbackBytes,
+                resp.Headers.ETag?.ToString() ?? ifNoneMatch,
+                resp.Content.Headers.LastModified ?? ifModifiedSince);
+        }
+
+        if (resp.StatusCode == HttpStatusCode.TooManyRequests)
+        {
+            throw RecordRateLimitAndBuildException(resp, resourceName);
+        }
+
         if (!resp.IsSuccessStatusCode)
         {
             throw new HttpRequestException($"HTTP {(int)resp.StatusCode} from {resp.RequestMessage?.RequestUri?.Host ?? "gitlab.com"}.");
@@ -590,7 +805,10 @@ public sealed class VerifiedUpdateManager : IDisposable
             ms.Write(buffer, 0, read);
         }
 
-        return ms.ToArray();
+        return new ConditionalBytesResult(
+            ms.ToArray(),
+            resp.Headers.ETag?.ToString(),
+            resp.Content.Headers.LastModified);
     }
 
     private async Task DownloadFileWithRetryAsync(
@@ -606,6 +824,10 @@ public sealed class VerifiedUpdateManager : IDisposable
             {
                 await DownloadFileAsync(url, destinationPath, maxBytes, version, ct);
                 return;
+            }
+            catch (UpdateRateLimitedException)
+            {
+                throw;
             }
             catch (Exception ex) when (attempt < 2 &&
                                          !ct.IsCancellationRequested &&
@@ -643,6 +865,11 @@ public sealed class VerifiedUpdateManager : IDisposable
         CancellationToken ct)
     {
         using var resp = await SendGitLabGetWithValidatedRedirectsAsync(url, ct);
+        if (resp.StatusCode == HttpStatusCode.TooManyRequests)
+        {
+            throw RecordRateLimitAndBuildException(resp, "release package archive");
+        }
+
         if (!resp.IsSuccessStatusCode)
         {
             throw new HttpRequestException($"HTTP {(int)resp.StatusCode} downloading release package.");
@@ -692,7 +919,11 @@ public sealed class VerifiedUpdateManager : IDisposable
             ct);
     }
 
-    private async Task<HttpResponseMessage> SendGitLabGetWithValidatedRedirectsAsync(string url, CancellationToken ct)
+    private async Task<HttpResponseMessage> SendGitLabGetWithValidatedRedirectsAsync(
+        string url,
+        CancellationToken ct,
+        string? ifNoneMatch = null,
+        DateTimeOffset? ifModifiedSince = null)
     {
         if (!UpdatePackageValidator.TryValidateGitLabAssetUrl(url, out var currentUri) || currentUri is null)
         {
@@ -702,6 +933,16 @@ public sealed class VerifiedUpdateManager : IDisposable
         for (var hop = 0; hop < 5; hop++)
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, currentUri);
+            if (!string.IsNullOrWhiteSpace(ifNoneMatch) &&
+                EntityTagHeaderValue.TryParse(ifNoneMatch, out var etagVal))
+            {
+                req.Headers.IfNoneMatch.Add(etagVal);
+            }
+            else if (ifModifiedSince is { } modSince)
+            {
+                req.Headers.IfModifiedSince = modSince;
+            }
+
             var resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
             var code = (int)resp.StatusCode;
             if (code is >= 300 and < 400 && resp.Headers.Location is { } loc)

@@ -29,9 +29,13 @@ public partial class MainWindow : Window
     private readonly ScreenElementPickerService _screenPicker = new();
     private PickerHighlightWindow? _highlightOverlay;
     private BlockToastWindow? _blockToast;
+    private KeywordWarningHudWindow? _keywordHud;
+    private TrayFlyoutWindow? _trayFlyout;
     private Forms.NotifyIcon? _trayIcon;
     private Drawing.Icon? _trayCustomIcon;
     private Forms.ContextMenuStrip? _trayMenu;
+    private Forms.ToolStripMenuItem? _trayStatusMenuItem;
+    private Forms.ToolStripMenuItem? _trayInstallWindowMenuItem;
     private System.Windows.Controls.Primitives.Popup? _infoPopup;
     private bool _allowExit;
     private bool _isAutoRefreshing;
@@ -49,6 +53,8 @@ public partial class MainWindow : Window
         };
         DataContext = _viewModel;
         _viewModel.NewBlockedEventToast += OnNewBlockedEventToast;
+        _viewModel.TraySummaryUpdated += OnTraySummaryUpdated;
+        _viewModel.TrayTransitionAlertRaised += OnTrayTransitionAlertRaised;
 
         _autoRefreshTimer = new DispatcherTimer
         {
@@ -142,7 +148,40 @@ public partial class MainWindow : Window
             }
 
             _trayMenu = new Forms.ContextMenuStrip();
+            _trayStatusMenuItem = new Forms.ToolStripMenuItem("CoreGuard: Connecting...") { Enabled = false };
+            _trayMenu.Items.Add(_trayStatusMenuItem);
+            _trayMenu.Items.Add(new Forms.ToolStripSeparator());
             _trayMenu.Items.Add("Open CoreGuard", null, (_, _) => _ = Dispatcher.InvokeAsync(RestoreFromTray));
+            _trayInstallWindowMenuItem = new Forms.ToolStripMenuItem("Open 15m Install New App Window", null, (_, _) => _ = Dispatcher.InvokeAsync(async () =>
+            {
+                try
+                {
+                    if (_viewModel.IsInstallWindowActive)
+                    {
+                        await _viewModel.EndInstallWindowEarlyCommand.ExecuteAsync(null);
+                    }
+                    else
+                    {
+                        await _viewModel.RequestInstallWindowMinutesAsync(15);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _viewModel.ReportUiError(ex);
+                }
+            }));
+            _trayMenu.Items.Add(_trayInstallWindowMenuItem);
+            _trayMenu.Items.Add("Sync Blocklists Now", null, (_, _) => _ = Dispatcher.InvokeAsync(async () =>
+            {
+                try
+                {
+                    await _viewModel.ForceSyncRemoteListsCommand.ExecuteAsync(null);
+                }
+                catch (Exception ex)
+                {
+                    _viewModel.ReportUiError(ex);
+                }
+            }));
             _trayMenu.Items.Add("Refresh Status", null, (_, _) => _ = Dispatcher.InvokeAsync(async () =>
             {
                 try
@@ -177,12 +216,85 @@ public partial class MainWindow : Window
         }
     }
 
+    private TrayFlyoutWindow EnsureTrayFlyout()
+    {
+        return _trayFlyout ??= new TrayFlyoutWindow
+        {
+            OpenDashboardRequested = RestoreFromTray,
+            OpenAppsTabRequested = () =>
+            {
+                RestoreFromTray();
+                _viewModel.OpenAppInboxCommand.Execute(null);
+            },
+            OpenPendingTabRequested = () =>
+            {
+                RestoreFromTray();
+                _viewModel.SelectedTabIndex = 1;
+            },
+            RefreshRequested = () => _ = _viewModel.RefreshStatusCommand.ExecuteAsync(null),
+            EnableFocusModeRequested = () => _ = _viewModel.EnableFocusModeNowAsync(),
+            StartInstallWindowRequested = () => _ = _viewModel.RequestInstallWindowMinutesAsync(15),
+            EndInstallWindowRequested = () => _ = _viewModel.EndInstallWindowEarlyCommand.ExecuteAsync(null),
+            ConfirmPendingChangeRequested = id => _ = _viewModel.ConfirmPendingChangeByIdAsync(id),
+            CheckUpdatesRequested = () => _ = _viewModel.CheckForUpdatesCommand.ExecuteAsync(null),
+            HideMainWindowRequested = Hide
+        };
+    }
+
     private void OnTrayMouseClick(object? sender, Forms.MouseEventArgs e)
     {
         if (e.Button == Forms.MouseButtons.Left)
         {
-            _ = Dispatcher.InvokeAsync(RestoreFromTray);
+            _ = Dispatcher.InvokeAsync(() => EnsureTrayFlyout().ToggleAtBottomRight(_viewModel.CurrentTraySummary));
         }
+    }
+
+    private void OnTraySummaryUpdated(TrayFlyoutSummary summary)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_trayIcon is not null)
+            {
+                _trayIcon.Text = summary.TooltipText;
+            }
+
+            if (_trayStatusMenuItem is not null)
+            {
+                _trayStatusMenuItem.Text = $"{summary.Headline} · DNS {summary.ActiveDnsText}";
+            }
+
+            if (_trayInstallWindowMenuItem is not null)
+            {
+                _trayInstallWindowMenuItem.Enabled = summary.IsServiceConnected && (summary.IsInstallWindowActive || summary.CanStartInstallWindow);
+                _trayInstallWindowMenuItem.Text = summary.IsInstallWindowActive
+                    ? "End Install Window Early"
+                    : "Open 15m Install New App Window";
+            }
+
+            if (_trayFlyout is { IsVisible: true })
+            {
+                _trayFlyout.UpdateSummary(summary);
+            }
+        });
+    }
+
+    private void OnTrayTransitionAlertRaised(TrayTransitionAlert alert)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_trayIcon is null)
+            {
+                return;
+            }
+
+            var tipIcon = alert.Severity switch
+            {
+                TrayStatusSeverity.Critical => Forms.ToolTipIcon.Error,
+                TrayStatusSeverity.Warning => Forms.ToolTipIcon.Warning,
+                _ => Forms.ToolTipIcon.Info
+            };
+            _trayIcon.ShowBalloonTip(4500, alert.Title, alert.Message, tipIcon);
+        });
     }
 
     private void OnTrayDoubleClick(object? sender, EventArgs e) =>
@@ -250,12 +362,18 @@ public partial class MainWindow : Window
     {
         Application.Current.SessionEnding -= OnSessionEnding;
         _viewModel.NewBlockedEventToast -= OnNewBlockedEventToast;
+        _viewModel.TraySummaryUpdated -= OnTraySummaryUpdated;
+        _viewModel.TrayTransitionAlertRaised -= OnTrayTransitionAlertRaised;
         if (_infoPopup is not null)
         {
             _infoPopup.IsOpen = false;
         }
         _blockToast?.Close();
         _blockToast = null;
+        _keywordHud?.Close();
+        _keywordHud = null;
+        _trayFlyout?.Close();
+        _trayFlyout = null;
         _highlightOverlay?.Close();
         _highlightOverlay = null;
         _autoRefreshTimer.Stop();
@@ -280,6 +398,8 @@ public partial class MainWindow : Window
 
         _trayMenu?.Dispose();
         _trayMenu = null;
+        _trayStatusMenuItem = null;
+        _trayInstallWindowMenuItem = null;
         _trayCustomIcon?.Dispose();
         _trayCustomIcon = null;
     }
@@ -1180,6 +1300,16 @@ public partial class MainWindow : Window
     {
         Dispatcher.BeginInvoke(() =>
         {
+            if (ev.Kind == BlockedEventKind.KeywordMatch)
+            {
+                if (mode != BlockNotificationMode.Off)
+                {
+                    _keywordHud ??= new KeywordWarningHudWindow();
+                    _keywordHud.ShowHud(KeywordHudFormatter.Format(ev));
+                }
+                return;
+            }
+
             _blockToast ??= new BlockToastWindow
             {
                 OpenAuditLogRequested = () =>
