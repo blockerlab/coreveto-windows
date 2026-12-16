@@ -32,7 +32,7 @@
 - [ ] **Sibling issue/PR logged** for any intentional OS divergence in the Live Parity Ledger below.
 
 ## Live Parity Ledger
-| ID | Category | Feature / Fix | Windows (`v1.3.0`) | macOS (`v1.3.0`) | Priority | Notes / Native Trade-off |
+| ID | Category | Feature / Fix | Windows (`v1.3.1`) | macOS (`v1.3.1`) | Priority | Notes / Native Trade-off |
 |---|---|---|---|---|---|---|
 | `SEC-01` | Integrity | 4-state sigs + anchor + cache-only revocation | Shipped | Shipped (M1) | P0 | Support Apple + MAS (`.9`) + DevID (`.13`) + pinned local signer |
 | `SEC-02` | Integrity | Browser Team/CN pinning + remove path-suffix `isProtected` | Shipped | Shipped (M1) | P0 | Enforce Team ID on normal valid path |
@@ -52,3 +52,4 @@
 | `REL-03` | Sync | Persisted exponential HTTP 429 backoff + updater 429 cache + `ETag` | Shipped (W2) | Shipped (M2) | P2 | Persisted `manifest.json` + `update-check-cache.json` `ETag`/`304`/exponential 429 backoff on Windows (`W2`) & macOS (`M2`) |
 | `UX-01` | App Guard | 3-Mode UI + Install Window + SafeSelfUpdate + Dev Workspaces + Toast | Shipped | Shipped (M3) | P1 | 3-Mode plain-English `AppProtectionMode`, `InstallWindowState` (auto-registers signed apps), `SafeSelfUpdateEvaluator`, `com.apple.quarantine`, opt-in `DeveloperWorkspaces`, PBKDF2+AES-GCM `CloudBackupCrypto` |
 | `UX-02` | Tray/HUD | Rich Tray Flyout + Floating Keyword HUD + Quick Setup + OS Locks | Shipped (W2) | Shipped | P2 | Rich `TrayFlyoutWindow`, top-center `KeywordWarningHudWindow`, 4-Pillar Guided Quick Setup, and tray lock transition alerts |
+| `SEC-12` | Keywords | Deep SPA / Edge visible webpage chat keyword scan & URL-restricted allowlist | Shipped | Shipped | P1 | `IUIAutomationTextPattern` + head/tail fallback (`ComUiAutomationScanner`) on Windows; multi-`AXWebArea` ranking, `AXStringForTextMarkerRange`, batched `AXUIElementCopyMultipleAttributeValues`, tail-first chat walk, PWA shims, and `restrictAllowlistToBrowserURL` (`KeywordMatcher`) on macOS |

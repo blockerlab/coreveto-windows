@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Drawing;
 using System.Runtime.InteropServices;
+using CoreGuard.Core.Engine;
 using CoreGuard.Core.Models;
 using CoreGuard.Core.Security;
 using Windows.Win32;
@@ -19,7 +20,8 @@ public sealed record ForegroundWindowSnapshot(
     string WindowTitle,
     string? FocusedElementText,
     string? ExecutablePath = null,
-    string? BrowserAddressBarUrl = null);
+    string? BrowserAddressBarUrl = null,
+    string? VisiblePageText = null);
 
 public sealed record LockedControlHitBox(
     int Left,
@@ -256,7 +258,8 @@ public sealed class ComUiAutomationScanner
         bool includeFocusedText = true,
         Func<int, string, string?, bool>? shouldSkipUia = null,
         bool scanBrowserAddressBar = false,
-        bool includeFocusedTextForBrowsers = true)
+        bool includeFocusedTextForBrowsers = true,
+        bool scanBrowserWebContent = false)
     {
         var hwnd = PInvoke.GetForegroundWindow();
         if (hwnd.IsNull)
@@ -285,18 +288,21 @@ public sealed class ComUiAutomationScanner
         var isBrowser = BrowserProcessNames.Contains(processName);
         string? focusedText = null;
         string? addressBarUrl = null;
+        string? visiblePageText = null;
         var shouldReadFocused = includeFocusedText || (includeFocusedTextForBrowsers && isBrowser);
+        var needFocusedElement = shouldReadFocused || (scanBrowserWebContent && isBrowser);
+        var needUia = needFocusedElement || (scanBrowserAddressBar && isBrowser) || (scanBrowserWebContent && isBrowser);
 
-        if ((shouldReadFocused || (scanBrowserAddressBar && isBrowser)) && shouldSkipUia?.Invoke(effectivePid, processName, exePath) != true)
+        if (needUia && shouldSkipUia?.Invoke(effectivePid, processName, exePath) != true)
         {
             IUIAutomationElement? focused = null;
             try
             {
                 var uia = GetThreadAutomation();
-                if (shouldReadFocused && uia is not null)
+                if (needFocusedElement && uia is not null)
                 {
                     focused = uia.GetFocusedElement();
-                    if (focused is not null && focused.CurrentIsPassword == 0)
+                    if (shouldReadFocused && focused is not null && focused.CurrentIsPassword == 0)
                     {
                         var ctrlType = (int)focused.CurrentControlType;
                         // Restrict focused capture strictly to editable inputs (Edit=50004, ComboBox=50003)
@@ -316,6 +322,15 @@ public sealed class ComUiAutomationScanner
                 {
                     addressBarUrl = TryReadBrowserAddressBar(uia, hwnd);
                 }
+
+                if (scanBrowserWebContent && isBrowser && uia is not null)
+                {
+                    visiblePageText = TryReadBrowserVisiblePageText(
+                        uia,
+                        hwnd,
+                        focused,
+                        BrowserWebContentSampler.DefaultMaxChars);
+                }
             }
             catch (Exception)
             {
@@ -327,7 +342,451 @@ public sealed class ComUiAutomationScanner
             }
         }
 
-        return new ForegroundWindowSnapshot((nint)hwnd.Value, effectivePid, processName, title, focusedText, exePath, addressBarUrl);
+        return new ForegroundWindowSnapshot(
+            (nint)hwnd.Value,
+            effectivePid,
+            processName,
+            title,
+            focusedText,
+            exePath,
+            addressBarUrl,
+            visiblePageText);
+    }
+
+    private static string? TryReadBrowserVisiblePageText(
+        IUIAutomation uia,
+        HWND hwnd,
+        IUIAutomationElement? focused,
+        int maxTotalChars)
+    {
+        if (maxTotalChars <= 0)
+        {
+            return null;
+        }
+
+        var candidates = new List<(IUIAutomationElement Element, long Area, RECT Bounds)>(4);
+        IUIAutomationTreeWalker? walker = null;
+        IUIAutomationElement? root = null;
+        var bfsQueue = new Queue<IUIAutomationElement>();
+
+        try
+        {
+            walker = uia.ControlViewWalker;
+            if (walker is null)
+            {
+                return null;
+            }
+
+            IUIAutomationElement? focusedDoc = null;
+            if (focused is not null)
+            {
+                IUIAutomationElement? cur = focused;
+                var curOwnedByUs = false;
+                try
+                {
+                    for (var hop = 0; hop < 48 && cur is not null; hop++)
+                    {
+                        if (cur.CurrentControlType == UIA_CONTROLTYPE_ID.UIA_DocumentControlTypeId &&
+                            cur.CurrentIsOffscreen == 0)
+                        {
+                            var rect = cur.CurrentBoundingRectangle;
+                            var w = Math.Max(0, rect.right - rect.left);
+                            var h = Math.Max(0, rect.bottom - rect.top);
+                            if (curOwnedByUs)
+                            {
+                                focusedDoc = cur;
+                                curOwnedByUs = false;
+                            }
+                            else
+                            {
+                                // focused itself is the Document; let caller retain ownership by referencing it without transferring
+                                focusedDoc = cur;
+                            }
+                            candidates.Add((focusedDoc, (long)w * h, rect));
+                            break;
+                        }
+
+                        var parent = walker.GetParentElement(cur);
+                        if (curOwnedByUs)
+                        {
+                            ReleaseCom(cur);
+                        }
+                        cur = parent;
+                        curOwnedByUs = cur is not null;
+                    }
+                }
+                finally
+                {
+                    if (curOwnedByUs && !ReferenceEquals(cur, focusedDoc))
+                    {
+                        ReleaseCom(cur);
+                    }
+                }
+            }
+
+            var secondaryDocs = new List<(IUIAutomationElement Element, long Area, RECT Bounds)>(4);
+            root = uia.ElementFromHandle(hwnd);
+            if (root is not null)
+            {
+                bfsQueue.Enqueue(root);
+                root = null;
+                var visited = 0;
+                while (bfsQueue.Count > 0 && visited < 500)
+                {
+                    var current = bfsQueue.Dequeue();
+                    visited++;
+                    var keepCurrent = false;
+                    try
+                    {
+                        var ctrlType = current.CurrentControlType;
+                        var ctrlTypeId = (int)ctrlType;
+                        if (ctrlType == UIA_CONTROLTYPE_ID.UIA_DocumentControlTypeId)
+                        {
+                            if (current.CurrentIsOffscreen == 0)
+                            {
+                                var rect = current.CurrentBoundingRectangle;
+                                var w = Math.Max(0, rect.right - rect.left);
+                                var h = Math.Max(0, rect.bottom - rect.top);
+                                if (w >= 150 && h >= 100)
+                                {
+                                    var sameAsFocused = candidates.Count > 0 &&
+                                        Math.Abs(rect.left - candidates[0].Bounds.left) <= 4 &&
+                                        Math.Abs(rect.top - candidates[0].Bounds.top) <= 4 &&
+                                        Math.Abs(rect.right - candidates[0].Bounds.right) <= 4 &&
+                                        Math.Abs(rect.bottom - candidates[0].Bounds.bottom) <= 4;
+                                    if (!sameAsFocused)
+                                    {
+                                        secondaryDocs.Add((current, (long)w * h, rect));
+                                        keepCurrent = true;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+
+                        if (ctrlType == UIA_CONTROLTYPE_ID.UIA_TabControlTypeId ||
+                            ctrlType == UIA_CONTROLTYPE_ID.UIA_MenuBarControlTypeId ||
+                            ctrlType == UIA_CONTROLTYPE_ID.UIA_MenuControlTypeId ||
+                            ctrlType == UIA_CONTROLTYPE_ID.UIA_ListControlTypeId ||
+                            ctrlType == UIA_CONTROLTYPE_ID.UIA_TreeControlTypeId ||
+                            ctrlTypeId is 50019 or 50014 or 50022)
+                        {
+                            continue;
+                        }
+
+                        var child = walker.GetFirstChildElement(current);
+                        while (child is not null)
+                        {
+                            var next = walker.GetNextSiblingElement(child);
+                            try
+                            {
+                                if (bfsQueue.Count < 1024)
+                                {
+                                    bfsQueue.Enqueue(child);
+                                }
+                                else
+                                {
+                                    ReleaseCom(child);
+                                    ReleaseCom(next);
+                                    break;
+                                }
+                            }
+                            catch
+                            {
+                                ReleaseCom(child);
+                            }
+
+                            child = next;
+                        }
+                    }
+                    finally
+                    {
+                        if (!keepCurrent)
+                        {
+                            ReleaseCom(current);
+                        }
+                    }
+                }
+            }
+
+            if (secondaryDocs.Count > 1)
+            {
+                secondaryDocs.Sort((a, b) => b.Area.CompareTo(a.Area));
+            }
+
+            for (var i = 0; i < secondaryDocs.Count; i++)
+            {
+                if (candidates.Count < 2)
+                {
+                    candidates.Add(secondaryDocs[i]);
+                }
+                else
+                {
+                    ReleaseCom(secondaryDocs[i].Element);
+                }
+            }
+
+            if (candidates.Count == 0)
+            {
+                return null;
+            }
+
+            var perDocBudget = candidates.Count == 1 ? maxTotalChars : Math.Max(4_096, maxTotalChars / 2);
+            var combined = new List<string>(candidates.Count);
+            foreach (var docEntry in candidates)
+            {
+                var docText = TryExtractDocumentVisibleText(docEntry.Element, walker, perDocBudget);
+                if (!string.IsNullOrWhiteSpace(docText))
+                {
+                    combined.Add(docText);
+                }
+            }
+
+            if (combined.Count == 0)
+            {
+                return null;
+            }
+
+            var sampled = BrowserWebContentSampler.SampleVisibleText(string.Join('\n', combined), maxTotalChars);
+            return string.IsNullOrEmpty(sampled) ? null : sampled;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+        finally
+        {
+            while (bfsQueue.Count > 0)
+            {
+                ReleaseCom(bfsQueue.Dequeue());
+            }
+
+            foreach (var entry in candidates)
+            {
+                if (!ReferenceEquals(entry.Element, focused))
+                {
+                    ReleaseCom(entry.Element);
+                }
+            }
+
+            ReleaseCom(root);
+            ReleaseCom(walker);
+        }
+    }
+
+    private static string? TryExtractDocumentVisibleText(
+        IUIAutomationElement doc,
+        IUIAutomationTreeWalker walker,
+        int maxChars)
+    {
+        object? patternObj = null;
+        IUIAutomationTextRangeArray? visibleRanges = null;
+        IUIAutomationTextRange? docRange = null;
+        IUIAutomationTextRange? tailRange = null;
+        try
+        {
+            patternObj = doc.GetCurrentPattern(UIA_PATTERN_ID.UIA_TextPatternId);
+            if (patternObj is IUIAutomationTextPattern textPattern)
+            {
+                var builder = new System.Text.StringBuilder();
+                try
+                {
+                    visibleRanges = textPattern.GetVisibleRanges();
+                    if (visibleRanges is not null)
+                    {
+                        var count = Math.Min(32, visibleRanges.Length);
+                        for (var i = 0; i < count && builder.Length < maxChars; i++)
+                        {
+                            IUIAutomationTextRange? range = null;
+                            try
+                            {
+                                range = visibleRanges.GetElement(i);
+                                var remaining = maxChars - builder.Length;
+                                var chunk = range is not null ? SafeBstr(range.GetText(remaining)) : null;
+                                if (!string.IsNullOrWhiteSpace(chunk))
+                                {
+                                    if (builder.Length > 0)
+                                    {
+                                        builder.Append('\n');
+                                    }
+                                    builder.Append(chunk);
+                                }
+                            }
+                            finally
+                            {
+                                ReleaseCom(range);
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                    // Fall through to DocumentRange head+tail fallback.
+                }
+
+                if (builder.Length >= 64)
+                {
+                    return BrowserWebContentSampler.SampleVisibleText(builder.ToString(), maxChars);
+                }
+
+                try
+                {
+                    docRange = textPattern.DocumentRange;
+                    if (docRange is not null)
+                    {
+                        var half = Math.Max(1_024, maxChars / 2);
+                        var head = SafeBstr(docRange.GetText(half));
+                        tailRange = docRange.Clone();
+                        string? tail = null;
+                        if (tailRange is not null)
+                        {
+                            tailRange.MoveEndpointByRange(
+                                TextPatternRangeEndpoint.TextPatternRangeEndpoint_Start,
+                                docRange,
+                                TextPatternRangeEndpoint.TextPatternRangeEndpoint_End);
+                            _ = tailRange.MoveEndpointByUnit(
+                                TextPatternRangeEndpoint.TextPatternRangeEndpoint_Start,
+                                TextUnit.TextUnit_Character,
+                                -half);
+                            tail = SafeBstr(tailRange.GetText(half));
+                        }
+
+                        var combined = BrowserWebContentSampler.CombineHeadAndTail(head, tail, maxChars);
+                        if (!string.IsNullOrWhiteSpace(combined))
+                        {
+                            return combined;
+                        }
+                    }
+                }
+                catch
+                {
+                    // Fall through to bounded visible-descendant walk.
+                }
+            }
+        }
+        catch
+        {
+            // Document does not expose TextPattern; use bounded walk below.
+        }
+        finally
+        {
+            ReleaseCom(tailRange);
+            ReleaseCom(docRange);
+            ReleaseCom(visibleRanges);
+            ReleaseCom(patternObj);
+        }
+
+        // Fallback: bounded visible-descendant walk prioritizing tail children (newest chat messages).
+        var queue = new Queue<(IUIAutomationElement Element, int Depth, bool Owned)>();
+        var result = new System.Text.StringBuilder();
+        try
+        {
+            queue.Enqueue((doc, 0, false));
+            var visited = 0;
+            var deadlineMs = Environment.TickCount64 + 45;
+
+            while (queue.Count > 0 && visited < 400 && result.Length < maxChars)
+            {
+                if ((visited & 15) == 0 && Environment.TickCount64 >= deadlineMs)
+                {
+                    break;
+                }
+
+                var (current, depth, owned) = queue.Dequeue();
+                visited++;
+                try
+                {
+                    if (depth > 0 && current.CurrentIsOffscreen != 0)
+                    {
+                        continue;
+                    }
+
+                    var ctrlType = current.CurrentControlType;
+                    if (ctrlType == UIA_CONTROLTYPE_ID.UIA_TextControlTypeId ||
+                        ctrlType == UIA_CONTROLTYPE_ID.UIA_HyperlinkControlTypeId)
+                    {
+                        var text = SafeBstr(current.CurrentName);
+                        if (!string.IsNullOrWhiteSpace(text))
+                        {
+                            if (result.Length > 0)
+                            {
+                                result.Append('\n');
+                            }
+                            result.Append(text.Length > 1_024 ? text[..1_024] : text);
+                        }
+                    }
+
+                    if (depth >= 28)
+                    {
+                        continue;
+                    }
+
+                    var directChildren = new List<IUIAutomationElement>(32);
+                    var child = walker.GetFirstChildElement(current);
+                    while (child is not null)
+                    {
+                        var next = walker.GetNextSiblingElement(child);
+                        if (directChildren.Count < 256)
+                        {
+                            directChildren.Add(child);
+                        }
+                        else
+                        {
+                            ReleaseCom(child);
+                        }
+                        child = next;
+                    }
+
+                    if (directChildren.Count > 0)
+                    {
+                        var indices = BrowserWebContentSampler.SelectBalancedChildIndices(directChildren.Count, maxTotal: 80, tailBias: 50);
+                        var kept = new bool[directChildren.Count];
+                        foreach (var idx in indices)
+                        {
+                            if (queue.Count < 768)
+                            {
+                                kept[idx] = true;
+                                queue.Enqueue((directChildren[idx], depth + 1, true));
+                            }
+                        }
+
+                        for (var i = 0; i < directChildren.Count; i++)
+                        {
+                            if (!kept[i])
+                            {
+                                ReleaseCom(directChildren[i]);
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                    // Skip inaccessible element.
+                }
+                finally
+                {
+                    if (owned)
+                    {
+                        ReleaseCom(current);
+                    }
+                }
+            }
+
+            return result.Length > 0
+                ? BrowserWebContentSampler.SampleVisibleText(result.ToString(), maxChars)
+                : null;
+        }
+        finally
+        {
+            while (queue.Count > 0)
+            {
+                var (elem, _, owned) = queue.Dequeue();
+                if (owned)
+                {
+                    ReleaseCom(elem);
+                }
+            }
+        }
     }
 
     private static string? TryReadBrowserAddressBar(IUIAutomation uia, HWND hwnd)

@@ -315,6 +315,8 @@ internal static class Program
         var tabCloseAttempts = new Dictionary<(nint Hwnd, string HitKeyword), (string Title, int Attempts, long LastTickMs)>();
         var nonWebMinimizeCooldowns = new Dictionary<nint, long>();
         long lastFullScanTickMs = 0;
+        var fullScanTick = 0;
+        (nint Hwnd, string Url, ulong Fingerprint, CompiledKeywordMatcher Matcher)? lastCleanWebContentScan = null;
 
         while (!ct.IsCancellationRequested)
         {
@@ -346,12 +348,15 @@ internal static class Program
                 {
                     var includeFocusedText = policy.WebFilter.ScanTypedTextFields &&
                         policy.WebFilter.KeywordScope == KeywordBlockingScope.BrowsersAndWindowContent;
+                    var scanBrowserWebContent = policy.WebFilter.KeywordScope == KeywordBlockingScope.BrowsersAndWindowContent &&
+                        (++fullScanTick % 2 == 0);
                     var fg = scanner.CaptureForegroundWindow(
                         includeFocusedText,
                         shouldSkipUia: (pid, name, exePath) =>
                             scanner.TrustVerifier.IsScannerExemptProcess(pid, name, exePath, policy.WebFilter),
                         scanBrowserAddressBar: true,
-                        includeFocusedTextForBrowsers: policy.WebFilter.ScanTypedTextFields);
+                        includeFocusedTextForBrowsers: policy.WebFilter.ScanTypedTextFields,
+                        scanBrowserWebContent: scanBrowserWebContent);
 
                     if (fg is not null &&
                         !scanner.TrustVerifier.IsScannerExemptProcess(fg.ProcessId, fg.ProcessName, fg.ExecutablePath, policy.WebFilter))
@@ -359,7 +364,7 @@ internal static class Program
                         var isBrowser = ComUiAutomationScanner.BrowserProcessNames.Contains(fg.ProcessName);
                         if (policy.WebFilter.KeywordScope != KeywordBlockingScope.BrowsersOnly || isBrowser)
                         {
-                            var textList = new List<string>(3) { fg.WindowTitle };
+                            var textList = new List<string>(4) { fg.WindowTitle };
                             if (isBrowser && !string.IsNullOrWhiteSpace(fg.BrowserAddressBarUrl))
                             {
                                 textList.Add(fg.BrowserAddressBarUrl);
@@ -373,9 +378,28 @@ internal static class Program
                             }
 
                             var browserUrl = isBrowser ? fg.BrowserAddressBarUrl : null;
+                            ulong? scannedPageFingerprint = null;
+                            if (isBrowser && !string.IsNullOrWhiteSpace(fg.VisiblePageText))
+                            {
+                                var pageFingerprint = CoreGuard.Core.Engine.BrowserWebContentSampler.ComputeFingerprint(
+                                    browserUrl,
+                                    fg.VisiblePageText);
+                                var isUnchangedCleanPage = lastCleanWebContentScan is { } cached &&
+                                    cached.Hwnd == fg.WindowHandle &&
+                                    string.Equals(cached.Url, browserUrl ?? string.Empty, StringComparison.Ordinal) &&
+                                    cached.Fingerprint == pageFingerprint &&
+                                    ReferenceEquals(cached.Matcher, matcher);
+                                if (!isUnchangedCleanPage)
+                                {
+                                    textList.Add(fg.VisiblePageText);
+                                    scannedPageFingerprint = pageFingerprint;
+                                }
+                            }
+
                             var hit = matcher.FindMatch(textList, browserAddressBarUrl: browserUrl, restrictAllowlistToBrowserUrl: true);
                             if (hit is not null)
                             {
+                                lastCleanWebContentScan = null;
                                 if (isBrowser)
                                 {
                                     var nowMs = Environment.TickCount64;
@@ -449,6 +473,14 @@ internal static class Program
                                             $"Minimized window matching keyword \"{hit}\"."));
                                     }
                                 }
+                            }
+                            else if (scannedPageFingerprint is { } cleanFp)
+                            {
+                                lastCleanWebContentScan = (
+                                    fg.WindowHandle,
+                                    browserUrl ?? string.Empty,
+                                    cleanFp,
+                                    matcher);
                             }
                         }
                     }

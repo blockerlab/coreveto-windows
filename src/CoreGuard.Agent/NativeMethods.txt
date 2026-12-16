@@ -30,6 +30,11 @@ Windows.Win32.UI.Accessibility.IUIAutomationSelectionItemPattern
 Windows.Win32.UI.Accessibility.UIA_PATTERN_ID
 Windows.Win32.UI.Accessibility.IUIAutomationTreeWalker
 Windows.Win32.UI.Accessibility.UIA_CONTROLTYPE_ID
+Windows.Win32.UI.Accessibility.IUIAutomationTextPattern
+Windows.Win32.UI.Accessibility.IUIAutomationTextRange
+Windows.Win32.UI.Accessibility.IUIAutomationTextRangeArray
+Windows.Win32.UI.Accessibility.TextPatternRangeEndpoint
+Windows.Win32.UI.Accessibility.TextUnit
 EnumChildWindows
 GetClassName
 
