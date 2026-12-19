@@ -179,4 +179,85 @@ public static class BrowserWebContentSampler
     /// Returns true for pure UI chrome containers that should be skipped during native chat/window text walks.
     public static bool IsSkippableNativeChromeControlType(int controlTypeId) =>
         controlTypeId is 50009 or 50010 or 50014 or 50022 or 50037;
+
+    /// Selects visible UIA TextRange indices prioritizing tail (newest messages / active chat pane),
+    /// then middle (middle-DOM chat panes when drawers/portals sit at the end of body), then head (sidebars).
+    public static IReadOnlyList<int> SelectViewportRangeIndices(int totalRanges, int maxRanges = 512)
+    {
+        if (totalRanges <= 0 || maxRanges <= 0)
+        {
+            return Array.Empty<int>();
+        }
+
+        if (totalRanges <= maxRanges)
+        {
+            var all = new int[totalRanges];
+            for (var i = 0; i < totalRanges; i++)
+            {
+                all[i] = totalRanges - 1 - i;
+            }
+            return all;
+        }
+
+        var result = new List<int>(maxRanges);
+        var seen = new HashSet<int>();
+
+        // 50% tail (reverse order so newest content is read first)
+        var tailTarget = Math.Max(1, (int)Math.Round(maxRanges * 0.50));
+        var headTarget = maxRanges == 1 ? 0 : Math.Max(0, (int)Math.Round(maxRanges * 0.15));
+        if (tailTarget + headTarget > maxRanges)
+        {
+            headTarget = maxRanges - tailTarget;
+        }
+
+        var middleTarget = Math.Max(0, maxRanges - tailTarget - headTarget);
+        var tailStart = Math.Max(0, totalRanges - tailTarget);
+
+        for (var i = totalRanges - 1; i >= tailStart; i--)
+        {
+            if (seen.Add(i))
+            {
+                result.Add(i);
+            }
+        }
+
+        // 35% middle (evenly strided across [headTarget, tailStart))
+        var midStart = Math.Min(headTarget, tailStart);
+        var midLen = tailStart - midStart;
+        if (middleTarget > 0 && midLen > 0)
+        {
+            if (midLen <= middleTarget)
+            {
+                for (var i = tailStart - 1; i >= midStart; i--)
+                {
+                    if (seen.Add(i))
+                    {
+                        result.Add(i);
+                    }
+                }
+            }
+            else
+            {
+                for (var k = 0; k < middleTarget; k++)
+                {
+                    var idx = midStart + (int)((long)k * (midLen - 1) / Math.Max(1, middleTarget - 1));
+                    if (seen.Add(idx))
+                    {
+                        result.Add(idx);
+                    }
+                }
+            }
+        }
+
+        // 15% head (sidebars/headers)
+        for (var i = 0; i < headTarget && i < tailStart && result.Count < maxRanges; i++)
+        {
+            if (seen.Add(i))
+            {
+                result.Add(i);
+            }
+        }
+
+        return result;
+    }
 }

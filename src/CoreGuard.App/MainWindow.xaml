@@ -67,7 +67,7 @@
                         <ui:Button Content="Check for Updates"
                                    Appearance="Secondary"
                                    Command="{Binding CheckForUpdatesCommand}"
-                                   IsEnabled="{Binding CanSubmitActions}"
+                                   IsEnabled="{Binding CanCheckForUpdates}"
                                    HorizontalAlignment="Stretch"
                                    Margin="0,6,0,0" />
                     </StackPanel>
@@ -255,25 +255,63 @@
                             <TextBlock Text="Dashboard" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,4" />
                             <TextBlock Text="{Binding ServiceStatusSummary}" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" Margin="0,0,0,18" />
 
-                            <Border Style="{StaticResource CoreGuardCardStyle}"
-                                    Visibility="{Binding IsUpdateAvailable, Converter={StaticResource BoolToVis}}"
-                                    BorderBrush="{StaticResource CoreGuardSuccessBrush}"
-                                    Margin="0,0,0,14">
-                                <StackPanel IsEnabled="{Binding CanSubmitActions}">
+                            <Border Margin="0,0,0,14">
+                                <Border.Style>
+                                    <Style TargetType="Border" BasedOn="{StaticResource CoreGuardCardStyle}">
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsUpdateAvailable}" Value="True">
+                                                <Setter Property="BorderBrush" Value="{StaticResource CoreGuardSuccessBrush}" />
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding IsUpdateBusy}" Value="True">
+                                                <Setter Property="BorderBrush" Value="{StaticResource CoreGuardAccentBrush}" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Border.Style>
+                                <StackPanel>
                                     <DockPanel Margin="0,0,0,4">
                                         <Button DockPanel.Dock="Right"
                                                 Style="{StaticResource CoreGuardInfoButtonStyle}"
                                                 Click="OnInfoButtonClick"
-                                                Tag="CoreGuard checks GitLab Releases every 6 hours automatically and verifies every update with CoreGuard's pinned Ed25519 key before showing this banner. Nothing installs until you approve below, and upgrading keeps anti-tampering locked." />
+                                                Tag="CoreGuard checks GitLab Releases every 6 hours automatically and verifies every update with BlockerLab's pinned Ed25519 key before installing. Nothing installs until you click Install, and upgrading keeps anti-tampering locked." />
                                         <Border DockPanel.Dock="Right" Style="{StaticResource RecommendedBadgeBorderStyle}">
                                             <TextBlock Text="ED25519 VERIFIED" Style="{StaticResource RecommendedBadgeTextStyle}" />
                                         </Border>
-                                        <TextBlock Text="{Binding UpdateBannerTitle}" FontSize="15.5" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardSuccessBrush}" TextWrapping="Wrap" />
+                                        <TextBlock FontSize="15.5" FontWeight="SemiBold" TextWrapping="Wrap">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Text" Value="Software Updates" />
+                                                    <Setter Property="Foreground" Value="{StaticResource CoreGuardTextPrimary}" />
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsUpdateAvailable}" Value="True">
+                                                            <Setter Property="Text" Value="{Binding UpdateBannerTitle}" />
+                                                            <Setter Property="Foreground" Value="{StaticResource CoreGuardSuccessBrush}" />
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
                                     </DockPanel>
-                                    <TextBlock Text="{Binding UpdateBannerSubtitle}" Style="{StaticResource CoreGuardFieldHintStyle}" />
+                                    <TextBlock Text="{Binding UpdateStatusText}" TextWrapping="Wrap" Foreground="{StaticResource CoreGuardTextSecondary}" FontSize="12.5" Margin="0,0,0,8" />
+                                    <ProgressBar Height="6"
+                                                 Minimum="0"
+                                                 Maximum="100"
+                                                 Value="{Binding UpdateProgressValue, Mode=OneWay}"
+                                                 IsIndeterminate="{Binding IsUpdateProgressIndeterminate, Mode=OneWay}"
+                                                 Visibility="{Binding IsUpdateBusy, Converter={StaticResource BoolToVis}}"
+                                                 Margin="0,0,0,10" />
                                     <WrapPanel>
-                                        <ui:Button Content="Install Verified Update" Appearance="Primary" Command="{Binding InstallVerifiedUpdateCommand}" Margin="0,0,8,4" />
-                                        <ui:Button Content="Re-Check Now" Appearance="Secondary" Command="{Binding CheckForUpdatesCommand}" Margin="0,0,8,4" />
+                                        <ui:Button Content="{Binding UpdateActionButtonText}"
+                                                   Appearance="Primary"
+                                                   Command="{Binding InstallVerifiedUpdateCommand}"
+                                                   IsEnabled="{Binding CanInstallUpdate}"
+                                                   Visibility="{Binding ShowInstallUpdateButton, Converter={StaticResource BoolToVis}}"
+                                                   Margin="0,0,8,4" />
+                                        <ui:Button Content="Check for Updates"
+                                                   Appearance="Secondary"
+                                                   Command="{Binding CheckForUpdatesCommand}"
+                                                   IsEnabled="{Binding CanCheckForUpdates}"
+                                                   Margin="0,0,8,4" />
                                     </WrapPanel>
                                 </StackPanel>
                             </Border>
@@ -1410,7 +1448,24 @@
                                 <StackPanel IsEnabled="{Binding CanSubmitActions}">
                                     <TextBlock Text="Keyword Scanning Scope" FontWeight="SemiBold" Margin="0,0,0,4" />
                                     <ComboBox ItemsSource="{Binding KeywordScopes}" SelectedItem="{Binding SelectedKeywordScope}" ItemTemplate="{StaticResource EnumComboItemTemplate}" Margin="0,0,0,4" />
-                                    <TextBlock Text="Choose Browsers &amp; Window Content to scan visible text in browsers and chat apps (Discord, Slack, Unigram, Telegram Web)." Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,10" />
+                                    <TextBlock Text="Choose Browsers, Apps &amp; Visible Content to scan visible text in browsers and chat apps (Discord, Slack, Unigram, Telegram Web). Note: sites added to Allowed Sites bypass keyword matching." Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,8" />
+
+                                    <Border Background="#2A2112" BorderBrush="{StaticResource CoreGuardWarningBrush}" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,0,10"
+                                            Visibility="{Binding IsKeywordScopeMissingVisibleContent, Converter={StaticResource BoolToVis}}">
+                                        <DockPanel>
+                                            <ui:Button DockPanel.Dock="Right"
+                                                       Content="Enable Visible Content Scanning"
+                                                       Appearance="Primary"
+                                                       Command="{Binding EnableVisibleContentKeywordScopeCommand}"
+                                                       VerticalAlignment="Center"
+                                                       Margin="10,0,0,0" />
+                                            <TextBlock Text="Your blocked keywords currently only check window titles and URLs — chat messages inside Telegram Web, Discord, or webpages are NOT being scanned."
+                                                       FontSize="12"
+                                                       Foreground="{StaticResource CoreGuardWarningBrush}"
+                                                       VerticalAlignment="Center"
+                                                       TextWrapping="Wrap" />
+                                        </DockPanel>
+                                    </Border>
 
                                     <CheckBox IsChecked="{Binding ScanTypedTextFields}" AutomationProperties.Name="Scan Live Text Fields While Typing">
                                         <TextBlock Text="Scan Live Text Fields While Typing" TextWrapping="Wrap" />
@@ -3802,28 +3857,21 @@
                                 </StackPanel>
                             </Border>
 
-                            <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
-                                <StackPanel IsEnabled="{Binding CanSubmitActions}">
-                                    <DockPanel Margin="0,0,0,6">
-                                        <Button DockPanel.Dock="Right"
-                                                Style="{StaticResource CoreGuardInfoButtonStyle}"
-                                                Click="OnInfoButtonClick"
-                                                Tag="CoreGuard checks GitLab Releases every 6 hours automatically using DNS-over-HTTPS bootstrap routing and verifies updates against BlockerLab's pinned Ed25519 signing key. Updates are never installed automatically without your click, and upgrading works while anti-tamper Service Permissions stay locked." />
-                                        <Border DockPanel.Dock="Right" Style="{StaticResource RecommendedBadgeBorderStyle}">
-                                            <TextBlock Text="ZERO-UNLOCK UPGRADE" Style="{StaticResource RecommendedBadgeTextStyle}" />
-                                        </Border>
-                                        <TextBlock Text="CoreGuard Software Updates (Ed25519 Verified)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
-                                    </DockPanel>
-                                    <TextBlock Text="{Binding UpdateStatusText}" TextWrapping="Wrap" Foreground="{StaticResource CoreGuardTextSecondary}" FontSize="12.5" Margin="0,0,0,10" />
-                                    <WrapPanel>
-                                        <ui:Button Content="Check for Updates" Appearance="Secondary" Command="{Binding CheckForUpdatesCommand}" Margin="0,0,8,4" />
-                                        <ui:Button Content="Install Verified Update"
-                                                   Appearance="Primary"
-                                                   Command="{Binding InstallVerifiedUpdateCommand}"
-                                                   IsEnabled="{Binding CanInstallUpdate}"
-                                                   Margin="0,0,8,4" />
-                                    </WrapPanel>
-                                </StackPanel>
+                            <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14" Padding="12,10">
+                                <DockPanel>
+                                    <ui:Button DockPanel.Dock="Right"
+                                               Content="Open Dashboard Updates"
+                                               Appearance="Secondary"
+                                               Command="{Binding NavigateToTabCommand}"
+                                               CommandParameter="0"
+                                               VerticalAlignment="Center"
+                                               Margin="10,0,0,0" />
+                                    <TextBlock Text="Online software updates and live download progress now live on the Dashboard. Use the offline verifier below only for air-gapped .zip packages."
+                                               FontSize="12"
+                                               Foreground="{StaticResource CoreGuardTextSecondary}"
+                                               TextWrapping="Wrap"
+                                               VerticalAlignment="Center" />
+                                </DockPanel>
                             </Border>
 
                             <Border Style="{StaticResource CoreGuardCardStyle}">

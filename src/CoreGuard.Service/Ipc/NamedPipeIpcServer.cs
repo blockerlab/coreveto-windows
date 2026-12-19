@@ -541,6 +541,10 @@ public sealed class NamedPipeIpcServer(
                         LastUpdateCheckUtc: updateStatus.LastCheckedUtc,
                         UpdateState: updateStatus.State,
                         UpdateStatusMessage: updateStatus.StatusMessage,
+                        UpdateIsBusy: updateStatus.IsBusy,
+                        UpdateProgressPercent: updateStatus.ProgressPercent,
+                        UpdateDownloadedBytes: updateStatus.DownloadedBytes,
+                        UpdateTotalBytes: updateStatus.TotalBytes,
                         RemoteKeywordsVersion: remoteSnap.KeywordsVersion,
                         BootCircuitBreakerTripped: engine.BootCircuitBreaker.IsTripped || bootCircuitBreaker.IsTripped,
                         BootCircuitBreakerReason: engine.BootCircuitBreaker.TripReason ?? bootCircuitBreaker.TripReason,
@@ -1484,7 +1488,7 @@ public sealed class NamedPipeIpcServer(
                 case IpcCommandType.CheckForUpdates:
                 {
                     var cfg = await stateStore.ReadAsync(e => e.Configuration, cancellationToken);
-                    var update = await verifiedUpdateManager.CheckForUpdatesAsync(cfg, cancellationToken);
+                    var update = await verifiedUpdateManager.CheckForUpdatesAsync(cfg, cancellationToken, bypassCache: true);
                     return new IpcResponse(
                         request.RequestId,
                         Ok: update.State != "Error" && update.State != "BlockedByPolicy",

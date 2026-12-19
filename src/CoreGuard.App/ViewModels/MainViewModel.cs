@@ -479,7 +479,7 @@ public sealed partial class MainViewModel : ObservableObject
 {
     private static readonly IReadOnlyList<SettingsSearchResult> SearchCatalog =
     [
-        new("Quick-Start Wizard & Status", 0, "Dashboard", "wizard setup guide starter recommended status health"),
+        new("Quick-Start Wizard, Software Updates & Status", 0, "Dashboard", "wizard setup guide starter recommended status health check for updates install update progress"),
         new("Block Notification Toasts", 0, "Dashboard", "toast popup notification alert compact detailed off audit"),
         new("Pending Cooldown Changes", 7, "Protection & Cooldown", "cooldown queue pending override passcode confirm cancel auto apply"),
         new("Cooldown Delay & Optional Critical Floor", 7, "Protection & Cooldown", "cooldown delay timer minutes hours tightening"),
@@ -850,15 +850,18 @@ public sealed partial class MainViewModel : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanSubmitActions))]
+    [NotifyPropertyChangedFor(nameof(CanCheckForUpdates))]
     private bool _isBusy;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanSubmitActions))]
+    [NotifyPropertyChangedFor(nameof(CanCheckForUpdates))]
     [NotifyPropertyChangedFor(nameof(IsServiceOffline))]
     private bool _isServiceConnected;
 
     public bool IsServiceOffline => !IsServiceConnected;
     public bool CanSubmitActions => IsServiceConnected && !IsBusy;
+    public bool CanCheckForUpdates => CanSubmitActions && !IsUpdateBusy;
 
     [ObservableProperty]
     private bool _isFeedbackVisible = true;
@@ -1433,6 +1436,7 @@ public sealed partial class MainViewModel : ObservableObject
     private string _allowedWebPatternsInput = string.Empty;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsKeywordScopeMissingVisibleContent))]
     private string _blockedKeywordsInput = string.Empty;
 
     [ObservableProperty]
@@ -1457,7 +1461,20 @@ public sealed partial class MainViewModel : ObservableObject
     private SearchEngineEnforcementMode _selectedSearchEngineMode = SearchEngineEnforcementMode.Unrestricted;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsKeywordScopeMissingVisibleContent))]
     private KeywordBlockingScope _selectedKeywordScope = KeywordBlockingScope.BrowsersOnly;
+
+    public bool IsKeywordScopeMissingVisibleContent =>
+        SelectedKeywordScope != KeywordBlockingScope.BrowsersAndWindowContent &&
+        (!string.IsNullOrWhiteSpace(BlockedKeywordsInput) ||
+         _localPolicy.Configuration.WebFilter.BlockedKeywords.Count > 0);
+
+    [RelayCommand]
+    private async Task EnableVisibleContentKeywordScopeAsync(CancellationToken cancellationToken)
+    {
+        SelectedKeywordScope = KeywordBlockingScope.BrowsersAndWindowContent;
+        await ApplyWebFilterAsync(cancellationToken);
+    }
 
     // Browser Hardening (Tab 6)
     [ObservableProperty]
@@ -1936,6 +1953,7 @@ public sealed partial class MainViewModel : ObservableObject
     private string _releaseVerificationResultText = "Select a ReleaseSignature.json envelope (and optional package file) to verify Ed25519 signature & SHA-256.";
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowInstallUpdateButton))]
     private bool _isUpdateAvailable;
 
     [ObservableProperty]
@@ -1952,6 +1970,22 @@ public sealed partial class MainViewModel : ObservableObject
 
     [ObservableProperty]
     private bool _canInstallUpdate;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanCheckForUpdates))]
+    [NotifyPropertyChangedFor(nameof(ShowInstallUpdateButton))]
+    private bool _isUpdateBusy;
+
+    [ObservableProperty]
+    private double _updateProgressValue;
+
+    [ObservableProperty]
+    private bool _isUpdateProgressIndeterminate;
+
+    [ObservableProperty]
+    private string _updateActionButtonText = "Install Verified Update";
+
+    public bool ShowInstallUpdateButton => IsUpdateAvailable || IsUpdateBusy;
 
     // Audit Log Filters (Tab 11)
     [ObservableProperty]
@@ -2121,7 +2155,11 @@ public sealed partial class MainViewModel : ObservableObject
                 status.AvailableUpdateVersion,
                 status.LastUpdateCheckUtc,
                 status.UpdateState,
-                status.UpdateStatusMessage);
+                status.UpdateStatusMessage,
+                status.UpdateIsBusy,
+                status.UpdateProgressPercent,
+                status.UpdateDownloadedBytes,
+                status.UpdateTotalBytes);
 
             _latestServiceStatus = status;
             UpdateTraySummaryAndAlerts(status);
@@ -4869,16 +4907,33 @@ public sealed partial class MainViewModel : ObservableObject
         string? latestVersion,
         DateTimeOffset? lastCheckedUtc,
         string? state,
-        string? statusMessage)
+        string? statusMessage,
+        bool isBusy = false,
+        int? progressPercent = null,
+        long? downloadedBytes = null,
+        long? totalBytes = null)
     {
         IsUpdateAvailable = updateAvailable && !string.IsNullOrWhiteSpace(latestVersion);
         AvailableUpdateVersion = latestVersion ?? string.Empty;
         var isUpdateBusy =
+            isBusy ||
             string.Equals(state, "Installing", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(state, "Downloading", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(state, "Verifying", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(state, "Checking", StringComparison.OrdinalIgnoreCase);
+        IsUpdateBusy = isUpdateBusy;
         CanInstallUpdate = IsUpdateAvailable && !isUpdateBusy;
+        UpdateProgressValue = progressPercent is { } pct ? Math.Clamp(pct, 0, 100) : 0;
+        IsUpdateProgressIndeterminate = isUpdateBusy && progressPercent is null;
+
+        UpdateActionButtonText = state switch
+        {
+            "Downloading" when progressPercent is { } dlPct => $"Downloading ({dlPct}%)...",
+            "Downloading" => "Downloading...",
+            "Verifying" => "Verifying...",
+            "Installing" => "Installing...",
+            _ => "Install Verified Update"
+        };
 
         if (IsUpdateAvailable)
         {
@@ -4887,7 +4942,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
         else
         {
-            UpdateBannerTitle = string.Empty;
+            UpdateBannerTitle = "Software Updates";
             UpdateBannerSubtitle = string.Empty;
         }
 
@@ -4905,10 +4960,14 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task CheckForUpdatesAsync(CancellationToken cancellationToken)
     {
-        if (IsBusy) return;
+        if (IsBusy || IsUpdateBusy) return;
 
         await _ipcGate.WaitAsync(cancellationToken);
         IsBusy = true;
+        IsUpdateBusy = true;
+        IsUpdateProgressIndeterminate = true;
+        UpdateProgressValue = 0;
+        var clearedBusy = false;
         try
         {
             UpdateStatusText = "Checking GitLab Releases and verifying Ed25519 signature...";
@@ -4925,7 +4984,12 @@ public sealed partial class MainViewModel : ObservableObject
                 status.LatestVersion,
                 status.LastCheckedUtc,
                 status.State,
-                status.StatusMessage);
+                status.StatusMessage,
+                status.IsBusy,
+                status.ProgressPercent,
+                status.DownloadedBytes,
+                status.TotalBytes);
+            clearedBusy = true;
 
             var tone = status.State == "Error" ? "Error"
                 : status.State == "BlockedByPolicy" ? "Warning"
@@ -4938,6 +5002,11 @@ public sealed partial class MainViewModel : ObservableObject
         }
         finally
         {
+            if (!clearedBusy)
+            {
+                IsUpdateBusy = false;
+                IsUpdateProgressIndeterminate = false;
+            }
             IsBusy = false;
             _ipcGate.Release();
         }
@@ -4946,7 +5015,7 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task InstallVerifiedUpdateAsync(CancellationToken cancellationToken)
     {
-        if (IsBusy) return;
+        if (IsBusy || IsUpdateBusy) return;
         var targetLabel = string.IsNullOrWhiteSpace(AvailableUpdateVersion)
             ? "the latest verified release"
             : $"CoreGuard v{AvailableUpdateVersion}";
@@ -4959,13 +5028,20 @@ public sealed partial class MainViewModel : ObservableObject
 
         await _ipcGate.WaitAsync(cancellationToken);
         IsBusy = true;
+        IsUpdateBusy = true;
         CanInstallUpdate = false;
+        IsUpdateProgressIndeterminate = true;
+        UpdateProgressValue = 0;
+        UpdateActionButtonText = "Starting Update...";
         try
         {
             UpdateStatusText = $"Downloading and verifying {targetLabel}...";
             var resp = await _ipcClient.InstallVerifiedUpdateAsync(cancellationToken);
             if (!resp.Ok)
             {
+                IsUpdateBusy = false;
+                IsUpdateProgressIndeterminate = false;
+                UpdateActionButtonText = "Install Verified Update";
                 SetFeedback(resp.Message ?? "Verified update failed.", "Error");
                 await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
                 return;
@@ -4977,6 +5053,9 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
+            IsUpdateBusy = false;
+            IsUpdateProgressIndeterminate = false;
+            UpdateActionButtonText = "Install Verified Update";
             SetFeedback($"Verified update error: {ex.Message}", "Error");
         }
         finally
@@ -5805,6 +5884,7 @@ public sealed partial class MainViewModel : ObservableObject
             TrustedScannerAppsInput = JoinRuleLines(wf.TrustedScannerAppIdentifiers);
             SelectedSearchEngineMode = wf.SearchEngineMode;
             SelectedKeywordScope = wf.KeywordScope;
+            OnPropertyChanged(nameof(IsKeywordScopeMissingVisibleContent));
             RemoteListsEnabled = snapshot.Configuration.RemoteLists.Enabled;
 
             foreach (var item in CategoryPackItems)

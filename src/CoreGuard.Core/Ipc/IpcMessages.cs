@@ -215,7 +215,10 @@ public sealed record UpdateStatusDto(
     DateTimeOffset? PublishedAtUtc = null,
     bool IsBusy = false,
     string State = "Idle",
-    string? StatusMessage = null);
+    string? StatusMessage = null,
+    int? ProgressPercent = null,
+    long? DownloadedBytes = null,
+    long? TotalBytes = null);
 
 public sealed record ServiceStatusSnapshot(
     string Version,
@@ -259,4 +262,8 @@ public sealed record ServiceStatusSnapshot(
     UnknownSignedAppHandling EffectiveUnknownSignedAppBehavior = UnknownSignedAppHandling.KeepOffline,
     int OfflineSandboxedAppCount = 0,
     bool WfpNetEventMonitorActive = false,
-    bool PreEmptiveUsnWatcherActive = false);
+    bool PreEmptiveUsnWatcherActive = false,
+    bool UpdateIsBusy = false,
+    int? UpdateProgressPercent = null,
+    long? UpdateDownloadedBytes = null,
+    long? UpdateTotalBytes = null);

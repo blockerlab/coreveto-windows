@@ -334,7 +334,7 @@ public sealed class ComUiAutomationScanner
                         uia,
                         hwnd,
                         focused,
-                        BrowserWebContentSampler.DefaultMaxChars);
+                        32_768);
                 }
                 else if (scanNonBrowserWindowContent && !isBrowser && uia is not null)
                 {
@@ -445,7 +445,7 @@ public sealed class ComUiAutomationScanner
                 bfsQueue.Enqueue(root);
                 root = null;
                 var visited = 0;
-                while (bfsQueue.Count > 0 && visited < 500)
+                while (bfsQueue.Count > 0 && visited < 900)
                 {
                     var current = bfsQueue.Dequeue();
                     visited++;
@@ -546,11 +546,18 @@ public sealed class ComUiAutomationScanner
             }
 
             var perDocBudget = candidates.Count == 1 ? maxTotalChars : Math.Max(4_096, maxTotalChars / 2);
-            var combined = new List<string>(candidates.Count);
+            var combined = new List<string>(candidates.Count + 1);
+            var focusedChunk = TryReadFocusedBrowserContainerText(focused, walker, Math.Min(8_192, maxTotalChars / 2));
+            if (!string.IsNullOrWhiteSpace(focusedChunk))
+            {
+                combined.Add(focusedChunk);
+            }
+
             foreach (var docEntry in candidates)
             {
                 var docText = TryExtractDocumentVisibleText(docEntry.Element, walker, perDocBudget);
-                if (!string.IsNullOrWhiteSpace(docText))
+                if (!string.IsNullOrWhiteSpace(docText) &&
+                    (focusedChunk is null || !string.Equals(docText, focusedChunk, StringComparison.Ordinal)))
                 {
                     combined.Add(docText);
                 }
@@ -608,15 +615,24 @@ public sealed class ComUiAutomationScanner
                     visibleRanges = textPattern.GetVisibleRanges();
                     if (visibleRanges is not null)
                     {
-                        var count = Math.Min(32, visibleRanges.Length);
-                        for (var i = 0; i < count && builder.Length < maxChars; i++)
+                        var totalRanges = visibleRanges.Length;
+                        var indices = BrowserWebContentSampler.SelectViewportRangeIndices(totalRanges, maxRanges: 512);
+                        var deadlineTick = Environment.TickCount64 + 35;
+                        for (var k = 0; k < indices.Count && builder.Length < maxChars; k++)
                         {
+                            if (k > 0 && (k & 15) == 0 && Environment.TickCount64 >= deadlineTick)
+                            {
+                                break;
+                            }
+
+                            var rangeIdx = indices[k];
                             IUIAutomationTextRange? range = null;
                             try
                             {
-                                range = visibleRanges.GetElement(i);
+                                range = visibleRanges.GetElement(rangeIdx);
                                 var remaining = maxChars - builder.Length;
-                                var chunk = range is not null ? SafeBstr(range.GetText(remaining)) : null;
+                                var perRangeLimit = totalRanges <= 8 ? remaining : Math.Min(remaining, 4_096);
+                                var chunk = range is not null ? SafeBstr(range.GetText(perRangeLimit)) : null;
                                 if (!string.IsNullOrWhiteSpace(chunk))
                                 {
                                     if (builder.Length > 0)
@@ -635,7 +651,7 @@ public sealed class ComUiAutomationScanner
                 }
                 catch
                 {
-                    // Fall through to DocumentRange head+tail fallback.
+                    // Fall through to DocumentRange head+middle+tail fallback.
                 }
 
                 if (builder.Length >= 64)
@@ -649,20 +665,79 @@ public sealed class ComUiAutomationScanner
                     if (docRange is not null)
                     {
                         var half = Math.Max(1_024, maxChars / 2);
-                        var head = SafeBstr(docRange.GetText(half));
-                        tailRange = docRange.Clone();
-                        string? tail = null;
-                        if (tailRange is not null)
+                        string? head = null;
+                        try
                         {
-                            tailRange.MoveEndpointByRange(
-                                TextPatternRangeEndpoint.TextPatternRangeEndpoint_Start,
-                                docRange,
-                                TextPatternRangeEndpoint.TextPatternRangeEndpoint_End);
-                            _ = tailRange.MoveEndpointByUnit(
-                                TextPatternRangeEndpoint.TextPatternRangeEndpoint_Start,
-                                TextUnit.TextUnit_Character,
-                                -half);
-                            tail = SafeBstr(tailRange.GetText(half));
+                            head = SafeBstr(docRange.GetText(half));
+                        }
+                        catch
+                        {
+                        }
+
+                        string? tail = null;
+                        try
+                        {
+                            tailRange = docRange.Clone();
+                            if (tailRange is not null)
+                            {
+                                tailRange.MoveEndpointByRange(
+                                    TextPatternRangeEndpoint.TextPatternRangeEndpoint_Start,
+                                    docRange,
+                                    TextPatternRangeEndpoint.TextPatternRangeEndpoint_End);
+                                _ = tailRange.MoveEndpointByUnit(
+                                    TextPatternRangeEndpoint.TextPatternRangeEndpoint_Start,
+                                    TextUnit.TextUnit_Character,
+                                    -half);
+                                tail = SafeBstr(tailRange.GetText(half));
+                            }
+                        }
+                        catch
+                        {
+                            // Keep head even if tail range navigation fails (e.g. Firefox).
+                        }
+
+                        string? middle = null;
+                        if (!string.IsNullOrWhiteSpace(head) && head.Length >= half - 64 &&
+                            !string.IsNullOrWhiteSpace(tail) && tail.Length >= half - 64)
+                        {
+                            IUIAutomationTextRange? midRange = null;
+                            try
+                            {
+                                midRange = docRange.Clone();
+                                if (midRange is not null)
+                                {
+                                    midRange.MoveEndpointByRange(
+                                        TextPatternRangeEndpoint.TextPatternRangeEndpoint_Start,
+                                        docRange,
+                                        TextPatternRangeEndpoint.TextPatternRangeEndpoint_End);
+                                    _ = midRange.MoveEndpointByUnit(
+                                        TextPatternRangeEndpoint.TextPatternRangeEndpoint_Start,
+                                        TextUnit.TextUnit_Character,
+                                        -maxChars);
+                                    _ = midRange.MoveEndpointByUnit(
+                                        TextPatternRangeEndpoint.TextPatternRangeEndpoint_End,
+                                        TextUnit.TextUnit_Character,
+                                        -half);
+                                    middle = SafeBstr(midRange.GetText(half));
+                                }
+                            }
+                            catch
+                            {
+                            }
+                            finally
+                            {
+                                ReleaseCom(midRange);
+                            }
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(middle))
+                        {
+                            var headAndTail = BrowserWebContentSampler.CombineHeadAndTail(head, tail, Math.Max(1_024, (maxChars * 2) / 3));
+                            var combinedWithMid = BrowserWebContentSampler.CombineHeadAndTail(middle, headAndTail, maxChars);
+                            if (!string.IsNullOrWhiteSpace(combinedWithMid))
+                            {
+                                return combinedWithMid;
+                            }
                         }
 
                         var combined = BrowserWebContentSampler.CombineHeadAndTail(head, tail, maxChars);
@@ -799,6 +874,221 @@ public sealed class ComUiAutomationScanner
                 {
                     ReleaseCom(elem);
                 }
+            }
+        }
+    }
+
+    private static string? TryReadFocusedBrowserContainerText(
+        IUIAutomationElement? focused,
+        IUIAutomationTreeWalker walker,
+        int maxChars)
+    {
+        if (focused is null || maxChars <= 0)
+        {
+            return null;
+        }
+
+        IUIAutomationElement? container = null;
+        IUIAutomationElement? cursor = focused;
+        var ownedCursor = false;
+        try
+        {
+            // Walk up inside the active Document (up to 10 hops) to locate the enclosing chat pane/list container.
+            for (var hop = 0; hop < 10 && cursor is not null; hop++)
+            {
+                var ctrlType = cursor.CurrentControlType;
+                if (ctrlType == UIA_CONTROLTYPE_ID.UIA_DocumentControlTypeId ||
+                    ctrlType == UIA_CONTROLTYPE_ID.UIA_WindowControlTypeId)
+                {
+                    break;
+                }
+
+                if (hop > 0 && ctrlType is
+                    UIA_CONTROLTYPE_ID.UIA_ListControlTypeId or
+                    UIA_CONTROLTYPE_ID.UIA_GroupControlTypeId or
+                    UIA_CONTROLTYPE_ID.UIA_PaneControlTypeId or
+                    UIA_CONTROLTYPE_ID.UIA_DataGridControlTypeId or
+                    UIA_CONTROLTYPE_ID.UIA_CustomControlTypeId)
+                {
+                    IUIAutomationElement? firstChild = null;
+                    IUIAutomationElement? secondChild = null;
+                    try
+                    {
+                        firstChild = walker.GetFirstChildElement(cursor);
+                        if (firstChild is not null)
+                        {
+                            secondChild = walker.GetNextSiblingElement(firstChild);
+                        }
+                        if (secondChild is not null)
+                        {
+                            container = cursor;
+                            ownedCursor = false;
+                            break;
+                        }
+                    }
+                    finally
+                    {
+                        ReleaseCom(secondChild);
+                        ReleaseCom(firstChild);
+                    }
+                }
+
+                var parent = walker.GetParentElement(cursor);
+                if (ownedCursor)
+                {
+                    ReleaseCom(cursor);
+                }
+                cursor = parent;
+                ownedCursor = parent is not null;
+            }
+
+            if (container is null)
+            {
+                return null;
+            }
+
+            var queue = new Queue<(IUIAutomationElement Element, int Depth, bool Owned)>();
+            queue.Enqueue((container, 0, false));
+            var sb = new System.Text.StringBuilder(Math.Min(maxChars, 2_048));
+            var deadlineTick = Environment.TickCount64 + 15;
+            var visited = 0;
+
+            try
+            {
+                while (visited < 120 && queue.Count > 0 && sb.Length < maxChars)
+                {
+                    if (visited > 0 && (visited & 15) == 0 && Environment.TickCount64 >= deadlineTick)
+                    {
+                        break;
+                    }
+
+                    var (current, depth, owned) = queue.Dequeue();
+                    visited++;
+                    try
+                    {
+                        if (depth > 0 && current.CurrentIsOffscreen != 0)
+                        {
+                            continue;
+                        }
+
+                        if (current.CurrentIsPassword != 0)
+                        {
+                            continue;
+                        }
+
+                        var ctrlType = (int)current.CurrentControlType;
+                        if (BrowserWebContentSampler.IsSkippableNativeChromeControlType(ctrlType))
+                        {
+                            continue;
+                        }
+
+                        var name = SafeBstr(current.CurrentName)?.Trim();
+                        if (!string.IsNullOrEmpty(name))
+                        {
+                            if (sb.Length > 0) sb.Append('\n');
+                            sb.Append(name.Length > 1_024 ? name[..1_024] : name);
+                        }
+
+                        if (ctrlType is 50020 or 50007 or 50005) // Text, ListItem, Hyperlink
+                        {
+                            var val = TryReadValuePattern(current)?.Trim();
+                            if (string.IsNullOrEmpty(val))
+                            {
+                                val = TryReadFocusedTextPattern(current, 1_024)?.Trim();
+                            }
+
+                            if (!string.IsNullOrEmpty(val) && !string.Equals(val, name, StringComparison.Ordinal))
+                            {
+                                if (sb.Length > 0) sb.Append('\n');
+                                sb.Append(val.Length > 1_024 ? val[..1_024] : val);
+                            }
+                        }
+
+                        if (depth >= 14 || sb.Length >= maxChars)
+                        {
+                            continue;
+                        }
+
+                        var children = new List<IUIAutomationElement>(32);
+                        var child = walker.GetFirstChildElement(current);
+                        while (child is not null)
+                        {
+                            var next = walker.GetNextSiblingElement(child);
+                            if (children.Count < 160)
+                            {
+                                children.Add(child);
+                            }
+                            else
+                            {
+                                ReleaseCom(child);
+                            }
+                            child = next;
+                        }
+
+                        var indices = BrowserWebContentSampler.SelectBalancedChildIndices(children.Count, maxTotal: 60, tailBias: 42);
+                        var keepSet = new HashSet<int>(indices);
+                        for (var i = 0; i < children.Count; i++)
+                        {
+                            if (!keepSet.Contains(i))
+                            {
+                                ReleaseCom(children[i]);
+                            }
+                        }
+
+                        foreach (var idx in indices)
+                        {
+                            if (queue.Count < 320)
+                            {
+                                queue.Enqueue((children[idx], depth + 1, true));
+                            }
+                            else
+                            {
+                                ReleaseCom(children[idx]);
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                    finally
+                    {
+                        if (owned)
+                        {
+                            ReleaseCom(current);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                while (queue.Count > 0)
+                {
+                    var (el, _, owned) = queue.Dequeue();
+                    if (owned)
+                    {
+                        ReleaseCom(el);
+                    }
+                }
+            }
+
+            if (sb.Length == 0)
+            {
+                return null;
+            }
+
+            var sampled = BrowserWebContentSampler.SampleVisibleText(sb.ToString(), maxChars);
+            return string.IsNullOrEmpty(sampled) ? null : sampled;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            ReleaseCom(container);
+            if (ownedCursor && !ReferenceEquals(cursor, container))
+            {
+                ReleaseCom(cursor);
             }
         }
     }

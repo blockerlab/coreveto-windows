@@ -31,8 +31,8 @@ public sealed class EnumDisplayNameConverter : IValueConverter
         SearchEngineEnforcementMode.StrictAllowlist => "Strict Search Allowlist (Approved Engines Only)",
 
         KeywordBlockingScope.BrowsersOnly => "Browsers Only (Titles & Address Bars)",
-        KeywordBlockingScope.BrowsersAndApps => "Browsers & Desktop Apps (Recommended)",
-        KeywordBlockingScope.BrowsersAndWindowContent => "Browsers, Apps & Visible Window Content",
+        KeywordBlockingScope.BrowsersAndApps => "Browsers & Desktop Apps (Titles Only)",
+        KeywordBlockingScope.BrowsersAndWindowContent => "Browsers, Apps & Visible Content (Recommended)",
 
         AppProtectionMode.Off => "Off (Explicit Blocks & Shields Only)",
         AppProtectionMode.SmartProtection => "Smart Protection (Recommended)",

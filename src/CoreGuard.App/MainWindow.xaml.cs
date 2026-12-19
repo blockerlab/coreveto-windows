@@ -55,6 +55,7 @@ public partial class MainWindow : Window
         _viewModel.NewBlockedEventToast += OnNewBlockedEventToast;
         _viewModel.TraySummaryUpdated += OnTraySummaryUpdated;
         _viewModel.TrayTransitionAlertRaised += OnTrayTransitionAlertRaised;
+        _viewModel.PropertyChanged += OnViewModelPropertyChanged;
 
         _autoRefreshTimer = new DispatcherTimer
         {
@@ -461,6 +462,26 @@ public partial class MainWindow : Window
         finally
         {
             _isAutoRefreshing = false;
+            UpdateAutoRefreshInterval();
+        }
+    }
+
+    private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(MainViewModel.IsUpdateBusy))
+        {
+            Dispatcher.BeginInvoke(UpdateAutoRefreshInterval);
+        }
+    }
+
+    private void UpdateAutoRefreshInterval()
+    {
+        var desired = _viewModel.IsUpdateBusy
+            ? TimeSpan.FromMilliseconds(750)
+            : TimeSpan.FromSeconds(5);
+        if (_autoRefreshTimer.Interval != desired)
+        {
+            _autoRefreshTimer.Interval = desired;
         }
     }
 

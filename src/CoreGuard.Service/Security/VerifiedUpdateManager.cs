@@ -191,7 +191,10 @@ public sealed class VerifiedUpdateManager : IDisposable
         await CheckForUpdatesAsync(config, cancellationToken);
     }
 
-    public async Task<UpdateStatusDto> CheckForUpdatesAsync(PolicyConfiguration config, CancellationToken cancellationToken)
+    public async Task<UpdateStatusDto> CheckForUpdatesAsync(
+        PolicyConfiguration config,
+        CancellationToken cancellationToken,
+        bool bypassCache = false)
     {
         if (config.Dns.FirewallMode == FirewallMode.InternetBlackout)
         {
@@ -225,8 +228,16 @@ public sealed class VerifiedUpdateManager : IDisposable
         _lastPeriodicAttemptUtc = DateTimeOffset.UtcNow;
         try
         {
-            _currentStatus = _currentStatus with { IsBusy = true, State = "Checking", StatusMessage = "Checking GitLab Releases..." };
-            var (status, _) = await ProbeLatestSignedReleaseAsync(cancellationToken);
+            _currentStatus = _currentStatus with
+            {
+                IsBusy = true,
+                State = "Checking",
+                StatusMessage = "Checking GitLab Releases...",
+                ProgressPercent = null,
+                DownloadedBytes = null,
+                TotalBytes = null
+            };
+            var (status, _) = await ProbeLatestSignedReleaseAsync(cancellationToken, bypassCache);
             _currentStatus = status;
             return status;
         }
@@ -237,7 +248,10 @@ public sealed class VerifiedUpdateManager : IDisposable
                 IsBusy = false,
                 LastCheckedUtc = DateTimeOffset.UtcNow,
                 State = "RateLimited",
-                StatusMessage = rateEx.Message
+                StatusMessage = rateEx.Message,
+                ProgressPercent = null,
+                DownloadedBytes = null,
+                TotalBytes = null
             };
             return _currentStatus;
         }
@@ -249,7 +263,10 @@ public sealed class VerifiedUpdateManager : IDisposable
                 IsBusy = false,
                 LastCheckedUtc = DateTimeOffset.UtcNow,
                 State = "Error",
-                StatusMessage = $"Update check failed: {ex.Message}"
+                StatusMessage = $"Update check failed: {ex.Message}",
+                ProgressPercent = null,
+                DownloadedBytes = null,
+                TotalBytes = null
             };
             return _currentStatus;
         }
@@ -268,6 +285,11 @@ public sealed class VerifiedUpdateManager : IDisposable
             return (false, "Cannot download updates while Internet Blackout mode is active.");
         }
 
+        if (_currentStatus.IsBusy)
+        {
+            return (false, "An update download or installation is already in progress.");
+        }
+
         if (!await _gate.WaitAsync(TimeSpan.FromSeconds(2), cancellationToken))
         {
             return (false, $"Another update operation is already in progress ({_currentStatus.StatusMessage}).");
@@ -277,7 +299,10 @@ public sealed class VerifiedUpdateManager : IDisposable
         {
             IsBusy = true,
             State = "Downloading",
-            StatusMessage = "Starting verified update download..."
+            StatusMessage = "Starting verified update download...",
+            ProgressPercent = 0,
+            DownloadedBytes = 0,
+            TotalBytes = null
         };
 
         var launched = false;
@@ -307,13 +332,16 @@ public sealed class VerifiedUpdateManager : IDisposable
             {
                 IsBusy = true,
                 State = "Downloading",
-                StatusMessage = "Verifying latest signed release manifest..."
+                StatusMessage = "Verifying latest signed release manifest...",
+                ProgressPercent = 0,
+                DownloadedBytes = 0,
+                TotalBytes = null
             };
 
-            var (status, resolved) = await ProbeLatestSignedReleaseAsync(jobCt);
-            _currentStatus = status;
+            var (status, resolved) = await ProbeLatestSignedReleaseAsync(jobCt, bypassCache: true);
             if (resolved is null)
             {
+                _currentStatus = status;
                 return;
             }
 
@@ -329,7 +357,10 @@ public sealed class VerifiedUpdateManager : IDisposable
             {
                 IsBusy = true,
                 State = "Downloading",
-                StatusMessage = $"Downloading verified CoreGuard v{manifest.Version} ({_runtimeId})..."
+                StatusMessage = $"Downloading verified CoreGuard v{manifest.Version} ({_runtimeId})...",
+                ProgressPercent = 0,
+                DownloadedBytes = 0,
+                TotalBytes = null
             };
 
             await DownloadFileWithRetryAsync(
@@ -343,7 +374,10 @@ public sealed class VerifiedUpdateManager : IDisposable
             {
                 IsBusy = true,
                 State = "Verifying",
-                StatusMessage = $"Verifying Ed25519 + SHA-256 checksums for v{manifest.Version}..."
+                StatusMessage = $"Verifying Ed25519 + SHA-256 checksums for v{manifest.Version}...",
+                ProgressPercent = null,
+                DownloadedBytes = null,
+                TotalBytes = null
             };
 
             // Re-verify sealed signature bytes inside SYSTEM-only staging directory and unpack safely.
@@ -507,7 +541,10 @@ public sealed class VerifiedUpdateManager : IDisposable
         {
             IsBusy = true,
             State = "Installing",
-            StatusMessage = $"Applying verified update v{newVersion} as SYSTEM (service will restart briefly)..."
+            StatusMessage = $"Applying verified update v{newVersion} as SYSTEM (service will restart briefly)...",
+            ProgressPercent = null,
+            DownloadedBytes = null,
+            TotalBytes = null
         };
 
         var psi = new ProcessStartInfo
@@ -556,7 +593,7 @@ public sealed class VerifiedUpdateManager : IDisposable
     }
 
     private async Task<(UpdateStatusDto Status, (GitLabReleaseAssetSelection Selection, ReleaseManifest Manifest, byte[] SigBytes)? Resolved)>
-        ProbeLatestSignedReleaseAsync(CancellationToken cancellationToken)
+        ProbeLatestSignedReleaseAsync(CancellationToken cancellationToken, bool bypassCache = false)
     {
         var checkedAt = DateTimeOffset.UtcNow;
         var cache = SnapshotCacheState();
@@ -567,7 +604,8 @@ public sealed class VerifiedUpdateManager : IDisposable
                 $"GitLab temporarily rate-limited update requests from this IP (HTTP 429). Next retry allowed in ~{mins} min.");
         }
 
-        var canUseReleaseCache = !string.IsNullOrWhiteSpace(cache.CachedReleaseJson) &&
+        var canUseReleaseCache = !bypassCache &&
+                                 !string.IsNullOrWhiteSpace(cache.CachedReleaseJson) &&
                                  cache.LastCheckedUtc is { } lastOk &&
                                  checkedAt - lastOk < VerifiedEnvelopeCacheWindow &&
                                  !string.IsNullOrWhiteSpace(cache.CachedSignatureBase64);
@@ -639,19 +677,24 @@ public sealed class VerifiedUpdateManager : IDisposable
             CoreGuardConstants.ReleaseSigningPublicKeyBase64,
             _currentVersion);
 
-        var encodedSigBase64 = Convert.ToBase64String(sigBytes);
-        UpdateAndPersistCacheState(prev => prev with
+        // Never refresh LastCheckedUtc on cache hits — that caused a sliding-window bug where
+        // repeated clicks within 5 minutes stayed stuck on an older release.
+        if (!canUseReleaseCache)
         {
-            ReleaseApiETag = newReleaseETag,
-            ReleaseApiLastModified = newReleaseLastMod,
-            CachedReleaseJson = releaseJson,
-            SignatureETag = newSigETag,
-            SignatureLastModified = newSigLastMod,
-            CachedSignatureBase64 = encodedSigBase64,
-            LastCheckedUtc = checkedAt,
-            RateLimitedUntilUtc = null,
-            ConsecutiveRateLimits = 0
-        });
+            var encodedSigBase64 = Convert.ToBase64String(sigBytes);
+            UpdateAndPersistCacheState(prev => prev with
+            {
+                ReleaseApiETag = newReleaseETag,
+                ReleaseApiLastModified = newReleaseLastMod,
+                CachedReleaseJson = releaseJson,
+                SignatureETag = newSigETag,
+                SignatureLastModified = newSigLastMod,
+                CachedSignatureBase64 = encodedSigBase64,
+                LastCheckedUtc = checkedAt,
+                RateLimitedUntilUtc = null,
+                ConsecutiveRateLimits = 0
+            });
+        }
 
         if (!SemanticVersion.TryParse(_currentVersion, out var installedVer) ||
             !SemanticVersion.TryParse(manifest.Version, out var latestVer))
@@ -896,7 +939,7 @@ public sealed class VerifiedUpdateManager : IDisposable
             {
                 var nowTick = Environment.TickCount64;
                 var byteDelta = downloadedBytes - lastReportBytes;
-                if (byteDelta < 512 * 1024 && nowTick - lastReportTick < 1000)
+                if (byteDelta < 256 * 1024 && nowTick - lastReportTick < 400)
                 {
                     return;
                 }
@@ -905,15 +948,21 @@ public sealed class VerifiedUpdateManager : IDisposable
                 lastReportTick = nowTick;
 
                 var downloadedMb = downloadedBytes / (1024.0 * 1024.0);
+                int? progressPct = totalBytes is > 0 and var expTotal
+                    ? Math.Clamp((int)(downloadedBytes * 100L / expTotal), 0, 100)
+                    : null;
                 var message = totalBytes is > 0 and var expectedTotal
-                    ? $"Downloading verified CoreGuard v{version} ({downloadedMb:F1} / {expectedTotal / (1024.0 * 1024.0):F1} MB · {Math.Clamp((int)(downloadedBytes * 100L / expectedTotal), 0, 100)}%)..."
+                    ? $"Downloading verified CoreGuard v{version} ({downloadedMb:F1} / {expectedTotal / (1024.0 * 1024.0):F1} MB · {progressPct}%)..."
                     : $"Downloading verified CoreGuard v{version} ({downloadedMb:F1} MB)...";
 
                 _currentStatus = _currentStatus with
                 {
                     IsBusy = true,
                     State = "Downloading",
-                    StatusMessage = message
+                    StatusMessage = message,
+                    ProgressPercent = progressPct,
+                    DownloadedBytes = downloadedBytes,
+                    TotalBytes = totalBytes
                 };
             },
             ct);
