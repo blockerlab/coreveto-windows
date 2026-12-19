@@ -37,6 +37,7 @@ Windows.Win32.UI.Accessibility.TextPatternRangeEndpoint
 Windows.Win32.UI.Accessibility.TextUnit
 EnumChildWindows
 GetClassName
+IsWindowVisible
 
 // Native process lookup, hook watchdog timer, clean shutdown, and browser tab close
 OpenProcess

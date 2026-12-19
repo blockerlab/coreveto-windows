@@ -1393,6 +1393,7 @@ public sealed partial class MainViewModel : ObservableObject
     private bool _isLegacyTextOnlyActive;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsKeywordScopeMissingVisibleContent))]
     private bool _remoteListsEnabled;
 
     [ObservableProperty]
@@ -1467,7 +1468,9 @@ public sealed partial class MainViewModel : ObservableObject
     public bool IsKeywordScopeMissingVisibleContent =>
         SelectedKeywordScope != KeywordBlockingScope.BrowsersAndWindowContent &&
         (!string.IsNullOrWhiteSpace(BlockedKeywordsInput) ||
-         _localPolicy.Configuration.WebFilter.BlockedKeywords.Count > 0);
+         _localPolicy.Configuration.WebFilter.BlockedKeywords.Count > 0 ||
+         RemoteListsEnabled ||
+         (_latestServiceStatus?.RemoteKeywordCount ?? 0) > 0);
 
     [RelayCommand]
     private async Task EnableVisibleContentKeywordScopeAsync(CancellationToken cancellationToken)
@@ -2131,11 +2134,19 @@ public sealed partial class MainViewModel : ObservableObject
             var cfg = snapshot?.Configuration ?? _localPolicy.Configuration;
             var customKwCount = cfg.WebFilter.BlockedKeywords.Count;
             var remoteKwCount = cfg.RemoteLists.Enabled ? status.RemoteKeywordCount : 0;
-            KeywordFilterStatusText = customKwCount + remoteKwCount == 0
+            var totalKwCount = customKwCount + remoteKwCount;
+            var scannerLabel = status.AgentConnected ? "Scanner Active" : "Desktop Agent Standby";
+            var scopeLabel = cfg.WebFilter.KeywordScope switch
+            {
+                KeywordBlockingScope.BrowsersAndWindowContent => "Visible Content",
+                KeywordBlockingScope.BrowsersAndApps => "Titles Only (Apps + Browsers)",
+                _ => "Titles & URLs Only"
+            };
+            KeywordFilterStatusText = totalKwCount == 0
                 ? (cfg.RemoteLists.Enabled
-                    ? "Remote Keyword Feeds ON, 0 keywords cached yet — click 'Sync Blocklists Now' or check internet access."
-                    : "0 active keywords (0 custom, Remote Keyword Feeds OFF). Enable Remote Keyword & Domain Blocklists below or add custom keywords.")
-                : $"Active Keywords: {customKwCount:N0} custom + {remoteKwCount:N0} remote ({(cfg.RemoteLists.Enabled ? "Remote Feeds ON" : "Remote Feeds OFF")}).";
+                    ? $"{scannerLabel} · Remote Keyword Feeds ON, 0 keywords cached yet — click 'Sync Blocklists Now' or check internet access."
+                    : $"{scannerLabel} · 0 keywords loaded (0 custom, Remote Feeds OFF) · Scope: {scopeLabel}")
+                : $"{scannerLabel} · {totalKwCount:N0} keywords loaded ({remoteKwCount:N0} remote + {customKwCount:N0} custom) · Scope: {scopeLabel}";
 
             var agentNeeded = cfg.Shields.ProtectSensitiveSettingsPanesWhenLocked ||
                               cfg.WebFilter.BlockedKeywords.Count > 0 ||
@@ -2162,6 +2173,7 @@ public sealed partial class MainViewModel : ObservableObject
                 status.UpdateTotalBytes);
 
             _latestServiceStatus = status;
+            OnPropertyChanged(nameof(IsKeywordScopeMissingVisibleContent));
             UpdateTraySummaryAndAlerts(status);
         }
         catch (Exception ex)

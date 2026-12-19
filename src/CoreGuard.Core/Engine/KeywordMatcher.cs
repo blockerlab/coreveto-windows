@@ -18,6 +18,7 @@ public sealed class CompiledKeywordMatcher
     private sealed record IndexedPhrase(string Keyword, string[] OrderedTokens, bool AllowReversed);
 
     private readonly Dictionary<string, List<IndexedKeyword>> _keywordsByFirstToken = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _joinedPhraseToKeyword = new(StringComparer.Ordinal);
     private readonly List<string> _fallbackSymbolKeywords = [];
     private readonly Dictionary<string, List<IndexedPhrase>> _multiWordPhrasesByToken = new(StringComparer.Ordinal);
     private readonly Dictionary<string, List<string>> _longSingleWordsByTranspositionSig = new(StringComparer.Ordinal);
@@ -55,6 +56,16 @@ public sealed class CompiledKeywordMatcher
                 }
 
                 bucket.Add(new IndexedKeyword(cleaned, [.. allTokens]));
+
+                var orderedTokens = ExtractOrderedWordTokens(cleaned);
+                if (orderedTokens.Count is 2 or 3)
+                {
+                    var joined = string.Concat(orderedTokens);
+                    if (joined.Length >= 9 && joined.All(char.IsLetterOrDigit))
+                    {
+                        _joinedPhraseToKeyword.TryAdd(joined, cleaned);
+                    }
+                }
             }
             else
             {
@@ -227,6 +238,11 @@ public sealed class CompiledKeywordMatcher
             var tokens = ExtractWordTokens(candidate);
             foreach (var token in tokens)
             {
+                if (_joinedPhraseToKeyword.TryGetValue(token, out var joinedKw) && seen.Add(joinedKw))
+                {
+                    matched.Add(joinedKw);
+                }
+
                 if (!_keywordsByFirstToken.TryGetValue(token, out var bucket))
                 {
                     continue;
@@ -578,6 +594,7 @@ public sealed class CompiledKeywordMatcher
         var nfkc = input.Normalize(NormalizationForm.FormKC);
         var decomposed = nfkc.Normalize(NormalizationForm.FormD);
         var sb = new StringBuilder(decomposed.Length);
+        var lastWasSpace = false;
         foreach (var ch in decomposed)
         {
             var cat = CharUnicodeInfo.GetUnicodeCategory(ch);
@@ -586,10 +603,21 @@ public sealed class CompiledKeywordMatcher
                 continue;
             }
 
+            if (ch == '\uFFFC' || char.IsWhiteSpace(ch))
+            {
+                if (!lastWasSpace && sb.Length > 0)
+                {
+                    sb.Append(' ');
+                    lastWasSpace = true;
+                }
+                continue;
+            }
+
             sb.Append(MapConfusable(ch));
+            lastWasSpace = false;
         }
 
-        return sb.ToString().Normalize(NormalizationForm.FormC);
+        return sb.ToString().TrimEnd().Normalize(NormalizationForm.FormC);
     }
 
     private static char MapConfusable(char ch) => ch switch

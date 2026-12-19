@@ -260,9 +260,13 @@ internal static class Program
                             var serverKwVersion = status?.RemoteKeywordsVersion ?? -2;
                             if (status is null || serverKwVersion != lastRemoteKeywordsVersion)
                             {
-                                cachedRemoteKeywords = await ipc.FetchRemoteKeywordsAsync(ct);
-                                lastRemoteKeywordsVersion = serverKwVersion;
-                                remoteKeywordsChanged = true;
+                                var fetched = await ipc.FetchRemoteKeywordsAsync(ct);
+                                if (fetched is not null)
+                                {
+                                    cachedRemoteKeywords = fetched;
+                                    lastRemoteKeywordsVersion = serverKwVersion;
+                                    remoteKeywordsChanged = true;
+                                }
                             }
                         }
 

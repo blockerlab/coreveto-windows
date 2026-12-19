@@ -1446,6 +1446,9 @@
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14"
                                     Visibility="{Binding IsWebFilterSubTab1, Converter={StaticResource BoolToVis}}">
                                 <StackPanel IsEnabled="{Binding CanSubmitActions}">
+                                    <Border Background="#171C26" BorderBrush="{StaticResource CoreGuardBorderBrush}" BorderThickness="1" CornerRadius="6" Padding="10,7" Margin="0,0,0,10">
+                                        <TextBlock Text="{Binding KeywordFilterStatusText}" FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" />
+                                    </Border>
                                     <TextBlock Text="Keyword Scanning Scope" FontWeight="SemiBold" Margin="0,0,0,4" />
                                     <ComboBox ItemsSource="{Binding KeywordScopes}" SelectedItem="{Binding SelectedKeywordScope}" ItemTemplate="{StaticResource EnumComboItemTemplate}" Margin="0,0,0,4" />
                                     <TextBlock Text="Choose Browsers, Apps &amp; Visible Content to scan visible text in browsers and chat apps (Discord, Slack, Unigram, Telegram Web). Note: sites added to Allowed Sites bypass keyword matching." Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,8" />

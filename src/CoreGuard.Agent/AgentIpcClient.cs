@@ -58,18 +58,18 @@ public sealed class AgentIpcClient
         }
     }
 
-    public async Task<string[]> FetchRemoteKeywordsAsync(CancellationToken cancellationToken)
+    public async Task<string[]?> FetchRemoteKeywordsAsync(CancellationToken cancellationToken)
     {
         try
         {
             var resp = await SendAsync(new IpcRequest(Guid.NewGuid(), IpcCommandType.GetRemoteKeywords), cancellationToken);
             return resp.Ok && !string.IsNullOrWhiteSpace(resp.PayloadJson)
                 ? JsonSerializer.Deserialize<string[]>(resp.PayloadJson, PolicyEngineJson.Options) ?? []
-                : [];
+                : null;
         }
         catch (Exception)
         {
-            return [];
+            return null;
         }
     }
 

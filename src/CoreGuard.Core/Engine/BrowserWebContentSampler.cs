@@ -6,6 +6,65 @@ public static class BrowserWebContentSampler
 {
     public const int DefaultMaxChars = 24_576;
 
+    /// Replaces Chromium object-replacement/NBSP markers with spaces, strips zero-width chars,
+    /// collapses horizontal whitespace runs, and trims.
+    public static string SanitizeExtractedText(string? rawText)
+    {
+        if (string.IsNullOrEmpty(rawText))
+        {
+            return string.Empty;
+        }
+
+        var sb = new System.Text.StringBuilder(rawText.Length);
+        var lastWasSpace = false;
+        foreach (var ch in rawText)
+        {
+            if (ch is '\u200B' or '\u200C' or '\u200D' or '\uFEFF' or '\u2060')
+            {
+                continue;
+            }
+
+            if (ch is '\uFFFC' or '\u00A0' or ' ' or '\t')
+            {
+                if (!lastWasSpace && sb.Length > 0)
+                {
+                    sb.Append(' ');
+                    lastWasSpace = true;
+                }
+                continue;
+            }
+
+            if (ch is '\r')
+            {
+                continue;
+            }
+
+            sb.Append(ch);
+            lastWasSpace = ch == '\n';
+        }
+
+        return sb.ToString().Trim();
+    }
+
+    /// Counts real alphanumeric characters so callers never treat \uFFFC or punctuation noise as page text.
+    public static int CountAlphaNumericChars(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return 0;
+        }
+
+        var count = 0;
+        foreach (var ch in text)
+        {
+            if (char.IsLetterOrDigit(ch))
+            {
+                count++;
+            }
+        }
+        return count;
+    }
+
     /// Preserves newest bottom text (tail), middle pane text, and top header text when a page exceeds maxChars.
     public static string SampleVisibleText(string? rawText, int maxChars = DefaultMaxChars)
     {
@@ -14,7 +73,11 @@ public static class BrowserWebContentSampler
             return string.Empty;
         }
 
-        var trimmed = rawText.Trim();
+        var trimmed = SanitizeExtractedText(rawText);
+        if (trimmed.Length == 0)
+        {
+            return string.Empty;
+        }
         if (trimmed.Length <= maxChars)
         {
             return trimmed;
@@ -69,8 +132,8 @@ public static class BrowserWebContentSampler
             return string.Empty;
         }
 
-        var cleanHead = string.IsNullOrWhiteSpace(head) ? string.Empty : head.Trim();
-        var cleanTail = string.IsNullOrWhiteSpace(tail) ? string.Empty : tail.Trim();
+        var cleanHead = SanitizeExtractedText(head);
+        var cleanTail = SanitizeExtractedText(tail);
 
         if (cleanHead.Length == 0 && cleanTail.Length == 0)
         {
