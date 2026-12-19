@@ -170,4 +170,13 @@ public static class BrowserWebContentSampler
         Mix(visiblePageText);
         return hash;
     }
+
+    /// Returns true when the control's Value/Text pattern should be read for visible keyword scanning.
+    /// Non-input controls (Text, ListItem, Group, etc.) are always read; editable inputs are gated by <paramref name="includeTextInputValues"/>.
+    public static bool ShouldCollectNodeValueForControlType(int controlTypeId, bool includeTextInputValues) =>
+        includeTextInputValues || controlTypeId is not (50004 or 50003 or 50030);
+
+    /// Returns true for pure UI chrome containers that should be skipped during native chat/window text walks.
+    public static bool IsSkippableNativeChromeControlType(int controlTypeId) =>
+        controlTypeId is 50009 or 50010 or 50014 or 50022 or 50037;
 }

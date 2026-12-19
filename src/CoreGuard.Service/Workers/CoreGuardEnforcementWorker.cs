@@ -1344,13 +1344,16 @@ public sealed class CoreGuardEnforcementWorker(
             var scheduleBlackout = config.AppBlocker.DailySchedule.IsActive(localNow) &&
                                    config.AppBlocker.DailySchedule.EnforcesInternetBlackout;
 
+            var youTubeSplitDns = config.Dns.Enabled &&
+                                  config.BrowserHardening.YouTubeMode == YouTubeRestrictionMode.Unrestricted;
             await wfpFirewallManager.ReconcileAsync(
                 config.Dns,
                 remoteSnapshot.DohBypassIps,
                 captiveGraceActive,
                 scheduleBlackout,
                 cancellationToken,
-                localDnsServer.GetAllowlistResolvedIps());
+                localDnsServer.GetAllowlistResolvedIps(),
+                youTubeSplitDns);
             stateStore.WfpActive = wfpFirewallManager.IsActive;
 
             // Reconcile WFP Sublayer-2 Offline Sandbox (startup GC, deleted/trusted app GC, and real-time NetEvent monitor).

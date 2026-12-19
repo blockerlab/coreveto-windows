@@ -67,6 +67,24 @@ public sealed record PendingChange
         var minRemaining = dt - DateTimeOffset.MinValue;
         return (-skew) >= minRemaining ? DateTimeOffset.MinValue : dt + skew;
     }
+
+    public static bool IsDnsOrFirewallKey(string? key) =>
+        !string.IsNullOrWhiteSpace(key) &&
+        (key.StartsWith("dns.", StringComparison.OrdinalIgnoreCase) ||
+         key.StartsWith("backup.dns.", StringComparison.OrdinalIgnoreCase));
+
+    public static bool IsBrowserHardeningKey(string? key) =>
+        !string.IsNullOrWhiteSpace(key) &&
+        (key.StartsWith("browser.", StringComparison.OrdinalIgnoreCase) ||
+         key.StartsWith("backup.browser.", StringComparison.OrdinalIgnoreCase));
+
+    public static bool IsWebFilterKey(string? key) =>
+        !string.IsNullOrWhiteSpace(key) &&
+        (key.StartsWith("web.", StringComparison.OrdinalIgnoreCase) ||
+         key.StartsWith("webFilter.", StringComparison.OrdinalIgnoreCase) ||
+         key.StartsWith("remoteLists.", StringComparison.OrdinalIgnoreCase) ||
+         key.StartsWith("backup.web", StringComparison.OrdinalIgnoreCase) ||
+         key.StartsWith("backup.remoteLists", StringComparison.OrdinalIgnoreCase));
 }
 
 public enum AuditActionKind

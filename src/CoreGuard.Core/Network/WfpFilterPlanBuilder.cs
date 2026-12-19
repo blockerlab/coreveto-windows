@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using CoreGuard.Core.Dns;
 using CoreGuard.Core.Models;
 
 namespace CoreGuard.Core.Network;
@@ -188,7 +189,8 @@ public static class WfpFilterPlanBuilder
         IReadOnlyCollection<string> hageziDohBypassIps,
         bool captivePortalGraceActive,
         bool scheduleBlackoutActive = false,
-        IReadOnlyCollection<IPAddress>? allowlistResolvedIps = null)
+        IReadOnlyCollection<IPAddress>? allowlistResolvedIps = null,
+        bool youTubeUnrestrictedSplitDns = false)
     {
         var blockedAppPaths = dnsPolicy.NetworkBlockedAppPaths
             .Where(p => !string.IsNullOrWhiteSpace(p))
@@ -234,15 +236,31 @@ public static class WfpFilterPlanBuilder
         var activeUpstreams = new List<IPAddress>();
         foreach (var raw in dnsPolicy.Provider.ServerAddresses)
         {
-            if (IPAddress.TryParse(raw.Trim(), out var ip))
+            if (IPAddress.TryParse(raw.Trim(), out var ip) && !activeUpstreams.Contains(ip))
             {
                 activeUpstreams.Add(ip);
+            }
+        }
+
+        if (youTubeUnrestrictedSplitDns &&
+            dnsPolicy.Enabled &&
+            SafeSearchDnsCatalog.GetUnrestrictedYouTubeUpstreamOverride(dnsPolicy.Provider) is { } ytOverride)
+        {
+            foreach (var raw in ytOverride.ServerAddresses)
+            {
+                if (IPAddress.TryParse(raw.Trim(), out var ip) && !activeUpstreams.Contains(ip))
+                {
+                    activeUpstreams.Add(ip);
+                }
             }
         }
 
         var strictDohBlock = blackout ||
                              dnsPolicy.FirewallMode >= FirewallMode.StrictAntiBypass ||
                              dnsPolicy.BlockQuicAndDohBypassIps;
+        var quicOptOutEffective = dnsPolicy.AllowQuicCompatibilityOptOut &&
+                                  !dnsPolicy.IsEmergencyLockdownActive &&
+                                  !blackout;
         var blockedV4 = new List<IPAddress>();
         var blockedV6 = new List<IPAddress>();
         var blockedCidrsV4 = new List<string>();
@@ -326,7 +344,7 @@ public static class WfpFilterPlanBuilder
             EnforcementActive: true,
             PermitLoopbackAndDhcp: true,
             BlockExternalDnsPorts: dnsPolicy.Enabled || dnsPolicy.WfpPortBlockEnabled || blackout || allowlistOnly,
-            BlockQuicUdp443: strictDohBlock,
+            BlockQuicUdp443: strictDohBlock && !quicOptOutEffective,
             BlockAllOutboundWeb: blackout,
             AllowlistOnlyWeb: allowlistOnly,
             PermittedUpstreamDnsIps: activeUpstreams,

@@ -259,7 +259,8 @@ public sealed class ComUiAutomationScanner
         Func<int, string, string?, bool>? shouldSkipUia = null,
         bool scanBrowserAddressBar = false,
         bool includeFocusedTextForBrowsers = true,
-        bool scanBrowserWebContent = false)
+        bool scanBrowserWebContent = false,
+        bool scanNonBrowserWindowContent = false)
     {
         var hwnd = PInvoke.GetForegroundWindow();
         if (hwnd.IsNull)
@@ -290,8 +291,8 @@ public sealed class ComUiAutomationScanner
         string? addressBarUrl = null;
         string? visiblePageText = null;
         var shouldReadFocused = includeFocusedText || (includeFocusedTextForBrowsers && isBrowser);
-        var needFocusedElement = shouldReadFocused || (scanBrowserWebContent && isBrowser);
-        var needUia = needFocusedElement || (scanBrowserAddressBar && isBrowser) || (scanBrowserWebContent && isBrowser);
+        var needFocusedElement = shouldReadFocused || (scanBrowserWebContent && isBrowser) || (scanNonBrowserWindowContent && !isBrowser);
+        var needUia = needFocusedElement || (scanBrowserAddressBar && isBrowser) || (scanBrowserWebContent && isBrowser) || (scanNonBrowserWindowContent && !isBrowser);
 
         if (needUia && shouldSkipUia?.Invoke(effectivePid, processName, exePath) != true)
         {
@@ -305,11 +306,15 @@ public sealed class ComUiAutomationScanner
                     if (shouldReadFocused && focused is not null && focused.CurrentIsPassword == 0)
                     {
                         var ctrlType = (int)focused.CurrentControlType;
-                        // Restrict focused capture strictly to editable inputs (Edit=50004, ComboBox=50003)
-                        // so Document roots, hyperlinks, cards, and search snippets never synthesize false positives.
-                        if (ctrlType is 50004 or 50003)
+                        // Allow Edit (50004), ComboBox (50003), and Document (50030) for WinUI RichEditBox & Electron contenteditable inputs.
+                        if (ctrlType is 50004 or 50003 or 50030)
                         {
                             var value = TryReadValuePattern(focused)?.Trim();
+                            if (string.IsNullOrEmpty(value))
+                            {
+                                value = TryReadFocusedTextPattern(focused, 512)?.Trim();
+                            }
+
                             if (!string.IsNullOrEmpty(value))
                             {
                                 focusedText = value.Length > 512 ? value[..512] : value;
@@ -330,6 +335,15 @@ public sealed class ComUiAutomationScanner
                         hwnd,
                         focused,
                         BrowserWebContentSampler.DefaultMaxChars);
+                }
+                else if (scanNonBrowserWindowContent && !isBrowser && uia is not null)
+                {
+                    visiblePageText = TryReadNativeWindowVisibleText(
+                        uia,
+                        hwnd,
+                        focused,
+                        BrowserWebContentSampler.DefaultMaxChars,
+                        includeFocusedText);
                 }
             }
             catch (Exception)
@@ -785,6 +799,263 @@ public sealed class ComUiAutomationScanner
                 {
                     ReleaseCom(elem);
                 }
+            }
+        }
+    }
+
+    private static string? TryReadFocusedTextPattern(IUIAutomationElement element, int maxChars)
+    {
+        if (maxChars <= 0)
+        {
+            return null;
+        }
+
+        IUIAutomationTextPattern? textPattern = null;
+        IUIAutomationTextRange? range = null;
+        try
+        {
+            textPattern = element.GetCurrentPattern(UIA_PATTERN_ID.UIA_TextPatternId) as IUIAutomationTextPattern;
+            if (textPattern is null)
+            {
+                return null;
+            }
+
+            range = textPattern.DocumentRange;
+            if (range is null)
+            {
+                return null;
+            }
+
+            var text = SafeBstr(range.GetText(maxChars));
+            return string.IsNullOrWhiteSpace(text) ? null : text;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            ReleaseCom(range);
+            ReleaseCom(textPattern);
+        }
+    }
+
+    private static string? TryReadNativeWindowVisibleText(
+        IUIAutomation uia,
+        HWND hwnd,
+        IUIAutomationElement? focused,
+        int maxTotalChars,
+        bool includeTextInputValues)
+    {
+        if (maxTotalChars <= 0)
+        {
+            return null;
+        }
+
+        // 1. Fast path for Electron / WebView2 / PWA chat apps (Discord, Slack, WebView2 WhatsApp, etc.).
+        var docText = TryReadBrowserVisiblePageText(uia, hwnd, focused, maxTotalChars);
+        if (!string.IsNullOrWhiteSpace(docText) && docText.Length >= 32)
+        {
+            return docText;
+        }
+
+        // 2. Tail-biased bounded walk for native WinUI / UWP / Qt / Win32 chat apps (Unigram, native WhatsApp, etc.).
+        IUIAutomationTreeWalker? walker = null;
+        IUIAutomationElement? root = null;
+        var priorityQueue = new Queue<(IUIAutomationElement Element, int Depth, bool Owned)>();
+        var regularQueue = new Queue<(IUIAutomationElement Element, int Depth, bool Owned)>();
+
+        try
+        {
+            walker = uia.ControlViewWalker;
+            if (walker is null)
+            {
+                return docText;
+            }
+
+            if (focused is not null)
+            {
+                IUIAutomationElement? cur = focused;
+                var curOwned = false;
+                try
+                {
+                    for (var hop = 0; hop < 16 && cur is not null; hop++)
+                    {
+                        var ctrlType = (int)cur.CurrentControlType;
+                        if (ctrlType is 50008 or 50028 or 50023 or 50033) // List, DataGrid, Tree, Pane
+                        {
+                            if (curOwned)
+                            {
+                                priorityQueue.Enqueue((cur, 1, true));
+                                curOwned = false;
+                            }
+                            else
+                            {
+                                priorityQueue.Enqueue((cur, 1, false));
+                            }
+                            break;
+                        }
+
+                        var parent = walker.GetParentElement(cur);
+                        if (curOwned)
+                        {
+                            ReleaseCom(cur);
+                        }
+                        cur = parent;
+                        curOwned = cur is not null;
+                    }
+                }
+                catch
+                {
+                    // Ignore transient focused-ancestor walk failures.
+                }
+                finally
+                {
+                    if (curOwned)
+                    {
+                        ReleaseCom(cur);
+                    }
+                }
+            }
+
+            root = uia.ElementFromHandle(hwnd);
+            if (root is not null)
+            {
+                regularQueue.Enqueue((root, 0, true));
+                root = null;
+            }
+
+            var result = new System.Text.StringBuilder(Math.Min(maxTotalChars, 4_096));
+            var deadlineTick = Environment.TickCount64 + 35;
+            var visited = 0;
+
+            while (visited < 320 && (priorityQueue.Count > 0 || regularQueue.Count > 0))
+            {
+                if (visited > 0 && (visited & 15) == 0 && Environment.TickCount64 >= deadlineTick)
+                {
+                    break;
+                }
+
+                var fromPriority = priorityQueue.Count > 0;
+                var (current, depth, owned) = fromPriority ? priorityQueue.Dequeue() : regularQueue.Dequeue();
+                visited++;
+                try
+                {
+                    if (depth > 0 && current.CurrentIsOffscreen != 0)
+                    {
+                        continue;
+                    }
+
+                    if (current.CurrentIsPassword != 0)
+                    {
+                        continue;
+                    }
+
+                    var ctrlType = (int)current.CurrentControlType;
+                    if (BrowserWebContentSampler.IsSkippableNativeChromeControlType(ctrlType))
+                    {
+                        continue;
+                    }
+
+                    var name = SafeBstr(current.CurrentName)?.Trim();
+                    if (!string.IsNullOrEmpty(name))
+                    {
+                        if (result.Length > 0) result.Append('\n');
+                        result.Append(name.Length > 1_024 ? name[..1_024] : name);
+                    }
+
+                    if (BrowserWebContentSampler.ShouldCollectNodeValueForControlType(ctrlType, includeTextInputValues) &&
+                        ctrlType is 50020 or 50004 or 50007 or 50030) // Text, Edit, ListItem, Document
+                    {
+                        var val = TryReadValuePattern(current)?.Trim();
+                        if (string.IsNullOrEmpty(val) && ctrlType is 50004 or 50030)
+                        {
+                            val = TryReadFocusedTextPattern(current, 1_024)?.Trim();
+                        }
+
+                        if (!string.IsNullOrEmpty(val) &&
+                            !string.Equals(val, name, StringComparison.Ordinal))
+                        {
+                            if (result.Length > 0) result.Append('\n');
+                            result.Append(val.Length > 1_024 ? val[..1_024] : val);
+                        }
+                    }
+
+                    if (depth >= 22 || result.Length >= maxTotalChars * 2)
+                    {
+                        continue;
+                    }
+
+                    var directChildren = new List<IUIAutomationElement>(32);
+                    var child = walker.GetFirstChildElement(current);
+                    while (child is not null)
+                    {
+                        var next = walker.GetNextSiblingElement(child);
+                        if (directChildren.Count < 256)
+                        {
+                            directChildren.Add(child);
+                        }
+                        else
+                        {
+                            ReleaseCom(child);
+                        }
+                        child = next;
+                    }
+
+                    if (directChildren.Count > 0)
+                    {
+                        var targetQueue = (fromPriority || ctrlType is 50008 or 50028 or 50023)
+                            ? priorityQueue
+                            : regularQueue;
+                        var indices = BrowserWebContentSampler.SelectBalancedChildIndices(directChildren.Count, maxTotal: 80, tailBias: 55);
+                        var kept = new bool[directChildren.Count];
+                        foreach (var idx in indices)
+                        {
+                            if (priorityQueue.Count + regularQueue.Count < 768)
+                            {
+                                kept[idx] = true;
+                                targetQueue.Enqueue((directChildren[idx], depth + 1, true));
+                            }
+                        }
+
+                        for (var i = 0; i < directChildren.Count; i++)
+                        {
+                            if (!kept[i])
+                            {
+                                ReleaseCom(directChildren[i]);
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                    // Skip inaccessible element.
+                }
+                finally
+                {
+                    if (owned)
+                    {
+                        ReleaseCom(current);
+                    }
+                }
+            }
+
+            return result.Length > 0
+                ? BrowserWebContentSampler.SampleVisibleText(result.ToString(), maxTotalChars)
+                : docText;
+        }
+        finally
+        {
+            ReleaseCom(root);
+            while (priorityQueue.Count > 0)
+            {
+                var (elem, _, owned) = priorityQueue.Dequeue();
+                if (owned) ReleaseCom(elem);
+            }
+            while (regularQueue.Count > 0)
+            {
+                var (elem, _, owned) = regularQueue.Dequeue();
+                if (owned) ReleaseCom(elem);
             }
         }
     }

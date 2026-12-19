@@ -89,6 +89,80 @@ public sealed record DnsProvider
         Quad9
     ];
 
+    public static IReadOnlyList<string> NextDnsServerAddresses { get; } =
+        ["45.90.28.0", "45.90.30.0", "2a07:a8c0::", "2a07:a8c1::"];
+
+    public static string? NormalizeNextDnsProfileId(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        var trimmed = raw.Trim();
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) &&
+            string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(uri.Host, "dns.nextdns.io", StringComparison.OrdinalIgnoreCase))
+        {
+            var pathPart = uri.AbsolutePath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+            trimmed = pathPart ?? string.Empty;
+        }
+        else if (trimmed.StartsWith("dns.nextdns.io/", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed["dns.nextdns.io/".Length..].Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? string.Empty;
+        }
+
+        if (trimmed.Length != 6)
+        {
+            return null;
+        }
+
+        foreach (var ch in trimmed)
+        {
+            if (!Uri.IsHexDigit(ch))
+            {
+                return null;
+            }
+        }
+
+        return trimmed.ToLowerInvariant();
+    }
+
+    public static DnsProvider? CreateNextDns(string? rawProfileId)
+    {
+        var id = NormalizeNextDnsProfileId(rawProfileId);
+        if (id is null)
+        {
+            return null;
+        }
+
+        return new DnsProvider
+        {
+            Kind = DnsProviderKind.CustomDoH,
+            DisplayName = $"NextDNS ({id})",
+            ServerUrl = $"https://dns.nextdns.io/{id}",
+            ServerAddresses = NextDnsServerAddresses
+        };
+    }
+
+    public static string? ExtractNextDnsProfileId(DnsProvider? provider)
+    {
+        if (provider is null || provider.Kind != DnsProviderKind.CustomDoH)
+        {
+            return null;
+        }
+
+        if (!Uri.TryCreate(provider.ServerUrl?.Trim(), UriKind.Absolute, out var uri) ||
+            !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(uri.Host, "dns.nextdns.io", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var pathPart = uri.AbsolutePath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+        return NormalizeNextDnsProfileId(pathPart);
+    }
+
     public static DnsProvider Custom(string displayName, string serverUrl, IReadOnlyList<string> serverAddresses) => new()
     {
         Kind = DnsProviderKind.CustomDoH,

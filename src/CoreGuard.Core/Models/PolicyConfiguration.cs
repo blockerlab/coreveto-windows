@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using CoreGuard.Core.Processes;
 
 namespace CoreGuard.Core.Models;
@@ -202,12 +203,25 @@ public sealed record DnsPolicy
     public bool CaptivePortalBypassAllowed { get; init; } = true;
     public FirewallMode FirewallMode { get; init; } = FirewallMode.Standard;
     public bool BlockQuicAndDohBypassIps { get; init; }
+    public bool AllowQuicCompatibilityOptOut { get; init; }
     public bool BlockVpnTunnelPorts { get; init; }
     public bool DisableSmartMultiHomedNameResolution { get; init; } = true;
     public bool EnforceSafeSearchAtDns { get; init; } = true;
     public HashSet<string> AllowedDomains { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public List<CustomDnsOverrideRule> CustomOverrides { get; init; } = [];
     public HashSet<string> NetworkBlockedAppPaths { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+
+    [JsonIgnore]
+    public bool IsEmergencyLockdownActive =>
+        FirewallMode is FirewallMode.AllowlistOnly or FirewallMode.InternetBlackout;
+
+    [JsonIgnore]
+    public bool IsFullAntiBypassActive =>
+        Enabled &&
+        WfpPortBlockEnabled &&
+        BlockQuicAndDohBypassIps &&
+        FirewallMode >= FirewallMode.StrictAntiBypass &&
+        !AllowQuicCompatibilityOptOut;
 
     public bool HasActiveRestrictions =>
         Enabled ||
@@ -229,6 +243,7 @@ public sealed record DnsPolicy
                CaptivePortalBypassAllowed == other.CaptivePortalBypassAllowed &&
                FirewallMode == other.FirewallMode &&
                BlockQuicAndDohBypassIps == other.BlockQuicAndDohBypassIps &&
+               AllowQuicCompatibilityOptOut == other.AllowQuicCompatibilityOptOut &&
                BlockVpnTunnelPorts == other.BlockVpnTunnelPorts &&
                DisableSmartMultiHomedNameResolution == other.DisableSmartMultiHomedNameResolution &&
                EnforceSafeSearchAtDns == other.EnforceSafeSearchAtDns &&
@@ -239,7 +254,7 @@ public sealed record DnsPolicy
 
     public override int GetHashCode() => HashCode.Combine(
         Enabled, Provider, AutoBindInterfaceDns, WfpPortBlockEnabled,
-        FirewallMode, BlockQuicAndDohBypassIps, BlockVpnTunnelPorts, EnforceSafeSearchAtDns);
+        FirewallMode, BlockQuicAndDohBypassIps, AllowQuicCompatibilityOptOut, BlockVpnTunnelPorts);
 }
 
 public sealed record WebFilterPolicy
@@ -605,6 +620,7 @@ public sealed record BrowserHardeningPolicy
     ];
     public bool BlockUnapprovedExtensions { get; init; }
     public bool ProtectForcedExtensionSettingsOnDisk { get; init; }
+    public bool LockBrowserProxyDirect { get; init; }
 
     public bool HasActiveRestrictions =>
         ManagedBrowsersEnabled || DisableIncognito || DisableHistoryDeletion ||
@@ -612,7 +628,8 @@ public sealed record BrowserHardeningPolicy
         ForcedExtensions.Count > 0 || AllowedExtensions.Count > 0 || ForceBrowserDoH || BlockUnmanagedBrowsers ||
         AutoDetectHeuristicBrowsers || BlockEmbeddedWebViewApps || BlockInternalBrowserEscapeRoutes ||
         BlockInstallerDownloads || YouTubeMode != YouTubeRestrictionMode.Unrestricted ||
-        LockSafeSearchUrlParameters || BlockUnapprovedExtensions || AllowedManagedBrowsers.Count < 4;
+        LockSafeSearchUrlParameters || BlockUnapprovedExtensions || LockBrowserProxyDirect ||
+        AllowedManagedBrowsers.Count < 4;
 
     public bool Equals(BrowserHardeningPolicy? other)
     {
@@ -637,7 +654,8 @@ public sealed record BrowserHardeningPolicy
                LockSafeSearchUrlParameters == other.LockSafeSearchUrlParameters &&
                AllowedManagedBrowsers.SetEquals(other.AllowedManagedBrowsers) &&
                BlockUnapprovedExtensions == other.BlockUnapprovedExtensions &&
-               ProtectForcedExtensionSettingsOnDisk == other.ProtectForcedExtensionSettingsOnDisk;
+               ProtectForcedExtensionSettingsOnDisk == other.ProtectForcedExtensionSettingsOnDisk &&
+               LockBrowserProxyDirect == other.LockBrowserProxyDirect;
     }
 
     public override int GetHashCode() => HashCode.Combine(
@@ -794,6 +812,13 @@ public sealed record AppBlockerPolicy
         FocusModeEnabled, LockedUntil, DailySchedule, NewAppGuard, EffectiveUnsignedGuardMode, UnsignedScope, EffectiveProtectionMode, EffectiveUnknownSignedAppBehavior);
 }
 
+public enum TamperProtectionTier
+{
+    Off = 0,
+    Standard = 1,
+    Strict = 2
+}
+
 public sealed record ShieldProtectionPolicy
 {
     public static IReadOnlySet<string> DefaultBlockedSettingsItems { get; } = new HashSet<string>(
@@ -828,6 +853,46 @@ public sealed record ShieldProtectionPolicy
         new(DefaultBlockedSettingsItems, StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, TimeSpan> SettingsRuleCustomDelays { get; init; } =
         new(StringComparer.OrdinalIgnoreCase);
+
+    [JsonIgnore]
+    public TamperProtectionTier? EffectiveTamperProtectionTier
+    {
+        get
+        {
+            var anyCore = ServiceDaclHardeningEnabled ||
+                          SafeModeRegistrationEnabled ||
+                          SystemTimeAndAuthProtectionEnabled ||
+                          LockEnforcementFilesImmutable ||
+                          BlockShellsAndAdminToolsWhenLocked ||
+                          ProtectRecoveryAndBootEntryWhenLocked;
+            if (!anyCore)
+            {
+                return TamperProtectionTier.Off;
+            }
+
+            var standardCore = ServiceDaclHardeningEnabled &&
+                               SafeModeRegistrationEnabled &&
+                               SystemTimeAndAuthProtectionEnabled &&
+                               LockEnforcementFilesImmutable;
+            if (standardCore &&
+                BlockShellsAndAdminToolsWhenLocked &&
+                CliSelfProtectionLevel == CliSelfProtectionLevel.Strict &&
+                ProtectRecoveryAndBootEntryWhenLocked)
+            {
+                return TamperProtectionTier.Strict;
+            }
+
+            if (standardCore &&
+                !BlockShellsAndAdminToolsWhenLocked &&
+                !ProtectRecoveryAndBootEntryWhenLocked &&
+                CliSelfProtectionLevel == CliSelfProtectionLevel.Balanced)
+            {
+                return TamperProtectionTier.Standard;
+            }
+
+            return null;
+        }
+    }
 
     public bool HasActiveRestrictions =>
         ServiceDaclHardeningEnabled || SafeModeRegistrationEnabled || SystemTimeAndAuthProtectionEnabled ||

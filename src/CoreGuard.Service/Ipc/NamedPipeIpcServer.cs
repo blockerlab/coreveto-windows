@@ -712,6 +712,29 @@ public sealed class NamedPipeIpcServer(
                     return BuildChangeResponse(request.RequestId, res);
                 }
 
+                case IpcCommandType.SetUnifiedCooldownDelay:
+                {
+                    var dto = DeserializePayload<SetUnifiedCooldownDelayDto>(request.PayloadJson);
+                    var delay = dto.DelaySeconds.HasValue
+                        ? TimeSpan.FromSeconds(dto.DelaySeconds.Value)
+                        : TimeSpan.FromMinutes(dto.DelayMinutes);
+                    var res = await stateStore.MutateAsync(
+                        e => e.SetUnifiedCooldownDelay(delay, now),
+                        cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetUnifiedCooldownDelay");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.SetDnsProtectionBundle:
+                {
+                    var dto = DeserializePayload<SetDnsProtectionBundleDto>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(
+                        e => e.SetDnsProtectionBundle(dto.Enabled, now),
+                        cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetDnsProtectionBundle");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
                 case IpcCommandType.SetDnsEnabled:
                 {
                     var enabled = DeserializePayload<bool>(request.PayloadJson);
@@ -748,7 +771,8 @@ public sealed class NamedPipeIpcServer(
                             dto.RemoteListsEnabled,
                             now,
                             dto.BlockQuicAndDohBypassIps,
-                            dto.BlockVpnTunnelPorts),
+                            dto.BlockVpnTunnelPorts,
+                            dto.AllowQuicCompatibilityOptOut),
                         cancellationToken);
                     if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetDnsOptions");
                     return BuildChangeResponse(request.RequestId, res);

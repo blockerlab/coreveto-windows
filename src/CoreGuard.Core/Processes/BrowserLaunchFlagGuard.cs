@@ -118,6 +118,9 @@ public static class BrowserLaunchFlagGuard
             config.Dns.BlockQuicAndDohBypassIps ||
             config.Dns.FirewallMode >= FirewallMode.StrictAntiBypass ||
             bh.ForceBrowserDoH;
+        var allowQuicFlags =
+            config.Dns.AllowQuicCompatibilityOptOut &&
+            !config.Dns.IsEmergencyLockdownActive;
         var enforceDevToolsFlags =
             bh.ManagedBrowsersEnabled && (bh.DisableDeveloperTools || bh.BlockInternalBrowserEscapeRoutes);
 
@@ -144,7 +147,7 @@ public static class BrowserLaunchFlagGuard
             else
             {
                 var nextArg = i + 1 < args.Count ? args[i + 1] : null;
-                if (EvaluateChromiumFlag(rawArg, nextArg, enforceExtensionFlags, enforceQuicAndDohFlags) is { } crFlag)
+                if (EvaluateChromiumFlag(rawArg, nextArg, enforceExtensionFlags, enforceQuicAndDohFlags, allowQuicFlags) is { } crFlag)
                 {
                     return BuildDecision(proc.ProcessName, crFlag);
                 }
@@ -158,7 +161,8 @@ public static class BrowserLaunchFlagGuard
         string rawArg,
         string? nextArg,
         bool enforceExtensionFlags,
-        bool enforceQuicAndDohFlags)
+        bool enforceQuicAndDohFlags,
+        bool allowQuicFlags)
     {
         // Chromium base::CommandLine on Windows accepts "--", "-", and "/" switch prefixes.
         string stripped;
@@ -202,7 +206,7 @@ public static class BrowserLaunchFlagGuard
 
         if (enforceQuicAndDohFlags)
         {
-            if (QuicBypassChromiumFlags.Contains(flagName))
+            if (!allowQuicFlags && QuicBypassChromiumFlags.Contains(flagName))
             {
                 return flagName;
             }

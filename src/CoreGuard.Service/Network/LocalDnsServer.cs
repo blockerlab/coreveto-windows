@@ -337,13 +337,9 @@ public sealed class LocalDnsServer : ILocalDnsServer
         string? ytOverrideUrl = null;
         if (config.Dns.Enabled && config.BrowserHardening.YouTubeMode == YouTubeRestrictionMode.Unrestricted)
         {
-            ytOverrideUrl = config.Dns.Provider.Kind switch
-            {
-                DnsProviderKind.CleanBrowsingFamily => DnsProvider.CleanBrowsingAdult.ServerUrl,
-                DnsProviderKind.AdGuardFamily => "https://dns.adguard-dns.com/dns-query",
-                DnsProviderKind.ControlDFamily => "https://freedns.controld.com/p2",
-                _ => null // Respect CustomDoH and standard providers without diverting to CleanBrowsing.
-            };
+            ytOverrideUrl = SafeSearchDnsCatalog
+                .GetUnrestrictedYouTubeUpstreamOverride(config.Dns.Provider)?
+                .ServerUrl;
         }
 
         _youTubeUnrestrictedDohUrl = ytOverrideUrl;

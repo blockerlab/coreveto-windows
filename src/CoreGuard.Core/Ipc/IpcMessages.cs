@@ -69,7 +69,9 @@ public enum IpcCommandType
     AddDeveloperWorkspace,
     RemoveDeveloperWorkspace,
     PromoteStrictLockdownNow,
-    SetUnknownSignedAppBehavior
+    SetUnknownSignedAppBehavior,
+    SetDnsProtectionBundle,
+    SetUnifiedCooldownDelay
 }
 
 public sealed record SubmitGenericChangeDto(
@@ -102,7 +104,12 @@ public sealed record DnsOptionsDto(
     bool EnforceSafeSearchAtDns,
     bool RemoteListsEnabled,
     bool BlockQuicAndDohBypassIps = false,
-    bool BlockVpnTunnelPorts = false);
+    bool BlockVpnTunnelPorts = false,
+    bool? AllowQuicCompatibilityOptOut = null);
+
+public sealed record SetDnsProtectionBundleDto(bool Enabled);
+
+public sealed record SetUnifiedCooldownDelayDto(int DelayMinutes, double? DelaySeconds = null);
 
 public sealed record DnsProviderProbeDto(
     string ProviderName,

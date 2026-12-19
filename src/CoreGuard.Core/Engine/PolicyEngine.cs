@@ -194,6 +194,101 @@ public sealed class PolicyEngine
             now);
     }
 
+    public ChangeSubmissionResult SetUnifiedCooldownDelay(TimeSpan newDelay, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var clamped = CooldownSettings.Clamp(newDelay);
+
+        if (Cooldown.StandardDelay == clamped && Cooldown.CriticalMinimumDelay == clamped)
+        {
+            return new ChangeSubmissionResult(true, null, "Cooldown delay is already set to this duration.");
+        }
+
+        if (!Configuration.HasActiveRestrictions ||
+            (clamped >= Cooldown.StandardDelay && clamped >= Cooldown.CriticalMinimumDelay))
+        {
+            Cooldown = new CooldownSettings
+            {
+                StandardDelay = clamped,
+                CriticalMinimumDelay = clamped,
+                PermitDirectTightening = Cooldown.PermitDirectTightening
+            };
+            CancelPendingByKey("cooldown.settings", now);
+            CancelPendingByKey("cooldown.unifiedDelay", now);
+            var verb = clamped > TimeSpan.Zero ? "Configured" : "Set";
+            AppendAudit(now, AuditActionKind.AppliedImmediately, $"{verb} unified cooldown delay to {clamped.TotalMinutes:F0}m");
+            return new ChangeSubmissionResult(true, null, $"Cooldown delay updated to {clamped.TotalMinutes:F0}m.");
+        }
+
+        var severity = clamped < Cooldown.CriticalMinimumDelay
+            ? PolicyChangeSeverity.Critical
+            : PolicyChangeSeverity.Standard;
+        var payload = JsonSerializer.Serialize(
+            new Ipc.SetUnifiedCooldownDelayDto((int)Math.Round(clamped.TotalMinutes), clamped.TotalSeconds),
+            PolicyEngineJson.Options);
+        var label = clamped.TotalSeconds > 0 && clamped.TotalSeconds < 60
+            ? $"{clamped.TotalSeconds:F0}s"
+            : $"{clamped.TotalMinutes:F0}m";
+        return QueuePending(
+            "cooldown.unifiedDelay",
+            $"Lower cooldown delay to {label}",
+            severity,
+            payload,
+            now);
+    }
+
+    public ChangeSubmissionResult SetDnsProtectionBundle(bool enabled, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var currentDns = Configuration.Dns;
+
+        if (enabled)
+        {
+            if (currentDns.IsFullAntiBypassActive)
+            {
+                return new ChangeSubmissionResult(true, null, "DNS filtering and full anti-bypass are already active.");
+            }
+
+            if (!Cooldown.PermitDirectTightening)
+            {
+                var enablePayload = JsonSerializer.Serialize(new Ipc.SetDnsProtectionBundleDto(true), PolicyEngineJson.Options);
+                return QueuePending("dns.bundle", "Enable DNS Filtering & Full Anti-Bypass", PolicyChangeSeverity.Critical, enablePayload, now);
+            }
+
+            var targetMode = currentDns.FirewallMode >= FirewallMode.StrictAntiBypass
+                ? currentDns.FirewallMode
+                : FirewallMode.StrictAntiBypass;
+            Configuration = Configuration with
+            {
+                Dns = currentDns with
+                {
+                    Enabled = true,
+                    WfpPortBlockEnabled = true,
+                    BlockQuicAndDohBypassIps = true,
+                    AllowQuicCompatibilityOptOut = false,
+                    FirewallMode = targetMode
+                }
+            };
+            CancelPendingByKey("dns.bundle", now);
+            CancelPendingByKey("dns.enabled", now);
+            CancelPendingByKey("dns.firewallMode", now);
+            CancelPendingByKey("dns.options", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, "Enabled DNS filtering & full anti-bypass bundle");
+            return new ChangeSubmissionResult(true, null, "DNS filtering and full anti-bypass protection enabled.");
+        }
+
+        if (!currentDns.HasActiveRestrictions)
+        {
+            return new ChangeSubmissionResult(true, null, "DNS filtering is already off.");
+        }
+
+        var summary = currentDns.IsEmergencyLockdownActive
+            ? "Disable DNS Filtering, Firewall & Emergency Lockdown"
+            : "Disable DNS Filtering & Firewall";
+        var payload = JsonSerializer.Serialize(new Ipc.SetDnsProtectionBundleDto(false), PolicyEngineJson.Options);
+        return QueuePending("dns.bundle", summary, PolicyChangeSeverity.Critical, payload, now);
+    }
+
     public ChangeSubmissionResult SetPasscode(string newPasscode, string? currentPasscode, DateTimeOffset now)
     {
         PruneExpiredPendingChanges(now);
@@ -453,13 +548,15 @@ public sealed class PolicyEngine
         bool remoteListsEnabled,
         DateTimeOffset now,
         bool? blockQuicAndDohBypassIps = null,
-        bool? blockVpnTunnelPorts = null)
+        bool? blockVpnTunnelPorts = null,
+        bool? allowQuicCompatibilityOptOut = null)
     {
         PruneExpiredPendingChanges(now);
         var currentDns = Configuration.Dns;
         var currentRemote = Configuration.RemoteLists;
         var nextBlockQuic = blockQuicAndDohBypassIps ?? currentDns.BlockQuicAndDohBypassIps;
         var nextBlockVpnPorts = blockVpnTunnelPorts ?? currentDns.BlockVpnTunnelPorts;
+        var nextAllowQuicOptOut = allowQuicCompatibilityOptOut ?? currentDns.AllowQuicCompatibilityOptOut;
 
         var isLoosening =
             (currentDns.DisableSmartMultiHomedNameResolution && !disableSmhnr) ||
@@ -468,6 +565,7 @@ public sealed class PolicyEngine
             (currentDns.EnforceSafeSearchAtDns && !enforceSafeSearchAtDns) ||
             (currentDns.BlockQuicAndDohBypassIps && !nextBlockQuic) ||
             (currentDns.BlockVpnTunnelPorts && !nextBlockVpnPorts) ||
+            (!currentDns.AllowQuicCompatibilityOptOut && nextAllowQuicOptOut) ||
             (currentRemote.Enabled && !remoteListsEnabled);
 
         var nextDns = currentDns with
@@ -477,7 +575,8 @@ public sealed class PolicyEngine
             AutoBindInterfaceDns = autoBindInterfaceDns,
             EnforceSafeSearchAtDns = enforceSafeSearchAtDns,
             BlockQuicAndDohBypassIps = nextBlockQuic,
-            BlockVpnTunnelPorts = nextBlockVpnPorts
+            BlockVpnTunnelPorts = nextBlockVpnPorts,
+            AllowQuicCompatibilityOptOut = nextAllowQuicOptOut
         };
         var nextRemote = currentRemote with { Enabled = remoteListsEnabled };
 
@@ -488,7 +587,8 @@ public sealed class PolicyEngine
             currentDns.EnforceSafeSearchAtDns,
             currentRemote.Enabled,
             currentDns.BlockQuicAndDohBypassIps,
-            currentDns.BlockVpnTunnelPorts);
+            currentDns.BlockVpnTunnelPorts,
+            currentDns.AllowQuicCompatibilityOptOut);
         var incomingDto = new Ipc.DnsOptionsDto(
             disableSmhnr,
             captivePortalBypassAllowed,
@@ -496,7 +596,8 @@ public sealed class PolicyEngine
             enforceSafeSearchAtDns,
             remoteListsEnabled,
             nextBlockQuic,
-            nextBlockVpnPorts);
+            nextBlockVpnPorts,
+            nextAllowQuicOptOut);
 
         if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
         {
@@ -528,6 +629,7 @@ public sealed class PolicyEngine
         var current = Configuration.BrowserHardening;
         var normalized = next with
         {
+            ManagedBrowsersEnabled = next.ManagedBrowsersEnabled || (next.LockBrowserProxyDirect && !current.LockBrowserProxyDirect),
             ForcedExtensions = CleanStringSet(next.ForcedExtensions),
             AllowedExtensions = CleanStringSet(next.AllowedExtensions),
             BlockedBrowserNames = CleanStringSet(next.BlockedBrowserNames),
@@ -556,6 +658,7 @@ public sealed class PolicyEngine
             (current.LockSafeSearchUrlParameters && !normalized.LockSafeSearchUrlParameters) ||
             (current.BlockUnapprovedExtensions && !normalized.BlockUnapprovedExtensions) ||
             (current.ProtectForcedExtensionSettingsOnDisk && !normalized.ProtectForcedExtensionSettingsOnDisk) ||
+            (current.LockBrowserProxyDirect && !normalized.LockBrowserProxyDirect) ||
             normalized.YouTubeMode < current.YouTubeMode ||
             current.ForcedExtensions.Any(e => !normalized.ForcedExtensions.Contains(e)) ||
             ((current.BlockUnapprovedExtensions || current.ManagedBrowsersEnabled) &&
@@ -3407,7 +3510,8 @@ public sealed class PolicyEngine
             incomingDns.EnforceSafeSearchAtDns != currentDns.EnforceSafeSearchAtDns ||
             incomingCfg.RemoteLists.Enabled != Configuration.RemoteLists.Enabled ||
             incomingDns.BlockQuicAndDohBypassIps != currentDns.BlockQuicAndDohBypassIps ||
-            incomingDns.BlockVpnTunnelPorts != currentDns.BlockVpnTunnelPorts)
+            incomingDns.BlockVpnTunnelPorts != currentDns.BlockVpnTunnelPorts ||
+            incomingDns.AllowQuicCompatibilityOptOut != currentDns.AllowQuicCompatibilityOptOut)
         {
             Track(SetDnsOptions(
                 incomingDns.DisableSmartMultiHomedNameResolution,
@@ -3417,7 +3521,8 @@ public sealed class PolicyEngine
                 incomingCfg.RemoteLists.Enabled,
                 now,
                 incomingDns.BlockQuicAndDohBypassIps,
-                incomingDns.BlockVpnTunnelPorts));
+                incomingDns.BlockVpnTunnelPorts,
+                incomingDns.AllowQuicCompatibilityOptOut));
         }
 
         if (incomingDns.WfpPortBlockEnabled != currentDns.WfpPortBlockEnabled)
@@ -4500,6 +4605,63 @@ public sealed class PolicyEngine
                 }
                 break;
 
+            case "cooldown.unifiedDelay":
+                if (JsonSerializer.Deserialize<Ipc.SetUnifiedCooldownDelayDto>(pending.PayloadJson, PolicyEngineJson.Options) is { } unifiedDto)
+                {
+                    var rawDelay = unifiedDto.DelaySeconds.HasValue
+                        ? TimeSpan.FromSeconds(unifiedDto.DelaySeconds.Value)
+                        : TimeSpan.FromMinutes(unifiedDto.DelayMinutes);
+                    var clamped = CooldownSettings.Clamp(rawDelay);
+                    Cooldown = new CooldownSettings
+                    {
+                        StandardDelay = clamped,
+                        CriticalMinimumDelay = clamped,
+                        PermitDirectTightening = Cooldown.PermitDirectTightening
+                    };
+                    CancelPendingByKey("cooldown.settings", now);
+                }
+                break;
+
+            case "dns.bundle":
+                if (JsonSerializer.Deserialize<Ipc.SetDnsProtectionBundleDto>(pending.PayloadJson, PolicyEngineJson.Options) is { } bundleDto)
+                {
+                    if (bundleDto.Enabled)
+                    {
+                        var modeTarget = Configuration.Dns.FirewallMode >= FirewallMode.StrictAntiBypass
+                            ? Configuration.Dns.FirewallMode
+                            : FirewallMode.StrictAntiBypass;
+                        Configuration = Configuration with
+                        {
+                            Dns = Configuration.Dns with
+                            {
+                                Enabled = true,
+                                WfpPortBlockEnabled = true,
+                                BlockQuicAndDohBypassIps = true,
+                                AllowQuicCompatibilityOptOut = false,
+                                FirewallMode = modeTarget
+                            }
+                        };
+                    }
+                    else
+                    {
+                        Configuration = Configuration with
+                        {
+                            Dns = Configuration.Dns with
+                            {
+                                Enabled = false,
+                                WfpPortBlockEnabled = false,
+                                BlockQuicAndDohBypassIps = false,
+                                AllowQuicCompatibilityOptOut = false,
+                                FirewallMode = FirewallMode.Standard
+                            }
+                        };
+                    }
+                    CancelPendingByKey("dns.enabled", now);
+                    CancelPendingByKey("dns.firewallMode", now);
+                    CancelPendingByKey("dns.options", now);
+                }
+                break;
+
             case "passcode.set":
                 if (JsonSerializer.Deserialize<PasscodeDigest>(pending.PayloadJson, PolicyEngineJson.Options) is { } nextDigest)
                 {
@@ -4540,7 +4702,8 @@ public sealed class PolicyEngine
                             AutoBindInterfaceDns = dnsOpts.AutoBindInterfaceDns,
                             EnforceSafeSearchAtDns = dnsOpts.EnforceSafeSearchAtDns,
                             BlockQuicAndDohBypassIps = dnsOpts.BlockQuicAndDohBypassIps,
-                            BlockVpnTunnelPorts = dnsOpts.BlockVpnTunnelPorts
+                            BlockVpnTunnelPorts = dnsOpts.BlockVpnTunnelPorts,
+                            AllowQuicCompatibilityOptOut = dnsOpts.AllowQuicCompatibilityOptOut ?? Configuration.Dns.AllowQuicCompatibilityOptOut
                         },
                         RemoteLists = Configuration.RemoteLists with
                         {
@@ -5082,7 +5245,8 @@ public sealed class PolicyEngine
             PickDelta(prev.EnforceSafeSearchAtDns, next.EnforceSafeSearchAtDns, pending.EnforceSafeSearchAtDns),
             PickDelta(prev.RemoteListsEnabled, next.RemoteListsEnabled, pending.RemoteListsEnabled),
             PickDelta(prev.BlockQuicAndDohBypassIps, next.BlockQuicAndDohBypassIps, pending.BlockQuicAndDohBypassIps),
-            PickDelta(prev.BlockVpnTunnelPorts, next.BlockVpnTunnelPorts, pending.BlockVpnTunnelPorts));
+            PickDelta(prev.BlockVpnTunnelPorts, next.BlockVpnTunnelPorts, pending.BlockVpnTunnelPorts),
+            PickDelta(prev.AllowQuicCompatibilityOptOut ?? false, next.AllowQuicCompatibilityOptOut ?? false, pending.AllowQuicCompatibilityOptOut ?? false));
 
     private static BrowserHardeningPolicy MergeBrowserHardeningDelta(
         BrowserHardeningPolicy prev,
@@ -5109,7 +5273,8 @@ public sealed class PolicyEngine
             LockSafeSearchUrlParameters = PickDelta(prev.LockSafeSearchUrlParameters, next.LockSafeSearchUrlParameters, pending.LockSafeSearchUrlParameters),
             AllowedManagedBrowsers = MergeSetDelta(prev.AllowedManagedBrowsers, next.AllowedManagedBrowsers, pending.AllowedManagedBrowsers),
             BlockUnapprovedExtensions = PickDelta(prev.BlockUnapprovedExtensions, next.BlockUnapprovedExtensions, pending.BlockUnapprovedExtensions),
-            ProtectForcedExtensionSettingsOnDisk = PickDelta(prev.ProtectForcedExtensionSettingsOnDisk, next.ProtectForcedExtensionSettingsOnDisk, pending.ProtectForcedExtensionSettingsOnDisk)
+            ProtectForcedExtensionSettingsOnDisk = PickDelta(prev.ProtectForcedExtensionSettingsOnDisk, next.ProtectForcedExtensionSettingsOnDisk, pending.ProtectForcedExtensionSettingsOnDisk),
+            LockBrowserProxyDirect = PickDelta(prev.LockBrowserProxyDirect, next.LockBrowserProxyDirect, pending.LockBrowserProxyDirect)
         };
 
     private static WebFilterPolicy MergeWebFilterDelta(WebFilterPolicy prev, WebFilterPolicy next, WebFilterPolicy pending)

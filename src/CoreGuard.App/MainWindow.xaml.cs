@@ -229,7 +229,7 @@ public partial class MainWindow : Window
             OpenPendingTabRequested = () =>
             {
                 RestoreFromTray();
-                _viewModel.SelectedTabIndex = 1;
+                _viewModel.SelectedTabIndex = 7;
             },
             RefreshRequested = () => _ = _viewModel.RefreshStatusCommand.ExecuteAsync(null),
             EnableFocusModeRequested = () => _ = _viewModel.EnableFocusModeNowAsync(),
@@ -1339,7 +1339,8 @@ public partial class MainWindow : Window
             for (var i = 0; i < MainTabControl.Items.Count; i++)
             {
                 if (MainTabControl.Items[i] is System.Windows.Controls.TabItem tab &&
-                    string.Equals(tab.Header?.ToString(), "Audit Log", StringComparison.OrdinalIgnoreCase))
+                    (string.Equals(tab.Header?.ToString(), "Activity Log", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(tab.Header?.ToString(), "Audit Log", StringComparison.OrdinalIgnoreCase)))
                 {
                     _viewModel.SelectedTabIndex = i;
                     return;
@@ -1347,7 +1348,7 @@ public partial class MainWindow : Window
             }
         }
 
-        _viewModel.SelectedTabIndex = 11;
+        _viewModel.SelectedTabIndex = 8;
     }
 
     private void OnToggleElementPickerClick(object sender, RoutedEventArgs e)

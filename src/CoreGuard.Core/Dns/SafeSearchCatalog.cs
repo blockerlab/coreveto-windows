@@ -151,4 +151,35 @@ public static partial class SafeSearchDnsCatalog
 
         return null;
     }
+
+    /// <summary>
+    /// Returns true when the given DNS provider enforces YouTube Restricted Mode upstream
+    /// (requiring Split-DNS routing when the user explicitly selects YouTube Normal / Unrestricted).
+    /// </summary>
+    public static bool ForcesUpstreamYouTubeRestriction(DnsProvider? provider) =>
+        GetUnrestrictedYouTubeUpstreamOverride(provider) is not null;
+
+    /// <summary>
+    /// Routes YouTube DNS queries to a safe family-filtered endpoint that does not force YouTube
+    /// Restricted Mode upstream when the user selects <see cref="YouTubeRestrictionMode.Unrestricted"/>.
+    /// </summary>
+    public static (string ServerUrl, IReadOnlyList<string> ServerAddresses)? GetUnrestrictedYouTubeUpstreamOverride(
+        DnsProvider? provider)
+    {
+        if (provider is null)
+        {
+            return null;
+        }
+
+        return provider.Kind switch
+        {
+            DnsProviderKind.CleanBrowsingFamily =>
+                (DnsProvider.CleanBrowsingAdult.ServerUrl, DnsProvider.CleanBrowsingAdult.ServerAddresses),
+            DnsProviderKind.ControlDFamily =>
+                ("https://freedns.controld.com/p2", provider.ServerAddresses),
+            DnsProviderKind.AdGuardFamily =>
+                (DnsProvider.CloudflareFamily.ServerUrl, DnsProvider.CloudflareFamily.ServerAddresses),
+            _ => null
+        };
+    }
 }

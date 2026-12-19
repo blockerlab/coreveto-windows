@@ -62,14 +62,16 @@ public sealed class WfpFirewallManager(ILogger<WfpFirewallManager> logger) : IWf
         bool captivePortalGraceActive,
         bool scheduleBlackoutActive,
         CancellationToken cancellationToken,
-        IReadOnlyCollection<IPAddress>? allowlistResolvedIps = null)
+        IReadOnlyCollection<IPAddress>? allowlistResolvedIps = null,
+        bool youTubeUnrestrictedSplitDns = false)
     {
         var plan = WfpFilterPlanBuilder.Build(
             dnsPolicy,
             dohBypassIps,
             captivePortalGraceActive,
             scheduleBlackoutActive,
-            allowlistResolvedIps);
+            allowlistResolvedIps,
+            youTubeUnrestrictedSplitDns);
 
         var fingerprint = BuildFingerprint(plan);
         if (string.Equals(fingerprint, _lastPlanFingerprint, StringComparison.Ordinal))

@@ -76,9 +76,13 @@ public static class BrowserPolicyPayloadBuilder
             bh.ForceBrowserDoH ||
             config.Dns.BlockQuicAndDohBypassIps ||
             config.Dns.FirewallMode >= FirewallMode.StrictAntiBypass;
+        var quicOptOutEffective =
+            config.Dns.AllowQuicCompatibilityOptOut &&
+            !config.Dns.IsEmergencyLockdownActive;
         var enforceDirectProxy =
             config.Shields.BlockVpnAndProxyAppsWhenLocked ||
-            config.Dns.BlockVpnTunnelPorts;
+            config.Dns.BlockVpnTunnelPorts ||
+            bh.LockBrowserProxyDirect;
         var enforceProxyPolicy =
             bh.ManagedBrowsersEnabled ||
             config.Dns.Enabled ||
@@ -101,7 +105,10 @@ public static class BrowserPolicyPayloadBuilder
 
             if (enforceQuicAndEchOff)
             {
-                dwords["QuicAllowed"] = 0;
+                if (!quicOptOutEffective)
+                {
+                    dwords["QuicAllowed"] = 0;
+                }
                 dwords["EncryptedClientHelloEnabled"] = 0;
             }
 
@@ -172,7 +179,10 @@ public static class BrowserPolicyPayloadBuilder
 
         if (enforceQuicAndEchOff)
         {
-            dwords["QuicAllowed"] = 0;
+            if (!quicOptOutEffective)
+            {
+                dwords["QuicAllowed"] = 0;
+            }
             dwords["EncryptedClientHelloEnabled"] = 0;
         }
 
@@ -446,15 +456,22 @@ public static class BrowserPolicyPayloadBuilder
 
         if (config.Dns.BlockQuicAndDohBypassIps || config.Dns.Enabled)
         {
-            SetLockedPref("network.http.http3.enable", false);
+            var ffQuicOptOutEffective =
+                config.Dns.AllowQuicCompatibilityOptOut &&
+                !config.Dns.IsEmergencyLockdownActive;
+            if (!ffQuicOptOutEffective)
+            {
+                SetLockedPref("network.http.http3.enable", false);
+            }
             SetLockedPref("network.dns.echconfig.enabled", false);
             SetLockedPref("network.dns.http3_echconfig.enabled", false);
         }
 
-        // Decision Q5: Firefox Proxy policy ("system" by default, tightened to "none" when Block VPNs & Proxies is on).
+        // Decision Q5: Firefox Proxy policy ("system" by default, tightened to "none" when Block VPNs & Proxies or Proxy Direct Lock is on).
         var firefoxDirectProxy =
             config.Shields.BlockVpnAndProxyAppsWhenLocked ||
-            config.Dns.BlockVpnTunnelPorts;
+            config.Dns.BlockVpnTunnelPorts ||
+            bh.LockBrowserProxyDirect;
         if (bh.ManagedBrowsersEnabled || config.Dns.Enabled || firefoxDirectProxy)
         {
             policies["Proxy"] = new

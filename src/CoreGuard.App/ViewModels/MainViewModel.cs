@@ -481,41 +481,41 @@ public sealed partial class MainViewModel : ObservableObject
     [
         new("Quick-Start Wizard & Status", 0, "Dashboard", "wizard setup guide starter recommended status health"),
         new("Block Notification Toasts", 0, "Dashboard", "toast popup notification alert compact detailed off audit"),
-        new("Pending Cooldown Changes", 0, "Dashboard", "cooldown queue pending override passcode confirm cancel auto apply"),
-        new("Standard & Critical Cooldown Delays", 1, "Cooldown & Anti-Tampering", "cooldown delay timer minutes hours tightening"),
-        new("Smart Admin Privilege Guard (Standard-User Demotion)", 1, "Cooldown & Anti-Tampering", "admin demotion uac temporary admin window elevate"),
-        new("Emergency Override Passcode", 1, "Cooldown & Anti-Tampering", "passcode password override recovery"),
-        new("Optional OS Locks (Task Manager, Regedit, Win+R, CMD)", 1, "Cooldown & Anti-Tampering", "task manager regedit registry run dialog control panel settings cmd command prompt disablecmd"),
-        new("Enterprise Pre-Launch AppLocker", 1, "Cooldown & Anti-Tampering", "applocker kernel pre-launch pro enterprise education paths"),
-        new("Protect CoreGuard Service Permissions", 2, "Settings & System Locks", "service permissions lock tamper protect coreguardservice"),
-        new("Safe Mode Protection", 2, "Settings & System Locks", "safeboot safe mode restart reboot"),
-        new("System Clock, Auto Time Zone & Defender Tamper Protection", 2, "Settings & System Locks", "clock time zone timezone auto tz tzutil sync w32tm ntp defender tamper"),
-        new("Block Shells & Admin Tools + Allowed Developer Tools", 2, "Settings & System Locks", "powershell cmd terminal wt shells admin tools developer tools allowed exe signer"),
-        new("Block VPN & Proxy Apps", 2, "Settings & System Locks", "vpn proxy yogadns wireguard nordvpn protonvpn"),
-        new("Block Virtualization, WSL & Emulators", 2, "Settings & System Locks", "vm wsl hyper-v virtualbox vmware docker qemu emulator"),
-        new("Block USB Boot Creators & Removable Storage", 2, "Settings & System Locks", "usb rufus ventoy etcher diskpart flash drive partition"),
-        new("Safe Recovery & Boot-Entry Protection", 2, "Settings & System Locks", "recovery winre bcdedit reagentc boot"),
-        new("Lock Hosts & Browser Policy Files", 2, "Settings & System Locks", "hosts file immutable policies.json"),
-        new("Command-Line Self-Protection Strictness", 2, "Settings & System Locks", "cli powershell strict balanced"),
-        new("Hide Windows Settings Pages", 2, "Settings & System Locks", "hide settings date time proxy vpn other users recovery defender"),
-        new("Hardware & Firmware Security Audit", 2, "Settings & System Locks", "uefi bios secure boot tpm bitlocker hvci"),
-        new("Live Screen Picker (F8 / Capture Popup)", 3, "Element Picker", "element picker screen f8 hotkey lockon lockoff block trapclose toggle"),
-        new("Loopback Encrypted Filtering DNS", 4, "DNS & Firewall", "dns doh cleanbrowsing nextdns cloudflare loopback 127.0.0.1"),
-        new("Network Firewall Mode & Leak Protection", 4, "DNS & Firewall", "firewall mode standard strict allowlist blackout quic smhnr vpn ports captive portal"),
-        new("YouTube Restricted Mode & Custom DNS/Hosts Overrides", 4, "DNS & Firewall", "youtube strict moderate unrestricted override cname hosts"),
-        new("Block Internet for Specific Apps", 4, "DNS & Firewall", "network blocker offline app firewall"),
-        new("Remote Blocklist Feeds (14 Live Lists)", 4, "DNS & Firewall", "remote lists feeds sync blocklists"),
-        new("Web Domains, Category Packs & Mixed Services", 5, "Web & Keyword Filter", "domains url category packs adult social ai mixed services"),
-        new("Keyword Filtering & Trusted Scanner Apps", 5, "Web & Keyword Filter", "keyword words scanning scope ignored trusted apps"),
-        new("SafeSearch & Search Engine Lock (Google/Bing/DDG/Yandex)", 5, "Web & Keyword Filter", "safesearch search engine yandex google bing duckduckgo"),
-        new("Browser Hardening & Allowed Browsers (Chrome, Edge, Brave, Firefox)", 6, "Browser Hardening", "incognito inprivate history devtools guest profile escape about:config allowed browsers allowlist"),
-        new("Block Unmanaged Browsers & Embedded WebViews", 6, "Browser Hardening", "unmanaged browser opera vivaldi tor webview2 electron"),
-        new("Forced Store Extensions (Name & Gecko Lookup)", 6, "Browser Hardening", "extension chrome web store edge firefox gecko ublock lookup list"),
-        new("Tamper-Proof App Blocker & Installed App Search", 7, "App Blocker", "app blocker quarantine auto identity signer sha256 always blocked approved unsigned search installed"),
-        new("Focus Mode, Focus-Session Blocked Apps, Commitment Lock & Schedules", 8, "Focus & Schedules", "focus mode focus session blocked apps commitment lock daily schedule bedtime allowance break"),
+        new("Pending Cooldown Changes", 7, "Protection & Cooldown", "cooldown queue pending override passcode confirm cancel auto apply"),
+        new("Cooldown Delay & Optional Critical Floor", 7, "Protection & Cooldown", "cooldown delay timer minutes hours tightening"),
+        new("Smart Admin Privilege Guard (Standard-User Demotion)", 7, "Protection & Cooldown", "admin demotion uac temporary admin window elevate"),
+        new("Emergency Override Passcode", 7, "Protection & Cooldown", "passcode password override recovery"),
+        new("Optional OS Locks (Task Manager, Regedit, Win+R, CMD)", 7, "Protection & Cooldown", "task manager regedit registry run dialog control panel settings cmd command prompt disablecmd"),
+        new("Enterprise Pre-Launch AppLocker", 7, "Protection & Cooldown", "applocker kernel pre-launch pro enterprise education paths"),
+        new("Protect CoreGuard Service Permissions", 7, "Protection & Cooldown", "service permissions lock tamper protect coreguardservice"),
+        new("Safe Mode Protection", 7, "Protection & Cooldown", "safeboot safe mode restart reboot"),
+        new("System Clock, Auto Time Zone & Defender Tamper Protection", 6, "Settings & Element Picker", "clock time zone timezone auto tz tzutil sync w32tm ntp defender tamper"),
+        new("Block Shells & Admin Tools + Allowed Developer Tools", 7, "Protection & Cooldown", "powershell cmd terminal wt shells admin tools developer tools allowed exe signer"),
+        new("Block VPN & Proxy Apps", 1, "DNS & Firewall", "vpn proxy yogadns wireguard nordvpn protonvpn"),
+        new("Block Virtualization, WSL & Emulators", 7, "Protection & Cooldown", "vm wsl hyper-v virtualbox vmware docker qemu emulator"),
+        new("Block USB Boot Creators & Removable Storage", 7, "Protection & Cooldown", "usb rufus ventoy etcher diskpart flash drive partition"),
+        new("Safe Recovery & Boot-Entry Protection", 7, "Protection & Cooldown", "recovery winre bcdedit reagentc boot"),
+        new("Lock Hosts & Browser Policy Files", 7, "Protection & Cooldown", "hosts file immutable policies.json"),
+        new("Command-Line Self-Protection Strictness", 7, "Protection & Cooldown", "cli powershell strict balanced"),
+        new("Hide Windows Settings Pages", 6, "Settings & Element Picker", "hide settings date time proxy vpn other users recovery defender"),
+        new("Hardware & Firmware Security Audit", 6, "Settings & Element Picker", "uefi bios secure boot tpm bitlocker hvci"),
+        new("Live Screen Picker (F8 / Capture Popup)", 6, "Settings & Element Picker", "element picker screen f8 hotkey lockon lockoff block trapclose toggle"),
+        new("Encrypted Filtering DNS (CleanBrowsing, Cloudflare, NextDNS)", 1, "DNS & Firewall", "dns doh cleanbrowsing nextdns cloudflare loopback 127.0.0.1"),
+        new("YouTube Filtering (Split-DNS) & Anti-Bypass Options", 1, "DNS & Firewall", "youtube split dns quic smhnr vpn ports captive portal"),
+        new("Custom Locked DNS & Hosts Overrides", 1, "DNS & Firewall", "override cname hosts redirect"),
+        new("Block Internet for Specific Apps", 1, "DNS & Firewall", "network blocker offline app firewall"),
+        new("Remote Blocklist Feeds (14 Live Lists)", 1, "DNS & Firewall", "remote lists feeds sync blocklists"),
+        new("Web Domains, Category Packs & Mixed Services", 2, "Web & Keywords", "domains url category packs adult social ai mixed services telegram"),
+        new("Keyword Filtering & Trusted Scanner Apps", 2, "Web & Keywords", "keyword words scanning scope ignored trusted apps"),
+        new("SafeSearch & Search Engine Lock (Google/Bing/DDG/Yandex)", 2, "Web & Keywords", "safesearch search engine yandex google bing duckduckgo"),
+        new("Browser Protections, Proxy Lock & Allowed Browsers", 3, "Browsers", "incognito inprivate history devtools guest profile escape about:config allowed browsers proxy proxymode"),
+        new("Block Unmanaged Browsers & Embedded WebViews", 3, "Browsers", "unmanaged browser opera vivaldi tor webview2 electron"),
+        new("Forced Store Extensions (uBlock Lite, AdGuard, Blocksi, BlockSite)", 3, "Browsers", "extension chrome web store edge firefox gecko ublock adguard blocksi blocksite plucky"),
+        new("Tamper-Proof App Blocker & Installed App Search", 4, "Apps", "app blocker quarantine auto identity signer sha256 always blocked approved unsigned search installed"),
+        new("Focus Mode, Focus-Session Blocked Apps, Commitment Lock & Schedules", 5, "Focus & Schedules", "focus mode focus session blocked apps commitment lock daily schedule bedtime allowance break"),
         new("App & Folder Protector & 15m Update Window", 9, "App & Folder Protector", "folder vault protect app file lock signature update window auto apply"),
         new("Cloud-Synced & Offline Backups, Recovery Card & Release Verification", 10, "Recovery & Backups", "cloud backup onedrive google drive dropbox icloud json import export recovery card verify signature ed25519"),
-        new("Audit Log & Blocked Events", 11, "Audit Log", "audit log events csv json export search")
+        new("Activity Log & Blocked Events", 8, "Activity Log", "audit log activity events csv json export search")
     ];
 
     private readonly NamedPipeIpcClient _ipcClient = new();
@@ -567,18 +567,40 @@ public sealed partial class MainViewModel : ObservableObject
     public ObservableCollection<string> NavigationTabs { get; } =
     [
         "Dashboard",
-        "Cooldown & Anti-Tampering",
-        "Settings & System Locks",
-        "Element Picker",
         "DNS & Firewall",
-        "Web & Keyword Filter",
-        "Browser Hardening",
-        "App Blocker",
+        "Web & Keywords",
+        "Browsers",
+        "Apps",
         "Focus & Schedules",
+        "Settings & Element Picker",
+        "Protection & Cooldown",
+        "Activity Log",
         "App & Folder Protector",
-        "Recovery & Backups",
-        "Audit Log"
+        "Recovery & Backups"
     ];
+
+    public ObservableCollection<string> PrimaryNavigationTabs { get; } =
+    [
+        "Dashboard",
+        "DNS & Firewall",
+        "Web & Keywords",
+        "Browsers",
+        "Apps",
+        "Focus & Schedules",
+        "Settings & Element Picker",
+        "Protection & Cooldown",
+        "Activity Log"
+    ];
+
+    public ObservableCollection<string> AdvancedNavigationTabs { get; } =
+    [
+        "App & Folder Protector",
+        "Recovery & Backups"
+    ];
+
+    public ObservableCollection<PendingChangeDisplayItem> PendingDnsChanges { get; } = [];
+    public ObservableCollection<PendingChangeDisplayItem> PendingBrowserChanges { get; } = [];
+    public ObservableCollection<PendingChangeDisplayItem> PendingWebFilterChanges { get; } = [];
 
     public IReadOnlyList<DnsProvider> DnsPresets => DnsProvider.BuiltInPresets;
     public IReadOnlyList<FirewallMode> FirewallModes { get; } = Enum.GetValues<FirewallMode>();
@@ -675,13 +697,28 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         SelectedTabIndex = value.TabIndex;
+        if (value.TabIndex == 6)
+        {
+            SettingsLockerSubTabIndex = value.Title.Contains("Live Screen Picker", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
+        }
         SetFeedback($"Jumped to '{value.Title}' under {value.TabName}.", "Info");
         SettingsSearchQuery = string.Empty;
         SelectedSearchResult = null;
     }
 
+    private bool _syncingSidebarSelection;
+
     [ObservableProperty]
     private bool _hasPendingChanges;
+
+    [ObservableProperty]
+    private bool _hasPendingDnsChanges;
+
+    [ObservableProperty]
+    private bool _hasPendingBrowserChanges;
+
+    [ObservableProperty]
+    private bool _hasPendingWebFilterChanges;
 
     [ObservableProperty]
     private int _selectedAdminWindowMinutes = 15;
@@ -689,8 +726,114 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty]
     private int _selectedTabIndex;
 
+    [ObservableProperty]
+    private int _selectedPrimaryTabIndex;
+
+    [ObservableProperty]
+    private int _selectedAdvancedTabIndex = -1;
+
+    [ObservableProperty]
+    private bool _isAdvancedSidebarExpanded;
+
+    [ObservableProperty]
+    private int _activeAdvancedToolsCount;
+
+    [ObservableProperty]
+    private bool _hasActiveAdvancedTools;
+
+    [ObservableProperty]
+    private string _activeAdvancedToolsBadgeText = string.Empty;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsSettingsElementPickerSubTab))]
+    [NotifyPropertyChangedFor(nameof(IsSettingsPresetsSubTab))]
+    private int _settingsLockerSubTabIndex;
+
+    public bool IsSettingsElementPickerSubTab => SettingsLockerSubTabIndex == 0;
+    public bool IsSettingsPresetsSubTab => SettingsLockerSubTabIndex == 1;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsWebFilterSubTab0))]
+    [NotifyPropertyChangedFor(nameof(IsWebFilterSubTab1))]
+    [NotifyPropertyChangedFor(nameof(IsWebFilterSubTab2))]
+    [NotifyPropertyChangedFor(nameof(IsWebFilterSubTab3))]
+    private int _webFilterSubTabIndex;
+
+    public bool IsWebFilterSubTab0 => WebFilterSubTabIndex == 0;
+    public bool IsWebFilterSubTab1 => WebFilterSubTabIndex == 1;
+    public bool IsWebFilterSubTab2 => WebFilterSubTabIndex == 2;
+    public bool IsWebFilterSubTab3 => WebFilterSubTabIndex == 3;
+
+    [RelayCommand]
+    private void SetSettingsLockerSubTab(object? parameter)
+    {
+        if (parameter is int i) SettingsLockerSubTabIndex = i;
+        else if (parameter is string s && int.TryParse(s, out var parsed)) SettingsLockerSubTabIndex = parsed;
+    }
+
+    [RelayCommand]
+    private void SetWebFilterSubTab(object? parameter)
+    {
+        if (parameter is int i) WebFilterSubTabIndex = i;
+        else if (parameter is string s && int.TryParse(s, out var parsed)) WebFilterSubTabIndex = parsed;
+    }
+
+    partial void OnSelectedPrimaryTabIndexChanged(int value)
+    {
+        if (_syncingSidebarSelection || value < 0) return;
+        _syncingSidebarSelection = true;
+        try
+        {
+            SelectedAdvancedTabIndex = -1;
+            SelectedTabIndex = value;
+        }
+        finally
+        {
+            _syncingSidebarSelection = false;
+        }
+    }
+
+    partial void OnSelectedAdvancedTabIndexChanged(int value)
+    {
+        if (_syncingSidebarSelection || value < 0) return;
+        _syncingSidebarSelection = true;
+        try
+        {
+            SelectedPrimaryTabIndex = -1;
+            IsAdvancedSidebarExpanded = true;
+            SelectedTabIndex = PrimaryNavigationTabs.Count + value;
+        }
+        finally
+        {
+            _syncingSidebarSelection = false;
+        }
+    }
+
     partial void OnSelectedTabIndexChanged(int value)
     {
+        if (!_syncingSidebarSelection)
+        {
+            _syncingSidebarSelection = true;
+            try
+            {
+                if (value >= 0 && value < PrimaryNavigationTabs.Count)
+                {
+                    SelectedPrimaryTabIndex = value;
+                    SelectedAdvancedTabIndex = -1;
+                }
+                else if (value >= PrimaryNavigationTabs.Count)
+                {
+                    SelectedPrimaryTabIndex = -1;
+                    SelectedAdvancedTabIndex = value - PrimaryNavigationTabs.Count;
+                    IsAdvancedSidebarExpanded = true;
+                }
+            }
+            finally
+            {
+                _syncingSidebarSelection = false;
+            }
+        }
+
         if (!_isHydratingSnapshot && HasUnsavedChanges)
         {
             SetFeedback(
@@ -1126,6 +1269,9 @@ public sealed partial class MainViewModel : ObservableObject
     private bool _blockQuicAndDohBypassIps;
 
     [ObservableProperty]
+    private bool _allowQuicCompatibilityOptOut;
+
+    [ObservableProperty]
     private bool _blockVpnTunnelPorts;
 
     [ObservableProperty]
@@ -1133,6 +1279,115 @@ public sealed partial class MainViewModel : ObservableObject
 
     [ObservableProperty]
     private bool _captivePortalBypassAllowed = true;
+
+    // Simplified DNS UX state (cards, NextDNS, Split-DNS YouTube, legacy banners)
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(NextDnsValidationText))]
+    private string _nextDnsProfileIdInput = string.Empty;
+
+    [ObservableProperty]
+    private bool _isNextDnsEditorVisible;
+
+    [ObservableProperty]
+    private bool _isCustomDohEditorVisible;
+
+    [ObservableProperty]
+    private bool _isPendingDnsTurnOff;
+
+    [ObservableProperty]
+    private bool _isPendingDnsProviderSwitch;
+
+    [ObservableProperty]
+    private string _pendingDnsSwitchMessage = string.Empty;
+
+    private DnsProvider? _pendingDnsSwitchTarget;
+
+    [ObservableProperty]
+    private bool _isLegacyEmergencyLockdownActive;
+
+    [ObservableProperty]
+    private string _legacyEmergencyLockdownName = string.Empty;
+
+    [ObservableProperty]
+    private bool _isPartialDnsProtectionActive;
+
+    [ObservableProperty]
+    private bool _isOnlyQuicOptOutActive;
+
+    [ObservableProperty]
+    private string _activeDnsBadgeText = "Off (System Default)";
+
+    [ObservableProperty]
+    private bool _isDnsCurrentlyActive;
+
+    [ObservableProperty]
+    private string _activeDnsProviderKey = "off";
+
+    [ObservableProperty]
+    private bool _isYouTubeSplitDnsActive;
+
+    [ObservableProperty]
+    private bool _isYouTubeStrictLegacyActive;
+
+    [ObservableProperty]
+    private bool _isYouTubeForceDoHConflict;
+
+    public string NextDnsValidationText
+    {
+        get
+        {
+            var raw = NextDnsProfileIdInput?.Trim() ?? string.Empty;
+            if (raw.Length == 0) return "Enter your 6-character hex NextDNS Profile ID or paste https://dns.nextdns.io/a1b2c3.";
+            var id = DnsProvider.NormalizeNextDnsProfileId(raw);
+            return id is not null
+                ? $"Validated: https://dns.nextdns.io/{id} (Resolver IPs: {string.Join(", ", DnsProvider.NextDnsServerAddresses)})"
+                : "Invalid NextDNS ID. Enter exactly 6 hex characters (e.g. a1b2c3) or a dns.nextdns.io URL.";
+        }
+    }
+
+    // Simplified Cooldown & Tamper UX state
+    [ObservableProperty]
+    private string _unifiedDelayMinutesText = "15";
+
+    [ObservableProperty]
+    private bool _hasSplitCooldownFloor;
+
+    [ObservableProperty]
+    private string _splitCooldownSummaryText = string.Empty;
+
+    [ObservableProperty]
+    private string _cooldownSummarySubtitle = "15m cooldown";
+
+    [ObservableProperty]
+    private bool _isCooldownAdvancedExpanded;
+
+    [ObservableProperty]
+    private TamperProtectionTier? _effectiveTamperProtectionTier = TamperProtectionTier.Off;
+
+    [ObservableProperty]
+    private bool _isTamperTierOff = true;
+
+    [ObservableProperty]
+    private bool _isTamperTierStandard;
+
+    [ObservableProperty]
+    private bool _isTamperTierStrict;
+
+    [ObservableProperty]
+    private bool _isTamperTierCustom;
+
+    // Simplified Browser UX state
+    [ObservableProperty]
+    private bool _lockBrowserProxyDirect;
+
+    [ObservableProperty]
+    private bool _isRecommendedBrowsersActive;
+
+    [ObservableProperty]
+    private string _browserCardSummaryText = "Off";
+
+    [ObservableProperty]
+    private bool _isLegacyTextOnlyActive;
 
     [ObservableProperty]
     private bool _remoteListsEnabled;
@@ -1934,8 +2189,28 @@ public sealed partial class MainViewModel : ObservableObject
         return $"{Math.Max(1, (int)Math.Ceiling(ts.TotalMinutes))}m left";
     }
 
+    private static string FormatDelayShort(TimeSpan ts)
+    {
+        var totalMins = (int)Math.Round(ts.TotalMinutes);
+        if (totalMins >= 60 && totalMins % 60 == 0)
+        {
+            return $"{totalMins / 60}h";
+        }
+        return $"{totalMins}m";
+    }
+
+    partial void OnIsAdvancedSidebarExpandedChanged(bool value)
+    {
+        HasActiveAdvancedTools = ActiveAdvancedToolsCount > 0 && !value;
+    }
+
     private DnsProvider ResolveEffectiveDnsProvider()
     {
+        if (IsNextDnsEditorVisible && DnsProvider.CreateNextDns(NextDnsProfileIdInput) is { } nextDns)
+        {
+            return nextDns;
+        }
+
         if (!UseCustomDohProvider)
         {
             return SelectedDnsProvider;
@@ -1943,6 +2218,336 @@ public sealed partial class MainViewModel : ObservableObject
 
         var ips = SplitTokens(CustomDohIpsInput).ToArray();
         return DnsProvider.Custom(CustomDohNameInput, CustomDohUrlInput, ips);
+    }
+
+    [RelayCommand]
+    private async Task SelectDnsPresetAsync(string? key, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(key)) return;
+        IsPendingDnsTurnOff = false;
+        IsPendingDnsProviderSwitch = false;
+        _pendingDnsSwitchTarget = null;
+
+        if (string.Equals(key, "off", StringComparison.OrdinalIgnoreCase))
+        {
+            IsNextDnsEditorVisible = false;
+            IsCustomDohEditorVisible = false;
+            if (_localPolicy.Configuration.Dns.HasActiveRestrictions)
+            {
+                IsPendingDnsTurnOff = true;
+            }
+            return;
+        }
+
+        if (string.Equals(key, "nextdns", StringComparison.OrdinalIgnoreCase))
+        {
+            IsNextDnsEditorVisible = true;
+            IsCustomDohEditorVisible = false;
+            return;
+        }
+
+        if (string.Equals(key, "custom", StringComparison.OrdinalIgnoreCase))
+        {
+            IsNextDnsEditorVisible = false;
+            IsCustomDohEditorVisible = true;
+            UseCustomDohProvider = true;
+            return;
+        }
+
+        IsNextDnsEditorVisible = false;
+        IsCustomDohEditorVisible = false;
+        UseCustomDohProvider = false;
+
+        DnsProvider? target = key.ToLowerInvariant() switch
+        {
+            "cleanbrowsingfamily" => DnsProvider.CleanBrowsingFamily,
+            "cloudflarefamily" => DnsProvider.CloudflareFamily,
+            "cleanbrowsingadult" => DnsProvider.CleanBrowsingAdult,
+            "cleanbrowsingsecurity" => DnsProvider.CleanBrowsingSecurity,
+            "adguardfamily" => DnsProvider.AdGuardFamily,
+            "controldfamily" => DnsProvider.ControlDFamily,
+            "quad9" => DnsProvider.Quad9,
+            _ => null
+        };
+        if (target is null) return;
+
+        SelectedDnsProvider = target;
+        if (!_localPolicy.Configuration.Dns.Enabled)
+        {
+            await SendDnsProviderAndBundleAsync(target, cancellationToken);
+        }
+        else if (!Equals(target, _localPolicy.Configuration.Dns.Provider))
+        {
+            _pendingDnsSwitchTarget = target;
+            PendingDnsSwitchMessage = $"Switching from {_localPolicy.Configuration.Dns.Provider.DisplayName} to {target.DisplayName} requires a critical cooldown.";
+            IsPendingDnsProviderSwitch = true;
+        }
+    }
+
+    private async Task SendDnsProviderAndBundleAsync(DnsProvider target, CancellationToken cancellationToken)
+    {
+        if (IsBusy) return;
+        await _ipcGate.WaitAsync(cancellationToken);
+        IsBusy = true;
+        try
+        {
+            var pResp = await SendSingleAsync(IpcCommandType.SetDnsProvider, target, cancellationToken);
+            if (!pResp.Ok)
+            {
+                SetFeedback(pResp.Message ?? "Failed to select DNS provider.", "Error");
+                return;
+            }
+            var bResp = await SendSingleAsync(IpcCommandType.SetDnsProtectionBundle, new SetDnsProtectionBundleDto(true), cancellationToken);
+            if (!bResp.Ok)
+            {
+                SetFeedback(bResp.Message ?? "Failed to enforce DNS filtering.", "Error");
+                return;
+            }
+            SetFeedback(bResp.Message ?? $"Enabled DNS filtering with {target.DisplayName}.", "Success");
+            _dirtySections.Remove("Dns");
+            await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+        }
+        finally
+        {
+            IsBusy = false;
+            _ipcGate.Release();
+        }
+    }
+
+    [RelayCommand]
+    private async Task SaveNextDnsProviderAsync(CancellationToken cancellationToken)
+    {
+        var provider = DnsProvider.CreateNextDns(NextDnsProfileIdInput);
+        if (provider is null)
+        {
+            SetFeedback("Enter a valid 6-character hex NextDNS Profile ID or dns.nextdns.io URL.", "Warning");
+            return;
+        }
+
+        if (!_localPolicy.Configuration.Dns.Enabled)
+        {
+            await SendDnsProviderAndBundleAsync(provider, cancellationToken);
+        }
+        else
+        {
+            await SendMutationAsync(IpcCommandType.SetDnsProvider, provider, cancellationToken);
+        }
+    }
+
+    [RelayCommand]
+    private async Task SaveCustomDohProviderAsync(CancellationToken cancellationToken)
+    {
+        var ips = SplitTokens(CustomDohIpsInput).ToArray();
+        var provider = DnsProvider.Custom(CustomDohNameInput, CustomDohUrlInput, ips);
+        if (!provider.TryValidate(out var err))
+        {
+            SetFeedback(err ?? "Invalid custom DoH configuration.", "Error");
+            return;
+        }
+
+        if (!_localPolicy.Configuration.Dns.Enabled)
+        {
+            await SendDnsProviderAndBundleAsync(provider, cancellationToken);
+        }
+        else
+        {
+            await SendMutationAsync(IpcCommandType.SetDnsProvider, provider, cancellationToken);
+        }
+    }
+
+    [RelayCommand]
+    private async Task ConfirmPendingDnsTurnOffAsync(CancellationToken cancellationToken)
+    {
+        IsPendingDnsTurnOff = false;
+        await SendMutationAsync(IpcCommandType.SetDnsProtectionBundle, new SetDnsProtectionBundleDto(false), cancellationToken);
+    }
+
+    [RelayCommand]
+    private async Task ConfirmPendingDnsSwitchAsync(CancellationToken cancellationToken)
+    {
+        var target = _pendingDnsSwitchTarget;
+        _pendingDnsSwitchTarget = null;
+        IsPendingDnsProviderSwitch = false;
+        if (target is null) return;
+        await SendMutationAsync(IpcCommandType.SetDnsProvider, target, cancellationToken);
+    }
+
+    [RelayCommand]
+    private void CancelPendingDnsAction()
+    {
+        IsPendingDnsTurnOff = false;
+        IsPendingDnsProviderSwitch = false;
+        _pendingDnsSwitchTarget = null;
+    }
+
+    [RelayCommand]
+    private Task TurnOffEmergencyLockdownAsync(CancellationToken cancellationToken) =>
+        SendMutationAsync(IpcCommandType.SetFirewallMode, FirewallMode.StrictAntiBypass, cancellationToken);
+
+    [RelayCommand]
+    private Task RestoreFullDnsAntiBypassAsync(CancellationToken cancellationToken) =>
+        SendMutationAsync(IpcCommandType.SetDnsProtectionBundle, new SetDnsProtectionBundleDto(true), cancellationToken);
+
+    [RelayCommand]
+    private Task ReblockQuicAsync(CancellationToken cancellationToken)
+    {
+        var dns = _localPolicy.Configuration.Dns;
+        var dto = new DnsOptionsDto(
+            DisableSmartMultiHomedNameResolution: dns.DisableSmartMultiHomedNameResolution,
+            CaptivePortalBypassAllowed: dns.CaptivePortalBypassAllowed,
+            AutoBindInterfaceDns: dns.AutoBindInterfaceDns,
+            EnforceSafeSearchAtDns: dns.EnforceSafeSearchAtDns,
+            RemoteListsEnabled: _localPolicy.Configuration.RemoteLists.Enabled,
+            BlockQuicAndDohBypassIps: dns.BlockQuicAndDohBypassIps,
+            BlockVpnTunnelPorts: dns.BlockVpnTunnelPorts,
+            AllowQuicCompatibilityOptOut: false);
+        return SendMutationAsync(IpcCommandType.SetDnsOptions, dto, cancellationToken);
+    }
+
+    [RelayCommand]
+    private async Task SetYouTubeModeQuickAsync(string? modeName, CancellationToken cancellationToken)
+    {
+        if (!Enum.TryParse<YouTubeRestrictionMode>(modeName, ignoreCase: true, out var mode)) return;
+        SelectedYouTubeMode = mode;
+        var next = _localPolicy.Configuration.BrowserHardening with { YouTubeMode = mode };
+        await SendMutationAsync(IpcCommandType.SetBrowserHardening, next, cancellationToken);
+    }
+
+    [RelayCommand]
+    private Task ApplyRecommendedBrowsersAsync(CancellationToken cancellationToken)
+    {
+        var next = _localPolicy.Configuration.BrowserHardening with
+        {
+            ManagedBrowsersEnabled = true,
+            DisableIncognito = true,
+            DisableGuestAndProfileCreation = true,
+            LockBrowserProxyDirect = true,
+            BlockUnapprovedExtensions = true,
+            BlockInternalBrowserEscapeRoutes = true,
+            LockSafeSearchUrlParameters = true,
+            ProtectForcedExtensionSettingsOnDisk = true
+        };
+        return SendMutationAsync(IpcCommandType.SetBrowserHardening, next, cancellationToken);
+    }
+
+    [RelayCommand]
+    private Task TurnOffLegacyTextOnlyAsync(CancellationToken cancellationToken)
+    {
+        TextOnlyNoImagesMode = false;
+        var next = _localPolicy.Configuration.BrowserHardening with { TextOnlyNoImagesMode = false };
+        return SendMutationAsync(IpcCommandType.SetBrowserHardening, next, cancellationToken);
+    }
+
+    [RelayCommand]
+    private Task AllowAllBrowsersAsync(CancellationToken cancellationToken)
+    {
+        var next = _localPolicy.Configuration.BrowserHardening with
+        {
+            AllowedManagedBrowsers =
+            [
+                ManagedBrowserKind.Chrome,
+                ManagedBrowserKind.Edge,
+                ManagedBrowserKind.Brave,
+                ManagedBrowserKind.Firefox
+            ]
+        };
+        return SendMutationAsync(IpcCommandType.SetBrowserHardening, next, cancellationToken);
+    }
+
+    [RelayCommand]
+    private Task SelectSingleBrowserAsync(string? browserName, CancellationToken cancellationToken)
+    {
+        if (!Enum.TryParse<ManagedBrowserKind>(browserName, ignoreCase: true, out var kind)) return Task.CompletedTask;
+        var next = _localPolicy.Configuration.BrowserHardening with
+        {
+            ManagedBrowsersEnabled = true,
+            BlockUnmanagedBrowsers = true,
+            AutoDetectHeuristicBrowsers = true,
+            AllowedManagedBrowsers = [kind]
+        };
+        return SendMutationAsync(IpcCommandType.SetBrowserHardening, next, cancellationToken);
+    }
+
+    [RelayCommand]
+    private void SelectUnifiedDelayPreset(string? minutesStr)
+    {
+        if (!string.IsNullOrWhiteSpace(minutesStr))
+        {
+            UnifiedDelayMinutesText = minutesStr;
+        }
+    }
+
+    [RelayCommand]
+    private Task ApplyUnifiedCooldownDelayAsync(CancellationToken cancellationToken)
+    {
+        if (!double.TryParse(UnifiedDelayMinutesText, NumberStyles.Float, CultureInfo.InvariantCulture, out var mins) ||
+            mins is < 0 or > 2880)
+        {
+            SetFeedback("Enter a Cooldown Delay between 0 and 2880 minutes (up to 48 hours).", "Warning");
+            return Task.CompletedTask;
+        }
+
+        var wholeMinutes = mins > 0 && mins < 1 ? 1 : (int)Math.Round(mins);
+        return SendMutationAsync(IpcCommandType.SetUnifiedCooldownDelay, new SetUnifiedCooldownDelayDto(wholeMinutes), cancellationToken);
+    }
+
+    [RelayCommand]
+    private void OpenCooldownSplitFloorAdvanced()
+    {
+        IsCooldownAdvancedExpanded = true;
+    }
+
+    [RelayCommand]
+    private Task SelectTamperTierAsync(string? tierName, CancellationToken cancellationToken)
+    {
+        if (!Enum.TryParse<TamperProtectionTier>(tierName, ignoreCase: true, out var tier)) return Task.CompletedTask;
+        var s = _localPolicy.Configuration.Shields;
+        var dto = tier switch
+        {
+            TamperProtectionTier.Off => new ShieldsCoreUpdateDto(
+                ServiceDaclHardeningEnabled: false,
+                SafeModeRegistrationEnabled: false,
+                SystemTimeAndAuthProtectionEnabled: false,
+                BlockShellsAndAdminToolsWhenLocked: false,
+                LockEnforcementFilesImmutable: false,
+                BlockVpnAndProxyAppsWhenLocked: s.BlockVpnAndProxyAppsWhenLocked,
+                ProtectSensitiveSettingsPanesWhenLocked: s.ProtectSensitiveSettingsPanesWhenLocked,
+                CliSelfProtectionLevel: CliSelfProtectionLevel.Balanced,
+                BlockedSettingsItems: s.BlockedSettingsItems.ToList(),
+                BlockVirtualizationAndWslWhenLocked: s.BlockVirtualizationAndWslWhenLocked,
+                BlockUsbBootAndDiskToolsWhenLocked: s.BlockUsbBootAndDiskToolsWhenLocked,
+                BlockRemovableUsbStorageWhenLocked: s.BlockRemovableUsbStorageWhenLocked,
+                ProtectRecoveryAndBootEntryWhenLocked: false),
+            TamperProtectionTier.Standard => new ShieldsCoreUpdateDto(
+                ServiceDaclHardeningEnabled: true,
+                SafeModeRegistrationEnabled: true,
+                SystemTimeAndAuthProtectionEnabled: true,
+                BlockShellsAndAdminToolsWhenLocked: false,
+                LockEnforcementFilesImmutable: true,
+                BlockVpnAndProxyAppsWhenLocked: s.BlockVpnAndProxyAppsWhenLocked,
+                ProtectSensitiveSettingsPanesWhenLocked: s.ProtectSensitiveSettingsPanesWhenLocked,
+                CliSelfProtectionLevel: CliSelfProtectionLevel.Balanced,
+                BlockedSettingsItems: s.BlockedSettingsItems.ToList(),
+                BlockVirtualizationAndWslWhenLocked: s.BlockVirtualizationAndWslWhenLocked,
+                BlockUsbBootAndDiskToolsWhenLocked: s.BlockUsbBootAndDiskToolsWhenLocked,
+                BlockRemovableUsbStorageWhenLocked: s.BlockRemovableUsbStorageWhenLocked,
+                ProtectRecoveryAndBootEntryWhenLocked: false),
+            _ => new ShieldsCoreUpdateDto(
+                ServiceDaclHardeningEnabled: true,
+                SafeModeRegistrationEnabled: true,
+                SystemTimeAndAuthProtectionEnabled: true,
+                BlockShellsAndAdminToolsWhenLocked: true,
+                LockEnforcementFilesImmutable: true,
+                BlockVpnAndProxyAppsWhenLocked: s.BlockVpnAndProxyAppsWhenLocked,
+                ProtectSensitiveSettingsPanesWhenLocked: s.ProtectSensitiveSettingsPanesWhenLocked,
+                CliSelfProtectionLevel: CliSelfProtectionLevel.Strict,
+                BlockedSettingsItems: s.BlockedSettingsItems.ToList(),
+                BlockVirtualizationAndWslWhenLocked: s.BlockVirtualizationAndWslWhenLocked,
+                BlockUsbBootAndDiskToolsWhenLocked: s.BlockUsbBootAndDiskToolsWhenLocked,
+                BlockRemovableUsbStorageWhenLocked: s.BlockRemovableUsbStorageWhenLocked,
+                ProtectRecoveryAndBootEntryWhenLocked: true)
+        };
+        return SendMutationAsync(IpcCommandType.SetShieldsCore, dto, cancellationToken);
     }
 
     [RelayCommand]
@@ -2965,7 +3570,8 @@ public sealed partial class MainViewModel : ObservableObject
                 EnforceSafeSearchAtDns: EnforceSafeSearchAtDns,
                 RemoteListsEnabled: RemoteListsEnabled,
                 BlockQuicAndDohBypassIps: BlockQuicAndDohBypassIps,
-                BlockVpnTunnelPorts: BlockVpnTunnelPorts);
+                BlockVpnTunnelPorts: BlockVpnTunnelPorts,
+                AllowQuicCompatibilityOptOut: AllowQuicCompatibilityOptOut);
             var optResp = await SendSingleAsync(IpcCommandType.SetDnsOptions, optionsDto, cancellationToken);
             if (!optResp.Ok)
             {
@@ -3384,6 +3990,7 @@ public sealed partial class MainViewModel : ObservableObject
             BlockUnmanagedBrowsers = BlockUnmanagedBrowsers,
             BlockEmbeddedWebViewApps = BlockEmbeddedWebViewApps,
             ProtectForcedExtensionSettingsOnDisk = ProtectForcedExtensionSettingsOnDisk,
+            LockBrowserProxyDirect = LockBrowserProxyDirect,
             TextOnlyNoImagesMode = TextOnlyNoImagesMode,
             ForceBrowserDoH = ForceBrowserDoH,
             BlockInstallerDownloads = BlockInstallerDownloads,
@@ -3645,24 +4252,28 @@ public sealed partial class MainViewModel : ObservableObject
         var target = item ?? SelectedInboxApp;
         SelectedTabIndex = target?.DeepLinkSection switch
         {
-            "Shields" => 2,
-            "WebFilter" => 5,
-            "BrowserHardening" => 6,
-            "AppBlocker" => 7,
-            "FocusSchedules" => 8,
-            _ => 7
+            "Shields" => 6,
+            "WebFilter" => 2,
+            "BrowserHardening" => 3,
+            "AppBlocker" => 4,
+            "FocusSchedules" => 5,
+            _ => 4
         };
+        if (target?.DeepLinkSection == "Shields")
+        {
+            SettingsLockerSubTabIndex = 1;
+        }
     }
 
     [RelayCommand]
     private void OpenAppInbox()
     {
-        SelectedTabIndex = 7;
+        SelectedTabIndex = 4;
     }
 
     public void SelectInboxAppByTarget(string? target, string? groupKey = null)
     {
-        SelectedTabIndex = 7;
+        SelectedTabIndex = 4;
         if (string.IsNullOrWhiteSpace(groupKey) && string.IsNullOrWhiteSpace(target))
         {
             return;
@@ -4787,6 +5398,93 @@ public sealed partial class MainViewModel : ObservableObject
         var pendingDisplay = snapshot.PendingChanges.Select(p => new PendingChangeDisplayItem(p, nowUtc)).ToList();
         SyncCollection(PendingChanges, pendingDisplay, p => p.Id);
         HasPendingChanges = PendingChanges.Count > 0;
+        SyncCollection(PendingDnsChanges, pendingDisplay.Where(p => PendingChange.IsDnsOrFirewallKey(p.Change.DeduplicationKey)).ToList(), p => p.Id);
+        HasPendingDnsChanges = PendingDnsChanges.Count > 0;
+        SyncCollection(PendingBrowserChanges, pendingDisplay.Where(p => PendingChange.IsBrowserHardeningKey(p.Change.DeduplicationKey)).ToList(), p => p.Id);
+        HasPendingBrowserChanges = PendingBrowserChanges.Count > 0;
+        SyncCollection(PendingWebFilterChanges, pendingDisplay.Where(p => PendingChange.IsWebFilterKey(p.Change.DeduplicationKey)).ToList(), p => p.Id);
+        HasPendingWebFilterChanges = PendingWebFilterChanges.Count > 0;
+
+        // Advanced tools badge count (App & Folder Protector + Recovery)
+        var advCount = 0;
+        if (snapshot.Configuration.ResourceProtection.ProtectedApps.Count > 0 ||
+            snapshot.Configuration.ResourceProtection.ProtectedFolders.Count > 0)
+        {
+            advCount++;
+        }
+        ActiveAdvancedToolsCount = advCount;
+        HasActiveAdvancedTools = advCount > 0 && !IsAdvancedSidebarExpanded;
+        ActiveAdvancedToolsBadgeText = $"{advCount} active";
+
+        // Derived simplified status flags
+        IsDnsCurrentlyActive = dnsConfig.Enabled;
+        ActiveDnsBadgeText = dnsConfig.Enabled ? dnsConfig.Provider.DisplayName : "Off (System Default)";
+        ActiveDnsProviderKey = !dnsConfig.Enabled
+            ? "off"
+            : DnsProvider.ExtractNextDnsProfileId(dnsConfig.Provider) is not null
+                ? "nextdns"
+                : dnsConfig.Provider.Kind switch
+                {
+                    DnsProviderKind.CleanBrowsingFamily => "cleanbrowsingfamily",
+                    DnsProviderKind.CloudflareFamily => "cloudflarefamily",
+                    DnsProviderKind.CleanBrowsingAdult => "cleanbrowsingadult",
+                    DnsProviderKind.CleanBrowsingSecurity => "cleanbrowsingsecurity",
+                    DnsProviderKind.AdGuardFamily => "adguardfamily",
+                    DnsProviderKind.ControlDFamily => "controldfamily",
+                    DnsProviderKind.Quad9 => "quad9",
+                    _ => "custom"
+                };
+        IsLegacyEmergencyLockdownActive = dnsConfig.IsEmergencyLockdownActive;
+        LegacyEmergencyLockdownName = dnsConfig.FirewallMode.ToString();
+        IsPartialDnsProtectionActive = dnsConfig.HasActiveRestrictions && !dnsConfig.IsFullAntiBypassActive;
+        IsOnlyQuicOptOutActive = dnsConfig.Enabled &&
+                                 dnsConfig.WfpPortBlockEnabled &&
+                                 dnsConfig.BlockQuicAndDohBypassIps &&
+                                 dnsConfig.FirewallMode >= FirewallMode.StrictAntiBypass &&
+                                 dnsConfig.AllowQuicCompatibilityOptOut;
+        var forcesYt = SafeSearchDnsCatalog.ForcesUpstreamYouTubeRestriction(dnsConfig.Provider);
+        IsYouTubeSplitDnsActive = dnsConfig.Enabled && bhConfig.YouTubeMode == YouTubeRestrictionMode.Unrestricted && forcesYt && !bhConfig.ForceBrowserDoH;
+        IsYouTubeStrictLegacyActive = bhConfig.YouTubeMode == YouTubeRestrictionMode.Strict;
+        IsYouTubeForceDoHConflict = bhConfig.ForceBrowserDoH && bhConfig.YouTubeMode == YouTubeRestrictionMode.Unrestricted && forcesYt;
+
+        IsRecommendedBrowsersActive = bhConfig.ManagedBrowsersEnabled &&
+                                      bhConfig.DisableIncognito &&
+                                      bhConfig.DisableGuestAndProfileCreation &&
+                                      bhConfig.LockBrowserProxyDirect &&
+                                      bhConfig.BlockUnapprovedExtensions &&
+                                      bhConfig.BlockInternalBrowserEscapeRoutes &&
+                                      bhConfig.LockSafeSearchUrlParameters &&
+                                      bhConfig.ProtectForcedExtensionSettingsOnDisk;
+        IsLegacyTextOnlyActive = bhConfig.TextOnlyNoImagesMode;
+        var browserLockCount =
+            (bhConfig.DisableIncognito ? 1 : 0) +
+            (bhConfig.DisableGuestAndProfileCreation ? 1 : 0) +
+            (bhConfig.LockBrowserProxyDirect ? 1 : 0) +
+            (bhConfig.BlockUnapprovedExtensions ? 1 : 0) +
+            (bhConfig.BlockInternalBrowserEscapeRoutes ? 1 : 0) +
+            (bhConfig.LockSafeSearchUrlParameters ? 1 : 0) +
+            (bhConfig.ProtectForcedExtensionSettingsOnDisk ? 1 : 0) +
+            (bhConfig.DisableHistoryDeletion ? 1 : 0) +
+            (bhConfig.DisableDeveloperTools ? 1 : 0) +
+            (bhConfig.BlockInstallerDownloads ? 1 : 0);
+        BrowserCardSummaryText = browserLockCount > 0
+            ? $"{browserLockCount} lock{(browserLockCount == 1 ? "" : "s")} active"
+            : (bhConfig.HasActiveRestrictions ? "Managed" : "Off");
+
+        var stdDelay = snapshot.Cooldown.StandardDelay;
+        var critDelay = snapshot.Cooldown.EffectiveDelay(PolicyChangeSeverity.Critical);
+        HasSplitCooldownFloor = snapshot.Cooldown.CriticalMinimumDelay > snapshot.Cooldown.StandardDelay;
+        SplitCooldownSummaryText = $"Separate critical floor active: {stdDelay.TotalMinutes:F0}m standard / {snapshot.Cooldown.CriticalMinimumDelay.TotalMinutes:F0}m critical.";
+        CooldownSummarySubtitle = stdDelay == critDelay
+            ? $"{FormatDelayShort(stdDelay)} cooldown"
+            : $"{FormatDelayShort(stdDelay)} / {FormatDelayShort(critDelay)} cooldown";
+
+        var tamperTier = shields.EffectiveTamperProtectionTier;
+        EffectiveTamperProtectionTier = tamperTier;
+        IsTamperTierOff = tamperTier == TamperProtectionTier.Off;
+        IsTamperTierStandard = tamperTier == TamperProtectionTier.Standard;
+        IsTamperTierStrict = tamperTier == TamperProtectionTier.Strict;
+        IsTamperTierCustom = tamperTier is null;
         SelectedPendingChangesList.Clear();
         SelectedPendingChangesList.AddRange(PendingChanges.Where(p => selectedPendingIds.Contains(p.Id)));
         if (selectedPendingId is { } pid)
@@ -5000,8 +5698,11 @@ public sealed partial class MainViewModel : ObservableObject
 
         if (ShouldHydrateSection("Cooldown"))
         {
-            StandardDelayMinutesText = Math.Round(snapshot.Cooldown.StandardDelay.TotalMinutes, 4).ToString("0.####", CultureInfo.InvariantCulture);
-            CriticalDelayMinutesText = Math.Round(snapshot.Cooldown.CriticalMinimumDelay.TotalMinutes, 4).ToString("0.####", CultureInfo.InvariantCulture);
+            var stdMins = Math.Round(snapshot.Cooldown.StandardDelay.TotalMinutes, 4);
+            var critMins = Math.Round(snapshot.Cooldown.CriticalMinimumDelay.TotalMinutes, 4);
+            StandardDelayMinutesText = stdMins.ToString("0.####", CultureInfo.InvariantCulture);
+            CriticalDelayMinutesText = critMins.ToString("0.####", CultureInfo.InvariantCulture);
+            UnifiedDelayMinutesText = Math.Max(stdMins, critMins).ToString("0.####", CultureInfo.InvariantCulture);
             PermitDirectTightening = snapshot.Cooldown.PermitDirectTightening;
         }
 
@@ -5055,9 +5756,18 @@ public sealed partial class MainViewModel : ObservableObject
         {
             var dns = snapshot.Configuration.Dns;
             DnsEnforcementEnabled = dns.Enabled;
-            if (dns.Provider.Kind == DnsProviderKind.CustomDoH)
+            if (DnsProvider.ExtractNextDnsProfileId(dns.Provider) is { } nextId)
+            {
+                NextDnsProfileIdInput = nextId;
+                IsNextDnsEditorVisible = true;
+                IsCustomDohEditorVisible = false;
+                UseCustomDohProvider = false;
+            }
+            else if (dns.Provider.Kind == DnsProviderKind.CustomDoH)
             {
                 UseCustomDohProvider = true;
+                IsNextDnsEditorVisible = false;
+                IsCustomDohEditorVisible = true;
                 CustomDohNameInput = dns.Provider.DisplayName;
                 CustomDohUrlInput = dns.Provider.ServerUrl;
                 CustomDohIpsInput = string.Join(", ", dns.Provider.ServerAddresses);
@@ -5065,12 +5775,15 @@ public sealed partial class MainViewModel : ObservableObject
             else
             {
                 UseCustomDohProvider = false;
+                IsNextDnsEditorVisible = false;
+                IsCustomDohEditorVisible = false;
                 SelectedDnsProvider = DnsPresets.FirstOrDefault(p => p.Kind == dns.Provider.Kind) ?? DnsProvider.CleanBrowsingFamily;
             }
             SelectedFirewallMode = dns.FirewallMode;
             AutoBindInterfaceDns = dns.AutoBindInterfaceDns;
             EnforceSafeSearchAtDns = dns.EnforceSafeSearchAtDns;
             BlockQuicAndDohBypassIps = dns.BlockQuicAndDohBypassIps;
+            AllowQuicCompatibilityOptOut = dns.AllowQuicCompatibilityOptOut;
             BlockVpnTunnelPorts = dns.BlockVpnTunnelPorts;
             DisableSmhnr = dns.DisableSmartMultiHomedNameResolution;
             CaptivePortalBypassAllowed = dns.CaptivePortalBypassAllowed;
@@ -5118,6 +5831,7 @@ public sealed partial class MainViewModel : ObservableObject
             BlockUnmanagedBrowsers = bh.BlockUnmanagedBrowsers;
             BlockEmbeddedWebViewApps = bh.BlockEmbeddedWebViewApps;
             ProtectForcedExtensionSettingsOnDisk = bh.ProtectForcedExtensionSettingsOnDisk;
+            LockBrowserProxyDirect = bh.LockBrowserProxyDirect;
             TextOnlyNoImagesMode = bh.TextOnlyNoImagesMode;
             ForceBrowserDoH = bh.ForceBrowserDoH;
             BlockInstallerDownloads = bh.BlockInstallerDownloads;
@@ -5212,7 +5926,7 @@ public sealed partial class MainViewModel : ObservableObject
         nameof(DnsEnforcementEnabled) or nameof(SelectedDnsProvider) or nameof(UseCustomDohProvider) or
         nameof(CustomDohNameInput) or nameof(CustomDohUrlInput) or nameof(CustomDohIpsInput) or
         nameof(SelectedFirewallMode) or nameof(AutoBindInterfaceDns) or nameof(EnforceSafeSearchAtDns) or
-        nameof(BlockQuicAndDohBypassIps) or nameof(BlockVpnTunnelPorts) or nameof(DisableSmhnr) or
+        nameof(BlockQuicAndDohBypassIps) or nameof(AllowQuicCompatibilityOptOut) or nameof(BlockVpnTunnelPorts) or nameof(DisableSmhnr) or
         nameof(CaptivePortalBypassAllowed) or nameof(RemoteListsEnabled) or nameof(DnsAllowedDomainsInput) => "Dns",
         nameof(SafeSearchEnforced) or nameof(HostsProtectionEnabled) or nameof(AutoTrustSafeWindowsApps) or nameof(ScanTypedTextFields) or
         nameof(SelectedSearchEngineMode) or nameof(SelectedKeywordScope) or nameof(BlockedDomainsInput) or
@@ -5221,6 +5935,7 @@ public sealed partial class MainViewModel : ObservableObject
         nameof(ManagedBrowsersEnabled) or nameof(DisableIncognito) or nameof(DisableHistoryDeletion) or
         nameof(DisableGuestAndProfileCreation) or nameof(DisableDeveloperTools) or nameof(BlockInternalEscapeRoutes) or
         nameof(BlockUnmanagedBrowsers) or nameof(BlockEmbeddedWebViewApps) or nameof(ProtectForcedExtensionSettingsOnDisk) or
+        nameof(LockBrowserProxyDirect) or
         nameof(BlockInstallerDownloads) or nameof(LockSafeSearchUrlParameters) or nameof(ForceBrowserDoH) or
         nameof(TextOnlyNoImagesMode) or nameof(ForcedExtensionsInput) or
         nameof(AllowChromeBrowser) or nameof(AllowEdgeBrowser) or nameof(AllowBraveBrowser) or

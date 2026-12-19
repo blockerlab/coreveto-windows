@@ -17,7 +17,8 @@ public interface IWfpFirewallManager
         bool captivePortalGraceActive,
         bool scheduleBlackoutActive,
         CancellationToken cancellationToken,
-        IReadOnlyCollection<IPAddress>? allowlistResolvedIps = null);
+        IReadOnlyCollection<IPAddress>? allowlistResolvedIps = null,
+        bool youTubeUnrestrictedSplitDns = false);
 
     Task ClearAllFiltersAsync(CancellationToken cancellationToken);
 }
