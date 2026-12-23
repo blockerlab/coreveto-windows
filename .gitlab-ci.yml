@@ -206,6 +206,13 @@ publish_windows_release:
           }
           for rid in rids
       }
+      classic_artifacts = [
+          {"name": f"CoreVeto-Classic-{rid}-Setup-{version}.exe", "sha256": sha256_file(f"dist/CoreVeto-Classic-{rid}-Setup-{version}.exe")}
+          for rid in ["win-x86", "win-x64"]
+      ] + [
+          {"name": f"CoreVeto-Classic-{rid}-{version}.zip", "sha256": sha256_file(f"dist/CoreVeto-Classic-{rid}-{version}.zip")}
+          for rid in ["win-x86", "win-x64"]
+      ]
       manifest = {
           "version": version,
           "buildNumber": build_num,
@@ -218,6 +225,7 @@ publish_windows_release:
           "installerSha256ByRuntime": installer_hashes,
           "zipSha256ByRuntime": zip_hashes,
           "binariesByRuntime": binaries_by_runtime,
+          "classicArtifacts": classic_artifacts,
           "keyId": "blockerguy-release-2026-v1",
       }
       with open("dist/ReleaseManifest.json", "w", encoding="utf-8") as fh:

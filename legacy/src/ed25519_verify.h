@@ -39,9 +39,23 @@ int cv_semver_parse(const char *s, cv_semver_t *out);
 int cv_semver_compare(cv_semver_t a, cv_semver_t b);
 
 /* Verifies a ReleaseSignature.json envelope against a Base64 32-byte Ed25519 public key,
- * checks keyId, gitlabProject (blockerlab/coreguard-windows or blockerlab/coreveto-windows),
- * and optionally enforces strictly newer version than installed_ver.
- * Returns 1 on success, 0 on rejection (with human message in err_buf). */
+ * accepts both Windows ("keyId"/"manifestJsonBase64") and macOS ("keyID"/"manifestJSONBase64")
+ * envelope casing, checks project allowlist, and optionally copies the Ed25519-verified decoded
+ * manifest JSON into manifest_out. Returns 1 on success, 0 on rejection. */
+int cv_verify_release_signature_json_ex(
+    const char *envelope_json,
+    size_t envelope_len,
+    const char *pubkey_b64,
+    const char *expected_key_id,
+    const char *installed_ver,
+    int require_strictly_newer,
+    cv_release_info_t *out_info,
+    char *manifest_out,
+    size_t manifest_cap,
+    char *err_buf,
+    size_t err_cap);
+
+/* Thin wrapper around cv_verify_release_signature_json_ex(..., NULL, 0, ...). */
 int cv_verify_release_signature_json(
     const char *envelope_json,
     size_t envelope_len,

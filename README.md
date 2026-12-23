@@ -21,7 +21,7 @@ Windows XP, Vista, 7, 8, and 8.1 cannot run `.NET 10`, so CoreVeto ships **`Core
 - **Zero external prerequisites:** No `.NET`, no `vcredist`, no retired Microsoft KB downloads needed.
 - **Automatic legacy fixups (`--install-legacy-prereqs`):** Imports missing Mozilla Root CAs offline into `LocalMachine\ROOT` (XP SP3–Win 8.1) and enables `Schannel` TLS 1.1/1.2 + WinHTTP + `.NET` `SchUseStrongCrypto` registry keys on Windows 7/8/8.1.
 - **Graceful capability detection:** Uses **WFP (`fwpuclnt.dll`)** on Vista/7/8/8.1 (including **per-app offline sandboxing** via `FwpmGetAppIdFromFileName0`) and native **IPSec Static Policy (`netsh ipsec`)** on Windows XP SP3; `GetTickCount64` on Vista+ and a wrap-safe 64-bit accumulator on XP; hardens Chrome, Edge, Brave, Supermium, Thorium, Firefox, r3dfox, and Mypal 68 with **CoreVeto extension `3rdparty` managed policy** (9 distraction presets, per-site media/CSS rules, block page styles), **Extension Tamper Watchdog**, **Independent Block Sets & Rolling Hourly Budgets**, **Frozen Screen Lock**, **4 Starter Profiles**, **Local 24h Habit Insights**, and **Ed25519 + SHA-256 verified update downloader**.
-- **Reproducible build:** `bash ./legacy/scripts/build-classic.sh 1.6.0` inside `debian:bookworm-slim` (runs host C unit tests + `check-xp-imports.py` verifying zero Vista+/Win7+/Win10+ static imports).
+- **Reproducible build:** `bash ./legacy/scripts/build-classic.sh 1.6.1` inside `debian:bookworm-slim` (runs host C unit tests + `check-xp-imports.py` verifying zero Vista+/Win7+/Win10+ static imports).
 
 ---
 

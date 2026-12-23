@@ -253,14 +253,13 @@ int cv_download_and_launch_verified_update(char *status_buf, size_t status_cap) 
         return 0;
     }
     const char *ver_no_v = (tag_val[0] == 'v' || tag_val[0] == 'V') ? (tag_val + 1) : tag_val;
-    char sig_path[256], man_path[256], asset_name[128], asset_path[256];
+    char sig_path[256], asset_name[128], asset_path[256];
 #ifdef _WIN64
     snprintf(asset_name, sizeof(asset_name), "CoreVeto-Classic-win-x64-Setup-%s.exe", ver_no_v);
 #else
     snprintf(asset_name, sizeof(asset_name), "CoreVeto-Classic-win-x86-Setup-%s.exe", ver_no_v);
 #endif
     snprintf(sig_path, sizeof(sig_path), "/blockerlab/coreguard-windows/-/releases/%s/downloads/ReleaseSignature.json", tag_val);
-    snprintf(man_path, sizeof(man_path), "/blockerlab/coreguard-windows/-/releases/%s/downloads/ReleaseManifest.json", tag_val);
     snprintf(asset_path, sizeof(asset_path), "/blockerlab/coreguard-windows/-/releases/%s/downloads/%s", tag_val, asset_name);
 
     uint8_t *sig = NULL; size_t sig_len = 0;
@@ -272,23 +271,14 @@ int cv_download_and_launch_verified_update(char *status_buf, size_t status_cap) 
         return 0;
     }
     cv_release_info_t info;
+    char signed_manifest[8192] = {0};
     char err[192] = {0};
-    int valid = cv_verify_release_signature_json(
+    int valid = cv_verify_release_signature_json_ex(
         (const char *)sig, sig_len, COREVETO_RELEASE_PUBKEY_B64, COREVETO_RELEASE_KEY_ID,
-        COREVETO_CLASSIC_VERSION, 0, &info, err, sizeof(err));
+        COREVETO_CLASSIC_VERSION, 0, &info, signed_manifest, sizeof(signed_manifest), err, sizeof(err));
     free(sig);
-    if (!valid) {
+    if (!valid || !signed_manifest[0]) {
         if (status_buf) snprintf(status_buf, status_cap, "Release %s REJECTED by Ed25519 verifier: %s", tag_val, err);
-        return 0;
-    }
-
-    uint8_t *manifest = NULL; size_t mlen = 0;
-    int mc = cv_https_request("GET", COREVETO_GITLAB_API_HOST, COREVETO_GITLAB_API_HOST, "443",
-                              man_path, NULL, NULL, 0, &manifest, &mlen, 256 * 1024, 10000);
-    if (mc != 200 || !manifest || mlen == 0) {
-        free(manifest);
-        if (status_buf) snprintf(status_buf, status_cap,
-            "Release %s verified, but ReleaseManifest.json unavailable (HTTP %d).", tag_val, mc);
         return 0;
     }
 
@@ -296,17 +286,16 @@ int cv_download_and_launch_verified_update(char *status_buf, size_t status_cap) 
     int ec = cv_https_request("GET", COREVETO_GITLAB_API_HOST, COREVETO_GITLAB_API_HOST, "443",
                               asset_path, NULL, NULL, 0, &exe_bytes, &elen, 16 * 1024 * 1024, 45000);
     if (ec != 200 || !exe_bytes || elen < 4096) {
-        free(manifest); free(exe_bytes);
+        free(exe_bytes);
         if (status_buf) snprintf(status_buf, status_cap, "Failed to download %s (HTTP %d).", asset_name, ec);
         return 0;
     }
 
-    int hash_ok = cv_verify_manifest_artifact_sha256((const char *)manifest, asset_name, exe_bytes, elen);
-    free(manifest);
+    int hash_ok = cv_verify_manifest_artifact_sha256(signed_manifest, asset_name, exe_bytes, elen);
     if (!hash_ok) {
         free(exe_bytes);
         if (status_buf) snprintf(status_buf, status_cap,
-            "SECURITY REJECT: %s SHA-256 did not match signed ReleaseManifest.json!", asset_name);
+            "SECURITY REJECT: %s SHA-256 did not match Ed25519-signed manifest!", asset_name);
         return 0;
     }
 

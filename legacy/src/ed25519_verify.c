@@ -404,7 +404,7 @@ static int eq_ci(const char *a, const char *b) {
     return *a == *b;
 }
 
-int cv_verify_release_signature_json(
+int cv_verify_release_signature_json_ex(
     const char *envelope_json,
     size_t envelope_len,
     const char *pubkey_b64,
@@ -412,6 +412,8 @@ int cv_verify_release_signature_json(
     const char *installed_ver,
     int require_strictly_newer,
     cv_release_info_t *out_info,
+    char *manifest_out,
+    size_t manifest_cap,
     char *err_buf,
     size_t err_cap)
 {
@@ -423,6 +425,7 @@ int cv_verify_release_signature_json(
     uint8_t *manifest_bytes = NULL;
     int ok = 0;
 
+    if (manifest_out && manifest_cap) manifest_out[0] = '\0';
     if (err_buf && err_cap) err_buf[0] = '\0';
     if (!envelope_json || envelope_len == 0 || !pubkey_b64) {
         if (err_buf) snprintf(err_buf, err_cap, "Missing release signature envelope.");
@@ -436,8 +439,11 @@ int cv_verify_release_signature_json(
         if (err_buf) snprintf(err_buf, err_cap, "Invalid pinned Ed25519 public key.");
         goto done;
     }
-    if (!json_extract_string(envelope_json, envelope_len, "keyId", key_id, sizeof(key_id)) ||
-        !json_extract_string(envelope_json, envelope_len, "manifestJsonBase64", manifest_b64, manifest_b64_cap) ||
+    int got_kid = json_extract_string(envelope_json, envelope_len, "keyId", key_id, sizeof(key_id)) ||
+                  json_extract_string(envelope_json, envelope_len, "keyID", key_id, sizeof(key_id));
+    int got_man = json_extract_string(envelope_json, envelope_len, "manifestJsonBase64", manifest_b64, manifest_b64_cap) ||
+                  json_extract_string(envelope_json, envelope_len, "manifestJSONBase64", manifest_b64, manifest_b64_cap);
+    if (!got_kid || !got_man ||
         !json_extract_string(envelope_json, envelope_len, "signatureBase64", sig_b64, sizeof(sig_b64))) {
         if (err_buf) snprintf(err_buf, err_cap, "Malformed ReleaseSignature.json envelope.");
         goto done;
@@ -518,12 +524,33 @@ int cv_verify_release_signature_json(
         snprintf(out_info->key_id, sizeof(out_info->key_id), "%s", key_id);
         out_info->build_number = build_num;
     }
+    if (manifest_out && manifest_cap > 0) {
+        size_t copy_len = olen < (manifest_cap - 1) ? olen : (manifest_cap - 1);
+        memcpy(manifest_out, manifest_bytes, copy_len);
+        manifest_out[copy_len] = '\0';
+    }
     ok = 1;
 
 done:
     free(manifest_b64);
     free(manifest_bytes);
     return ok;
+}
+
+int cv_verify_release_signature_json(
+    const char *envelope_json,
+    size_t envelope_len,
+    const char *pubkey_b64,
+    const char *expected_key_id,
+    const char *installed_ver,
+    int require_strictly_newer,
+    cv_release_info_t *out_info,
+    char *err_buf,
+    size_t err_cap)
+{
+    return cv_verify_release_signature_json_ex(
+        envelope_json, envelope_len, pubkey_b64, expected_key_id,
+        installed_ver, require_strictly_newer, out_info, NULL, 0, err_buf, err_cap);
 }
 
 int cv_sha256_hex(const uint8_t *data, size_t len, char out_hex[65]) {
@@ -555,7 +582,19 @@ int cv_verify_manifest_artifact_sha256(
     char actual[65];
     if (!cv_sha256_hex(file_bytes, file_len, actual)) return 0;
 
-    /* Find asset_filename inside manifest JSON and extract "sha256" from its enclosing object */
+    char expected[80] = {0};
+    size_t mlen = strlen(manifest_json);
+
+    /* 1. Support macOS flat key style: "classicZipSHA256": "<hex>" */
+    if (strcmp(asset_filename, "CoreVeto-Classic-macOS.zip") == 0 ||
+        strcmp(asset_filename, "classicZipSHA256") == 0) {
+        if (json_extract_string(manifest_json, mlen, "classicZipSHA256", expected, sizeof(expected)) &&
+            strlen(expected) == 64) {
+            return eq_ci(expected, actual) ? 1 : 0;
+        }
+    }
+
+    /* 2. Support object-array style: {"name":"<asset>","sha256":"<hex>"} (Windows classicArtifacts) */
     const char *hit = strstr(manifest_json, asset_filename);
     if (!hit) return 0;
 
@@ -590,7 +629,6 @@ int cv_verify_manifest_artifact_sha256(
     }
     if (end <= start) return 0;
 
-    char expected[80] = {0};
     if (!json_extract_string(start, (size_t)(end - start), "sha256", expected, sizeof(expected))) {
         return 0;
     }

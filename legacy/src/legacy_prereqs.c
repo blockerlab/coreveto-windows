@@ -145,7 +145,7 @@ void cv_run_readiness_diagnostics(char *report_buf, size_t report_cap) {
                      file_exists_w(L"C:\\Program Files (x86)\\r3dfox\\r3dfox.exe");
 
     snprintf(report_buf, report_cap,
-        "CoreVeto Classic v1.6.0 — Legacy System Readiness\r\n"
+        "CoreVeto Classic v1.6.1 — Legacy System Readiness\r\n"
         "-------------------------------------------------\r\n"
         "Detected OS: %s\r\n"
         "Firewall Backend: %s\r\n"

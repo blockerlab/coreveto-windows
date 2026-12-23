@@ -1,9 +1,9 @@
 ; CoreVeto Classic — NSIS 3.x Unicode Installer (Windows XP SP3, Vista, 7, 8, 8.1)
 ; Build:
-;   makensis -DVERSION=1.6.0 -DRID=win-x86 -DEXEDIR=../build/win-x86 legacy/installer/CoreVetoClassic.nsi
+;   makensis -DVERSION=1.6.1 -DRID=win-x86 -DEXEDIR=../build/win-x86 legacy/installer/CoreVetoClassic.nsi
 
 !ifndef VERSION
-  !define VERSION "1.6.0"
+  !define VERSION "1.6.1"
 !endif
 !ifndef RID
   !define RID "win-x86"

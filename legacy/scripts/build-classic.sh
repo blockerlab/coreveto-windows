@@ -3,7 +3,7 @@
 # Runs cleanly inside debian:bookworm-slim with mingw-w64 (-win32), cmake, nsis, python3, ca-certificates.
 set -euo pipefail
 
-VERSION="${1:-1.6.0}"
+VERSION="${1:-1.6.1}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 LEGACY_DIR="${ROOT_DIR}/legacy"
 BUILD_DIR="${LEGACY_DIR}/build"

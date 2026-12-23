@@ -312,14 +312,22 @@ static void test_habits_tamper_and_manifest_sha256(void) {
     assert(cv_inspect_firefox_extensions_tampered(ff_ok, strlen(ff_ok), "coreveto@blockerlab.com") == 0);
     assert(cv_inspect_firefox_extensions_tampered(ff_dis, strlen(ff_dis), "coreveto@blockerlab.com") == 1);
 
-    /* Manifest SHA-256 verification */
+    /* Manifest SHA-256 verification (both Windows classicArtifacts array and macOS flat classicZipSHA256 key) */
     const uint8_t sample[] = "abc";
     char hex[65];
     assert(cv_sha256_hex(sample, 3, hex) == 1);
     assert(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
-    const char *manifest = "{\"artifacts\":[{\"name\":\"CoreVeto-Classic-macOS.zip\",\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"}]}";
-    assert(cv_verify_manifest_artifact_sha256(manifest, "CoreVeto-Classic-macOS.zip", sample, 3) == 1);
-    assert(cv_verify_manifest_artifact_sha256(manifest, "CoreVeto-Classic-macOS.zip", (const uint8_t *)"abd", 3) == 0);
+    const char *manifest_win = "{\"classicArtifacts\":[{\"name\":\"CoreVeto-Classic-win-x64-Setup-1.6.1.exe\",\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"}]}";
+    assert(cv_verify_manifest_artifact_sha256(manifest_win, "CoreVeto-Classic-win-x64-Setup-1.6.1.exe", sample, 3) == 1);
+    assert(cv_verify_manifest_artifact_sha256(manifest_win, "CoreVeto-Classic-win-x64-Setup-1.6.1.exe", (const uint8_t *)"abd", 3) == 0);
+    const char *manifest_mac = "{\"classicZipSHA256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"version\":\"1.8.1\"}";
+    assert(cv_verify_manifest_artifact_sha256(manifest_mac, "CoreVeto-Classic-macOS.zip", sample, 3) == 1);
+    assert(cv_verify_manifest_artifact_sha256(manifest_mac, "CoreVeto-Classic-macOS.zip", (const uint8_t *)"abd", 3) == 0);
+
+    /* Reject malformed envelope & accept both keyID/manifestJSONBase64 and keyId/manifestJsonBase64 casing */
+    char err[128] = {0};
+    assert(cv_verify_release_signature_json_ex("{\"keyID\":\"x\",\"manifestJSONBase64\":\"e30=\",\"signatureBase64\":\"AA==\"}", 66,
+           "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "x", "1.0.0", 0, NULL, NULL, 0, err, sizeof(err)) == 0);
     printf("PASS: test_habits_tamper_and_manifest_sha256\n");
 }
 
