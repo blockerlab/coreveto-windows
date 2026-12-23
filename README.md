@@ -14,6 +14,15 @@ Docs: [blockerlab.com/windows/coreveto](https://blockerlab.com/windows/coreveto/
 - Run the `.exe` installer as Administrator (or download the self-contained `.zip` package for your Windows architecture, extract it, and double-click **`Install-CoreGuard.cmd`** / run `install-local-vm.ps1` as Administrator). No separate `.NET` runtime installation is required.
 - Upgrading from CoreGuard? Stage 1 keeps the existing `CoreGuardService`, `C:\Program Files\CoreGuard`, `C:\ProgramData\CoreGuard`, and installer `AppId` intact so all rules, locks, and cooldown timers carry over automatically.
 
+### Older Windows (XP SP3, Vista, 7, 8 & 8.1) — **CoreVeto Classic**
+
+Windows XP, Vista, 7, 8, and 8.1 cannot run `.NET 10`, so CoreVeto ships **`CoreVeto Classic`** under `legacy/` — a tiny, zero-dependency native Win32 (C11) build with **bundled Apache-2.0 mbedTLS 3.6 (TLS 1.2/1.3) + Mozilla Root CAs** and an NSIS installer (`CoreVeto-Classic-win-x86-Setup-*.exe` / `win-x64`):
+
+- **Zero external prerequisites:** No `.NET`, no `vcredist`, no retired Microsoft KB downloads needed.
+- **Automatic legacy fixups (`--install-legacy-prereqs`):** Imports missing Mozilla Root CAs offline into `LocalMachine\ROOT` (XP SP3–Win 8.1) and enables `Schannel` TLS 1.1/1.2 + WinHTTP + `.NET` `SchUseStrongCrypto` registry keys on Windows 7/8/8.1.
+- **Graceful capability detection:** Uses **WFP (`fwpuclnt.dll`)** on Vista/7/8/8.1 and native **IPSec Static Policy (`netsh ipsec`)** on Windows XP SP3; `GetTickCount64` on Vista+ and a wrap-safe 64-bit accumulator on XP; hardens Chrome, Edge, Brave, Supermium, Thorium, Firefox, r3dfox, and Mypal 68 with the official **CoreVeto** extension.
+- **Reproducible build:** `bash ./legacy/scripts/build-classic.sh 1.5.0` inside `debian:bookworm-slim` (runs host C unit tests + `check-xp-imports.py` verifying zero Vista+/Win7+/Win10+ static imports).
+
 ---
 
 ## Key Features (Product Overview)

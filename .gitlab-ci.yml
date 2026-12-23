@@ -144,6 +144,25 @@ build_windows_installers:
     paths:
       - dist/CoreGuard-Windows-*-Setup-*.exe
 
+build_windows_classic:
+  stage: build
+  image: debian:bookworm-slim
+  rules:
+    - if: '$CI_COMMIT_TAG'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends build-essential cmake gcc-mingw-w64-i686-win32 gcc-mingw-w64-x86-64-win32 nsis python3 ca-certificates curl bzip2 zip && rm -rf /var/lib/apt/lists/*
+  script:
+    - VERSION="${CI_COMMIT_TAG#v}"
+    - VERSION="${VERSION:-1.5.0}"
+    - bash ./legacy/scripts/build-classic.sh "${VERSION}"
+  artifacts:
+    expire_in: 7 days
+    paths:
+      - dist/CoreVeto-Classic-*.exe
+      - dist/CoreVeto-Classic-*.zip
+
 publish_windows_release:
   stage: release
   needs:
@@ -151,6 +170,7 @@ publish_windows_release:
     - core_unit_tests
     - build_windows_packages
     - build_windows_installers
+    - build_windows_classic
   image: mcr.microsoft.com/dotnet/sdk:10.0
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/'
@@ -221,6 +241,9 @@ publish_windows_release:
         CoreGuard-Windows-win-x64-"${VERSION}".zip \
         CoreGuard-Windows-win-arm64-"${VERSION}".zip \
         CoreGuard-Windows-win-x86-"${VERSION}".zip \
+        CoreVeto-Classic-*-Setup-"${VERSION}".exe \
+        CoreVeto-Classic-win-x86-"${VERSION}".zip \
+        CoreVeto-Classic-win-x64-"${VERSION}".zip \
         ReleaseManifest.json \
         $( [[ "$HAS_SIG" -eq 1 ]] && echo ReleaseSignature.json ) > SHA256SUMS.txt)
 
@@ -232,6 +255,10 @@ publish_windows_release:
         "CoreGuard-Windows-win-x64-${VERSION}.zip"
         "CoreGuard-Windows-win-arm64-${VERSION}.zip"
         "CoreGuard-Windows-win-x86-${VERSION}.zip"
+        "CoreVeto-Classic-win-x86-Setup-${VERSION}.exe"
+        "CoreVeto-Classic-win-x64-Setup-${VERSION}.exe"
+        "CoreVeto-Classic-win-x86-${VERSION}.zip"
+        "CoreVeto-Classic-win-x64-${VERSION}.zip"
         "ReleaseManifest.json"
         "SHA256SUMS.txt"
       )
@@ -265,6 +292,10 @@ publish_windows_release:
           {"name": f"CoreGuard-Windows-win-x64-{version}.zip", "url": f"{base}/CoreGuard-Windows-win-x64-{version}.zip", "direct_asset_path": f"/CoreGuard-Windows-win-x64-{version}.zip", "link_type": "package"},
           {"name": f"CoreGuard-Windows-win-arm64-{version}.zip", "url": f"{base}/CoreGuard-Windows-win-arm64-{version}.zip", "direct_asset_path": f"/CoreGuard-Windows-win-arm64-{version}.zip", "link_type": "package"},
           {"name": f"CoreGuard-Windows-win-x86-{version}.zip", "url": f"{base}/CoreGuard-Windows-win-x86-{version}.zip", "direct_asset_path": f"/CoreGuard-Windows-win-x86-{version}.zip", "link_type": "package"},
+          {"name": f"CoreVeto-Classic-win-x86-Setup-{version}.exe", "url": f"{base}/CoreVeto-Classic-win-x86-Setup-{version}.exe", "direct_asset_path": f"/CoreVeto-Classic-win-x86-Setup-{version}.exe", "link_type": "package"},
+          {"name": f"CoreVeto-Classic-win-x64-Setup-{version}.exe", "url": f"{base}/CoreVeto-Classic-win-x64-Setup-{version}.exe", "direct_asset_path": f"/CoreVeto-Classic-win-x64-Setup-{version}.exe", "link_type": "package"},
+          {"name": f"CoreVeto-Classic-win-x86-{version}.zip", "url": f"{base}/CoreVeto-Classic-win-x86-{version}.zip", "direct_asset_path": f"/CoreVeto-Classic-win-x86-{version}.zip", "link_type": "package"},
+          {"name": f"CoreVeto-Classic-win-x64-{version}.zip", "url": f"{base}/CoreVeto-Classic-win-x64-{version}.zip", "direct_asset_path": f"/CoreVeto-Classic-win-x64-{version}.zip", "link_type": "package"},
           {"name": "ReleaseManifest.json", "url": f"{base}/ReleaseManifest.json", "direct_asset_path": "/ReleaseManifest.json", "link_type": "other"},
           {"name": "SHA256SUMS.txt", "url": f"{base}/SHA256SUMS.txt", "direct_asset_path": "/SHA256SUMS.txt", "link_type": "other"},
       ]

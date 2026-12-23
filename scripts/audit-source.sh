@@ -9,10 +9,10 @@ echo "==> Running CoreGuard for Windows source & architecture audit..."
 fail=0
 GREP_SRC=(grep -rnI --exclude-dir=bin --exclude-dir=obj)
 
-# 1. License hygiene: prevent accidental GPLv3 code copy into Apache 2.0 src/
-if "${GREP_SRC[@]}" -E "GNU General Public License|GPLv3|AGPL" src/ >/dev/null 2>&1; then
-  echo "ERROR: Found GPL/AGPL license notice inside src/ (repository is Apache 2.0)." >&2
-  "${GREP_SRC[@]}" -E "GNU General Public License|GPLv3|AGPL" src/ >&2 || true
+# 1. License hygiene: prevent accidental GPLv3 code copy into Apache 2.0 src/ and legacy/src/
+if "${GREP_SRC[@]}" -E "GNU General Public License|GPLv3|AGPL" src/ legacy/src/ >/dev/null 2>&1; then
+  echo "ERROR: Found GPL/AGPL license notice inside src/ or legacy/src/ (repository is Apache 2.0)." >&2
+  "${GREP_SRC[@]}" -E "GNU General Public License|GPLv3|AGPL" src/ legacy/src/ >&2 || true
   fail=1
 fi
 
