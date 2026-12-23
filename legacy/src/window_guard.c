@@ -3,6 +3,7 @@
  */
 #include "window_guard.h"
 #include "platform_compat.h"
+#include <objbase.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -12,11 +13,59 @@ typedef struct scan_ctx {
     char term[128];
 } scan_ctx_t;
 
+/* Dynamically probe UIAutomationCore.dll on Win7+ (zero static import — XP safe!) */
+static const GUID CV_CLSID_CUIAutomation =
+    { 0xff48dba4, 0x60ef, 0x4201, { 0xaa, 0x87, 0x54, 0x10, 0x3e, 0xef, 0x59, 0x4e } };
+static const GUID CV_IID_IUIAutomation =
+    { 0x30cbe57d, 0xd9d0, 0x452a, { 0xab, 0x13, 0x7a, 0xc5, 0xac, 0x48, 0x25, 0xee } };
+
+typedef HRESULT (STDMETHODCALLTYPE *PFN_UIA_GetFocusedElement)(void *self, void **elem);
+typedef HRESULT (STDMETHODCALLTYPE *PFN_UIA_ElemGetName)(void *self, BSTR *name);
+typedef ULONG   (STDMETHODCALLTYPE *PFN_ComRelease)(void *self);
+
+static int uia_check_focused_element(const cv_keyword_matcher_t *kw, char *term_out, size_t term_cap) {
+    if (!cv_get_os_caps()->has_uia) return 0;
+    static int uia_probed = 0;
+    static int uia_available = 0;
+    if (!uia_probed) {
+        uia_probed = 1;
+        HMODULE hMod = LoadLibraryW(L"UIAutomationCore.dll");
+        if (hMod) { uia_available = 1; FreeLibrary(hMod); }
+    }
+    if (!uia_available) return 0;
+
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    int did_init = SUCCEEDED(hr);
+    int matched = 0;
+    void *uia = NULL;
+    if (SUCCEEDED(CoCreateInstance(&CV_CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER, &CV_IID_IUIAutomation, &uia)) && uia) {
+        void **vt = *(void ***)uia;
+        /* IUIAutomation::GetFocusedElement is vtable slot 8 (QI, AddRef, Release, CompareElements, CompareRuntimeIds, GetRootElement, ElementFromHandle, ElementFromPoint, GetFocusedElement) */
+        PFN_UIA_GetFocusedElement pGetFocused = (PFN_UIA_GetFocusedElement)vt[8];
+        void *elem = NULL;
+        if (pGetFocused && SUCCEEDED(pGetFocused(uia, &elem)) && elem) {
+            void **evt = *(void ***)elem;
+            /* IUIAutomationElement::get_CurrentName is vtable slot 23 */
+            PFN_UIA_ElemGetName pGetName = (PFN_UIA_ElemGetName)evt[23];
+            BSTR bname = NULL;
+            if (pGetName && SUCCEEDED(pGetName(elem, &bname)) && bname) {
+                char utf8[1024];
+                cv_wide_to_utf8(bname, utf8, sizeof(utf8));
+                SysFreeString(bname);
+                if (cv_kw_match(kw, utf8, term_out, term_cap)) matched = 1;
+            }
+            ((PFN_ComRelease)evt[2])(elem);
+        }
+        ((PFN_ComRelease)vt[2])(uia);
+    }
+    if (did_init) CoUninitialize();
+    return matched;
+}
+
 static BOOL CALLBACK enum_child_proc(HWND hwnd, LPARAM lparam) {
     scan_ctx_t *ctx = (scan_ctx_t *)lparam;
     wchar_t cls[64] = {0}, wtext[512] = {0};
     GetClassNameW(hwnd, cls, 64);
-    /* Scan classic Edit / ComboBox / Chrome address-bar text across XP–8.1 */
     if (_wcsicmp(cls, L"Edit") == 0 || _wcsicmp(cls, L"ComboBox") == 0 ||
         wcsstr(cls, L"Chrome_") != NULL || wcsstr(cls, L"Mozilla") != NULL) {
         if (GetWindowTextW(hwnd, wtext, 512) > 0) {
@@ -63,6 +112,9 @@ int cv_window_guard_check(cv_policy_t *policy, const cv_keyword_matcher_t *kw) {
         ctx.matched = 1;
     } else {
         EnumChildWindows(fg, enum_child_proc, (LPARAM)&ctx);
+        if (!ctx.matched && uia_check_focused_element(kw, ctx.term, sizeof(ctx.term))) {
+            ctx.matched = 1;
+        }
     }
 
     if (ctx.matched) {

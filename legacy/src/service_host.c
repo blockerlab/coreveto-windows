@@ -174,9 +174,52 @@ int cv_check_latest_release(char *status_buf, size_t status_cap) {
         }
     }
     free(body);
+
+    /* Fetch and cryptographically verify ReleaseSignature.json with pinned Ed25519 key */
+    if (strcmp(tag_val, "unknown") == 0) {
+        if (status_buf) snprintf(status_buf, status_cap, "Could not parse latest release tag.");
+        return 0;
+    }
+    char sig_path[256];
+    snprintf(sig_path, sizeof(sig_path), "/blockerlab/coreguard-windows/-/releases/%s/downloads/ReleaseSignature.json", tag_val);
+    uint8_t *sig_body = NULL;
+    size_t sig_len = 0;
+    int scode = cv_https_request("GET", COREVETO_GITLAB_API_HOST, COREVETO_GITLAB_API_HOST, "443",
+                                 sig_path, NULL, NULL, 0, &sig_body, &sig_len, 128 * 1024, 10000);
+    if (scode != 200 || !sig_body || sig_len == 0) {
+        free(sig_body);
+        if (status_buf) snprintf(status_buf, status_cap,
+            "Latest GitLab release: %s (installed v%s). ReleaseSignature.json fetch failed (HTTP %d).",
+            tag_val, COREVETO_CLASSIC_VERSION, scode);
+        return 0;
+    }
+    cv_release_info_t info;
+    char err[192] = {0};
+    int valid = cv_verify_release_signature_json(
+        (const char *)sig_body, sig_len,
+        COREVETO_RELEASE_PUBKEY_B64, COREVETO_RELEASE_KEY_ID,
+        COREVETO_CLASSIC_VERSION, 0, &info, err, sizeof(err));
+    free(sig_body);
+
+    if (!valid) {
+        if (status_buf) snprintf(status_buf, status_cap,
+            "Release %s REJECTED by Ed25519 verifier: %s", tag_val, err[0] ? err : "invalid signature");
+        return 0;
+    }
+
+    cv_semver_t cur, inc;
+    int newer = (cv_semver_parse(COREVETO_CLASSIC_VERSION, &cur) && cv_semver_parse(info.version, &inc) &&
+                 cv_semver_compare(inc, cur) > 0);
     if (status_buf) {
-        snprintf(status_buf, status_cap, "Latest GitLab release: %s (installed v%s). Ed25519 verifier ready.",
-                 tag_val, COREVETO_CLASSIC_VERSION);
+        if (newer) {
+            snprintf(status_buf, status_cap,
+                "Update available: CoreVeto v%s (build #%d, Ed25519 VERIFIED). Visit GitLab Releases to download.",
+                info.version, info.build_number);
+        } else {
+            snprintf(status_buf, status_cap,
+                "Up to date: CoreVeto Classic v%s is verified against latest release v%s (build #%d, Ed25519 VERIFIED).",
+                COREVETO_CLASSIC_VERSION, info.version, info.build_number);
+        }
     }
     return 1;
 }
@@ -200,7 +243,31 @@ static void register_safeboot(int enable) {
     }
 }
 
+void cv_sync_uninstall_registry(const cv_policy_t *p) {
+    HKEY hk = NULL;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\CoreGuard", 0, NULL, 0, KEY_SET_VALUE, NULL, &hk, NULL) == ERROR_SUCCESS) {
+        DWORD auth = (p && p->uninstall_authorized) ? 1 : 0;
+        RegSetValueExW(hk, L"UninstallAuthorized", 0, REG_DWORD, (const BYTE *)&auth, sizeof(auth));
+        RegCloseKey(hk);
+    }
+}
+
+int cv_can_uninstall(void) {
+    cv_policy_t p;
+    cv_state_load(&p);
+    if (!p.service_dacl_locked || p.uninstall_authorized) return 1;
+    HKEY hk = NULL;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\CoreGuard", 0, KEY_QUERY_VALUE, &hk) == ERROR_SUCCESS) {
+        DWORD val = 0, sz = sizeof(val), type = 0;
+        LONG r = RegQueryValueExW(hk, L"UninstallAuthorized", NULL, &type, (LPBYTE)&val, &sz);
+        RegCloseKey(hk);
+        if (r == ERROR_SUCCESS && type == REG_DWORD && val == 1) return 1;
+    }
+    return 0;
+}
+
 int cv_service_apply_hardening(const cv_policy_t *p) {
+    cv_sync_uninstall_registry(p);
     register_safeboot(p->safemode_locked && !p->uninstall_authorized);
     SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
     if (!scm) return 0;
@@ -264,7 +331,29 @@ int cv_service_install(int start_now) {
     return 1;
 }
 
+int cv_service_ensure_running(void) {
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!scm) return 0;
+    SC_HANDLE svc = OpenServiceW(scm, COREVETO_SERVICE_NAME_W, SERVICE_QUERY_STATUS | SERVICE_START);
+    if (!svc) { CloseServiceHandle(scm); return 0; }
+    SERVICE_STATUS ss;
+    int ok = 0;
+    if (QueryServiceStatus(svc, &ss)) {
+        if (ss.dwCurrentState == SERVICE_RUNNING || ss.dwCurrentState == SERVICE_START_PENDING) {
+            ok = 1;
+        } else {
+            ok = StartServiceW(svc, 0, NULL) ? 1 : 0;
+        }
+    }
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return ok;
+}
+
 int cv_service_uninstall(void) {
+    if (!cv_can_uninstall()) {
+        return 0; /* Locked by anti-tamper cooldown / passcode */
+    }
     cv_policy_t p;
     cv_state_load(&p);
     p.uninstall_authorized = 1;

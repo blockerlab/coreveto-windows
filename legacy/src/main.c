@@ -44,6 +44,16 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
         WSACleanup();
         return ok ? 0 : 1;
     }
+    if (lpCmdLine && strstr(lpCmdLine, "--ensure-running")) {
+        int ok = cv_service_ensure_running();
+        WSACleanup();
+        return ok ? 0 : 1;
+    }
+    if (lpCmdLine && strstr(lpCmdLine, "--can-uninstall")) {
+        int ok = cv_can_uninstall();
+        WSACleanup();
+        return ok ? 0 : 1;
+    }
     if (lpCmdLine && strstr(lpCmdLine, "--uninstall-service")) {
         int ok = cv_service_uninstall();
         WSACleanup();

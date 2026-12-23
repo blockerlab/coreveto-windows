@@ -43,6 +43,17 @@ Function .onInit
   ${EndIf}
 FunctionEnd
 
+Function un.onInit
+  IfFileExists "$INSTDIR\CoreVetoClassic.exe" 0 allow_uninst
+    nsExec::Exec '"$INSTDIR\CoreVetoClassic.exe" --can-uninstall'
+    Pop $0
+    ${If} $0 != 0
+      MessageBox MB_OK|MB_ICONSTOP "CoreVeto Anti-Tamper Protection is currently locked.$\r$\n$\r$\nTo uninstall cleanly, open CoreVeto Classic -> Cooldown & Locks -> Request Uninstall (or enter your Override Passcode) and wait for authorization before running Uninstall."
+      Abort
+    ${EndIf}
+  allow_uninst:
+FunctionEnd
+
 Section "Install CoreVeto Classic"
   SetOutPath "$INSTDIR"
   File "${EXEDIR}\CoreVetoClassic.exe"
@@ -58,7 +69,11 @@ Section "Install CoreVeto Classic"
   DetailPrint "Installing and starting CoreVeto Protection Service..."
   nsExec::ExecToLog '"$INSTDIR\CoreVetoClassic.exe" --install-service'
 
-  ; 3. Register interactive tray/window keyword guard at user logon
+  ; 3. Register SYSTEM recovery watchdog Scheduled Task (every 5 minutes)
+  DetailPrint "Registering recovery watchdog task..."
+  nsExec::ExecToLog 'schtasks.exe /Create /F /RU SYSTEM /SC MINUTE /MO 5 /TN "CoreGuardServiceWatchdog" /TR "\"$INSTDIR\CoreVetoClassic.exe\" --ensure-running"'
+
+  ; 4. Register interactive tray/window keyword guard at user logon
   WriteRegStr HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Run" "CoreVetoClassicAgent" '"$INSTDIR\CoreVetoClassic.exe" --agent'
 
   ; 4. Start Menu shortcuts & Add/Remove Programs metadata
@@ -78,6 +93,7 @@ Section "Install CoreVeto Classic"
 SectionEnd
 
 Section "Uninstall"
+  nsExec::ExecToLog 'schtasks.exe /Delete /F /TN "CoreGuardServiceWatchdog"'
   DeleteRegValue HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Run" "CoreVetoClassicAgent"
   nsExec::ExecToLog '"$INSTDIR\CoreVetoClassic.exe" --uninstall-service'
   Delete "$SMPROGRAMS\CoreVeto Classic\CoreVeto Classic.lnk"

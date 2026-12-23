@@ -147,6 +147,36 @@ static void apply_kv(cv_policy_t *p, const char *key, const char *val) {
     else if (strcmp(key, "custom_blocked_domains") == 0) snprintf(p->custom_blocked_domains, sizeof(p->custom_blocked_domains), "%s", val);
     else if (strcmp(key, "custom_allowed_domains") == 0) snprintf(p->custom_allowed_domains, sizeof(p->custom_allowed_domains), "%s", val);
     else if (strcmp(key, "custom_blocked_keywords") == 0) snprintf(p->custom_blocked_keywords, sizeof(p->custom_blocked_keywords), "%s", val);
+    else if (strcmp(key, "next_change_id") == 0) { if (iv > 0) p->next_change_id = (uint32_t)iv; }
+    else if (strncmp(key, "pending_", 8) == 0) {
+        /* Format: id|sev|ready_ms|expires_ms|key|value|desc */
+        unsigned int id = 0;
+        int sev = 0;
+        unsigned long long ready = 0, expires = 0;
+        char pkey[48] = {0}, pval[128] = {0}, pdesc[96] = {0};
+        if (sscanf(val, "%u|%d|%llu|%llu|%47[^|]|%127[^|]|%95[^\r\n]",
+                   &id, &sev, &ready, &expires, pkey, pval, pdesc) >= 6 && id > 0) {
+            for (int i = 0; i < CV_MAX_PENDING_CHANGES; i++) {
+                if (!p->pending[i].active) {
+                    p->pending[i].active = 1;
+                    p->pending[i].id = id;
+                    p->pending[i].severity = sev ? CV_SEV_CRITICAL : CV_SEV_STANDARD;
+                    p->pending[i].ready_at_mono_ms = (uint64_t)ready;
+                    p->pending[i].expires_at_mono_ms = (uint64_t)expires;
+                    snprintf(p->pending[i].key, sizeof(p->pending[i].key), "%s", pkey);
+                    snprintf(p->pending[i].value, sizeof(p->pending[i].value), "%s", pval);
+                    snprintf(p->pending[i].description, sizeof(p->pending[i].description), "%s", pdesc[0] ? pdesc : pkey);
+                    if (id >= p->next_change_id) p->next_change_id = id + 1;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+void cv_policy_apply_change_now(cv_policy_t *p, const char *key, const char *value) {
+    if (!p || !key || !value) return;
+    apply_kv(p, key, value);
 }
 
 int cv_policy_request_change(
@@ -250,14 +280,29 @@ int cv_policy_serialize(const cv_policy_t *p, char *buf, size_t cap) {
         "passcode_hash_hex=%s\n"
         "custom_blocked_domains=%s\n"
         "custom_allowed_domains=%s\n"
-        "custom_blocked_keywords=%s\n",
+        "custom_blocked_keywords=%s\n"
+        "next_change_id=%u\n",
         p->dns_enabled, p->doh_provider_id, p->custom_doh_host, p->custom_doh_path, p->custom_doh_ip,
         p->firewall_lock_enabled, p->safe_search_enabled, p->youtube_restricted_mode, p->remote_lists_enabled,
         p->browser_hardening_enabled, p->force_coreveto_extension, p->block_vpns_enabled, p->block_unmanaged_browsers,
         p->keyword_guard_enabled, p->service_dacl_locked, p->safemode_locked, p->uninstall_authorized,
         p->standard_cooldown_minutes, p->critical_cooldown_minutes, p->passcode_salt_hex, p->passcode_hash_hex,
-        p->custom_blocked_domains, p->custom_allowed_domains, p->custom_blocked_keywords);
-    return (n > 0 && (size_t)n < cap) ? n : -1;
+        p->custom_blocked_domains, p->custom_allowed_domains, p->custom_blocked_keywords,
+        p->next_change_id);
+    if (n <= 0 || (size_t)n >= cap) return -1;
+    size_t pos = (size_t)n;
+    int pi = 0;
+    for (int i = 0; i < CV_MAX_PENDING_CHANGES; i++) {
+        if (!p->pending[i].active) continue;
+        int m = snprintf(buf + pos, cap - pos, "pending_%d=%u|%d|%llu|%llu|%s|%s|%s\n",
+            pi++, p->pending[i].id, (int)p->pending[i].severity,
+            (unsigned long long)p->pending[i].ready_at_mono_ms,
+            (unsigned long long)p->pending[i].expires_at_mono_ms,
+            p->pending[i].key, p->pending[i].value, p->pending[i].description);
+        if (m <= 0 || (size_t)m >= cap - pos) return -1;
+        pos += (size_t)m;
+    }
+    return (int)pos;
 }
 
 int cv_policy_deserialize(cv_policy_t *p, const char *buf, size_t len) {

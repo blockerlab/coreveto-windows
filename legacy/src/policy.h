@@ -72,6 +72,9 @@ void cv_policy_apply_starter_profile(cv_policy_t *p, const char *profile_id);
 void cv_policy_set_passcode(cv_policy_t *p, const char *passcode, const uint8_t salt[16]);
 int cv_policy_verify_passcode(const cv_policy_t *p, const char *passcode);
 
+/* Applies a policy change immediately (used after passcode override or tightening). */
+void cv_policy_apply_change_now(cv_policy_t *p, const char *key, const char *value);
+
 /* Two-tier asymmetric cooldown queue. Returns 1 if applied immediately, 2 if queued, 0 on error. */
 int cv_policy_request_change(
     cv_policy_t *p,

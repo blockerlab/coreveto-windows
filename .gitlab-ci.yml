@@ -277,12 +277,15 @@ publish_windows_release:
       with open("dist/SHA256SUMS.txt", "r", encoding="utf-8") as fh:
           sums = fh.read().strip()
       desc = (
-          f"CoreGuard for Windows {tag}\n\n"
-          "### Recommended: GUI Installer (.exe)\n"
+          f"CoreVeto for Windows {tag} (formerly CoreGuard for Windows)\n\n"
+          "### Windows 10 & 11: GUI Installer (.exe)\n"
           "1. Download `CoreGuard-Windows-win-x64-Setup-" + version + ".exe` (standard 64-bit PCs) or `win-arm64` (Snapdragon/ARM64 PCs; `win-x86` is for 32-bit Windows 10).\n"
           "2. Run the setup `.exe` as Administrator to install `CoreGuardService`, the watchdog task, and Start Menu shortcuts.\n\n"
-          "### Alternative: Portable ZIP Archive\n"
-          "Extract the ZIP for your architecture and double-click **`Install-CoreGuard.cmd`** (or run `install-local-vm.ps1` as Administrator).\n\n"
+          "### Older Windows (XP SP3, Vista, 7, 8 & 8.1): CoreVeto Classic\n"
+          "1. Download `CoreVeto-Classic-win-x86-Setup-" + version + ".exe` (32-bit) or `CoreVeto-Classic-win-x64-Setup-" + version + ".exe` (64-bit).\n"
+          "2. Zero external prerequisites required — bundles mbedTLS 3.6 (TLS 1.2/1.3) and 149 Mozilla Root CAs offline, plus enables Win 7/8 TLS 1.2 registry keys.\n\n"
+          "### Alternative: Portable ZIP Archives\n"
+          "Extract the ZIP for your architecture and run **`Install-CoreGuard.cmd`** (Win 10/11) or **`Install-CoreVeto-Classic.cmd`** (XP–8.1) as Administrator.\n\n"
           f"### SHA-256 Checksums\n```text\n{sums}\n```"
       )
       links = [
@@ -302,7 +305,7 @@ publish_windows_release:
       if has_sig:
           links.append({"name": "ReleaseSignature.json", "url": f"{base}/ReleaseSignature.json", "direct_asset_path": "/ReleaseSignature.json", "link_type": "other"})
       print(json.dumps({
-          "name": f"CoreGuard for Windows {tag}",
+          "name": f"CoreVeto for Windows {tag}",
           "tag_name": tag,
           "description": desc,
           "assets": {"links": links}

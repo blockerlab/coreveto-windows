@@ -15,6 +15,7 @@
 #include <commctrl.h>
 #include <shellapi.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define WM_TRAY_ICON (WM_APP + 1)
@@ -44,16 +45,27 @@
 #define IDC_EDIT_KW 404
 #define IDC_CHK_DACL 501
 #define IDC_CHK_SAFEBOOT 502
-#define IDC_EDIT_PASS 503
-#define IDC_BTN_SAVE 504
-#define IDC_BTN_UNINST 505
+#define IDC_COMBO_STD_CD 503
+#define IDC_COMBO_CRIT_CD 504
+#define IDC_EDIT_PASS 505
+#define IDC_EDIT_OVERRIDE 506
+#define IDC_LIST_PENDING 507
+#define IDC_BTN_CONFIRM 508
+#define IDC_BTN_CANCEL 509
+#define IDC_BTN_UNINST 510
+#define IDC_BTN_SAVE 520
 #define IDC_EDIT_DIAG 601
 #define IDC_BTN_PREREQS 602
 #define IDC_BTN_REFRESH_DIAG 603
 
+static const int STD_COOLDOWN_MINS[] = { 0, 15, 30, 60, 240 };
+static const int CRIT_COOLDOWN_MINS[] = { 0, 30, 60, 240, 1440 };
+
 static HWND g_hwnd = NULL, g_tab = NULL;
-static HWND g_tab_ctrls[6][16];
+static HWND g_tab_ctrls[6][20];
 static int g_tab_counts[6];
+static uint32_t g_pending_ids[CV_MAX_PENDING_CHANGES];
+static int g_pending_id_count = 0;
 static cv_policy_t g_ui_policy;
 static cv_blocklist_t g_ui_bl;
 static cv_keyword_matcher_t g_ui_kw;
@@ -62,7 +74,7 @@ static HFONT g_font = NULL;
 
 static void add_ctrl(int tab, HWND h) {
     if (h && g_font) SendMessageW(h, WM_SETFONT, (WPARAM)g_font, TRUE);
-    if (tab >= 0 && tab < 6 && g_tab_counts[tab] < 16) g_tab_ctrls[tab][g_tab_counts[tab]++] = h;
+    if (tab >= 0 && tab < 6 && g_tab_counts[tab] < 20) g_tab_ctrls[tab][g_tab_counts[tab]++] = h;
 }
 
 static void show_tab(int sel) {
@@ -70,6 +82,38 @@ static void show_tab(int sel) {
         for (int i = 0; i < g_tab_counts[t]; i++) {
             ShowWindow(g_tab_ctrls[t][i], t == sel ? SW_SHOW : SW_HIDE);
         }
+    }
+}
+
+static int find_combo_idx(const int *arr, size_t n, int val) {
+    for (size_t i = 0; i < n; i++) if (arr[i] == val) return (int)i;
+    return 0;
+}
+
+static void refresh_pending_list(void) {
+    HWND hList = GetDlgItem(g_hwnd, IDC_LIST_PENDING);
+    if (!hList) return;
+    SendMessageW(hList, LB_RESETCONTENT, 0, 0);
+    g_pending_id_count = 0;
+    uint64_t now = cv_monotonic_ms();
+    cv_policy_prune_expired(&g_ui_policy, now);
+    for (int i = 0; i < CV_MAX_PENDING_CHANGES; i++) {
+        if (!g_ui_policy.pending[i].active) continue;
+        const cv_pending_change_t *pc = &g_ui_policy.pending[i];
+        char line[256];
+        wchar_t wline[256];
+        if (now >= pc->ready_at_mono_ms) {
+            snprintf(line, sizeof(line), "[READY] #%u %s", pc->id, pc->description);
+        } else {
+            unsigned long mins = (unsigned long)((pc->ready_at_mono_ms - now + 59999ULL) / 60000ULL);
+            snprintf(line, sizeof(line), "[%lum left] #%u %s", mins, pc->id, pc->description);
+        }
+        cv_utf8_to_wide(line, wline, 256);
+        SendMessageW(hList, LB_ADDSTRING, 0, (LPARAM)wline);
+        g_pending_ids[g_pending_id_count++] = pc->id;
+    }
+    if (g_pending_id_count == 0) {
+        SendMessageW(hList, LB_ADDSTRING, 0, (LPARAM)L"(No pending cooldown changes)");
     }
 }
 
@@ -85,8 +129,8 @@ static void refresh_overview_text(void) {
         "Local DNS Lock: %s | Browser Hardening: %s\r\n"
         "CoreVeto Extension Force-Install: %s\r\n"
         "Standard Cooldown: %d min | Critical Cooldown: %d min\r\n\r\n"
-        "Use the quick starter buttons below or open Legacy Readiness to install\r\n"
-        "modern Mozilla Root CAs & enable Windows 7/8 TLS 1.2 registry keys offline.",
+        "Weakening changes respect your cooldown delays (or Emergency Override Passcode).\r\n"
+        "Open Legacy Readiness to install Mozilla Root CAs & Win 7/8 TLS 1.2 keys offline.",
         COREVETO_CLASSIC_VERSION,
         caps->label,
         cv_firewall_backend_name(),
@@ -131,6 +175,11 @@ static void sync_controls_from_policy(void) {
     CheckDlgButton(g_hwnd, IDC_CHK_SAFEBOOT, g_ui_policy.safemode_locked ? BST_CHECKED : BST_UNCHECKED);
 
     SendDlgItemMessageW(g_hwnd, IDC_COMBO_YT, CB_SETCURSEL, (WPARAM)g_ui_policy.youtube_restricted_mode, 0);
+    SendDlgItemMessageW(g_hwnd, IDC_COMBO_STD_CD, CB_SETCURSEL,
+                        (WPARAM)find_combo_idx(STD_COOLDOWN_MINS, 5, g_ui_policy.standard_cooldown_minutes), 0);
+    SendDlgItemMessageW(g_hwnd, IDC_COMBO_CRIT_CD, CB_SETCURSEL,
+                        (WPARAM)find_combo_idx(CRIT_COOLDOWN_MINS, 5, g_ui_policy.critical_cooldown_minutes), 0);
+
     int doh_idx = 0;
     for (size_t i = 0; i < COREVETO_DOH_PROVIDER_COUNT; i++) {
         if (strcmp(COREVETO_DOH_PROVIDERS[i].id, g_ui_policy.doh_provider_id) == 0) { doh_idx = (int)i; break; }
@@ -141,29 +190,111 @@ static void sync_controls_from_policy(void) {
     cv_utf8_to_wide(g_ui_policy.custom_blocked_domains, wbuf, 2048); SetDlgItemTextW(g_hwnd, IDC_EDIT_BLOCK_DOM, wbuf);
     cv_utf8_to_wide(g_ui_policy.custom_allowed_domains, wbuf, 1024); SetDlgItemTextW(g_hwnd, IDC_EDIT_ALLOW_DOM, wbuf);
     cv_utf8_to_wide(g_ui_policy.custom_blocked_keywords, wbuf, 1024); SetDlgItemTextW(g_hwnd, IDC_EDIT_KW, wbuf);
+    refresh_pending_list();
     refresh_overview_text();
     refresh_diag_text();
 }
 
+static int check_override_passcode(void) {
+    wchar_t wov[128] = {0};
+    GetDlgItemTextW(g_hwnd, IDC_EDIT_OVERRIDE, wov, 128);
+    if (!wov[0]) return 0;
+    char ov[128];
+    cv_wide_to_utf8(wov, ov, sizeof(ov));
+    int ok = cv_policy_verify_passcode(&g_ui_policy, ov);
+    if (ok) SetDlgItemTextW(g_hwnd, IDC_EDIT_OVERRIDE, L"");
+    return ok;
+}
+
+static void submit_bool_toggle(const char *key, const char *desc, int cur, int want, cv_severity_t sev, int override_ok, uint64_t now, int *applied, int *queued) {
+    if (cur == want) return;
+    int is_tightening = (want > cur);
+    char vbuf[8];
+    snprintf(vbuf, sizeof(vbuf), "%d", want ? 1 : 0);
+    if (is_tightening || override_ok) {
+        cv_policy_apply_change_now(&g_ui_policy, key, vbuf);
+        (*applied)++;
+    } else {
+        int rc = cv_policy_request_change(&g_ui_policy, key, desc, vbuf, sev, 0, now);
+        if (rc == 1) (*applied)++;
+        else if (rc == 2) (*queued)++;
+    }
+}
+
+static void apply_policy_to_os(void) {
+    cv_state_save(&g_ui_policy);
+    cv_load_all_rules(&g_ui_policy, &g_ui_bl, &g_ui_kw);
+    cv_hosts_apply(&g_ui_policy, &g_ui_bl);
+    cv_browser_policies_apply(&g_ui_policy);
+    cv_firewall_apply(&g_ui_policy);
+    cv_service_apply_hardening(&g_ui_policy);
+}
+
 static void save_and_apply_from_ui(void) {
     wchar_t wbuf[2048];
-    g_ui_policy.dns_enabled = (IsDlgButtonChecked(g_hwnd, IDC_CHK_DNS) == BST_CHECKED);
-    g_ui_policy.firewall_lock_enabled = (IsDlgButtonChecked(g_hwnd, IDC_CHK_FW) == BST_CHECKED);
-    g_ui_policy.safe_search_enabled = (IsDlgButtonChecked(g_hwnd, IDC_CHK_SS) == BST_CHECKED);
-    g_ui_policy.browser_hardening_enabled = (IsDlgButtonChecked(g_hwnd, IDC_CHK_BR) == BST_CHECKED);
-    g_ui_policy.force_coreveto_extension = (IsDlgButtonChecked(g_hwnd, IDC_CHK_EXT) == BST_CHECKED);
-    g_ui_policy.block_vpns_enabled = (IsDlgButtonChecked(g_hwnd, IDC_CHK_VPN) == BST_CHECKED);
-    g_ui_policy.block_unmanaged_browsers = (IsDlgButtonChecked(g_hwnd, IDC_CHK_UNMAN) == BST_CHECKED);
-    g_ui_policy.keyword_guard_enabled = (IsDlgButtonChecked(g_hwnd, IDC_CHK_KW) == BST_CHECKED);
-    g_ui_policy.service_dacl_locked = (IsDlgButtonChecked(g_hwnd, IDC_CHK_DACL) == BST_CHECKED);
-    g_ui_policy.safemode_locked = (IsDlgButtonChecked(g_hwnd, IDC_CHK_SAFEBOOT) == BST_CHECKED);
+    uint64_t now = cv_monotonic_ms();
+    int override_ok = check_override_passcode();
+    int applied = 0, queued = 0;
+
+    submit_bool_toggle("dns_enabled", "Disable Local DNS Lock", g_ui_policy.dns_enabled,
+                       IsDlgButtonChecked(g_hwnd, IDC_CHK_DNS) == BST_CHECKED, CV_SEV_STANDARD, override_ok, now, &applied, &queued);
+    submit_bool_toggle("firewall_lock_enabled", "Disable Firewall Lock", g_ui_policy.firewall_lock_enabled,
+                       IsDlgButtonChecked(g_hwnd, IDC_CHK_FW) == BST_CHECKED, CV_SEV_CRITICAL, override_ok, now, &applied, &queued);
+    submit_bool_toggle("safe_search_enabled", "Disable SafeSearch", g_ui_policy.safe_search_enabled,
+                       IsDlgButtonChecked(g_hwnd, IDC_CHK_SS) == BST_CHECKED, CV_SEV_STANDARD, override_ok, now, &applied, &queued);
+    submit_bool_toggle("browser_hardening_enabled", "Disable Browser Hardening", g_ui_policy.browser_hardening_enabled,
+                       IsDlgButtonChecked(g_hwnd, IDC_CHK_BR) == BST_CHECKED, CV_SEV_STANDARD, override_ok, now, &applied, &queued);
+    submit_bool_toggle("force_coreveto_extension", "Disable CoreVeto Extension", g_ui_policy.force_coreveto_extension,
+                       IsDlgButtonChecked(g_hwnd, IDC_CHK_EXT) == BST_CHECKED, CV_SEV_STANDARD, override_ok, now, &applied, &queued);
+    submit_bool_toggle("block_vpns_enabled", "Disable VPN App Blocking", g_ui_policy.block_vpns_enabled,
+                       IsDlgButtonChecked(g_hwnd, IDC_CHK_VPN) == BST_CHECKED, CV_SEV_STANDARD, override_ok, now, &applied, &queued);
+    submit_bool_toggle("block_unmanaged_browsers", "Disable Unmanaged Browser Block", g_ui_policy.block_unmanaged_browsers,
+                       IsDlgButtonChecked(g_hwnd, IDC_CHK_UNMAN) == BST_CHECKED, CV_SEV_STANDARD, override_ok, now, &applied, &queued);
+    submit_bool_toggle("keyword_guard_enabled", "Disable Keyword Guard", g_ui_policy.keyword_guard_enabled,
+                       IsDlgButtonChecked(g_hwnd, IDC_CHK_KW) == BST_CHECKED, CV_SEV_STANDARD, override_ok, now, &applied, &queued);
+    submit_bool_toggle("service_dacl_locked", "Unlock Service Permissions", g_ui_policy.service_dacl_locked,
+                       IsDlgButtonChecked(g_hwnd, IDC_CHK_DACL) == BST_CHECKED, CV_SEV_CRITICAL, override_ok, now, &applied, &queued);
+    submit_bool_toggle("safemode_locked", "Disable Safe Mode Survival", g_ui_policy.safemode_locked,
+                       IsDlgButtonChecked(g_hwnd, IDC_CHK_SAFEBOOT) == BST_CHECKED, CV_SEV_CRITICAL, override_ok, now, &applied, &queued);
 
     int doh_sel = (int)SendDlgItemMessageW(g_hwnd, IDC_COMBO_DOH, CB_GETCURSEL, 0, 0);
     if (doh_sel >= 0 && (size_t)doh_sel < COREVETO_DOH_PROVIDER_COUNT) {
         snprintf(g_ui_policy.doh_provider_id, sizeof(g_ui_policy.doh_provider_id), "%s", COREVETO_DOH_PROVIDERS[doh_sel].id);
     }
     int yt_sel = (int)SendDlgItemMessageW(g_hwnd, IDC_COMBO_YT, CB_GETCURSEL, 0, 0);
-    if (yt_sel >= 0 && yt_sel <= 2) g_ui_policy.youtube_restricted_mode = yt_sel;
+    if (yt_sel >= 0 && yt_sel <= 2 && yt_sel != g_ui_policy.youtube_restricted_mode) {
+        char vbuf[8]; snprintf(vbuf, sizeof(vbuf), "%d", yt_sel);
+        if (yt_sel > g_ui_policy.youtube_restricted_mode || override_ok) {
+            cv_policy_apply_change_now(&g_ui_policy, "youtube_restricted_mode", vbuf);
+            applied++;
+        } else {
+            int rc = cv_policy_request_change(&g_ui_policy, "youtube_restricted_mode", "Lower YouTube Restricted Mode", vbuf, CV_SEV_STANDARD, 0, now);
+            if (rc == 1) applied++; else if (rc == 2) queued++;
+        }
+    }
+
+    int std_sel = (int)SendDlgItemMessageW(g_hwnd, IDC_COMBO_STD_CD, CB_GETCURSEL, 0, 0);
+    if (std_sel >= 0 && std_sel < 5 && STD_COOLDOWN_MINS[std_sel] != g_ui_policy.standard_cooldown_minutes) {
+        char vbuf[16]; snprintf(vbuf, sizeof(vbuf), "%d", STD_COOLDOWN_MINS[std_sel]);
+        if (STD_COOLDOWN_MINS[std_sel] > g_ui_policy.standard_cooldown_minutes || override_ok) {
+            cv_policy_apply_change_now(&g_ui_policy, "standard_cooldown_minutes", vbuf);
+            applied++;
+        } else {
+            int rc = cv_policy_request_change(&g_ui_policy, "standard_cooldown_minutes", "Lower Standard Cooldown", vbuf, CV_SEV_STANDARD, 0, now);
+            if (rc == 1) applied++; else if (rc == 2) queued++;
+        }
+    }
+    int crit_sel = (int)SendDlgItemMessageW(g_hwnd, IDC_COMBO_CRIT_CD, CB_GETCURSEL, 0, 0);
+    if (crit_sel >= 0 && crit_sel < 5 && CRIT_COOLDOWN_MINS[crit_sel] != g_ui_policy.critical_cooldown_minutes) {
+        char vbuf[16]; snprintf(vbuf, sizeof(vbuf), "%d", CRIT_COOLDOWN_MINS[crit_sel]);
+        if (CRIT_COOLDOWN_MINS[crit_sel] > g_ui_policy.critical_cooldown_minutes || override_ok) {
+            cv_policy_apply_change_now(&g_ui_policy, "critical_cooldown_minutes", vbuf);
+            applied++;
+        } else {
+            int rc = cv_policy_request_change(&g_ui_policy, "critical_cooldown_minutes", "Lower Critical Cooldown", vbuf, CV_SEV_CRITICAL, 0, now);
+            if (rc == 1) applied++; else if (rc == 2) queued++;
+        }
+    }
 
     GetDlgItemTextW(g_hwnd, IDC_EDIT_BLOCK_DOM, wbuf, 2048); cv_wide_to_utf8(wbuf, g_ui_policy.custom_blocked_domains, sizeof(g_ui_policy.custom_blocked_domains));
     GetDlgItemTextW(g_hwnd, IDC_EDIT_ALLOW_DOM, wbuf, 1024); cv_wide_to_utf8(wbuf, g_ui_policy.custom_allowed_domains, sizeof(g_ui_policy.custom_allowed_domains));
@@ -178,16 +309,23 @@ static void save_and_apply_from_ui(void) {
         cv_random_bytes(salt, sizeof(salt));
         cv_policy_set_passcode(&g_ui_policy, pass, salt);
         SetDlgItemTextW(g_hwnd, IDC_EDIT_PASS, L"");
+        applied++;
     }
 
-    cv_state_save(&g_ui_policy);
-    cv_load_all_rules(&g_ui_policy, &g_ui_bl, &g_ui_kw);
-    cv_hosts_apply(&g_ui_policy, &g_ui_bl);
-    cv_browser_policies_apply(&g_ui_policy);
-    cv_firewall_apply(&g_ui_policy);
-    cv_service_apply_hardening(&g_ui_policy);
-    refresh_overview_text();
-    MessageBoxW(g_hwnd, L"Settings saved and applied.", L"CoreVeto Classic", MB_OK | MB_ICONINFORMATION);
+    apply_policy_to_os();
+    sync_controls_from_policy();
+
+    char msg[256];
+    wchar_t wmsg[256];
+    if (queued > 0) {
+        snprintf(msg, sizeof(msg), "Saved. %d tightening/allowed change(s) applied immediately; %d weakening change(s) queued under Cooldown & Locks.", applied, queued);
+    } else if (override_ok) {
+        snprintf(msg, sizeof(msg), "Override passcode accepted. %d change(s) applied immediately.", applied);
+    } else {
+        snprintf(msg, sizeof(msg), "Settings saved and applied.");
+    }
+    cv_utf8_to_wide(msg, wmsg, 256);
+    MessageBoxW(g_hwnd, wmsg, L"CoreVeto Classic", MB_OK | MB_ICONINFORMATION);
 }
 
 static void create_controls(HWND hwnd, HINSTANCE hInst) {
@@ -195,7 +333,7 @@ static void create_controls(HWND hwnd, HINSTANCE hInst) {
                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH, L"Tahoma");
 
     g_tab = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
-                            10, 10, 624, 370, hwnd, (HMENU)IDC_TAB, hInst, NULL);
+                            10, 10, 624, 376, hwnd, (HMENU)IDC_TAB, hInst, NULL);
     SendMessageW(g_tab, WM_SETFONT, (WPARAM)g_font, TRUE);
 
     const wchar_t *tabs[] = {
@@ -253,11 +391,30 @@ static void create_controls(HWND hwnd, HINSTANCE hInst) {
     add_ctrl(3, CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | ES_MULTILINE | WS_VSCROLL, 26, 174, 580, 120, hwnd, (HMENU)IDC_EDIT_KW, hInst, NULL));
 
     /* Tab 4: Cooldown & Locks */
-    add_ctrl(4, CreateWindowExW(0, L"BUTTON", L"Protect CoreGuardService Permissions (SYSTEM-only stop/delete lock)", WS_CHILD | BS_AUTOCHECKBOX, 26, 52, 540, 24, hwnd, (HMENU)IDC_CHK_DACL, hInst, NULL));
-    add_ctrl(4, CreateWindowExW(0, L"BUTTON", L"Keep CoreVeto Active in Windows Safe Mode (SafeBoot Minimal & Network)", WS_CHILD | BS_AUTOCHECKBOX, 26, 82, 540, 24, hwnd, (HMENU)IDC_CHK_SAFEBOOT, hInst, NULL));
-    add_ctrl(4, CreateWindowExW(0, L"STATIC", L"Set/Change Emergency Override Passcode (optional):", WS_CHILD, 26, 122, 360, 20, hwnd, NULL, hInst, NULL));
-    add_ctrl(4, CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | ES_PASSWORD, 26, 146, 260, 26, hwnd, (HMENU)IDC_EDIT_PASS, hInst, NULL));
-    add_ctrl(4, CreateWindowExW(0, L"BUTTON", L"Uninstall CoreVeto Classic", WS_CHILD, 26, 210, 220, 32, hwnd, (HMENU)IDC_BTN_UNINST, hInst, NULL));
+    add_ctrl(4, CreateWindowExW(0, L"BUTTON", L"Protect CoreGuardService Permissions (SYSTEM-only stop/delete lock)", WS_CHILD | BS_AUTOCHECKBOX, 26, 44, 540, 22, hwnd, (HMENU)IDC_CHK_DACL, hInst, NULL));
+    add_ctrl(4, CreateWindowExW(0, L"BUTTON", L"Keep CoreVeto Active in Safe Mode (SafeBoot Minimal & Network)", WS_CHILD | BS_AUTOCHECKBOX, 26, 70, 540, 22, hwnd, (HMENU)IDC_CHK_SAFEBOOT, hInst, NULL));
+    add_ctrl(4, CreateWindowExW(0, L"STATIC", L"Standard Cooldown:", WS_CHILD, 26, 102, 130, 20, hwnd, NULL, hInst, NULL));
+    HWND cbStd = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST, 160, 98, 120, 140, hwnd, (HMENU)IDC_COMBO_STD_CD, hInst, NULL);
+    const wchar_t *stdLabels[] = { L"0 min", L"15 min", L"30 min", L"60 min", L"4 hours" };
+    for (int i = 0; i < 5; i++) SendMessageW(cbStd, CB_ADDSTRING, 0, (LPARAM)stdLabels[i]);
+    add_ctrl(4, cbStd);
+
+    add_ctrl(4, CreateWindowExW(0, L"STATIC", L"Critical Cooldown:", WS_CHILD, 310, 102, 120, 20, hwnd, NULL, hInst, NULL));
+    HWND cbCrit = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST, 434, 98, 120, 140, hwnd, (HMENU)IDC_COMBO_CRIT_CD, hInst, NULL);
+    const wchar_t *critLabels[] = { L"0 min", L"30 min", L"60 min", L"4 hours", L"24 hours" };
+    for (int i = 0; i < 5; i++) SendMessageW(cbCrit, CB_ADDSTRING, 0, (LPARAM)critLabels[i]);
+    add_ctrl(4, cbCrit);
+
+    add_ctrl(4, CreateWindowExW(0, L"STATIC", L"Set New Passcode:", WS_CHILD, 26, 134, 130, 20, hwnd, NULL, hInst, NULL));
+    add_ctrl(4, CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | ES_PASSWORD, 160, 130, 130, 24, hwnd, (HMENU)IDC_EDIT_PASS, hInst, NULL));
+    add_ctrl(4, CreateWindowExW(0, L"STATIC", L"Override Passcode:", WS_CHILD, 310, 134, 120, 20, hwnd, NULL, hInst, NULL));
+    add_ctrl(4, CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | ES_PASSWORD, 434, 130, 130, 24, hwnd, (HMENU)IDC_EDIT_OVERRIDE, hInst, NULL));
+
+    add_ctrl(4, CreateWindowExW(0, L"STATIC", L"Pending Cooldown Queue:", WS_CHILD, 26, 166, 260, 18, hwnd, NULL, hInst, NULL));
+    add_ctrl(4, CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"", WS_CHILD | WS_VSCROLL | LBS_NOTIFY, 26, 188, 590, 128, hwnd, (HMENU)IDC_LIST_PENDING, hInst, NULL));
+    add_ctrl(4, CreateWindowExW(0, L"BUTTON", L"Confirm Ready", WS_CHILD, 26, 324, 130, 30, hwnd, (HMENU)IDC_BTN_CONFIRM, hInst, NULL));
+    add_ctrl(4, CreateWindowExW(0, L"BUTTON", L"Cancel Selected", WS_CHILD, 166, 324, 130, 30, hwnd, (HMENU)IDC_BTN_CANCEL, hInst, NULL));
+    add_ctrl(4, CreateWindowExW(0, L"BUTTON", L"Request Uninstall", WS_CHILD, 436, 324, 180, 30, hwnd, (HMENU)IDC_BTN_UNINST, hInst, NULL));
 
     /* Tab 5: Legacy Readiness & Activity Log */
     add_ctrl(5, CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | ES_MULTILINE | ES_READONLY | WS_VSCROLL, 26, 48, 592, 260, hwnd, (HMENU)IDC_EDIT_DIAG, hInst, NULL));
@@ -265,7 +422,7 @@ static void create_controls(HWND hwnd, HINSTANCE hInst) {
     add_ctrl(5, CreateWindowExW(0, L"BUTTON", L"Refresh Diagnostics", WS_CHILD, 320, 322, 160, 32, hwnd, (HMENU)IDC_BTN_REFRESH_DIAG, hInst, NULL));
 
     HWND btnSave = CreateWindowExW(0, L"BUTTON", L"Save & Apply", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                                   494, 390, 140, 32, hwnd, (HMENU)IDC_BTN_SAVE, hInst, NULL);
+                                   494, 394, 140, 32, hwnd, (HMENU)IDC_BTN_SAVE, hInst, NULL);
     SendMessageW(btnSave, WM_SETFONT, (WPARAM)g_font, TRUE);
 
     show_tab(0);
@@ -279,8 +436,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetTimer(hwnd, ID_TIMER_GUARD, 3000, NULL);
         return 0;
     case WM_TIMER:
-        if (wp == ID_TIMER_GUARD && g_ui_policy.keyword_guard_enabled) {
-            cv_window_guard_check(&g_ui_policy, &g_ui_kw);
+        if (wp == ID_TIMER_GUARD) {
+            if (g_ui_policy.keyword_guard_enabled) cv_window_guard_check(&g_ui_policy, &g_ui_kw);
+            refresh_pending_list();
         }
         return 0;
     case WM_NOTIFY: {
@@ -288,6 +446,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (nm && nm->idFrom == IDC_TAB && nm->code == TCN_SELCHANGE) {
             int sel = (int)SendMessageW(g_tab, TCM_GETCURSEL, 0, 0);
             show_tab(sel);
+            if (sel == 4) refresh_pending_list();
             if (sel == 5) refresh_diag_text();
         }
         return 0;
@@ -322,12 +481,50 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (id == IDC_BTN_REFRESH_DIAG) { refresh_diag_text(); return 0; }
+        if (id == IDC_BTN_CONFIRM) {
+            int sel = (int)SendDlgItemMessageW(hwnd, IDC_LIST_PENDING, LB_GETCURSEL, 0, 0);
+            if (sel >= 0 && sel < g_pending_id_count) {
+                if (cv_policy_confirm_change(&g_ui_policy, g_pending_ids[sel], cv_monotonic_ms())) {
+                    apply_policy_to_os();
+                    sync_controls_from_policy();
+                    if (g_ui_policy.uninstall_authorized) {
+                        MessageBoxW(hwnd, L"Uninstall is now authorized. Click Request Uninstall again to remove CoreVeto Classic.",
+                                    L"CoreVeto Classic", MB_OK | MB_ICONINFORMATION);
+                    }
+                } else {
+                    MessageBoxW(hwnd, L"That change is still waiting for its cooldown delay.", L"CoreVeto Classic", MB_OK | MB_ICONWARNING);
+                }
+            }
+            return 0;
+        }
+        if (id == IDC_BTN_CANCEL) {
+            int sel = (int)SendDlgItemMessageW(hwnd, IDC_LIST_PENDING, LB_GETCURSEL, 0, 0);
+            if (sel >= 0 && sel < g_pending_id_count) {
+                cv_policy_cancel_change(&g_ui_policy, g_pending_ids[sel]);
+                cv_state_save(&g_ui_policy);
+                refresh_pending_list();
+            }
+            return 0;
+        }
         if (id == IDC_BTN_UNINST) {
-            if (MessageBoxW(hwnd, L"Remove CoreVeto Classic service, firewall lock, hosts entries, and browser policies?",
-                            L"CoreVeto Classic", MB_YESNO | MB_ICONWARNING) == IDYES) {
-                cv_service_uninstall();
-                MessageBoxW(hwnd, L"CoreVeto Classic uninstalled.", L"CoreVeto Classic", MB_OK);
-                DestroyWindow(hwnd);
+            int override_ok = check_override_passcode();
+            if (!g_ui_policy.service_dacl_locked || g_ui_policy.uninstall_authorized || override_ok || g_ui_policy.critical_cooldown_minutes <= 0) {
+                if (MessageBoxW(hwnd, L"Remove CoreVeto Classic service, firewall lock, hosts entries, and browser policies?",
+                                L"CoreVeto Classic", MB_YESNO | MB_ICONWARNING) == IDYES) {
+                    g_ui_policy.uninstall_authorized = 1;
+                    cv_sync_uninstall_registry(&g_ui_policy);
+                    cv_state_save(&g_ui_policy);
+                    cv_service_uninstall();
+                    MessageBoxW(hwnd, L"CoreVeto Classic uninstalled.", L"CoreVeto Classic", MB_OK);
+                    DestroyWindow(hwnd);
+                }
+            } else {
+                cv_policy_request_change(&g_ui_policy, "uninstall_authorized", "Authorize CoreVeto Uninstall", "1",
+                                         CV_SEV_CRITICAL, 0, cv_monotonic_ms());
+                cv_state_save(&g_ui_policy);
+                refresh_pending_list();
+                MessageBoxW(hwnd, L"Uninstall request queued under Critical cooldown.\r\nReturn to Cooldown & Locks when ready to confirm (or enter your Override Passcode).",
+                            L"CoreVeto Classic", MB_OK | MB_ICONINFORMATION);
             }
             return 0;
         }
@@ -383,7 +580,7 @@ int cv_ui_run(HINSTANCE hInst, int nCmdShow) {
 
     g_hwnd = CreateWindowExW(0, L"CoreVetoClassicMain", L"CoreVeto Classic for Windows (XP / Vista / 7 / 8)",
                              WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                             CW_USEDEFAULT, CW_USEDEFAULT, 650, 468, NULL, NULL, hInst, NULL);
+                             CW_USEDEFAULT, CW_USEDEFAULT, 650, 472, NULL, NULL, hInst, NULL);
     if (!g_hwnd) return 1;
 
     memset(&g_nid, 0, sizeof(g_nid));

@@ -83,6 +83,16 @@ static void test_dns_wire(void) {
 
     size_t clen = cv_dns_build_cname_reply(q, sizeof(q), &parsed, ss, 300, reply, sizeof(reply));
     assert(clen > sizeof(q));
+
+    /* SafeSearch A-record query build, reply build, extraction, and fallback IP */
+    uint8_t uq[256], ar[256], ip4[4] = {0}, fb[4] = {0};
+    size_t uqlen = cv_dns_build_query_packet(0xABCD, ss, CV_DNS_TYPE_A, uq, sizeof(uq));
+    assert(uqlen > 12);
+    assert(cv_safesearch_fallback_ip4(ss, fb) == 1 && fb[0] == 216 && fb[3] == 120);
+    size_t alen = cv_dns_build_a_reply(q, sizeof(q), &parsed, fb, 300, ar, sizeof(ar));
+    assert(alen == sizeof(q) + 16);
+    assert(cv_dns_extract_first_a_record(ar, alen, ip4) == 1);
+    assert(ip4[0] == 216 && ip4[1] == 239 && ip4[2] == 38 && ip4[3] == 120);
     printf("PASS: test_dns_wire\n");
 }
 
@@ -139,12 +149,16 @@ static void test_policy_and_cooldowns(void) {
     assert(cv_policy_confirm_change(&p, cid, 1000 + 60ULL * 60ULL * 1000ULL + 10) == 1);
     assert(p.firewall_lock_enabled == 0);
 
-    /* Serialize/deserialize round-trip */
+    /* Serialize/deserialize round-trip (including active pending cooldown change) */
+    assert(cv_policy_request_change(&p, "dns_enabled", "Disable DNS", "0", CV_SEV_STANDARD, 0, 2000) == 2);
     char buf[4096];
     assert(cv_policy_serialize(&p, buf, sizeof(buf)) > 0);
     assert(cv_policy_deserialize(&p2, buf, strlen(buf)) == 1);
     assert(cv_policy_verify_passcode(&p2, "S3cure!Pass") == 1);
     assert(p2.block_unmanaged_browsers == 1);
+    assert(p2.pending[0].active == 1 && strcmp(p2.pending[0].key, "dns_enabled") == 0);
+    assert(cv_policy_confirm_change(&p2, p2.pending[0].id, 2000 + 16ULL * 60ULL * 1000ULL) == 1);
+    assert(p2.dns_enabled == 0);
 
     /* Semver checks */
     cv_semver_t v1, v2;
