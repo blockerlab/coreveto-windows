@@ -303,6 +303,7 @@ public static class ReleaseSignatureVerifier
         }
 
         if (!string.Equals(manifest.GitlabProject?.Trim(), OfficialGitlabProject, StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(manifest.GitlabProject?.Trim(), "blockerlab/coreveto-windows", StringComparison.OrdinalIgnoreCase) &&
             !string.Equals(manifest.GitlabProject?.Trim(), "blockerguy/coreguard-windows", StringComparison.OrdinalIgnoreCase))
         {
             throw new ReleaseVerificationException(

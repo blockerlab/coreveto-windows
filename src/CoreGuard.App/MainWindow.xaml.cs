@@ -149,10 +149,10 @@ public partial class MainWindow : Window
             }
 
             _trayMenu = new Forms.ContextMenuStrip();
-            _trayStatusMenuItem = new Forms.ToolStripMenuItem("CoreGuard: Connecting...") { Enabled = false };
+            _trayStatusMenuItem = new Forms.ToolStripMenuItem("CoreVeto: Connecting...") { Enabled = false };
             _trayMenu.Items.Add(_trayStatusMenuItem);
             _trayMenu.Items.Add(new Forms.ToolStripSeparator());
-            _trayMenu.Items.Add("Open CoreGuard", null, (_, _) => _ = Dispatcher.InvokeAsync(RestoreFromTray));
+            _trayMenu.Items.Add("Open CoreVeto", null, (_, _) => _ = Dispatcher.InvokeAsync(RestoreFromTray));
             _trayInstallWindowMenuItem = new Forms.ToolStripMenuItem("Open 15m Install New App Window", null, (_, _) => _ = Dispatcher.InvokeAsync(async () =>
             {
                 try
@@ -203,7 +203,7 @@ public partial class MainWindow : Window
 
             _trayIcon = new Forms.NotifyIcon
             {
-                Text = "CoreGuard for Windows",
+                Text = "CoreVeto for Windows",
                 Icon = _trayCustomIcon ?? Drawing.SystemIcons.Shield,
                 ContextMenuStrip = _trayMenu,
                 Visible = true
@@ -323,8 +323,8 @@ public partial class MainWindow : Window
             {
                 var choice = System.Windows.MessageBox.Show(
                     this,
-                    $"{_viewModel.UnsavedChangesBannerText}\n\nHide CoreGuard to the system tray anyway (keeping unsaved edits), or stay to Save & Apply?",
-                    "CoreGuard — Unsaved Changes",
+                    $"{_viewModel.UnsavedChangesBannerText}\n\nHide CoreVeto to the system tray anyway (keeping unsaved edits), or stay to Save & Apply?",
+                    "CoreVeto — Unsaved Changes",
                     System.Windows.MessageBoxButton.YesNo,
                     System.Windows.MessageBoxImage.Warning);
                 if (choice != System.Windows.MessageBoxResult.Yes)
@@ -752,7 +752,7 @@ public partial class MainWindow : Window
     {
         using var dlg = new Forms.FolderBrowserDialog
         {
-            Description = "Select a non-system folder to protect with CoreGuard NTFS ACLs",
+            Description = "Select a non-system folder to protect with CoreVeto NTFS ACLs",
             UseDescriptionForTitle = true,
             ShowNewFolderButton = true
         };
@@ -1178,7 +1178,7 @@ public partial class MainWindow : Window
         {
             using var dlg = new Forms.SaveFileDialog
             {
-                Title = "Export CoreGuard Audit Log as JSON",
+                Title = "Export CoreVeto Audit Log as JSON",
                 Filter = "JSON Files (*.json)|*.json",
                 FileName = $"coreguard-audit-{DateTime.Now:yyyyMMdd-HHmm}.json"
             };
@@ -1199,7 +1199,7 @@ public partial class MainWindow : Window
         {
             using var dlg = new Forms.SaveFileDialog
             {
-                Title = "Export CoreGuard Audit Log as CSV",
+                Title = "Export CoreVeto Audit Log as CSV",
                 Filter = "CSV Files (*.csv)|*.csv",
                 FileName = $"coreguard-audit-{DateTime.Now:yyyyMMdd-HHmm}.csv"
             };

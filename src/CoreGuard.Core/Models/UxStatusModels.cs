@@ -60,10 +60,10 @@ public static class TrayFlyoutSummaryBuilder
     {
         if (status is null || !status.ServiceHealthy)
         {
-            const string offlineTip = "CoreGuard: Service Disconnected";
+            const string offlineTip = "CoreVeto: Service Disconnected";
             return new TrayFlyoutSummary(
                 Severity: TrayStatusSeverity.Disconnected,
-                Headline: "CoreGuard Service Offline",
+                Headline: "CoreVeto Service Offline",
                 Subheadline: "Background service is unreachable or starting up.",
                 TooltipText: ClampTooltip(offlineTip),
                 ProtectionModeText: "Unknown",
@@ -155,7 +155,7 @@ public static class TrayFlyoutSummaryBuilder
             severity = TrayStatusSeverity.Critical;
             alertTitle = "Safe Mode Fallback Active (Tier 6 Paused)";
             alertDetail = status.BootCircuitBreakerReason ??
-                          "CoreGuard paused heuristic new-app blocks after repeated boot/shell instability. Core DNS, Firewall, Cooldowns & Anti-Tamper remain enforced.";
+                          "CoreVeto paused heuristic new-app blocks after repeated boot/shell instability. Core DNS, Firewall, Cooldowns & Anti-Tamper remain enforced.";
         }
         else if (!status.AgentConnected && cfg is not null &&
                  (cfg.WebFilter.BlockedKeywords.Count > 0 ||
@@ -167,7 +167,7 @@ public static class TrayFlyoutSummaryBuilder
             alertDetail = "CoreGuard.Agent is restarting or inactive in this desktop session; keyword & Settings UI scans will resume once connected.";
         }
 
-        var headline = $"CoreGuard v{status.Version} — {modeText}";
+        var headline = $"CoreVeto v{status.Version} — {modeText}";
         var subheadline = isCommittedLocked
             ? $"{focusOrLockText} · DNS: {dnsText}"
             : winActive
@@ -175,10 +175,10 @@ public static class TrayFlyoutSummaryBuilder
                 : $"WFP: {(status.WfpActive ? "Active" : "Standby")} · DNS: {dnsText}";
 
         var rawTooltip = readyCount > 0
-            ? $"CoreGuard ({modeText}) · {readyCount} ready to confirm"
+            ? $"CoreVeto ({modeText}) · {readyCount} ready to confirm"
             : status.BootCircuitBreakerTripped
-                ? "CoreGuard: Safe Mode Fallback Active"
-                : $"CoreGuard: {modeText} · DNS {dnsText}";
+                ? "CoreVeto: Safe Mode Fallback Active"
+                : $"CoreVeto: {modeText} · DNS {dnsText}";
 
         return new TrayFlyoutSummary(
             Severity: severity,
@@ -207,7 +207,7 @@ public static class TrayFlyoutSummaryBuilder
     {
         if (string.IsNullOrWhiteSpace(text))
         {
-            return "CoreGuard";
+            return "CoreVeto";
         }
 
         var trimmed = text.Trim();
@@ -275,7 +275,7 @@ public static class TrayLockAlertDetector
         if (!previous.BootCircuitBreakerTripped && current.BootCircuitBreakerTripped)
         {
             alerts.Add(new TrayTransitionAlert(
-                "CoreGuard Safe Mode Fallback",
+                "CoreVeto Safe Mode Fallback",
                 current.BootCircuitBreakerReason ??
                 "Repeated boot/shell instability detected; Tier 6 guards switched to Learning Mode while core protections stay active.",
                 TrayStatusSeverity.Critical));
@@ -315,7 +315,7 @@ public static class TrayLockAlertDetector
         {
             alerts.Add(new TrayTransitionAlert(
                 "Install Window Open",
-                "New installers can temporarily add apps; CoreGuard will auto-register them when closed.",
+                "New installers can temporarily add apps; CoreVeto will auto-register them when closed.",
                 TrayStatusSeverity.Info));
         }
         else if (previous.IsInstallWindowActive && !current.IsInstallWindowActive)
@@ -330,7 +330,7 @@ public static class TrayLockAlertDetector
         {
             alerts.Add(new TrayTransitionAlert(
                 "Cooldown Delay Ready",
-                $"{current.ReadyToConfirmCount} pending change(s) ready to confirm inside CoreGuard.",
+                $"{current.ReadyToConfirmCount} pending change(s) ready to confirm inside CoreVeto.",
                 TrayStatusSeverity.Healthy));
         }
 
@@ -359,7 +359,7 @@ public static class KeywordHudFormatter
         var reason = rawReason.Length <= 110 ? rawReason : rawReason[..107] + "…";
 
         return new KeywordHudNotification(
-            Title: $"CoreGuard: Blocked keyword in {target}",
+            Title: $"CoreVeto: Blocked keyword in {target}",
             Subtitle: reason,
             TargetName: target,
             DwellSeconds: DefaultDwellSeconds);

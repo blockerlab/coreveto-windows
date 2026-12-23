@@ -1606,4 +1606,84 @@ public sealed class SecurityAndDnsUpgradesTests
             new ProcessInspectionInfo(307, "vdagent", @"C:\Users\you\Downloads\vdagent.exe", AuthenticodeValid: false),
             config, now).ShouldTerminate);
     }
+
+    [Fact]
+    public void CoreVetoRebrandBridge_AcceptsRenamedReleasesAndSelfProtects()
+    {
+        var key = new byte[32];
+        System.Security.Cryptography.RandomNumberGenerator.Fill(key);
+        var pub = new Org.BouncyCastle.Crypto.Parameters.Ed25519PrivateKeyParameters(key, 0).GeneratePublicKey().GetEncoded();
+        var pubB64 = Convert.ToBase64String(pub);
+        var sha = new string('a', 64);
+
+        var vetoManifest = new ReleaseManifest(
+            Version: "2.0.0",
+            BuildNumber: 100,
+            AppBinarySha256: sha,
+            ServiceBinarySha256: sha,
+            AgentBinarySha256: sha,
+            PublishedAtIso8601: "2026-12-23T00:00:00Z",
+            GitlabProject: "blockerlab/coreveto-windows");
+        var vetoEnv = ReleaseSignatureVerifier.SignManifestForTesting(vetoManifest, key);
+        var vetoBytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(vetoEnv);
+        var verified = ReleaseSignatureVerifier.VerifyEnvelopeBytes(vetoBytes, pubB64, "1.5.0");
+        Assert.Equal("2.0.0", verified.Version);
+
+        var evilManifest = vetoManifest with { GitlabProject = "otheruser/coreveto-windows" };
+        var evilBytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+            ReleaseSignatureVerifier.SignManifestForTesting(evilManifest, key));
+        Assert.Throws<ReleaseVerificationException>(() =>
+            ReleaseSignatureVerifier.VerifyEnvelopeBytes(evilBytes, pubB64, "1.5.0"));
+
+        Assert.True(UpdatePackageValidator.TryValidateGitLabAssetUrl(
+            "https://gitlab.com/blockerlab/coreveto-windows/-/releases/v2.0.0/downloads/ReleaseSignature.json", out _));
+        Assert.False(UpdatePackageValidator.TryValidateGitLabAssetUrl(
+            "https://gitlab.com/otheruser/coreveto-windows/-/releases/v2.0.0/downloads/ReleaseSignature.json", out _));
+
+        const string vetoReleaseJson = """
+            {
+              "tag_name": "v2.0.0",
+              "released_at": "2026-12-23T12:00:00Z",
+              "_links": { "self": "https://gitlab.com/blockerlab/coreveto-windows/-/releases/v2.0.0" },
+              "assets": {
+                "links": [
+                  { "name": "ReleaseSignature.json", "direct_asset_url": "https://gitlab.com/blockerlab/coreveto-windows/-/releases/v2.0.0/downloads/ReleaseSignature.json" },
+                  { "name": "CoreVeto-Windows-win-arm64-2.0.0.zip", "direct_asset_url": "https://gitlab.com/blockerlab/coreveto-windows/-/releases/v2.0.0/downloads/CoreVeto-Windows-win-arm64-2.0.0.zip" }
+                ]
+              }
+            }
+            """;
+        Assert.True(UpdatePackageValidator.TryParseGitLabLatestReleaseAssets(
+            vetoReleaseJson, "win-arm64", out var selection, out var parseErr));
+        Assert.Null(parseErr);
+        Assert.Equal("2.0.0", selection!.Version);
+
+        var strictConfig = new PolicyConfiguration
+        {
+            AppBlocker = new AppBlockerPolicy
+            {
+                FocusModeEnabled = true,
+                AlwaysBlockedAppIdentifiers = new HashSet<string>(["CoreVeto.App.exe"], StringComparer.OrdinalIgnoreCase),
+                NewAppGuard = NewAppGuardMode.LockCompletely
+            },
+            Shields = new ShieldProtectionPolicy
+            {
+                ServiceDaclHardeningEnabled = true,
+                BlockShellsAndAdminToolsWhenLocked = false,
+                CliSelfProtectionLevel = CliSelfProtectionLevel.Balanced
+            }
+        };
+        var now = new DateTimeOffset(2026, 12, 23, 12, 0, 0, TimeSpan.Zero);
+        Assert.False(ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(401, "CoreVeto.App", @"C:\Program Files\CoreVeto\App\CoreVeto.App.exe"),
+            strictConfig, now).ShouldTerminate);
+        var cliDecision = ProcessPolicyEvaluator.Evaluate(
+            new ProcessInspectionInfo(402, "powershell", @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                CommandLine: "powershell.exe -Command Stop-Service coreveto",
+                AuthenticodeValid: true, AuthenticodeSigner: "CN=Microsoft Windows", SignatureStatus: SignatureVerificationStatus.Valid),
+            strictConfig, now);
+        Assert.True(cliDecision.ShouldTerminate);
+        Assert.Equal(ProcessRuleId.Tier2ShieldCliTamper, cliDecision.MatchedRule);
+        Assert.Contains("CoreVeto", cliDecision.Reason, StringComparison.Ordinal);
+    }
 }

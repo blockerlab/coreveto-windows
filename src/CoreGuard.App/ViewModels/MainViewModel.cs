@@ -487,7 +487,7 @@ public sealed partial class MainViewModel : ObservableObject
         new("Emergency Override Passcode", 7, "Protection & Cooldown", "passcode password override recovery"),
         new("Optional OS Locks (Task Manager, Regedit, Win+R, CMD)", 7, "Protection & Cooldown", "task manager regedit registry run dialog control panel settings cmd command prompt disablecmd"),
         new("Enterprise Pre-Launch AppLocker", 7, "Protection & Cooldown", "applocker kernel pre-launch pro enterprise education paths"),
-        new("Protect CoreGuard Service Permissions", 7, "Protection & Cooldown", "service permissions lock tamper protect coreguardservice"),
+        new("Protect CoreVeto Service Permissions", 7, "Protection & Cooldown", "service permissions lock tamper protect coreguardservice"),
         new("Safe Mode Protection", 7, "Protection & Cooldown", "safeboot safe mode restart reboot"),
         new("System Clock, Auto Time Zone & Defender Tamper Protection", 6, "Settings & Element Picker", "clock time zone timezone auto tz tzutil sync w32tm ntp defender tamper"),
         new("Block Shells & Admin Tools + Allowed Developer Tools", 7, "Protection & Cooldown", "powershell cmd terminal wt shells admin tools developer tools allowed exe signer"),
@@ -871,7 +871,7 @@ public sealed partial class MainViewModel : ObservableObject
 
     [ObservableProperty]
     private string _serviceStatusSummary =
-        $"Connecting to CoreGuard Service (\\\\.\\pipe\\{CoreGuardConstants.IpcPipeName})";
+        $"Connecting to CoreVeto Service (\\\\.\\pipe\\{CoreGuardConstants.IpcPipeName})";
 
     [ObservableProperty]
     private string _wfpStatusText = "Inactive";
@@ -1249,7 +1249,7 @@ public sealed partial class MainViewModel : ObservableObject
 
     public string FirewallModeDescription => SelectedFirewallMode switch
     {
-        FirewallMode.Standard => "Recommended: Filters all website & app DNS lookups through CoreGuard while allowing normal internet access.",
+        FirewallMode.Standard => "Recommended: Filters all website & app DNS lookups through CoreVeto while allowing normal internet access.",
         FirewallMode.StrictAntiBypass => "Strict: Blocks third-party DNS, encrypted DoT, QUIC/HTTP3, and bypass tunnels so apps cannot sneak around DNS filtering.",
         FirewallMode.AllowlistOnly => "Advanced: Blocks ALL internet traffic except domains in your Allowed Domains list and your local network.",
         FirewallMode.InternetBlackout => "Caution: Immediately cuts all non-LAN internet access at the Windows system firewall.",
@@ -1428,7 +1428,7 @@ public sealed partial class MainViewModel : ObservableObject
     private string _urlTestInput = "https://www.google.com/search?q=test&safe=off";
 
     [ObservableProperty]
-    private string _urlTestResultSummary = "Click 'Test URL' to evaluate against your active CoreGuard policy.";
+    private string _urlTestResultSummary = "Click 'Test URL' to evaluate against your active CoreVeto policy.";
 
     [ObservableProperty]
     private string _blockedDomainsInput = string.Empty;
@@ -2059,7 +2059,7 @@ public sealed partial class MainViewModel : ObservableObject
                 var err = _ipcClient.LastErrorMessage;
                 var offlineReason = svcState switch
                 {
-                    "NotInstalled" => "CoreGuardService is not installed — run the CoreGuard Setup installer.",
+                    "NotInstalled" => "CoreGuardService is not installed — run the CoreVeto Setup installer.",
                     "Stopped" => "CoreGuardService is Stopped — click 'Start Service' on the left sidebar to start it.",
                     "StartPending" => "CoreGuardService is starting — retrying automatically...",
                     "Stopping" or "Paused" => $"CoreGuardService is {svcState} — click 'Start Service' to resume it.",
@@ -2107,7 +2107,7 @@ public sealed partial class MainViewModel : ObservableObject
             if (status.BootCircuitBreakerTripped)
             {
                 BootCircuitBreakerBannerDetail =
-                    (status.BootCircuitBreakerReason ?? "CoreGuard detected repeated shell or boot-window instability and automatically switched Tier 6 guards to Learning Mode.") +
+                    (status.BootCircuitBreakerReason ?? "CoreVeto detected repeated shell or boot-window instability and automatically switched Tier 6 guards to Learning Mode.") +
                     " Core DNS, WFP Firewall, Hosts, Browser Hardening, Cooldowns, and Anti-Tamper remain 100% ENFORCED.";
             }
             AppLockerHealthText = !status.AppLockerSupported
@@ -2158,7 +2158,7 @@ public sealed partial class MainViewModel : ObservableObject
                     : "Standby (starts when Settings Guard, Keywords, or Remote Lists are enabled)");
 
             ServiceStatusSummary =
-                $"CoreGuard v{status.Version} | DNS: {DnsStatusText} | WFP: {WfpStatusText} | ETW: {(status.EtwProcessMonitorActive ? "On" : "Poll")} | Pending: {status.PendingChangeCount}";
+                $"CoreVeto v{status.Version} | DNS: {DnsStatusText} | WFP: {WfpStatusText} | ETW: {(status.EtwProcessMonitorActive ? "On" : "Poll")} | Pending: {status.PendingChangeCount}";
 
             ApplyUpdateStatusSnapshot(
                 status.Version,
@@ -3004,13 +3004,13 @@ public sealed partial class MainViewModel : ObservableObject
     private async Task ApplyRecommendedStarterSetupAsync(CancellationToken cancellationToken)
     {
         const string summary =
-            "This applies CoreGuard's safe Recommended Starter Setup:\n\n" +
+            "This applies CoreVeto's safe Recommended Starter Setup:\n\n" +
             "WILL ENABLE:\n" +
             "• Family-safe encrypted DNS (CleanBrowsing Family + SafeSearch + Auto-Bind DNS)\n" +
             "• Community blocklists & keyword filter feeds\n" +
             "• Browser Hardening (Block Incognito/InPrivate, disable DevTools & internal browser pages, lock SafeSearch URLs, force uBlock Origin Lite)\n" +
             "• Hosts file & browser policy file locking\n" +
-            "• Safe Mode survival, online clock tamper sync & CoreGuard service protection\n\n" +
+            "• Safe Mode survival, online clock tamper sync & CoreVeto service protection\n\n" +
             "KEPT OFF FOR SAFETY:\n" +
             "• Internet Blackout & Allowlist-Only Firewall\n" +
             "• Block Unsigned/Tampered Apps & OS Lockouts (Task Manager, Regedit, CMD)\n\n" +
@@ -3201,7 +3201,7 @@ public sealed partial class MainViewModel : ObservableObject
     {
         if (string.IsNullOrWhiteSpace(BackupPreviewJson))
         {
-            SetFeedback("Paste a CoreGuard JSON backup payload before importing.", "Warning");
+            SetFeedback("Paste a CoreVeto JSON backup payload before importing.", "Warning");
             return;
         }
 
@@ -3238,7 +3238,7 @@ public sealed partial class MainViewModel : ObservableObject
                 return JsonSerializer.Serialize(envelope, PolicyEngineJson.Options);
             });
             RecoveryCardPayloadText = encoded;
-            SetFeedback("Generated AES-256-GCM encrypted Profile Recovery Card (compatible with CoreGuard macOS).", "Success");
+            SetFeedback("Generated AES-256-GCM encrypted Profile Recovery Card (compatible with CoreVeto macOS).", "Success");
         }
         catch (Exception ex)
         {
@@ -4130,7 +4130,7 @@ public sealed partial class MainViewModel : ObservableObject
     {
         if (!Confirm(
             "Approve Baseline & Switch to Enforce",
-            "CoreGuard will trust the selected machine baseline apps and switch Smart Quarantine & Block Unsigned (Tier 1) to Enforce mode.\n\nAny future unapproved or unsigned high-risk app will be blocked and routed to the App Inbox. Continue?"))
+            "CoreVeto will trust the selected machine baseline apps and switch Smart Quarantine & Block Unsigned (Tier 1) to Enforce mode.\n\nAny future unapproved or unsigned high-risk app will be blocked and routed to the App Inbox. Continue?"))
         {
             return;
         }
@@ -4451,7 +4451,7 @@ public sealed partial class MainViewModel : ObservableObject
         if (IsBusy) return false;
         if (ServiceDaclHardeningEnabled &&
             !_localPolicy.Configuration.Shields.ServiceDaclHardeningEnabled &&
-            !Confirm("Confirm CoreGuard Service Protection", "Locking CoreGuardService permissions stops even administrators from stopping CoreGuardService or altering its Windows service registry keys until unlocked after cooldown. Continue?"))
+            !Confirm("Confirm CoreVeto Service Protection", "Locking CoreGuardService permissions stops even administrators from stopping CoreGuardService or altering its Windows service registry keys until unlocked after cooldown. Continue?"))
         {
             return false;
         }
@@ -4889,10 +4889,10 @@ public sealed partial class MainViewModel : ObservableObject
                     string.Equals(actualHex, manifest.AppBinarySha256, StringComparison.OrdinalIgnoreCase) ? "CoreGuard.App" :
                     string.Equals(actualHex, manifest.ServiceBinarySha256, StringComparison.OrdinalIgnoreCase) ? "CoreGuard.Service" :
                     string.Equals(actualHex, manifest.AgentBinarySha256, StringComparison.OrdinalIgnoreCase) ? "CoreGuard.Agent" :
-                    !string.IsNullOrWhiteSpace(matchedInstallerRuntime) ? $"CoreGuard Setup Installer ({matchedInstallerRuntime})" :
+                    !string.IsNullOrWhiteSpace(matchedInstallerRuntime) ? $"CoreVeto Setup Installer ({matchedInstallerRuntime})" :
                     !string.IsNullOrWhiteSpace(manifest.InstallerSha256) &&
-                    string.Equals(actualHex, manifest.InstallerSha256, StringComparison.OrdinalIgnoreCase) ? "CoreGuard Setup Installer" :
-                    !string.IsNullOrWhiteSpace(matchedZipRuntime) ? $"CoreGuard Portable Package ({matchedZipRuntime})" :
+                    string.Equals(actualHex, manifest.InstallerSha256, StringComparison.OrdinalIgnoreCase) ? "CoreVeto Setup Installer" :
+                    !string.IsNullOrWhiteSpace(matchedZipRuntime) ? $"CoreVeto Portable Package ({matchedZipRuntime})" :
                     null;
 
                 if (matchedRole is not null)
@@ -4949,7 +4949,7 @@ public sealed partial class MainViewModel : ObservableObject
 
         if (IsUpdateAvailable)
         {
-            UpdateBannerTitle = $"Update Available: CoreGuard v{latestVersion} (Ed25519 Verified)";
+            UpdateBannerTitle = $"Update Available: CoreVeto v{latestVersion} (Ed25519 Verified)";
             UpdateBannerSubtitle = $"You are running v{currentVersion}. Installing applies v{latestVersion} via CoreGuardService while keeping anti-tamper protections active.";
         }
         else
@@ -5030,9 +5030,9 @@ public sealed partial class MainViewModel : ObservableObject
         if (IsBusy || IsUpdateBusy) return;
         var targetLabel = string.IsNullOrWhiteSpace(AvailableUpdateVersion)
             ? "the latest verified release"
-            : $"CoreGuard v{AvailableUpdateVersion}";
+            : $"CoreVeto v{AvailableUpdateVersion}";
         if (!Confirm(
-                "Install Verified CoreGuard Update",
+                "Install Verified CoreVeto Update",
                 $"Download, Ed25519-verify, and install {targetLabel}?\n\nCoreGuard.Service and CoreGuard.App will restart briefly (~5 seconds). Anti-tamper locks remain enabled the entire time."))
         {
             return;
@@ -5086,7 +5086,7 @@ public sealed partial class MainViewModel : ObservableObject
         if (string.IsNullOrWhiteSpace(envPath) || !File.Exists(envPath) ||
             string.IsNullOrWhiteSpace(pkgPath) || !File.Exists(pkgPath))
         {
-            SetFeedback("Select both an existing ReleaseSignature.json and a CoreGuard .zip package above.", "Warning");
+            SetFeedback("Select both an existing ReleaseSignature.json and a CoreVeto .zip package above.", "Warning");
             return;
         }
 
@@ -5098,7 +5098,7 @@ public sealed partial class MainViewModel : ObservableObject
 
         if (!Confirm(
                 "Install Offline Verified Update",
-                $"Verify and apply '{Path.GetFileName(pkgPath)}' using CoreGuard's pinned Ed25519 release key?\n\nCoreGuard.Service and CoreGuard.App will restart briefly while anti-tamper protections stay active."))
+                $"Verify and apply '{Path.GetFileName(pkgPath)}' using CoreVeto's pinned Ed25519 release key?\n\nCoreGuard.Service and CoreGuard.App will restart briefly while anti-tamper protections stay active."))
         {
             return;
         }
@@ -5684,7 +5684,7 @@ public sealed partial class MainViewModel : ObservableObject
             if (breaker.IsTripped)
             {
                 BootCircuitBreakerBannerDetail =
-                    (breaker.TripReason ?? "CoreGuard detected repeated shell or boot-window instability and demoted Tier 6 app guards to Learning Mode.") +
+                    (breaker.TripReason ?? "CoreVeto detected repeated shell or boot-window instability and demoted Tier 6 app guards to Learning Mode.") +
                     " Core DNS, WFP Firewall, Hosts, Browser Hardening, Cooldowns, and Anti-Tamper remain 100% ENFORCED.";
                 BootCircuitBreakerOffendersText = breaker.OffendingProcesses.Count > 0
                     ? $"Triggering process(es): {string.Join(", ", breaker.OffendingProcesses)}"

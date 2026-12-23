@@ -621,7 +621,7 @@ public sealed class CoreGuardEnforcementWorker(
             DisplayName = meta.DisplayName,
             MatchedRule = ProcessRuleId.Tier6OfflineSandbox,
             RuleBadge = "Blocked from internet",
-            RuleExplanation = $"Running offline in CoreGuard WFP Sandbox — blocked attempt to contact {destLabel}.",
+            RuleExplanation = $"Running offline in CoreVeto WFP Sandbox — blocked attempt to contact {destLabel}.",
             WasDryRunAudit = false,
             IsReversibleViaAllow = true,
             SampleExecutablePath = meta.ExecutablePath,
@@ -827,7 +827,7 @@ public sealed class CoreGuardEnforcementWorker(
                     DateTimeOffset.Now,
                     BlockedEventKind.DnsBlocked,
                     domain.Length > 256 ? domain[..256] : domain.Trim(),
-                    string.IsNullOrWhiteSpace(reason) ? "Blocked by CoreGuard local DNS filter" : (reason.Length > 512 ? reason[..512] : reason));
+                    string.IsNullOrWhiteSpace(reason) ? "Blocked by CoreVeto local DNS filter" : (reason.Length > 512 ? reason[..512] : reason));
                 await stateStore.RecordBlockedEventAsync(record, CancellationToken.None);
             }
             catch (Exception ex)

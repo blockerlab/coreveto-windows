@@ -60,12 +60,12 @@ public partial class BlockToastWindow : Window
         var isOfflineBlock = ev.Kind == BlockedEventKind.AppNetworkBlocked;
 
         AccentBar.Background = isOfflineBlock ? OfflineAccentBrush : BlockAccentBrush;
-        HeaderTitleText.Text = isOfflineBlock ? "Kept Offline by CoreGuard" : "CoreGuard Blocked";
+        HeaderTitleText.Text = isOfflineBlock ? "Kept Offline by CoreVeto" : "CoreVeto Blocked";
 
         if (isOfflineBlock)
         {
             var appTarget = string.IsNullOrWhiteSpace(ev.Target) ? "This app" : ev.Target.Trim();
-            PrimaryText.Text = $"{appTarget} was kept offline by CoreGuard";
+            PrimaryText.Text = $"{appTarget} was kept offline by CoreVeto";
 
             var detail = string.IsNullOrWhiteSpace(ev.Reason)
                 ? "Blocked external network connection — app is still running locally."
@@ -102,7 +102,7 @@ public partial class BlockToastWindow : Window
 
             if (mode == BlockNotificationMode.Detailed)
             {
-                var reason = string.IsNullOrWhiteSpace(ev.Reason) ? "Matched active CoreGuard policy." : ev.Reason.Trim();
+                var reason = string.IsNullOrWhiteSpace(ev.Reason) ? "Matched active CoreVeto policy." : ev.Reason.Trim();
                 SecondaryText.Text = $"{reason} ({ev.Timestamp.ToLocalTime():HH:mm:ss})";
                 SecondaryText.Visibility = Visibility.Visible;
             }

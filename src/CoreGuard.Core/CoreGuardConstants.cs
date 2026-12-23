@@ -6,7 +6,7 @@ namespace CoreGuard.Core;
 public static class CoreGuardConstants
 {
     public const string ServiceName = "CoreGuardService";
-    public const string ServiceDisplayName = "CoreGuard Protection Service";
+    public const string ServiceDisplayName = "CoreVeto Protection Service";
     public const string IpcPipeName = "CoreGuard.IPC";
 
     /// <summary>

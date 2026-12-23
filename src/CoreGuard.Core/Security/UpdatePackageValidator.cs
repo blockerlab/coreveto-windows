@@ -34,6 +34,7 @@ public static class UpdatePackageValidator
     private static readonly HashSet<string> SkippedPortableHelperFiles = new(StringComparer.OrdinalIgnoreCase)
     {
         "Install-CoreGuard.cmd",
+        "Install-CoreVeto.cmd",
         "install-local-vm.ps1",
         "verify-vm.ps1",
         "audit-live-vm.ps1"
@@ -44,7 +45,7 @@ public static class UpdatePackageValidator
         Architecture.X64 => "win-x64",
         Architecture.Arm64 => "win-arm64",
         Architecture.X86 => "win-x86",
-        _ => throw new PlatformNotSupportedException($"Unsupported CPU architecture for CoreGuard updates: {arch}.")
+        _ => throw new PlatformNotSupportedException($"Unsupported CPU architecture for CoreVeto updates: {arch}.")
     };
 
     public static bool TryValidateGitLabAssetUrl(string? rawUrl, out Uri? uri)
@@ -65,6 +66,7 @@ public static class UpdatePackageValidator
 
         var path = parsed.AbsolutePath;
         if (!path.StartsWith("/blockerlab/coreguard-windows/", StringComparison.OrdinalIgnoreCase) &&
+            !path.StartsWith("/blockerlab/coreveto-windows/", StringComparison.OrdinalIgnoreCase) &&
             !path.StartsWith("/api/v4/projects/", StringComparison.OrdinalIgnoreCase))
         {
             return false;
@@ -136,6 +138,7 @@ public static class UpdatePackageValidator
             }
 
             var expectedZipName = $"CoreGuard-Windows-{runtimeId}-{version}.zip";
+            var expectedVetoZipName = $"CoreVeto-Windows-{runtimeId}-{version}.zip";
             string? sigUrl = null;
             string? zipUrl = null;
 
@@ -167,7 +170,8 @@ public static class UpdatePackageValidator
                 {
                     sigUrl = validSig!.AbsoluteUri;
                 }
-                else if (string.Equals(name, expectedZipName, StringComparison.OrdinalIgnoreCase) &&
+                else if ((string.Equals(name, expectedZipName, StringComparison.OrdinalIgnoreCase) ||
+                          string.Equals(name, expectedVetoZipName, StringComparison.OrdinalIgnoreCase)) &&
                          TryValidateGitLabAssetUrl(candidateUrl, out var validZip))
                 {
                     zipUrl = validZip!.AbsoluteUri;
@@ -292,7 +296,7 @@ public static class UpdatePackageValidator
             {
                 throw new ReleaseVerificationException(
                     ReleaseVerificationErrorKind.MalformedEnvelope,
-                    $"Update archive contains unexpected non-CoreGuard entry '{entry.FullName}'.");
+                    $"Update archive contains unexpected non-CoreVeto entry '{entry.FullName}'.");
             }
 
             var relativeNative = Path.Combine(segments);
@@ -341,7 +345,7 @@ public static class UpdatePackageValidator
         {
             throw new ReleaseVerificationException(
                 ReleaseVerificationErrorKind.MalformedEnvelope,
-                "Extracted update archive is missing one or more required CoreGuard executables.");
+                "Extracted update archive is missing one or more required CoreVeto executables.");
         }
 
         if (manifest.BinariesByRuntime is not null &&

@@ -22,7 +22,7 @@
                            FontSize="18"
                            FontWeight="SemiBold"
                            Foreground="{StaticResource CoreGuardTextPrimary}" />
-                <TextBlock Text="Configure CoreGuard's 4 core protection pillars in one step. High-risk lockouts (Task Manager, CMD, Internet Blackout) remain opt-in."
+                <TextBlock Text="Configure CoreVeto's 4 core protection pillars in one step. High-risk lockouts (Task Manager, CMD, Internet Blackout) remain opt-in."
                            Foreground="{StaticResource CoreGuardTextSecondary}"
                            FontSize="12"
                            TextWrapping="Wrap"
@@ -49,10 +49,10 @@
                             <ComboBoxItem Content="Strict (1h Standard / 24h Critical)" Tag="StrictLockdown" />
                         </ComboBox>
 
-                        <CheckBox x:Name="SafeModeClockCheckBox" Content="Keep CoreGuard Active in Safe Mode + Time Tamper Sync" IsChecked="True" FontWeight="SemiBold" />
+                        <CheckBox x:Name="SafeModeClockCheckBox" Content="Keep CoreVeto Active in Safe Mode + Time Tamper Sync" IsChecked="True" FontWeight="SemiBold" />
                         <TextBlock Text="Survives Windows Safe Mode restarts and verifies true time via HTTPS &amp; SNTP consensus." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
 
-                        <CheckBox x:Name="ServiceLockCheckBox" Content="Protect CoreGuard Service Permissions (Recommended)" IsChecked="True" FontWeight="SemiBold" />
+                        <CheckBox x:Name="ServiceLockCheckBox" Content="Protect CoreVeto Service Permissions (Recommended)" IsChecked="True" FontWeight="SemiBold" />
                         <TextBlock Text="Prevents admins from stopping CoreGuard.Service; still respects Cooldown / Passcode." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
 
                         <CheckBox x:Name="OsTamperLocksCheckBox" Content="Also Lock Task Manager, Registry Editor &amp; Run Dialog while Locked (Optional)" IsChecked="False" FontWeight="SemiBold" />
@@ -70,7 +70,7 @@
                                    Margin="0,0,0,8" />
 
                         <CheckBox x:Name="DnsCheckBox" Content="Enable Filtering DNS (CleanBrowsing Family + SafeSearch + WFP Leak Lock)" IsChecked="True" FontWeight="SemiBold" />
-                        <TextBlock Text="Routes local DNS through CoreGuard's filtering DoH resolver with interface binding and DoQ/DoT blocks." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
+                        <TextBlock Text="Routes local DNS through CoreVeto's filtering DoH resolver with interface binding and DoQ/DoT blocks." Style="{StaticResource CoreGuardCheckboxHintStyle}" />
 
                         <CheckBox x:Name="RemoteListsCheckBox" Content="Enable Community Blocklists &amp; Keyword Filter (Auto-Sync + HaGeZi DoH IPs)" IsChecked="True" FontWeight="SemiBold" />
                         <TextBlock Text="Syncs adult, malware, tracker, proxy, and keyword feeds automatically with ETag &amp; 429 backoff." Style="{StaticResource CoreGuardCheckboxHintStyle}" />

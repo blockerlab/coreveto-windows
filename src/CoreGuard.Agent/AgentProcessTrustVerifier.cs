@@ -34,7 +34,8 @@ internal sealed class AgentProcessTrustVerifier
 
     private static readonly HashSet<string> ElementGuardCoreGuardTokens = new(StringComparer.OrdinalIgnoreCase)
     {
-        "coreguard", "coreguardapp", "coreguardservice", "coreguardagent"
+        "coreguard", "coreguardapp", "coreguardservice", "coreguardagent",
+        "coreveto", "corevetoapp", "corevetoservice", "corevetoagent"
     };
 
     private static readonly Guid WintrustActionGenericVerifyV2 = new("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
@@ -262,7 +263,8 @@ internal sealed class AgentProcessTrustVerifier
 
         var programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
         if (!string.IsNullOrWhiteSpace(programFiles) &&
-            canon.StartsWith(programFiles.TrimEnd('\\') + @"\CoreGuard\", StringComparison.OrdinalIgnoreCase))
+            (canon.StartsWith(programFiles.TrimEnd('\\') + @"\CoreGuard\", StringComparison.OrdinalIgnoreCase) ||
+             canon.StartsWith(programFiles.TrimEnd('\\') + @"\CoreVeto\", StringComparison.OrdinalIgnoreCase)))
         {
             installRootMatched = true;
         }

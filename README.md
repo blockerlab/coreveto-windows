@@ -1,15 +1,18 @@
-# CoreGuard for Windows
+# CoreVeto for Windows *(formerly CoreGuard for Windows)*
 
 **Local-first, zero-telemetry self-control, DNS-over-HTTPS firewall, browser hardening, and tamper-resistant commitment locker for Windows 10 & Windows 11.**
 
-CoreGuard for Windows runs as a native Windows system service (`LocalSystem` in Session 0) paired with a Fluent Design desktop dashboard and Session 1 UI Guard—giving you strong, bypass-resistant filtering and cooldown-gated locks with **zero cloud accounts, zero subscriptions, and zero telemetry**.
+CoreVeto for Windows runs as a native Windows system service (`LocalSystem` in Session 0, service name `CoreGuardService` for seamless upgrades) paired with a Fluent Design desktop dashboard and Session 1 UI Guard—giving you strong, bypass-resistant filtering and cooldown-gated locks with **zero cloud accounts, zero subscriptions, and zero telemetry**.
 
-Part of the open-source **CoreDPC / CoreGuard** ecosystem alongside [CoreDPC for Android](https://gitlab.com/blockerlab/coredpc) and [CoreGuard for macOS](https://gitlab.com/blockerlab/coreguard-mac), licensed under the **Apache License 2.0**.
+Part of the open-source **Blocker Lab** ecosystem alongside [CoreDPC for Android](https://gitlab.com/blockerlab/coredpc), [CoreVeto for macOS](https://gitlab.com/blockerlab/coreguard-mac), and the official **CoreVeto** browser extension ([Edge Add-ons](https://blockerlab.com/windows/coreveto/), [Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/coreveto/), Chrome Web Store), licensed under the **Apache License 2.0**.
+
+Docs: [blockerlab.com/windows/coreveto](https://blockerlab.com/windows/coreveto/) · Privacy Policy: [blockerlab.com/privacy](https://blockerlab.com/privacy/) · Support: `support@blockerlab.com`
 
 ## Download & Install
 
 - **Official Releases (`win-x64`, `win-arm64`, `win-x86`):** [GitLab Releases](https://gitlab.com/blockerlab/coreguard-windows/-/releases)
-- Download the self-contained `.zip` package for your Windows architecture, extract it, and double-click **`Install-CoreGuard.cmd`** (or run `install-local-vm.ps1` as Administrator). No separate `.NET` runtime installation is required.
+- Run the `.exe` installer as Administrator (or download the self-contained `.zip` package for your Windows architecture, extract it, and double-click **`Install-CoreGuard.cmd`** / run `install-local-vm.ps1` as Administrator). No separate `.NET` runtime installation is required.
+- Upgrading from CoreGuard? Stage 1 keeps the existing `CoreGuardService`, `C:\Program Files\CoreGuard`, `C:\ProgramData\CoreGuard`, and installer `AppId` intact so all rules, locks, and cooldown timers carry over automatically.
 
 ---
 

@@ -41,7 +41,7 @@
                             Padding="4,0"
                             Cursor="Hand" />
                     <TextBlock x:Name="HeaderTitleText"
-                               Text="CoreGuard Blocked"
+                               Text="CoreVeto Blocked"
                                Foreground="#F8FAFC"
                                FontWeight="SemiBold"
                                FontSize="13" />

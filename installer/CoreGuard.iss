@@ -5,7 +5,7 @@
 ;   ISCC.exe /DMyAppVersion=1.4.2 /DMyAppRid=win-x86 installer\CoreGuard.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.4.2"
+  #define MyAppVersion "1.5.0"
 #endif
 
 #ifndef MyAppRid
@@ -22,8 +22,8 @@
   #endif
 #endif
 
-#define MyAppName "CoreGuard"
-#define MyAppPublisher "BlockerLab"
+#define MyAppName "CoreVeto"
+#define MyAppPublisher "Blocker Lab"
 #define MyAppURL "https://gitlab.com/blockerlab/coreguard-windows"
 #define MyAppExeName "CoreGuard.App.exe"
 #define MyServiceName "CoreGuardService"
@@ -35,7 +35,7 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
-DefaultDirName={autopf}\{#MyAppName}
+DefaultDirName={autopf}\CoreGuard
 DefaultGroupName={#MyAppName}
 PrivilegesRequired=admin
 ; Minimum OS: Windows 10 1607 / LTSC 2016 / Server 2016 (build 14393, .NET 10 floor)
@@ -65,9 +65,9 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\App\{#MyAppExeName}"; Icon
 
 [Run]
 ; Install/update CoreGuard LocalSystem service with automatic crash recovery (1s / 1s / 5s)
-Filename: "{sys}\sc.exe"; Parameters: "create {#MyServiceName} binPath= ""\""{app}\Service\CoreGuard.Service.exe\"""" start= auto DisplayName= ""CoreGuard Protection Service"""; Flags: runhidden waituntilterminated
-Filename: "{sys}\sc.exe"; Parameters: "config {#MyServiceName} binPath= ""\""{app}\Service\CoreGuard.Service.exe\"""" start= auto"; Flags: runhidden waituntilterminated
-Filename: "{sys}\sc.exe"; Parameters: "description {#MyServiceName} ""CoreGuard kernel-level WFP firewall, DNS, browser policy, and cooldown enforcement service."""; Flags: runhidden waituntilterminated
+Filename: "{sys}\sc.exe"; Parameters: "create {#MyServiceName} binPath= ""\""{app}\Service\CoreGuard.Service.exe\"""" start= auto DisplayName= ""CoreVeto Protection Service"""; Flags: runhidden waituntilterminated
+Filename: "{sys}\sc.exe"; Parameters: "config {#MyServiceName} binPath= ""\""{app}\Service\CoreGuard.Service.exe\"""" start= auto DisplayName= ""CoreVeto Protection Service"""; Flags: runhidden waituntilterminated
+Filename: "{sys}\sc.exe"; Parameters: "description {#MyServiceName} ""CoreVeto kernel-level WFP firewall, DNS, browser policy, and cooldown enforcement service."""; Flags: runhidden waituntilterminated
 Filename: "{sys}\sc.exe"; Parameters: "failure {#MyServiceName} reset= 86400 actions= restart/1000/restart/1000/restart/5000"; Flags: runhidden waituntilterminated
 Filename: "{sys}\sc.exe"; Parameters: "start {#MyServiceName}"; Flags: runhidden waituntilterminated
 Filename: "{app}\Service\CoreGuard.Service.exe"; Parameters: "--ensure-running"; Flags: runhidden waituntilterminated
@@ -75,7 +75,7 @@ Filename: "{app}\Service\CoreGuard.Service.exe"; Parameters: "--ensure-running";
 ; Register SYSTEM recovery watchdog Scheduled Task ensuring CoreGuardService stays running every 5 minutes
 Filename: "{sys}\schtasks.exe"; Parameters: "/Create /F /RU SYSTEM /SC MINUTE /MO 5 /TN ""{#MyWatchdogTaskName}"" /TR ""\""{app}\Service\CoreGuard.Service.exe\"" --ensure-running"""; Flags: runhidden waituntilterminated
 
-Filename: "{app}\App\{#MyAppExeName}"; Description: "Launch CoreGuard"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\App\{#MyAppExeName}"; Description: "Launch CoreVeto"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 ; Service DACL & Admin Demotion automatically restore once CoreGuard authorizes uninstall via cooldown or passcode.
@@ -160,7 +160,7 @@ begin
   // Prevent running 32-bit CoreGuardService under WoW64 on 64-bit Windows (where HKLM/System32 redirection breaks enforcement).
   if IsWin64 then
   begin
-    MsgBox('This 32-bit (win-x86) installer is for native 32-bit Windows 10 only. Please install the native 64-bit (win-x64 or win-arm64) CoreGuard setup on 64-bit Windows.', mbCriticalError, MB_OK);
+    MsgBox('This 32-bit (win-x86) installer is for native 32-bit Windows 10 only. Please install the native 64-bit (win-x64 or win-arm64) CoreVeto setup on 64-bit Windows.', mbCriticalError, MB_OK);
     Result := False;
     exit;
   end;
@@ -176,8 +176,8 @@ begin
   begin
     if not IsUninstallAuthorized() then
     begin
-      MsgBox('CoreGuard Anti-Tamper Protection is currently locked.' + #13#10 + #13#10 +
-        'To uninstall cleanly, open CoreGuard -> Cooldown & Anti-Tampering -> Request Uninstall (or authorize via your Emergency Override Passcode) and wait for authorization before running Uninstall.',
+      MsgBox('CoreVeto Anti-Tamper Protection is currently locked.' + #13#10 + #13#10 +
+        'To uninstall cleanly, open CoreVeto -> Cooldown & Anti-Tampering -> Request Uninstall (or authorize via your Emergency Override Passcode) and wait for authorization before running Uninstall.',
         mbCriticalError, MB_OK);
       Result := False;
     end;
@@ -201,7 +201,7 @@ begin
     begin
       if NewVer < InstalledVer then
       begin
-        Result := 'Installing an older CoreGuard version (' + '{#MyAppVersion}' + ' < ' + InstalledVerStr + ') is blocked while anti-tamper protection is active.';
+        Result := 'Installing an older CoreVeto version (' + '{#MyAppVersion}' + ' < ' + InstalledVerStr + ') is blocked while anti-tamper protection is active.';
         exit;
       end;
     end;
@@ -231,7 +231,7 @@ begin
   begin
     Exec(ExpandConstant('{sys}\sc.exe'), 'failure {#MyServiceName} reset= 86400 actions= restart/1000/restart/1000/restart/5000', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec(ExpandConstant('{sys}\schtasks.exe'), '/Change /TN "{#MyWatchdogTaskName}" /ENABLE', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Result := 'CoreGuardService is protected by anti-tamper lock. To upgrade cleanly without disabling protection, open CoreGuard -> Recovery & Backups (or Dashboard) -> Check for Updates -> Install Verified Update. (Or unlock "Protect CoreGuard Service Permissions" under Settings & System Locks before running Setup.)';
+    Result := 'CoreGuardService is protected by anti-tamper lock. To upgrade cleanly without disabling protection, open CoreVeto -> Recovery & Backups (or Dashboard) -> Check for Updates -> Install Verified Update. (Or unlock "Protect CoreVeto Service Permissions" under Settings & System Locks before running Setup.)';
     exit;
   end;
 end;

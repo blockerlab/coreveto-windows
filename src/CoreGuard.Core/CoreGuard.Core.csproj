@@ -3,7 +3,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <RootNamespace>CoreGuard.Core</RootNamespace>
     <AssemblyName>CoreGuard.Core</AssemblyName>
-    <Description>CoreGuard for Windows shared policy engine, cryptographic verification, and IPC library.</Description>
+    <Description>CoreVeto for Windows shared policy engine, cryptographic verification, and IPC library.</Description>
   </PropertyGroup>
 
   <ItemGroup>

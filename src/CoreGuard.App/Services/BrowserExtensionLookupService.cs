@@ -31,7 +31,7 @@ public static partial class BrowserExtensionLookupService
 
     static BrowserExtensionLookupService()
     {
-        Http.DefaultRequestHeaders.UserAgent.ParseAdd("CoreGuard-Windows/1.0");
+        Http.DefaultRequestHeaders.UserAgent.ParseAdd("CoreVeto-Windows/1.0");
     }
 
     public static async Task<ResolvedExtensionInfo?> ResolveAsync(string rawInput, CancellationToken cancellationToken = default)

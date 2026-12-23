@@ -7,12 +7,12 @@
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
 
-    <Authors>CoreGuard Contributors</Authors>
-    <Company>BlockerLab</Company>
-    <Product>CoreGuard for Windows</Product>
-    <Copyright>Copyright (c) 2026 BlockerLab and CoreGuard Contributors</Copyright>
+    <Authors>Blocker Lab &amp; CoreVeto Contributors</Authors>
+    <Company>Blocker Lab</Company>
+    <Product>CoreVeto for Windows</Product>
+    <Copyright>Copyright (c) 2026 Blocker Lab and CoreVeto Contributors</Copyright>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <RepositoryUrl>https://gitlab.com/blockerlab/coreguard-windows</RepositoryUrl>
-    <Version>1.4.2</Version>
+    <Version>1.5.0</Version>
   </PropertyGroup>
 </Project>

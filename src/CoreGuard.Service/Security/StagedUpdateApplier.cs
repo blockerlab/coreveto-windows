@@ -756,7 +756,7 @@ public static class StagedUpdateApplier
         var scPath = Path.Combine(Environment.SystemDirectory, "sc.exe");
         var createExit = RunScCommand(
             scPath,
-            $"create {CoreGuardConstants.ServiceName} binPath= \"\\\"{exePath}\\\"\" start= auto DisplayName= \"CoreGuard Protection Service\"");
+            $"create {CoreGuardConstants.ServiceName} binPath= \"\\\"{exePath}\\\"\" start= auto DisplayName= \"CoreVeto Protection Service\"");
         RunScCommand(
             scPath,
             $"failure {CoreGuardConstants.ServiceName} reset= 86400 actions= restart/1000/restart/1000/restart/5000");
@@ -938,7 +938,7 @@ public static class StagedUpdateApplier
                 if (sub is not null)
                 {
                     sub.SetValue("DisplayVersion", newVersion, RegistryValueKind.String);
-                    sub.SetValue("DisplayName", $"CoreGuard version {newVersion}", RegistryValueKind.String);
+                    sub.SetValue("DisplayName", $"CoreVeto version {newVersion}", RegistryValueKind.String);
                     log($"Updated Inno uninstall DisplayVersion to {newVersion} ({view}).");
                 }
             }

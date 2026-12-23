@@ -3,8 +3,8 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <RootNamespace>CoreGuard.Service</RootNamespace>
     <AssemblyName>CoreGuard.Service</AssemblyName>
-    <AssemblyTitle>CoreGuard Protection Service</AssemblyTitle>
-    <Description>CoreGuard for Windows local system WFP firewall, DNS, browser policy, and anti-tamper service.</Description>
+    <AssemblyTitle>CoreVeto Protection Service</AssemblyTitle>
+    <Description>CoreVeto for Windows local system WFP firewall, DNS, browser policy, and anti-tamper service.</Description>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <SupportedOSPlatformVersion>7.0</SupportedOSPlatformVersion>
     <ApplicationIcon>..\CoreGuard.App\Assets\CoreGuard.ico</ApplicationIcon>

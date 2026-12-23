@@ -3294,7 +3294,7 @@ public sealed class PolicyEngine
 
         return QueuePending(
             "system.uninstall",
-            "Authorize CoreGuard Uninstall",
+            "Authorize CoreVeto Uninstall",
             PolicyChangeSeverity.Critical,
             "{}",
             now);

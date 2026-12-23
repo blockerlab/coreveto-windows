@@ -1,7 +1,7 @@
 <Window x:Class="CoreGuard.App.TrayFlyoutWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="CoreGuard Quick Status"
+        Title="CoreVeto Quick Status"
         Width="352"
         SizeToContent="Height"
         WindowStyle="None"
@@ -41,7 +41,7 @@
 
                 <StackPanel Grid.Column="1">
                     <TextBlock x:Name="HeadlineText"
-                               Text="CoreGuard"
+                               Text="CoreVeto"
                                FontSize="14"
                                FontWeight="SemiBold"
                                Foreground="#F8FAFC"
@@ -204,7 +204,7 @@
                         Cursor="Hand"
                         Click="OnInstallWindowClick" />
 
-                <Button Content="Open CoreGuard Dashboard"
+                <Button Content="Open CoreVeto Dashboard"
                         Margin="0,0,0,6"
                         Padding="10,8"
                         FontSize="12.5"

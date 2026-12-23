@@ -1059,7 +1059,10 @@ public sealed record ResourceProtectionPolicy
             driveSuffix.Equals(@":\Users", StringComparison.OrdinalIgnoreCase) ||
             driveSuffix.StartsWith(@":\Program Files\CoreGuard", StringComparison.OrdinalIgnoreCase) ||
             driveSuffix.StartsWith(@":\Program Files (x86)\CoreGuard", StringComparison.OrdinalIgnoreCase) ||
-            driveSuffix.StartsWith(@":\ProgramData\CoreGuard", StringComparison.OrdinalIgnoreCase))
+            driveSuffix.StartsWith(@":\ProgramData\CoreGuard", StringComparison.OrdinalIgnoreCase) ||
+            driveSuffix.StartsWith(@":\Program Files\CoreVeto", StringComparison.OrdinalIgnoreCase) ||
+            driveSuffix.StartsWith(@":\Program Files (x86)\CoreVeto", StringComparison.OrdinalIgnoreCase) ||
+            driveSuffix.StartsWith(@":\ProgramData\CoreVeto", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
@@ -1072,9 +1075,9 @@ public sealed record ResourceProtectionPolicy
             var progDataDir = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData).TrimEnd('\\');
 
             if ((!string.IsNullOrEmpty(winDir) && (canonical.Equals(winDir, StringComparison.OrdinalIgnoreCase) || canonical.StartsWith(winDir + @"\", StringComparison.OrdinalIgnoreCase))) ||
-                (!string.IsNullOrEmpty(pfDir) && (canonical.Equals(pfDir, StringComparison.OrdinalIgnoreCase) || canonical.StartsWith(pfDir + @"\CoreGuard", StringComparison.OrdinalIgnoreCase))) ||
-                (!string.IsNullOrEmpty(pf86Dir) && (canonical.Equals(pf86Dir, StringComparison.OrdinalIgnoreCase) || canonical.StartsWith(pf86Dir + @"\CoreGuard", StringComparison.OrdinalIgnoreCase))) ||
-                (!string.IsNullOrEmpty(progDataDir) && (canonical.Equals(progDataDir, StringComparison.OrdinalIgnoreCase) || canonical.StartsWith(progDataDir + @"\CoreGuard", StringComparison.OrdinalIgnoreCase))))
+                (!string.IsNullOrEmpty(pfDir) && (canonical.Equals(pfDir, StringComparison.OrdinalIgnoreCase) || canonical.StartsWith(pfDir + @"\CoreGuard", StringComparison.OrdinalIgnoreCase) || canonical.StartsWith(pfDir + @"\CoreVeto", StringComparison.OrdinalIgnoreCase))) ||
+                (!string.IsNullOrEmpty(pf86Dir) && (canonical.Equals(pf86Dir, StringComparison.OrdinalIgnoreCase) || canonical.StartsWith(pf86Dir + @"\CoreGuard", StringComparison.OrdinalIgnoreCase) || canonical.StartsWith(pf86Dir + @"\CoreVeto", StringComparison.OrdinalIgnoreCase))) ||
+                (!string.IsNullOrEmpty(progDataDir) && (canonical.Equals(progDataDir, StringComparison.OrdinalIgnoreCase) || canonical.StartsWith(progDataDir + @"\CoreGuard", StringComparison.OrdinalIgnoreCase) || canonical.StartsWith(progDataDir + @"\CoreVeto", StringComparison.OrdinalIgnoreCase))))
             {
                 return false;
             }
@@ -1097,6 +1100,7 @@ public sealed record PolicyConfiguration
     private static readonly HashSet<string> CoreProtectedSystemAndSelfTokens = new(StringComparer.OrdinalIgnoreCase)
     {
         "coreguard", "coreguardapp", "coreguardservice", "coreguardagent",
+        "coreveto", "corevetoapp", "corevetoservice", "corevetoagent",
         "explorer", "csrss", "smss", "wininit", "winlogon", "services", "lsass", "lsaiso",
         "svchost", "dwm", "conhost", "sihost", "ctfmon", "fontdrvhost", "runtimebroker",
         "searchhost", "searchindexer", "startmenuexperiencehost", "shellexperiencehost", "shellhost",

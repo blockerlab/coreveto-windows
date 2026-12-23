@@ -62,7 +62,7 @@ public sealed class VerifiedUpdateManager : IDisposable
             // Applies through response headers; body streaming uses per-read inactivity timeouts.
             Timeout = HeaderResponseTimeout
         };
-        _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("CoreGuard-Windows", _currentVersion));
+        _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("CoreVeto-Windows", _currentVersion));
 
         _cacheFilePath = Path.Combine(StagedUpdateApplier.GetUpdatesRootPath(), "update-check-cache.json");
         _cacheState = HttpRateLimitBackoff.TryLoadJson<ReleaseCheckCacheState>(_cacheFilePath) ?? new ReleaseCheckCacheState();
@@ -357,7 +357,7 @@ public sealed class VerifiedUpdateManager : IDisposable
             {
                 IsBusy = true,
                 State = "Downloading",
-                StatusMessage = $"Downloading verified CoreGuard v{manifest.Version} ({_runtimeId})...",
+                StatusMessage = $"Downloading verified CoreVeto v{manifest.Version} ({_runtimeId})...",
                 ProgressPercent = 0,
                 DownloadedBytes = 0,
                 TotalBytes = null
@@ -453,7 +453,7 @@ public sealed class VerifiedUpdateManager : IDisposable
     {
         if (string.IsNullOrWhiteSpace(envelopePath) || string.IsNullOrWhiteSpace(zipPath))
         {
-            return (false, "Select both ReleaseSignature.json and a CoreGuard ZIP package first.");
+            return (false, "Select both ReleaseSignature.json and a CoreVeto ZIP package first.");
         }
 
         if (!File.Exists(envelopePath) || !File.Exists(zipPath))
@@ -565,7 +565,7 @@ public sealed class VerifiedUpdateManager : IDisposable
         var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to launch staged updater process.");
         proc.Dispose();
 
-        _logger.LogInformation("Launched SYSTEM staged updater for CoreGuard v{Version} -> {Target}.", newVersion, installRoot);
+        _logger.LogInformation("Launched SYSTEM staged updater for CoreVeto v{Version} -> {Target}.", newVersion, installRoot);
         return (true, $"Verified update v{newVersion} staged & started. CoreGuardService will restart automatically within a few seconds.");
     }
 
@@ -716,7 +716,7 @@ public sealed class VerifiedUpdateManager : IDisposable
                 LastCheckedUtc: checkedAt,
                 PublishedAtUtc: selection.PublishedAtUtc,
                 State: "UpToDate",
-                StatusMessage: $"Up to date: CoreGuard v{_currentVersion} is the latest verified release (Ed25519 OK)."), null);
+                StatusMessage: $"Up to date: CoreVeto v{_currentVersion} is the latest verified release (Ed25519 OK)."), null);
         }
 
         if (manifest.ZipSha256ByRuntime is null ||
@@ -737,7 +737,7 @@ public sealed class VerifiedUpdateManager : IDisposable
             LastCheckedUtc: checkedAt,
             PublishedAtUtc: selection.PublishedAtUtc,
             State: "UpdateAvailable",
-            StatusMessage: $"Update available: CoreGuard v{manifest.Version} (build #{manifest.BuildNumber}, Ed25519 verified). Click Install Verified Update when ready.");
+            StatusMessage: $"Update available: CoreVeto v{manifest.Version} (build #{manifest.BuildNumber}, Ed25519 verified). Click Install Verified Update when ready.");
 
         return (status, (selection, manifest, sigBytes));
     }
@@ -772,7 +772,7 @@ public sealed class VerifiedUpdateManager : IDisposable
         var installRoot = Directory.GetParent(baseDir)?.FullName;
         if (string.IsNullOrWhiteSpace(installRoot) || !Directory.Exists(installRoot))
         {
-            throw new InvalidOperationException("Cannot resolve CoreGuard installation root directory.");
+            throw new InvalidOperationException("Cannot resolve CoreVeto installation root directory.");
         }
 
         StagedUpdateApplier.EnsureNoReparsePoint(installRoot);
@@ -892,7 +892,7 @@ public sealed class VerifiedUpdateManager : IDisposable
                 {
                     IsBusy = true,
                     State = "Downloading",
-                    StatusMessage = $"Download stalled; retrying CoreGuard v{version} (attempt 2/2)..."
+                    StatusMessage = $"Download stalled; retrying CoreVeto v{version} (attempt 2/2)..."
                 };
 
                 await Task.Delay(TimeSpan.FromSeconds(2), ct);
@@ -952,8 +952,8 @@ public sealed class VerifiedUpdateManager : IDisposable
                     ? Math.Clamp((int)(downloadedBytes * 100L / expTotal), 0, 100)
                     : null;
                 var message = totalBytes is > 0 and var expectedTotal
-                    ? $"Downloading verified CoreGuard v{version} ({downloadedMb:F1} / {expectedTotal / (1024.0 * 1024.0):F1} MB · {progressPct}%)..."
-                    : $"Downloading verified CoreGuard v{version} ({downloadedMb:F1} MB)...";
+                    ? $"Downloading verified CoreVeto v{version} ({downloadedMb:F1} / {expectedTotal / (1024.0 * 1024.0):F1} MB · {progressPct}%)..."
+                    : $"Downloading verified CoreVeto v{version} ({downloadedMb:F1} MB)...";
 
                 _currentStatus = _currentStatus with
                 {

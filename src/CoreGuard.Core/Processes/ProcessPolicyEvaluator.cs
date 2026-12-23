@@ -969,7 +969,7 @@ public static class ProcessPolicyEvaluator
                 {
                     return new ProcessEnforcementDecision(
                         ShouldTerminate: false,
-                        Reason: $"Kept offline in CoreGuard WFP Sandbox ({proc.ProcessName}) — internet and LAN access blocked until allowed.",
+                        Reason: $"Kept offline in CoreVeto WFP Sandbox ({proc.ProcessName}) — internet and LAN access blocked until allowed.",
                         EventKind: BlockedEventKind.AppNetworkBlocked,
                         MatchedRule: ProcessRuleId.Tier6OfflineSandbox,
                         ShouldRecordInInbox: false,
@@ -1815,7 +1815,8 @@ public static class ProcessPolicyEvaluator
             return true;
         }
 
-        if (!procToken.StartsWith("coreguard", StringComparison.OrdinalIgnoreCase) ||
+        if ((!procToken.StartsWith("coreguard", StringComparison.OrdinalIgnoreCase) &&
+            !procToken.StartsWith("coreveto", StringComparison.OrdinalIgnoreCase)) ||
             string.IsNullOrWhiteSpace(proc.ExecutablePath) ||
             proc.PathResolutionFailed)
         {
@@ -1826,6 +1827,8 @@ public static class ProcessPolicyEvaluator
         var appDir = AppContext.BaseDirectory?.Trim().Replace('/', '\\').TrimEnd('\\');
         return IsDrivePrefix(norm, @":\Program Files\CoreGuard\") ||
                IsDrivePrefix(norm, @":\Program Files (x86)\CoreGuard\") ||
+               IsDrivePrefix(norm, @":\Program Files\CoreVeto\") ||
+               IsDrivePrefix(norm, @":\Program Files (x86)\CoreVeto\") ||
                (!string.IsNullOrEmpty(appDir) && norm.StartsWith(appDir + @"\", StringComparison.OrdinalIgnoreCase));
     }
 
@@ -2248,7 +2251,7 @@ public static class ProcessPolicyEvaluator
         }
 
         var lowerCmd = cmd.ToLowerInvariant();
-        if (lowerCmd.Contains("coreguard", StringComparison.Ordinal) &&
+        if ((lowerCmd.Contains("coreguard", StringComparison.Ordinal) || lowerCmd.Contains("coreveto", StringComparison.Ordinal)) &&
             (lowerCmd.Contains("stop", StringComparison.Ordinal) ||
              lowerCmd.Contains("delete", StringComparison.Ordinal) ||
              lowerCmd.Contains("config", StringComparison.Ordinal) ||
@@ -2262,7 +2265,7 @@ public static class ProcessPolicyEvaluator
         {
             return new ProcessEnforcementDecision(
                 ShouldTerminate: true,
-                Reason: $"Blocked CLI tamper attempt targeting CoreGuard ({proc.ProcessName}).",
+                Reason: $"Blocked CLI tamper attempt targeting CoreVeto ({proc.ProcessName}).",
                 EventKind: BlockedEventKind.TamperAttempt,
                 MatchedRule: ProcessRuleId.Tier2ShieldCliTamper,
                 ShouldRecordInInbox: true,
