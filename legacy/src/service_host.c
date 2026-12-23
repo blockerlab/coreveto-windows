@@ -6,6 +6,7 @@
 #include "classic_common.h"
 #include "dns_server.h"
 #include "ed25519_verify.h"
+#include "extension_watchdog.h"
 #include "firewall_legacy.h"
 #include "hosts_manager.h"
 #include "platform_compat.h"
@@ -13,6 +14,7 @@
 #include "tls_client.h"
 #include <winsock2.h>
 #include <sddl.h>
+#include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,7 +40,7 @@ int cv_state_load(cv_policy_t *p) {
 int cv_state_save(const cv_policy_t *p) {
     wchar_t path[MAX_PATH];
     if (!cv_get_state_path_w(path, MAX_PATH)) return 0;
-    char buf[8192];
+    char buf[16384];
     int n = cv_policy_serialize(p, buf, sizeof(buf));
     if (n <= 0) return 0;
     int ok = cv_write_file_atomic_w(path, buf, (size_t)n);
@@ -221,6 +223,106 @@ int cv_check_latest_release(char *status_buf, size_t status_cap) {
                 COREVETO_CLASSIC_VERSION, info.version, info.build_number);
         }
     }
+    return 1;
+}
+
+int cv_download_and_launch_verified_update(char *status_buf, size_t status_cap) {
+    uint8_t *body = NULL;
+    size_t blen = 0;
+    int code = cv_https_request("GET", COREVETO_GITLAB_API_HOST, COREVETO_GITLAB_API_HOST, "443",
+                                COREVETO_GITLAB_LATEST_PATH, NULL, NULL, 0, &body, &blen, 512 * 1024, 10000);
+    if (code != 200 || !body) {
+        free(body);
+        if (status_buf) snprintf(status_buf, status_cap, "Update check failed (HTTP %d).", code);
+        return 0;
+    }
+    const char *tag = strstr((const char *)body, "\"tag_name\"");
+    char tag_val[32] = {0};
+    if (tag) {
+        const char *q = strchr(tag + 10, '"');
+        if (q) {
+            q++;
+            size_t i = 0;
+            while (q[i] && q[i] != '"' && i + 1 < sizeof(tag_val)) { tag_val[i] = q[i]; i++; }
+            tag_val[i] = '\0';
+        }
+    }
+    free(body);
+    if (!tag_val[0]) {
+        if (status_buf) snprintf(status_buf, status_cap, "Could not parse latest release tag.");
+        return 0;
+    }
+    const char *ver_no_v = (tag_val[0] == 'v' || tag_val[0] == 'V') ? (tag_val + 1) : tag_val;
+    char sig_path[256], man_path[256], asset_name[128], asset_path[256];
+#ifdef _WIN64
+    snprintf(asset_name, sizeof(asset_name), "CoreVeto-Classic-win-x64-Setup-%s.exe", ver_no_v);
+#else
+    snprintf(asset_name, sizeof(asset_name), "CoreVeto-Classic-win-x86-Setup-%s.exe", ver_no_v);
+#endif
+    snprintf(sig_path, sizeof(sig_path), "/blockerlab/coreguard-windows/-/releases/%s/downloads/ReleaseSignature.json", tag_val);
+    snprintf(man_path, sizeof(man_path), "/blockerlab/coreguard-windows/-/releases/%s/downloads/ReleaseManifest.json", tag_val);
+    snprintf(asset_path, sizeof(asset_path), "/blockerlab/coreguard-windows/-/releases/%s/downloads/%s", tag_val, asset_name);
+
+    uint8_t *sig = NULL; size_t sig_len = 0;
+    int sc = cv_https_request("GET", COREVETO_GITLAB_API_HOST, COREVETO_GITLAB_API_HOST, "443",
+                              sig_path, NULL, NULL, 0, &sig, &sig_len, 128 * 1024, 10000);
+    if (sc != 200 || !sig || sig_len == 0) {
+        free(sig);
+        if (status_buf) snprintf(status_buf, status_cap, "ReleaseSignature.json fetch failed (HTTP %d).", sc);
+        return 0;
+    }
+    cv_release_info_t info;
+    char err[192] = {0};
+    int valid = cv_verify_release_signature_json(
+        (const char *)sig, sig_len, COREVETO_RELEASE_PUBKEY_B64, COREVETO_RELEASE_KEY_ID,
+        COREVETO_CLASSIC_VERSION, 0, &info, err, sizeof(err));
+    free(sig);
+    if (!valid) {
+        if (status_buf) snprintf(status_buf, status_cap, "Release %s REJECTED by Ed25519 verifier: %s", tag_val, err);
+        return 0;
+    }
+
+    uint8_t *manifest = NULL; size_t mlen = 0;
+    int mc = cv_https_request("GET", COREVETO_GITLAB_API_HOST, COREVETO_GITLAB_API_HOST, "443",
+                              man_path, NULL, NULL, 0, &manifest, &mlen, 256 * 1024, 10000);
+    if (mc != 200 || !manifest || mlen == 0) {
+        free(manifest);
+        if (status_buf) snprintf(status_buf, status_cap,
+            "Release %s verified, but ReleaseManifest.json unavailable (HTTP %d).", tag_val, mc);
+        return 0;
+    }
+
+    uint8_t *exe_bytes = NULL; size_t elen = 0;
+    int ec = cv_https_request("GET", COREVETO_GITLAB_API_HOST, COREVETO_GITLAB_API_HOST, "443",
+                              asset_path, NULL, NULL, 0, &exe_bytes, &elen, 16 * 1024 * 1024, 45000);
+    if (ec != 200 || !exe_bytes || elen < 4096) {
+        free(manifest); free(exe_bytes);
+        if (status_buf) snprintf(status_buf, status_cap, "Failed to download %s (HTTP %d).", asset_name, ec);
+        return 0;
+    }
+
+    int hash_ok = cv_verify_manifest_artifact_sha256((const char *)manifest, asset_name, exe_bytes, elen);
+    free(manifest);
+    if (!hash_ok) {
+        free(exe_bytes);
+        if (status_buf) snprintf(status_buf, status_cap,
+            "SECURITY REJECT: %s SHA-256 did not match signed ReleaseManifest.json!", asset_name);
+        return 0;
+    }
+
+    wchar_t tmpdir[MAX_PATH], dest[MAX_PATH], wasset[128];
+    if (!GetTempPathW(MAX_PATH, tmpdir)) wcscpy(tmpdir, L"C:\\Windows\\Temp\\");
+    cv_utf8_to_wide(asset_name, wasset, 128);
+    _snwprintf(dest, MAX_PATH, L"%ls%ls", tmpdir, wasset);
+    int saved = cv_write_file_atomic_w(dest, exe_bytes, elen);
+    free(exe_bytes);
+    if (!saved) {
+        if (status_buf) snprintf(status_buf, status_cap, "Failed to save verified installer to temp folder.");
+        return 0;
+    }
+    ShellExecuteW(NULL, L"open", dest, NULL, NULL, SW_SHOWNORMAL);
+    if (status_buf) snprintf(status_buf, status_cap,
+        "Verified update %s (Ed25519 + SHA-256 OK). Launching installer...", asset_name);
     return 1;
 }
 
@@ -441,10 +543,18 @@ static void WINAPI svc_main(DWORD argc, LPWSTR *argv) {
 
     uint64_t last_reapply = cv_monotonic_ms();
     while (WaitForSingleObject(g_stop_event, 2500) == WAIT_TIMEOUT) {
-        cv_process_guard_sweep(&g_svc_policy);
+        int changed = cv_process_guard_sweep(&g_svc_policy);
+        changed += cv_extension_watchdog_sweep(&g_svc_policy);
+        if (changed > 0) cv_state_save(&g_svc_policy);
         uint64_t now = cv_monotonic_ms();
         if (now - last_reapply >= 60000ULL) {
-            cv_state_load(&g_svc_policy);
+            cv_policy_t disk;
+            cv_state_load(&disk);
+            if (cv_dns_server_flush_stats(&disk)) cv_state_save(&disk);
+            for (int h = 0; h < 24; h++) {
+                if (g_svc_policy.hourly_blocks[h] > disk.hourly_blocks[h]) disk.hourly_blocks[h] = g_svc_policy.hourly_blocks[h];
+            }
+            g_svc_policy = disk;
             cv_load_all_rules(&g_svc_policy, &g_svc_bl, &g_svc_kw);
             cv_dns_server_update_policy(&g_svc_policy, &g_svc_bl);
             if (g_svc_policy.dns_enabled) {

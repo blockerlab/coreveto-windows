@@ -7,8 +7,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define COREVETO_CLASSIC_VERSION "1.5.0"
-#define COREVETO_CLASSIC_BUILD_NUM 1
+#define COREVETO_CLASSIC_VERSION "1.6.0"
+#define COREVETO_CLASSIC_BUILD_NUM 2
 
 #define COREVETO_SERVICE_NAME "CoreGuardService"
 #define COREVETO_SERVICE_NAME_W L"CoreGuardService"

@@ -5,6 +5,7 @@
  */
 #include "ed25519_verify.h"
 #include <mbedtls/base64.h>
+#include <mbedtls/sha256.h>
 #include <mbedtls/sha512.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -473,12 +474,21 @@ int cv_verify_release_signature_json(
     }
     json_extract_int((const char *)manifest_bytes, olen, "buildNumber", &build_num);
 
+#ifdef _WIN32
     if (!eq_ci(proj, "blockerlab/coreguard-windows") &&
         !eq_ci(proj, "blockerlab/coreveto-windows") &&
         !eq_ci(proj, "blockerguy/coreguard-windows")) {
         if (err_buf) snprintf(err_buf, err_cap, "Signed manifest belongs to unexpected project.");
         goto done;
     }
+#else
+    if (!eq_ci(proj, "blockerlab/coreguard-mac") &&
+        !eq_ci(proj, "blockerlab/coreveto-mac") &&
+        !eq_ci(proj, "blockerguy/coreguard-mac")) {
+        if (err_buf) snprintf(err_buf, err_cap, "Signed manifest belongs to unexpected project.");
+        goto done;
+    }
+#endif
 
     cv_semver_t incoming, current;
     if (!cv_semver_parse(ver, &incoming)) {
@@ -514,4 +524,76 @@ done:
     free(manifest_b64);
     free(manifest_bytes);
     return ok;
+}
+
+int cv_sha256_hex(const uint8_t *data, size_t len, char out_hex[65]) {
+    static const char *H = "0123456789abcdef";
+    uint8_t digest[32];
+    if (!out_hex) return 0;
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts(&ctx, 0);
+    if (data && len > 0) mbedtls_sha256_update(&ctx, data, len);
+    mbedtls_sha256_finish(&ctx, digest);
+    mbedtls_sha256_free(&ctx);
+    for (int i = 0; i < 32; i++) {
+        out_hex[i * 2] = H[(digest[i] >> 4) & 0xF];
+        out_hex[i * 2 + 1] = H[digest[i] & 0xF];
+    }
+    out_hex[64] = '\0';
+    return 1;
+}
+
+int cv_verify_manifest_artifact_sha256(
+    const char *manifest_json,
+    const char *asset_filename,
+    const uint8_t *file_bytes,
+    size_t file_len)
+{
+    if (!manifest_json || !asset_filename || !asset_filename[0] || !file_bytes || file_len == 0)
+        return 0;
+    char actual[65];
+    if (!cv_sha256_hex(file_bytes, file_len, actual)) return 0;
+
+    /* Find asset_filename inside manifest JSON and extract "sha256" from its enclosing object */
+    const char *hit = strstr(manifest_json, asset_filename);
+    if (!hit) return 0;
+
+    const char *start = hit;
+    int depth = 0;
+    while (start > manifest_json) {
+        if (*start == '}') depth++;
+        else if (*start == '{') {
+            if (depth == 0) break;
+            depth--;
+        }
+        start--;
+    }
+    if (*start != '{') return 0;
+
+    const char *end = start;
+    depth = 0;
+    int in_str = 0;
+    while (*end) {
+        if (in_str) {
+            if (*end == '\\' && end[1]) end++;
+            else if (*end == '"') in_str = 0;
+        } else {
+            if (*end == '"') in_str = 1;
+            else if (*end == '{') depth++;
+            else if (*end == '}') {
+                depth--;
+                if (depth == 0) { end++; break; }
+            }
+        }
+        end++;
+    }
+    if (end <= start) return 0;
+
+    char expected[80] = {0};
+    if (!json_extract_string(start, (size_t)(end - start), "sha256", expected, sizeof(expected))) {
+        return 0;
+    }
+    if (strlen(expected) != 64) return 0;
+    return eq_ci(expected, actual) ? 1 : 0;
 }

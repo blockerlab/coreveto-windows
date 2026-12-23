@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "classic_common.h"
+#include "frozen_screen.h"
 #include "legacy_prereqs.h"
 #include "platform_compat.h"
 #include "service_host.h"
@@ -84,9 +85,24 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
         cv_kw_init(&kw);
         cv_state_load(&p);
         cv_load_all_rules(&p, &bl, &kw);
+        uint64_t last_reload = cv_monotonic_ms();
         for (;;) {
-            cv_window_guard_check(&p, &kw);
-            Sleep(2500);
+            MSG m;
+            while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+            uint64_t now = cv_monotonic_ms();
+            if (now - last_reload >= 15000ULL) {
+                cv_state_load(&p);
+                cv_load_all_rules(&p, &bl, &kw);
+                last_reload = now;
+            }
+            cv_frozen_screen_tick(hInst, &p);
+            if (p.keyword_guard_enabled && cv_window_guard_check(&p, &kw) > 0) {
+                cv_state_save(&p);
+            }
+            Sleep(1500);
         }
     }
 

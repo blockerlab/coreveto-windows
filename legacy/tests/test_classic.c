@@ -3,6 +3,9 @@
  *
  * Host unit tests for CoreVeto Classic platform-independent modules.
  */
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "blocklist.h"
 #include "dns_wire.h"
 #include "ed25519_verify.h"
@@ -151,7 +154,7 @@ static void test_policy_and_cooldowns(void) {
 
     /* Serialize/deserialize round-trip (including active pending cooldown change) */
     assert(cv_policy_request_change(&p, "dns_enabled", "Disable DNS", "0", CV_SEV_STANDARD, 0, 2000) == 2);
-    char buf[4096];
+    char buf[16384];
     assert(cv_policy_serialize(&p, buf, sizeof(buf)) > 0);
     assert(cv_policy_deserialize(&p2, buf, strlen(buf)) == 1);
     assert(cv_policy_verify_passcode(&p2, "S3cure!Pass") == 1);
@@ -167,12 +170,174 @@ static void test_policy_and_cooldowns(void) {
     printf("PASS: test_policy_and_cooldowns\n");
 }
 
+static void test_companion_and_starter_profiles(void) {
+    cv_policy_t p, p2;
+    cv_policy_set_defaults(&p);
+    cv_policy_apply_starter_profile(&p, "minimalist");
+    assert(p.distraction_presets_mask == CV_PRESET_ALL_MASK);
+    assert(strcmp(p.doh_provider_id, "adguard-family") == 0);
+    assert(p.youtube_restricted_mode == 2);
+    assert(p.standard_cooldown_minutes >= 30 && p.critical_cooldown_minutes >= 240);
+
+    cv_policy_apply_starter_profile(&p, "focus");
+    assert((p.distraction_presets_mask & CV_PRESET_YOUTUBE_SHORTS) != 0);
+    assert(p.block_vpns_enabled == 0);
+
+    snprintf(p.block_page_style, sizeof(p.block_page_style), "simple");
+    snprintf(p.media_rules_spec, sizeof(p.media_rules_spec), "example.com|blockImagesOnly||0;news.org|blotSelectors|.ad,.promo|1999999999000");
+    snprintf(p.custom_blocked_keywords, sizeof(p.custom_blocked_keywords), "badterm, otherterm");
+    snprintf(p.custom_allowed_domains, sizeof(p.custom_allowed_domains), "docs.example");
+    snprintf(p.offline_sandbox_apps, sizeof(p.offline_sandbox_apps), "C:\\Apps\\Tool.exe");
+
+    char json[8192];
+    assert(cv_policy_build_companion_json(&p, json, sizeof(json)) > 0);
+    assert(strstr(json, "\"schemaVersion\":1") != NULL);
+    assert(strstr(json, "\"blockPageStyle\":\"simple\"") != NULL);
+    assert(strstr(json, "\"youtubeShorts\"") != NULL);
+    assert(strstr(json, "\"blockImagesOnly\"") != NULL);
+    assert(strstr(json, "\"blotSelectors\"") != NULL);
+    assert(strstr(json, "\"fleeKeywords\":[\"badterm\",\"otherterm\"]") != NULL);
+    assert(strstr(json, "\"allowedDomains\":[\"docs.example\"]") != NULL);
+    assert(strstr(json, "\"expiresAtEpochMs\":1999999999000") != NULL);
+
+    char plist[8192];
+    assert(cv_policy_build_companion_plist_xml(&p, plist, sizeof(plist)) > 0);
+    assert(strstr(plist, "<key>distractionPresets</key>") != NULL);
+    assert(strstr(plist, "<string>youtubeShorts</string>") != NULL);
+    assert(strstr(plist, "<key>blockPageStyle</key><string>simple</string>") != NULL);
+    assert(strstr(plist, "<key>mediaRules</key>") != NULL);
+
+    char buf[16384];
+    assert(cv_policy_serialize(&p, buf, sizeof(buf)) > 0);
+    assert(cv_policy_deserialize(&p2, buf, strlen(buf)) == 1);
+    assert(p2.distraction_presets_mask == p.distraction_presets_mask);
+    assert(strcmp(p2.block_page_style, "simple") == 0);
+    assert(strstr(p2.media_rules_spec, "example.com|blockImagesOnly") != NULL);
+    assert(strcmp(p2.offline_sandbox_apps, "C:\\Apps\\Tool.exe") == 0);
+    printf("PASS: test_companion_and_starter_profiles\n");
+}
+
+static void test_blocksets_budgets_and_freeze(void) {
+    /* Schedule daytime and overnight wrap */
+    assert(cv_schedule_is_active(9 * 60, 17 * 60, 10 * 60) == 1);
+    assert(cv_schedule_is_active(9 * 60, 17 * 60, 20 * 60) == 0);
+    assert(cv_schedule_is_active(22 * 60, 6 * 60, 23 * 60) == 1);
+    assert(cv_schedule_is_active(22 * 60, 6 * 60, 2 * 60) == 1);
+    assert(cv_schedule_is_active(22 * 60, 6 * 60, 12 * 60) == 0);
+
+    cv_policy_t p, p2;
+    cv_policy_set_defaults(&p);
+    cv_block_set_t *bs = &p.block_sets[0];
+    bs->active = 1;
+    bs->enabled = 1;
+    snprintf(bs->name, sizeof(bs->name), "Social Rolling");
+    snprintf(bs->domains, sizeof(bs->domains), "reddit.com,x.com");
+    snprintf(bs->apps, sizeof(bs->apps), "discord");
+    bs->schedule_enabled = 1;
+    bs->start_minute = 9 * 60;
+    bs->end_minute = 17 * 60;
+    bs->budget_mode = CV_BUDGET_ROLLING;
+    bs->allowed_minutes = 1;  /* 60s allowed per 60m window */
+    bs->window_minutes = 60;
+
+    /* Outside schedule -> not blocked */
+    assert(cv_policy_domain_in_active_block_sets(&p, "www.reddit.com", 20 * 60, 20261224, 1000, 30) == 0);
+    /* Inside schedule: 30s used -> allowed; +30s -> exhausted and blocked */
+    assert(cv_policy_domain_in_active_block_sets(&p, "www.reddit.com", 10 * 60, 20261224, 1000, 30) == 0);
+    assert(cv_policy_domain_in_active_block_sets(&p, "www.reddit.com", 10 * 60, 20261224, 2000, 30) == 1);
+    assert(cv_policy_app_in_active_block_sets(&p, "Discord", 10 * 60, 20261224, 3000, 0) == 1);
+    /* After rolling window expires -> allowed again */
+    assert(cv_policy_domain_in_active_block_sets(&p, "www.reddit.com", 10 * 60, 20261224, 1000 + 61ULL * 60000ULL, 10) == 0);
+
+    /* Daily budget reset on next day key */
+    bs->budget_mode = CV_BUDGET_DAILY;
+    bs->allowed_minutes = 1;
+    bs->used_seconds_today = 60;
+    bs->last_day_key = 20261224;
+    assert(cv_policy_domain_in_active_block_sets(&p, "x.com", 10 * 60, 20261224, 5000, 0) == 1);
+    assert(cv_policy_domain_in_active_block_sets(&p, "x.com", 10 * 60, 20261225, 6000, 10) == 0);
+
+    /* Frozen screen manual + passcode unlock */
+    uint8_t salt[16] = {9,8,7,6,5,4,3,2,1,0,1,2,3,4,5,6};
+    cv_policy_set_passcode(&p, "FreezePass9", salt);
+    assert(cv_policy_start_freeze(&p, 10000, 30, "Deep Work") == 1);
+    uint64_t rem = 0; char reason[96] = {0};
+    assert(cv_policy_is_frozen_now(&p, 10060, 10 * 60, &rem, reason, sizeof(reason)) == 1);
+    assert(rem == 1740 && strcmp(reason, "Deep Work") == 0);
+    assert(cv_policy_unlock_frozen(&p, "wrong") == 0);
+    assert(cv_policy_is_frozen_now(&p, 10060, 10 * 60, &rem, NULL, 0) == 1);
+    assert(cv_policy_unlock_frozen(&p, "FreezePass9") == 1);
+    assert(cv_policy_is_frozen_now(&p, 10060, 10 * 60, &rem, NULL, 0) == 0);
+
+    /* Round-trip block sets & freeze state */
+    bs->enforce_frozen_screen = 1;
+    char buf[16384];
+    assert(cv_policy_serialize(&p, buf, sizeof(buf)) > 0);
+    assert(cv_policy_deserialize(&p2, buf, strlen(buf)) == 1);
+    assert(p2.block_sets[0].active == 1 && strcmp(p2.block_sets[0].name, "Social Rolling") == 0);
+    assert(p2.block_sets[0].enforce_frozen_screen == 1);
+    assert(cv_policy_is_frozen_now(&p2, 10060, 10 * 60, &rem, reason, sizeof(reason)) == 1);
+    printf("PASS: test_blocksets_budgets_and_freeze\n");
+}
+
+static void test_habits_tamper_and_manifest_sha256(void) {
+    cv_policy_t p, p2;
+    cv_policy_set_defaults(&p);
+    cv_policy_log_event(&p, "2026-12-24 23:10:00", "DnsBlocked", "a.example", "rule");
+    cv_policy_log_event(&p, "2026-12-24 23:45:00", "DnsBlocked", "b.example", "rule");
+    cv_policy_log_event(&p, "2026-12-25 00:15:00", "DnsBlocked", "c.example", "rule");
+    cv_policy_log_event(&p, "2026-12-24 14:00:00", "DnsBlocked", "d.example", "rule");
+    cv_habit_summary_t hs;
+    cv_policy_compute_habit_insights(&p, &hs);
+    assert(hs.total_blocks == 4);
+    assert(hs.peak_start_hour == 23 && hs.peak_end_hour == 1);
+    assert(hs.peak_window_blocks == 3 && hs.peak_share_pct == 75);
+    assert(strstr(hs.coaching_hint, "22:30") != NULL);
+
+    char buf[16384];
+    assert(cv_policy_serialize(&p, buf, sizeof(buf)) > 0);
+    assert(cv_policy_deserialize(&p2, buf, strlen(buf)) == 1);
+    assert(p2.hourly_blocks[23] == 2 && p2.hourly_blocks[0] == 1 && p2.hourly_blocks[14] == 1);
+
+    /* Chromium tamper inspection */
+    const char *chr_ok = "{\"extensions\":{\"settings\":{\"ojggippnioiklpoieenpbgkndnnmobel\":{\"state\":1,\"disable_reasons\":[]}}}}";
+    const char *chr_dis = "{\"extensions\":{\"settings\":{\"ojggippnioiklpoieenpbgkndnnmobel\":{\"state\":0,\"disable_reasons\":[1]}}}}";
+    assert(cv_inspect_chromium_prefs_tampered(chr_ok, strlen(chr_ok), "ojggippnioiklpoieenpbgkndnnmobel") == 0);
+    assert(cv_inspect_chromium_prefs_tampered(chr_dis, strlen(chr_dis), "ojggippnioiklpoieenpbgkndnnmobel") == 1);
+    assert(cv_inspect_chromium_prefs_tampered(chr_ok, strlen(chr_ok), "missingid") == -1);
+
+    /* Firefox tamper inspection */
+    const char *ff_ok = "{\"addons\":[{\"id\":\"coreveto@blockerlab.com\",\"active\":true,\"userDisabled\":false,\"appDisabled\":false}]}";
+    const char *ff_dis = "{\"addons\":[{\"id\":\"coreveto@blockerlab.com\",\"active\":false,\"userDisabled\":true,\"appDisabled\":false}]}";
+    assert(cv_inspect_firefox_extensions_tampered(ff_ok, strlen(ff_ok), "coreveto@blockerlab.com") == 0);
+    assert(cv_inspect_firefox_extensions_tampered(ff_dis, strlen(ff_dis), "coreveto@blockerlab.com") == 1);
+
+    /* Manifest SHA-256 verification */
+    const uint8_t sample[] = "abc";
+    char hex[65];
+    assert(cv_sha256_hex(sample, 3, hex) == 1);
+    assert(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+    const char *manifest = "{\"artifacts\":[{\"name\":\"CoreVeto-Classic-macOS.zip\",\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"}]}";
+    assert(cv_verify_manifest_artifact_sha256(manifest, "CoreVeto-Classic-macOS.zip", sample, 3) == 1);
+    assert(cv_verify_manifest_artifact_sha256(manifest, "CoreVeto-Classic-macOS.zip", (const uint8_t *)"abd", 3) == 0);
+    printf("PASS: test_habits_tamper_and_manifest_sha256\n");
+}
+
 int main(void) {
     test_ed25519_rfc8032();
     test_dns_wire();
     test_blocklist();
     test_keywords();
     test_policy_and_cooldowns();
+    test_companion_and_starter_profiles();
+    test_blocksets_budgets_and_freeze();
+    test_habits_tamper_and_manifest_sha256();
     printf("ALL CLASSIC HOST TESTS PASSED.\n");
     return 0;
 }
+#ifdef __APPLE__
+#include <time.h>
+unsigned long long mbedtls_ms_time(void) {
+    return (unsigned long long)time(NULL) * 1000ULL;
+}
+#endif

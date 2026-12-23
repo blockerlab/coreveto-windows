@@ -230,7 +230,7 @@ static int wfp_remove_all(void) {
     return 1;
 }
 
-static int wfp_apply(void) {
+static int wfp_apply(const cv_policy_t *policy) {
     HMODULE h = LoadLibraryW(L"fwpuclnt.dll");
     if (!h) return 0;
     PFN_FwpmEngineOpen0 pOpen = (PFN_FwpmEngineOpen0)(void *)GetProcAddress(h, "FwpmEngineOpen0");
@@ -284,6 +284,47 @@ static int wfp_apply(void) {
         add_wfp_block_ip(eng, pAddFilter, parse_ipv4_host(COREVETO_CORE_DOH_BYPASS_IPS[i]));
     }
 
+    /* Per-app offline sandboxing on Windows Vista / 7 / 8 / 8.1 via FwpmGetAppIdFromFileName0 */
+    if (pAppId && policy && policy->offline_sandbox_apps[0]) {
+        char copy[1024];
+        snprintf(copy, sizeof(copy), "%s", policy->offline_sandbox_apps);
+        char *tok = strtok(copy, ",;\r\n");
+        while (tok) {
+            while (*tok == ' ' || *tok == '\t') tok++;
+            size_t tl = strlen(tok);
+            while (tl > 0 && (tok[tl - 1] == ' ' || tok[tl - 1] == '\t')) tok[--tl] = '\0';
+            if (tok[0]) {
+                wchar_t wpath[MAX_PATH];
+                cv_utf8_to_wide(tok, wpath, MAX_PATH);
+                CV_FWP_BYTE_BLOB *app_blob = NULL;
+                if (pAppId(wpath, &app_blob) == 0 && app_blob) {
+                    CV_FWPM_FILTER_CONDITION0 cond;
+                    memset(&cond, 0, sizeof(cond));
+                    cond.fieldKey = CV_COND_APP_ID;
+                    cond.matchType = CV_FWP_MATCH_EQUAL;
+                    cond.conditionValue.type = CV_FWP_BYTE_BLOB_TYPE;
+                    cond.conditionValue.u.byteBlob = app_blob;
+
+                    CV_FWPM_FILTER0 f;
+                    memset(&f, 0, sizeof(f));
+                    f.displayData.name = L"CoreVeto Classic Offline App Sandbox";
+                    f.flags = CV_FWPM_FILTER_FLAG_PERSISTENT;
+                    f.providerKey = (GUID *)&CV_PROVIDER_GUID;
+                    f.layerKey = CV_LAYER_CONNECT_V4;
+                    f.subLayerKey = CV_SUBLAYER_GUID;
+                    f.weight.type = CV_FWP_UINT8;
+                    f.weight.u.uint8 = 12;
+                    f.numFilterConditions = 1;
+                    f.filterCondition = &cond;
+                    f.action.type = CV_FWP_ACTION_BLOCK;
+                    pAddFilter(eng, &f, NULL, NULL);
+                    if (pFree) pFree((void **)&app_blob);
+                }
+            }
+            tok = strtok(NULL, ",;\r\n");
+        }
+    }
+
     if (self_blob && pFree) pFree((void **)&self_blob);
     pClose(eng);
     FreeLibrary(h);
@@ -323,7 +364,7 @@ static int xp_ipsec_remove(void) {
 
 int cv_firewall_apply(const cv_policy_t *policy) {
     if (!policy || !policy->firewall_lock_enabled) return cv_firewall_remove();
-    return cv_get_os_caps()->has_wfp ? wfp_apply() : xp_ipsec_apply();
+    return cv_get_os_caps()->has_wfp ? wfp_apply(policy) : xp_ipsec_apply();
 }
 
 int cv_firewall_remove(void) {

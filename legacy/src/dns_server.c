@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 typedef struct dns_cache_entry {
     int used;
@@ -139,9 +140,25 @@ static size_t handle_dns_query(const uint8_t *qbuf, size_t qlen, uint8_t *rbuf, 
     int is_portal = is_captive_portal_host(q.qname);
 
     if (!is_portal) {
+        time_t now_t = time(NULL);
+        struct tm *ltm = localtime(&now_t);
+        int cur_min = ltm ? (ltm->tm_hour * 60 + ltm->tm_min) : 0;
+        int cur_day_key = ltm ? ((ltm->tm_year + 1900) * 10000 + (ltm->tm_mon + 1) * 100 + ltm->tm_mday) : 0;
+        uint64_t now_ms = cv_monotonic_ms();
+
         EnterCriticalSection(&g_dns_cs);
-        if (g_bl && cv_blocklist_is_blocked(g_bl, q.qname)) is_blocked = 1;
-        else ss = cv_safesearch_cname(q.qname, g_policy.safe_search_enabled, g_policy.youtube_restricted_mode);
+        if (g_bl && cv_blocklist_is_blocked(g_bl, q.qname)) {
+            is_blocked = 1;
+        } else if (cv_policy_domain_in_active_block_sets(&g_policy, q.qname, cur_min, cur_day_key, now_ms, 15)) {
+            is_blocked = 1;
+        } else {
+            ss = cv_safesearch_cname(q.qname, g_policy.safe_search_enabled, g_policy.youtube_restricted_mode);
+        }
+        if (is_blocked) {
+            char ts[24];
+            cv_now_timestamp(ts, sizeof(ts));
+            cv_policy_log_event(&g_policy, ts, "DnsBlocked", q.qname, "Blocked by rule or Block Set");
+        }
         LeaveCriticalSection(&g_dns_cs);
     }
 
@@ -298,6 +315,36 @@ void cv_dns_server_update_policy(const cv_policy_t *policy, const cv_blocklist_t
     if (policy) g_policy = *policy;
     g_bl = bl;
     LeaveCriticalSection(&g_dns_cs);
+}
+
+int cv_dns_server_flush_stats(cv_policy_t *dst) {
+    if (!dst || !g_dns_cs_inited) return 0;
+    int changed = 0;
+    EnterCriticalSection(&g_dns_cs);
+    for (int h = 0; h < 24; h++) {
+        if (g_policy.hourly_blocks[h] > dst->hourly_blocks[h]) {
+            dst->hourly_blocks[h] = g_policy.hourly_blocks[h];
+            changed = 1;
+        }
+    }
+    for (int i = 0; i < CV_MAX_BLOCK_SETS; i++) {
+        if (!dst->block_sets[i].active || !g_policy.block_sets[i].active) continue;
+        if (strcmp(dst->block_sets[i].name, g_policy.block_sets[i].name) != 0) continue;
+        if (g_policy.block_sets[i].used_seconds_today > dst->block_sets[i].used_seconds_today ||
+            g_policy.block_sets[i].last_day_key != dst->block_sets[i].last_day_key) {
+            dst->block_sets[i].used_seconds_today = g_policy.block_sets[i].used_seconds_today;
+            dst->block_sets[i].last_day_key = g_policy.block_sets[i].last_day_key;
+            changed = 1;
+        }
+        if (g_policy.block_sets[i].rolling_used_seconds != dst->block_sets[i].rolling_used_seconds ||
+            g_policy.block_sets[i].rolling_window_start_ms != dst->block_sets[i].rolling_window_start_ms) {
+            dst->block_sets[i].rolling_used_seconds = g_policy.block_sets[i].rolling_used_seconds;
+            dst->block_sets[i].rolling_window_start_ms = g_policy.block_sets[i].rolling_window_start_ms;
+            changed = 1;
+        }
+    }
+    LeaveCriticalSection(&g_dns_cs);
+    return changed;
 }
 
 void cv_dns_server_stop(void) {

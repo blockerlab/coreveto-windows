@@ -54,7 +54,9 @@ if(WIN32)
     src/hosts_manager.c
     src/browser_policy.c
     src/process_guard.c
+    src/extension_watchdog.c
     src/window_guard.c
+    src/frozen_screen.c
     src/service_host.c
     src/ui_win32.c
     src/main.c

@@ -6,6 +6,7 @@
 #include <tlhelp32.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 static const char *const PROTECTED_PROCS[] = {
     "system", "idle", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe",
@@ -37,7 +38,20 @@ static int match_list(const char *lower_name, const char *const *list, size_t co
 
 int cv_process_guard_sweep(cv_policy_t *policy) {
     if (!policy) return 0;
-    if (!policy->block_vpns_enabled && !policy->block_unmanaged_browsers) return 0;
+    int has_block_sets = 0;
+    for (int b = 0; b < CV_MAX_BLOCK_SETS; b++) {
+        if (policy->block_sets[b].active && policy->block_sets[b].enabled && policy->block_sets[b].apps[0]) {
+            has_block_sets = 1;
+            break;
+        }
+    }
+    if (!policy->block_vpns_enabled && !policy->block_unmanaged_browsers && !has_block_sets) return 0;
+
+    time_t now_t = time(NULL);
+    struct tm *ltm = localtime(&now_t);
+    int cur_min = ltm ? (ltm->tm_hour * 60 + ltm->tm_min) : 0;
+    int cur_day_key = ltm ? ((ltm->tm_year + 1900) * 10000 + (ltm->tm_mon + 1) * 100 + ltm->tm_mday) : 0;
+    uint64_t now_ms = cv_monotonic_ms();
 
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return 0;
@@ -66,6 +80,9 @@ int cv_process_guard_sweep(cv_policy_t *policy) {
             } else if (policy->block_unmanaged_browsers &&
                        match_list(name, UNMANAGED_BROWSERS, sizeof(UNMANAGED_BROWSERS) / sizeof(UNMANAGED_BROWSERS[0]))) {
                 reason = "Blocked unmanaged browser";
+            } else if (has_block_sets &&
+                       cv_policy_app_in_active_block_sets(policy, name, cur_min, cur_day_key, now_ms, 3)) {
+                reason = "Blocked by active Block Set / budget";
             }
 
             if (reason) {

@@ -23,6 +23,17 @@ typedef struct cv_release_info {
 /* Pure RFC 8032 Ed25519 verification using mbedTLS SHA-512. Returns 1 if valid, 0 otherwise. */
 int cv_ed25519_verify(const uint8_t sig[64], const uint8_t *msg, size_t msg_len, const uint8_t pubkey[32]);
 
+/* Lowercase hex SHA-256 digest of a byte buffer. Returns 1 on success, 0 on error. */
+int cv_sha256_hex(const uint8_t *data, size_t len, char out_hex[65]);
+
+/* Verifies that file_bytes matches the expected SHA-256 for asset_filename in an Ed25519-verified
+ * ReleaseManifest.json (checks matching artifact object containing asset_filename + "sha256"). */
+int cv_verify_manifest_artifact_sha256(
+    const char *manifest_json,
+    const char *asset_filename,
+    const uint8_t *file_bytes,
+    size_t file_len);
+
 /* Semantic version helpers. */
 int cv_semver_parse(const char *s, cv_semver_t *out);
 int cv_semver_compare(cv_semver_t a, cv_semver_t b);

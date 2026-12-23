@@ -9,6 +9,7 @@
 
 int cv_dns_server_start(const cv_policy_t *policy, const cv_blocklist_t *bl);
 void cv_dns_server_update_policy(const cv_policy_t *policy, const cv_blocklist_t *bl);
+int cv_dns_server_flush_stats(cv_policy_t *dst);
 void cv_dns_server_stop(void);
 int cv_dns_server_is_running(void);
 

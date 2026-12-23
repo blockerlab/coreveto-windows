@@ -21,12 +21,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Blocker Lab\0"
       VALUE "FileDescription", "CoreVeto Classic (Windows XP SP3 / Vista / 7 / 8 / 8.1)\0"
-      VALUE "FileVersion", "1.5.0.0\0"
+      VALUE "FileVersion", "1.6.0.0\0"
       VALUE "InternalName", "CoreVetoClassic\0"
       VALUE "LegalCopyright", "Copyright (c) 2026 Blocker Lab and CoreVeto Contributors (Apache 2.0)\0"
       VALUE "OriginalFilename", "CoreVetoClassic.exe\0"
       VALUE "ProductName", "CoreVeto Classic for Windows\0"
-      VALUE "ProductVersion", "1.5.0.0\0"
+      VALUE "ProductVersion", "1.6.0.0\0"
     END
   END
   BLOCK "VarFileInfo"

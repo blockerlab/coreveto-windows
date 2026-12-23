@@ -32,6 +32,47 @@ static void reg_set_sz(HKEY hk, const wchar_t *name, const wchar_t *val) {
     RegSetValueExW(hk, name, 0, REG_SZ, (const BYTE *)val, (DWORD)((wcslen(val) + 1) * sizeof(wchar_t)));
 }
 
+static void reg_set_sz_utf8(HKEY hk, const wchar_t *name, const char *val) {
+    wchar_t wbuf[2048];
+    cv_utf8_to_wide(val ? val : "", wbuf, 2048);
+    reg_set_sz(hk, name, wbuf);
+}
+
+static void write_chromium_3rdparty_policy(const wchar_t *key_path, int is_edge, const cv_policy_t *p) {
+    const wchar_t *ext_id = is_edge ? L"" COREVETO_EXT_EDGE_ID : L"" COREVETO_EXT_CHROME_ID;
+    wchar_t pol_path[384];
+    _snwprintf(pol_path, 384, L"%ls\\3rdparty\\extensions\\%ls\\policy", key_path, ext_id);
+
+    if (!p->force_coreveto_extension) {
+        RegDeleteKeyW(HKEY_LOCAL_MACHINE, pol_path);
+        return;
+    }
+
+    HKEY hPol = NULL;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, pol_path, 0, NULL, 0, KEY_SET_VALUE, NULL, &hPol, NULL) != ERROR_SUCCESS)
+        return;
+
+    reg_set_dword(hPol, L"schemaVersion", 1);
+    reg_set_sz_utf8(hPol, L"blockPageStyle", p->block_page_style[0] ? p->block_page_style : "standard");
+    reg_set_dword(hPol, L"requireIncognitoNotice", p->browser_hardening_enabled ? 0 : 1);
+
+    char jbuf[2048];
+    if (cv_policy_build_presets_json_array(p->distraction_presets_mask, jbuf, sizeof(jbuf)) > 0) {
+        reg_set_sz_utf8(hPol, L"distractionPresets", jbuf);
+    }
+    if (cv_policy_build_media_rules_json_array(p->media_rules_spec, jbuf, sizeof(jbuf)) > 0) {
+        reg_set_sz_utf8(hPol, L"mediaRules", jbuf);
+    }
+    if (cv_policy_build_json_string_array_csv(p->keyword_guard_enabled ? p->custom_blocked_keywords : "", 250, jbuf, sizeof(jbuf)) > 0) {
+        reg_set_sz_utf8(hPol, L"fleeKeywords", jbuf);
+    }
+    reg_set_sz(hPol, L"ignoredKeywords", L"[]");
+    if (cv_policy_build_json_string_array_csv(p->custom_allowed_domains, 250, jbuf, sizeof(jbuf)) > 0) {
+        reg_set_sz_utf8(hPol, L"allowedDomains", jbuf);
+    }
+    RegCloseKey(hPol);
+}
+
 static void apply_chromium_key(const wchar_t *key_path, int is_edge, const cv_policy_t *p) {
     HKEY hk = NULL;
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, key_path, 0, NULL, 0, KEY_SET_VALUE | KEY_CREATE_SUB_KEY, NULL, &hk, NULL) != ERROR_SUCCESS)
@@ -74,11 +115,21 @@ static void apply_chromium_key(const wchar_t *key_path, int is_edge, const cv_po
         RegCloseKey(hUrl);
     }
     RegCloseKey(hk);
+
+    write_chromium_3rdparty_policy(key_path, is_edge, p);
 }
 
 static void apply_gecko_policies(const cv_policy_t *p) {
-    char json[2048];
+    char json[12288];
+    char companion_json[8192];
     const char *yt_hdr = (p->youtube_restricted_mode == 2) ? "Strict" : (p->youtube_restricted_mode == 1 ? "Moderate" : "Off");
+
+    int has_companion = 0;
+    if (p->force_coreveto_extension &&
+        cv_policy_build_companion_json(p, companion_json, sizeof(companion_json)) > 0) {
+        has_companion = 1;
+    }
+
     int jlen = snprintf(json, sizeof(json),
         "{\n"
         "  \"policies\": {\n"
@@ -94,14 +145,19 @@ static void apply_gecko_policies(const cv_policy_t *p) {
         "        \"installation_mode\": \"%s\",\n"
         "        \"install_url\": \"%s\"\n"
         "      }\n"
-        "    }\n"
+        "    }%s%s%s%s%s\n"
         "  }\n"
         "}\n",
         yt_hdr,
         COREVETO_EXT_GECKO_ID,
         p->force_coreveto_extension ? "force_installed" : "allowed",
-        COREVETO_EXT_GECKO_URL);
-    if (jlen <= 0) return;
+        COREVETO_EXT_GECKO_URL,
+        has_companion ? ",\n    \"3rdparty\": {\n      \"Extensions\": {\n        \"" : "",
+        has_companion ? COREVETO_EXT_GECKO_ID : "",
+        has_companion ? "\": " : "",
+        has_companion ? companion_json : "",
+        has_companion ? "\n      }\n    }" : "");
+    if (jlen <= 0 || (size_t)jlen >= sizeof(json)) return;
 
     for (size_t i = 0; i < sizeof(GECKO_EXES) / sizeof(GECKO_EXES[0]); i++) {
         if (GetFileAttributesW(GECKO_EXES[i]) == INVALID_FILE_ATTRIBUTES) continue;
@@ -144,10 +200,19 @@ int cv_browser_policies_remove(void) {
             RegDeleteValueW(hk, L"ForceYouTubeRestrict");
             RegCloseKey(hk);
         }
-        wchar_t sub[256];
-        _snwprintf(sub, 256, L"%ls\\ExtensionInstallForcelist", CHROMIUM_KEYS[i]);
+        wchar_t sub[384];
+        _snwprintf(sub, 384, L"%ls\\ExtensionInstallForcelist", CHROMIUM_KEYS[i]);
         RegDeleteKeyW(HKEY_LOCAL_MACHINE, sub);
-        _snwprintf(sub, 256, L"%ls\\URLBlocklist", CHROMIUM_KEYS[i]);
+        _snwprintf(sub, 384, L"%ls\\URLBlocklist", CHROMIUM_KEYS[i]);
+        RegDeleteKeyW(HKEY_LOCAL_MACHINE, sub);
+        const wchar_t *eid = wcsstr(CHROMIUM_KEYS[i], L"Edge") != NULL ? L"" COREVETO_EXT_EDGE_ID : L"" COREVETO_EXT_CHROME_ID;
+        _snwprintf(sub, 384, L"%ls\\3rdparty\\extensions\\%ls\\policy", CHROMIUM_KEYS[i], eid);
+        RegDeleteKeyW(HKEY_LOCAL_MACHINE, sub);
+        _snwprintf(sub, 384, L"%ls\\3rdparty\\extensions\\%ls", CHROMIUM_KEYS[i], eid);
+        RegDeleteKeyW(HKEY_LOCAL_MACHINE, sub);
+        _snwprintf(sub, 384, L"%ls\\3rdparty\\extensions", CHROMIUM_KEYS[i]);
+        RegDeleteKeyW(HKEY_LOCAL_MACHINE, sub);
+        _snwprintf(sub, 384, L"%ls\\3rdparty", CHROMIUM_KEYS[i]);
         RegDeleteKeyW(HKEY_LOCAL_MACHINE, sub);
     }
     for (size_t i = 0; i < sizeof(GECKO_EXES) / sizeof(GECKO_EXES[0]); i++) {
