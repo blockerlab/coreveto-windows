@@ -1701,6 +1701,7 @@
                                         </Grid>
                                         <WrapPanel Margin="0,0,0,8">
                                             <TextBlock Text="Quick Add:" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource CoreGuardTextSecondary}" Margin="0,0,8,6" />
+                                            <ui:Button Content="+ CoreVeto" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="CoreVeto" Margin="0,0,8,6" />
                                             <ui:Button Content="+ uBlock Origin Lite" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="uBlock Origin Lite" Margin="0,0,8,6" />
                                             <ui:Button Content="+ AdGuard AdBlocker" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="AdGuard AdBlocker" Margin="0,0,8,6" />
                                             <ui:Button Content="+ Blocksi" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="Blocksi AI Web Filter" Margin="0,0,8,6" />

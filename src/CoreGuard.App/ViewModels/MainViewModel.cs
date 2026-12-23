@@ -510,7 +510,7 @@ public sealed partial class MainViewModel : ObservableObject
         new("SafeSearch & Search Engine Lock (Google/Bing/DDG/Yandex)", 2, "Web & Keywords", "safesearch search engine yandex google bing duckduckgo"),
         new("Browser Protections, Proxy Lock & Allowed Browsers", 3, "Browsers", "incognito inprivate history devtools guest profile escape about:config allowed browsers proxy proxymode"),
         new("Block Unmanaged Browsers & Embedded WebViews", 3, "Browsers", "unmanaged browser opera vivaldi tor webview2 electron"),
-        new("Forced Store Extensions (uBlock Lite, AdGuard, Blocksi, BlockSite)", 3, "Browsers", "extension chrome web store edge firefox gecko ublock adguard blocksi blocksite plucky"),
+        new("Forced Store Extensions (CoreVeto, uBlock Lite, AdGuard, Blocksi, BlockSite)", 3, "Browsers", "extension chrome web store edge firefox gecko coreveto ublock adguard blocksi blocksite plucky"),
         new("Tamper-Proof App Blocker & Installed App Search", 4, "Apps", "app blocker quarantine auto identity signer sha256 always blocked approved unsigned search installed"),
         new("Focus Mode, Focus-Session Blocked Apps, Commitment Lock & Schedules", 5, "Focus & Schedules", "focus mode focus session blocked apps commitment lock daily schedule bedtime allowance break"),
         new("App & Folder Protector & 15m Update Window", 9, "App & Folder Protector", "folder vault protect app file lock signature update window auto apply"),

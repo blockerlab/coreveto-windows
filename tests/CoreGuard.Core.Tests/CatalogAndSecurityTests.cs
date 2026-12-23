@@ -68,6 +68,15 @@ public sealed class CatalogAndSecurityTests
         var firefox = BrowserExtensionParser.Parse("uBlock0@raymondhill.net");
         Assert.NotNull(firefox);
         Assert.Equal(ExtensionStoreKind.FirefoxAddons, firefox!.Store);
+
+        var coreVeto = BrowserExtensionParser.Parse("coreveto");
+        Assert.NotNull(coreVeto);
+        Assert.Equal(ExtensionStoreKind.BuiltInPreset, coreVeto!.Store);
+        Assert.Equal("CoreVeto", coreVeto.NormalizedRule);
+        Assert.Equal("Chrome / Edge / Brave / Firefox", BrowserExtensionParser.DescribeTargetBrowsers(coreVeto));
+        var coreVetoIds = BrowserExtensionParser.KnownExtensionIds("CoreVeto");
+        Assert.Contains(BrowserExtensionParser.CoreVetoChromeExtensionId, coreVetoIds);
+        Assert.Contains(BrowserExtensionParser.CoreVetoEdgeExtensionId, coreVetoIds);
     }
 
     [Fact]

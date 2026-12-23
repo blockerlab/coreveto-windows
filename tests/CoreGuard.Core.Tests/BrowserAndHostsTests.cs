@@ -91,6 +91,49 @@ public sealed class BrowserAndHostsTests
     }
 
     [Fact]
+    public void CoreVetoPreset_ForceInstallsOnChromeEdgeBraveAndFirefox()
+    {
+        var config = new PolicyConfiguration
+        {
+            BrowserHardening = new BrowserHardeningPolicy
+            {
+                ManagedBrowsersEnabled = true,
+                ForcedExtensions = new HashSet<string>(["CoreVeto"], StringComparer.OrdinalIgnoreCase)
+            }
+        };
+
+        var chrome = BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Chrome);
+        Assert.Contains($"{BrowserExtensionParser.CoreVetoChromeExtensionId};{BrowserExtensionParser.ChromeUpdateUrl}", chrome.ExtensionInstallForcelist);
+        Assert.Contains(BrowserExtensionParser.CoreVetoChromeExtensionId, chrome.ExtensionSettingsJson!);
+
+        var brave = BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Brave);
+        Assert.Contains($"{BrowserExtensionParser.CoreVetoChromeExtensionId};{BrowserExtensionParser.ChromeUpdateUrl}", brave.ExtensionInstallForcelist);
+
+        var edge = BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Edge);
+        Assert.Contains($"{BrowserExtensionParser.CoreVetoEdgeExtensionId};{BrowserExtensionParser.EdgeUpdateUrl}", edge.ExtensionInstallForcelist);
+        Assert.Contains(BrowserExtensionParser.CoreVetoEdgeExtensionId, edge.ExtensionSettingsJson!);
+
+        var ffJson = BrowserPolicyPayloadBuilder.BuildFirefoxPoliciesJson(config);
+        using var doc = JsonDocument.Parse(ffJson);
+        var ffCoreVeto = doc.RootElement.GetProperty("policies").GetProperty("ExtensionSettings").GetProperty(BrowserExtensionParser.CoreVetoFirefoxExtensionId);
+        Assert.Equal("force_installed", ffCoreVeto.GetProperty("installation_mode").GetString());
+        Assert.Equal(BrowserExtensionParser.CoreVetoFirefoxInstallUrl, ffCoreVeto.GetProperty("install_url").GetString());
+
+        var allowConfig = new PolicyConfiguration
+        {
+            BrowserHardening = new BrowserHardeningPolicy
+            {
+                ManagedBrowsersEnabled = true,
+                AllowedExtensions = new HashSet<string>(["CoreVeto"], StringComparer.OrdinalIgnoreCase)
+            }
+        };
+        var allowFfJson = BrowserPolicyPayloadBuilder.BuildFirefoxPoliciesJson(allowConfig);
+        using var allowDoc = JsonDocument.Parse(allowFfJson);
+        var allowCoreVeto = allowDoc.RootElement.GetProperty("policies").GetProperty("ExtensionSettings").GetProperty(BrowserExtensionParser.CoreVetoFirefoxExtensionId);
+        Assert.Equal("allowed", allowCoreVeto.GetProperty("installation_mode").GetString());
+    }
+
+    [Fact]
     public void HostsFileFormatter_PreservesUserLines_WritesDualStack_AndStripsCleanlyWhenDisabled()
     {
         var initial = "# Existing user comment\n127.0.0.1 my-local-dev.test\n";

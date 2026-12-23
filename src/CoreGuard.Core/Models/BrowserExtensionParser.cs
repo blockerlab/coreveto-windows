@@ -26,9 +26,15 @@ public static class BrowserExtensionParser
 {
     public const string ChromeUpdateUrl = "https://clients2.google.com/service/update2/crx";
     public const string EdgeUpdateUrl = "https://edge.microsoft.com/extensionwebstorebase/v1/crx";
+    public const string CoreVetoChromeExtensionId = "iaklhmkmdacfefcfnndhpjegcanbjnag";
+    public const string CoreVetoEdgeExtensionId = "ojggippnioiklpoieenpbgkndnnmobel";
+    public const string CoreVetoFirefoxExtensionId = "coreveto@blockerlab.com";
+    public const string CoreVetoFirefoxInstallUrl = "https://addons.mozilla.org/firefox/downloads/latest/coreveto/latest.xpi";
 
     private static readonly Dictionary<string, string> BuiltInPresets = new(StringComparer.OrdinalIgnoreCase)
     {
+        ["coreveto"] = "CoreVeto",
+        ["coreveto companion"] = "CoreVeto",
         ["ublock origin"] = "uBlock Origin",
         ["ublock origin lite"] = "uBlock Origin Lite",
         ["plucky lite"] = "Plucky Lite",
@@ -43,6 +49,8 @@ public static class BrowserExtensionParser
     private static readonly Dictionary<string, IReadOnlyList<string>> BuiltInChromiumExtensionIds =
         new(StringComparer.OrdinalIgnoreCase)
         {
+            ["coreveto"] = [CoreVetoChromeExtensionId, CoreVetoEdgeExtensionId],
+            ["coreveto companion"] = [CoreVetoChromeExtensionId, CoreVetoEdgeExtensionId],
             ["ublock origin"] = ["cjpalhdlnbpafiamejdnhcphjbkeiagm", "odfafepnkmbhccpbejgmiehpchacaeak"],
             ["ublock origin lite"] = ["ddkjiahejlhfcafbddmgiahcphecmpfh", "ddkjannfhhnihujecfhbmklehcfjeoed"],
             ["plucky lite"] = ["mbiehjpcjnckjbpegnahbjgeddpmeigj"],
@@ -244,7 +252,7 @@ public static class BrowserExtensionParser
         ExtensionStoreKind.FirefoxAddons => "Firefox only",
         ExtensionStoreKind.BuiltInPreset => parsed.FriendlyName switch
         {
-            "uBlock Origin" or "uBlock Origin Lite" or "AdGuard AdBlocker" => "Chrome / Edge / Brave / Firefox",
+            "CoreVeto" or "uBlock Origin" or "uBlock Origin Lite" or "AdGuard AdBlocker" => "Chrome / Edge / Brave / Firefox",
             "Plucky Lite" => "Microsoft Edge (Edge Add-ons)",
             _ => "Chrome / Edge / Brave"
         },

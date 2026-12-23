@@ -338,6 +338,13 @@ public static class BrowserPolicyPayloadBuilder
                     : BrowserExtensionParser.ChromeUpdateUrl;
                 switch (parsed.FriendlyName)
                 {
+                    case "CoreVeto":
+                        Emit(
+                            browserKind == ManagedBrowserKind.Edge
+                                ? BrowserExtensionParser.CoreVetoEdgeExtensionId
+                                : BrowserExtensionParser.CoreVetoChromeExtensionId,
+                            chromiumUpdateUrl);
+                        break;
                     case "uBlock Origin Lite":
                         Emit("ddkjiahejlhfcafbddmgiahcphecmpfh", BrowserExtensionParser.ChromeUpdateUrl);
                         break;
@@ -618,6 +625,15 @@ public static class BrowserPolicyPayloadBuilder
                 }
 
                 if (parsed.Store == ExtensionStoreKind.BuiltInPreset &&
+                    parsed.FriendlyName == "CoreVeto")
+                {
+                    extSettings[BrowserExtensionParser.CoreVetoFirefoxExtensionId] = new
+                    {
+                        installation_mode = "force_installed",
+                        install_url = BrowserExtensionParser.CoreVetoFirefoxInstallUrl
+                    };
+                }
+                else if (parsed.Store == ExtensionStoreKind.BuiltInPreset &&
                     parsed.FriendlyName is "uBlock Origin" or "uBlock Origin Lite")
                 {
                     extSettings["uBlock0@raymondhill.net"] = new
@@ -671,6 +687,7 @@ public static class BrowserPolicyPayloadBuilder
 
                 string? allowGeckoId = parsed.Store switch
                 {
+                    ExtensionStoreKind.BuiltInPreset when parsed.FriendlyName == "CoreVeto" => BrowserExtensionParser.CoreVetoFirefoxExtensionId,
                     ExtensionStoreKind.BuiltInPreset when parsed.FriendlyName is "uBlock Origin" or "uBlock Origin Lite" => "uBlock0@raymondhill.net",
                     ExtensionStoreKind.BuiltInPreset when parsed.FriendlyName == "AdGuard AdBlocker" => "adguardadblocker@adguard.com",
                     ExtensionStoreKind.FirefoxAddons when parsed.ExtensionId is { } g && (g.Contains('@') || (g.StartsWith('{') && g.EndsWith('}'))) => g,
