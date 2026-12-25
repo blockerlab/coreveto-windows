@@ -71,7 +71,11 @@ public enum IpcCommandType
     PromoteStrictLockdownNow,
     SetUnknownSignedAppBehavior,
     SetDnsProtectionBundle,
-    SetUnifiedCooldownDelay
+    SetUnifiedCooldownDelay,
+    SetAccountabilitySettings,
+    OverridePendingChangeWithCustodian,
+    RecordLocalReflectionNote,
+    SendWitnessTestPing
 }
 
 public sealed record SubmitGenericChangeDto(
@@ -82,6 +86,14 @@ public sealed record SubmitGenericChangeDto(
     string PayloadJson);
 
 public sealed record OverridePendingChangeDto(Guid ChangeId, string Passcode);
+
+public sealed record SetAccountabilitySettingsDto(CoreGuard.Core.Security.AccountabilitySettings Accountability);
+
+public sealed record OverridePendingChangeWithCustodianDto(Guid ChangeId, string Token);
+
+public sealed record RecordLocalReflectionNoteDto(Guid ChangeId, string Note);
+
+public sealed record SendWitnessTestPingDto(string WebhookUrl);
 
 public sealed record SetPasscodeDto(string NewPasscode, string? CurrentPasscode);
 
@@ -176,7 +188,9 @@ public sealed record ShieldsCoreUpdateDto(
     CliSelfProtectionLevel CliSelfProtectionLevel = CliSelfProtectionLevel.Balanced,
     bool BlockUsbBootAndDiskToolsWhenLocked = false,
     bool BlockRemovableUsbStorageWhenLocked = false,
-    bool ProtectRecoveryAndBootEntryWhenLocked = false);
+    bool ProtectRecoveryAndBootEntryWhenLocked = false,
+    bool BlockRemoteDesktopWhenLocked = false,
+    bool BlockSshTunnelsWhenLocked = false);
 
 public sealed record HardwareSecurityAuditDto(
     string SecureBootStatus,

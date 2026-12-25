@@ -842,6 +842,8 @@ public sealed record ShieldProtectionPolicy
     public bool ProtectSensitiveSettingsPanesWhenLocked { get; init; }
     public bool DemoteAdminWhileLocked { get; init; }
     public bool BlockVirtualizationAndWslWhenLocked { get; init; }
+    public bool BlockRemoteDesktopWhenLocked { get; init; }
+    public bool BlockSshTunnelsWhenLocked { get; init; }
     public bool BlockUsbBootAndDiskToolsWhenLocked { get; init; }
     public bool BlockRemovableUsbStorageWhenLocked { get; init; }
     public bool ProtectRecoveryAndBootEntryWhenLocked { get; init; }
@@ -1123,6 +1125,7 @@ public sealed record PolicyConfiguration
     public AppBlockerPolicy AppBlocker { get; init; } = new();
     public ShieldProtectionPolicy Shields { get; init; } = new();
     public ResourceProtectionPolicy ResourceProtection { get; init; } = new();
+    public CoreGuard.Core.Security.AccountabilitySettings Accountability { get; init; } = new();
     public BlockNotificationMode BlockNotificationMode { get; init; } = BlockNotificationMode.Compact;
 
     public bool HasActiveRestrictions =>

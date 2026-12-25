@@ -67,6 +67,7 @@ builder.Services.AddSingleton<HardwareSecurityAuditor>();
 builder.Services.AddSingleton<WindowsTimeSyncManager>();
 builder.Services.AddSingleton<NtfsResourceProtector>();
 builder.Services.AddSingleton<VerifiedUpdateManager>();
+builder.Services.AddSingleton<WitnessNotifier>();
 builder.Services.AddSingleton<TamperWatcherService>();
 builder.Services.AddHostedService<CoreGuardEnforcementWorker>();
 

@@ -98,7 +98,9 @@ public enum AuditActionKind
     ExpiredPending,
     TamperDefended,
     TamperAttempt,
-    UninstallAuthorized
+    UninstallAuthorized,
+    OverriddenWithCustodian,
+    ReflectionNoteRecorded
 }
 
 public sealed record AuditEntry(

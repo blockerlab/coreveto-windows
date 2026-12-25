@@ -35,6 +35,12 @@ Windows.Win32.UI.Accessibility.IUIAutomationTextRange
 Windows.Win32.UI.Accessibility.IUIAutomationTextRangeArray
 Windows.Win32.UI.Accessibility.TextPatternRangeEndpoint
 Windows.Win32.UI.Accessibility.TextUnit
+Windows.Win32.UI.Accessibility.IUIAutomationCondition
+Windows.Win32.UI.Accessibility.IUIAutomationElementArray
+Windows.Win32.UI.Accessibility.TreeScope
+Windows.Win32.UI.Accessibility.UIA_PROPERTY_ID
+Windows.Win32.System.Variant.VARIANT
+Windows.Win32.System.Variant.VARENUM
 EnumChildWindows
 GetClassName
 IsWindowVisible

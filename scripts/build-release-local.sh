@@ -141,7 +141,7 @@ fi
 
 if [[ "$SKIP_CLASSIC" -eq 0 ]]; then
   echo "5. Building CoreVeto Classic (XP SP3 – 8.1) for v${VERSION} via Docker..."
-  docker run --rm --platform linux/amd64 \
+  docker run --rm --platform linux/arm64 \
     -v "$REPO_ROOT:/work" -w /work \
     debian:bookworm-slim \
     bash -lc 'set -euo pipefail; apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential cmake gcc-mingw-w64-i686-win32 gcc-mingw-w64-x86-64-win32 nsis python3 ca-certificates curl bzip2 zip >/dev/null && bash ./legacy/scripts/build-classic.sh "'"${VERSION}"'"'

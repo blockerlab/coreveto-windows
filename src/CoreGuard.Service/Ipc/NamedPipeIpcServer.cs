@@ -48,6 +48,7 @@ public sealed class NamedPipeIpcServer(
     HardwareSecurityAuditor hardwareSecurityAuditor,
     WindowsTimeSyncManager timeSyncManager,
     VerifiedUpdateManager verifiedUpdateManager,
+    WitnessNotifier witnessNotifier,
     ILogger<NamedPipeIpcServer> logger)
 {
     private enum ClientRole { App, Agent }
@@ -929,6 +930,11 @@ public sealed class NamedPipeIpcServer(
                 {
                     var res = await stateStore.MutateAsync(e => e.RequestUninstall(now), cancellationToken);
                     if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC RequestUninstall");
+                    var acct = stateStore.CurrentSnapshot.Configuration.Accountability;
+                    if (acct.HasWitnessWebhook && acct.WitnessNotifyOnUninstall)
+                    {
+                        _ = witnessNotifier.SendEventAsync(acct, "Uninstall Requested", res.AppliedImmediately ? "Uninstall authorized immediately." : "Uninstall cooldown started.", "high", CancellationToken.None);
+                    }
                     return BuildChangeResponse(request.RequestId, res);
                 }
 
@@ -1059,12 +1065,83 @@ public sealed class NamedPipeIpcServer(
                         DefendClockBeforeAction(e, now);
                         return e.OverridePendingChangeWithPasscode(dto.ChangeId, dto.Passcode, now);
                     }, cancellationToken);
-                    if (res.Succeeded) tamperWatcher.RequestImmediateReconcile("IPC OverridePendingChange");
+                    if (res.Succeeded)
+                    {
+                        tamperWatcher.RequestImmediateReconcile("IPC OverridePendingChange");
+                        var acct = stateStore.CurrentSnapshot.Configuration.Accountability;
+                        if (acct.HasWitnessWebhook && acct.WitnessNotifyOnOverride)
+                        {
+                            var summary = res.ConfirmedChange?.Summary ?? "Pending change overridden with emergency passcode.";
+                            _ = witnessNotifier.SendEventAsync(acct, "Passcode Override Used", summary, "high", CancellationToken.None);
+                        }
+                    }
                     return new IpcResponse(
                         request.RequestId,
                         Ok: res.Succeeded,
                         Message: res.Message,
                         PayloadJson: JsonSerializer.Serialize(res, PolicyEngineJson.Options));
+                }
+
+                case IpcCommandType.SetAccountabilitySettings:
+                {
+                    var dto = DeserializePayload<SetAccountabilitySettingsDto>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e => e.SetAccountabilitySettings(dto.Accountability, now), cancellationToken);
+                    if (res.AppliedImmediately)
+                    {
+                        tamperWatcher.RequestImmediateReconcile("IPC SetAccountabilitySettings");
+                    }
+                    else if (res.QueuedChange is not null)
+                    {
+                        var acct = stateStore.CurrentSnapshot.Configuration.Accountability;
+                        if (acct.HasWitnessWebhook && acct.WitnessNotifyOnCooldown)
+                        {
+                            _ = witnessNotifier.SendEventAsync(acct, "Cooldown Requested", res.QueuedChange.Summary, "default", CancellationToken.None);
+                        }
+                    }
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.OverridePendingChangeWithCustodian:
+                {
+                    var dto = DeserializePayload<OverridePendingChangeWithCustodianDto>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e =>
+                    {
+                        DefendClockBeforeAction(e, now);
+                        return e.OverridePendingChangeWithCustodianToken(dto.ChangeId, dto.Token, now);
+                    }, cancellationToken);
+                    if (res.Succeeded)
+                    {
+                        tamperWatcher.RequestImmediateReconcile("IPC OverridePendingChangeWithCustodian");
+                        var acct = stateStore.CurrentSnapshot.Configuration.Accountability;
+                        if (acct.HasWitnessWebhook && acct.WitnessNotifyOnOverride)
+                        {
+                            var summary = res.ConfirmedChange?.Summary ?? "Pending change overridden with offline Custodian token.";
+                            _ = witnessNotifier.SendEventAsync(acct, "Custodian Override Used", summary, "high", CancellationToken.None);
+                        }
+                    }
+                    return new IpcResponse(
+                        request.RequestId,
+                        Ok: res.Succeeded,
+                        Message: res.Message,
+                        PayloadJson: JsonSerializer.Serialize(res, PolicyEngineJson.Options));
+                }
+
+                case IpcCommandType.RecordLocalReflectionNote:
+                {
+                    var dto = DeserializePayload<RecordLocalReflectionNoteDto>(request.PayloadJson);
+                    await stateStore.MutateAsync(e =>
+                    {
+                        e.RecordLocalReflectionNote(dto.ChangeId, dto.Note, now);
+                        return true;
+                    }, cancellationToken);
+                    return new IpcResponse(request.RequestId, Ok: true, Message: "Reflection note saved locally.");
+                }
+
+                case IpcCommandType.SendWitnessTestPing:
+                {
+                    var dto = DeserializePayload<SendWitnessTestPingDto>(request.PayloadJson);
+                    var (ok, msg) = await witnessNotifier.SendTestPingAsync(dto.WebhookUrl, cancellationToken);
+                    return new IpcResponse(request.RequestId, Ok: ok, Message: msg);
                 }
 
                 case IpcCommandType.ReportBlockedEvent:

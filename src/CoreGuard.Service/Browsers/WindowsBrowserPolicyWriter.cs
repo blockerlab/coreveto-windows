@@ -70,10 +70,11 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
 
         ApplyDnsClientHardening(config.Dns, lockRegistryAcls);
 
-        ApplyChromiumPolicy(ChromePolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Chrome), lockRegistryAcls);
-        ApplyChromiumPolicy(ChromiumPolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Chrome), lockRegistryAcls);
-        ApplyChromiumPolicy(EdgePolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Edge), lockRegistryAcls);
-        ApplyChromiumPolicy(BravePolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Brave), lockRegistryAcls);
+        var commitmentNote = config.Accountability?.Normalized().CommitmentNote ?? string.Empty;
+        ApplyChromiumPolicy(ChromePolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Chrome), lockRegistryAcls, commitmentNote, BrowserExtensionParser.CoreVetoChromeExtensionId);
+        ApplyChromiumPolicy(ChromiumPolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Chrome), lockRegistryAcls, commitmentNote, BrowserExtensionParser.CoreVetoChromeExtensionId);
+        ApplyChromiumPolicy(EdgePolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Edge), lockRegistryAcls, commitmentNote, BrowserExtensionParser.CoreVetoEdgeExtensionId);
+        ApplyChromiumPolicy(BravePolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Brave), lockRegistryAcls, commitmentNote, BrowserExtensionParser.CoreVetoChromeExtensionId);
 
         await ApplyFirefoxPoliciesAsync(config, lockRegistryAcls, cancellationToken);
     }
@@ -140,7 +141,7 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
         }
     }
 
-    private void ApplyChromiumPolicy(string registrySubKeyPath, ChromiumPolicyPlan plan, bool lockRegistryAcl)
+    private void ApplyChromiumPolicy(string registrySubKeyPath, ChromiumPolicyPlan plan, bool lockRegistryAcl, string commitmentNote = "", string? companionExtensionId = null)
     {
         try
         {
@@ -194,6 +195,25 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
             WriteIndexedListIfChanged(baseKey, "ExtensionInstallForcelist", plan.ExtensionInstallForcelist);
             WriteIndexedListIfChanged(baseKey, "ExtensionInstallAllowlist", plan.ExtensionInstallAllowlist ?? []);
             WriteIndexedListIfChanged(baseKey, "ExtensionInstallBlocklist", plan.ExtensionInstallBlocklist);
+
+            if (!string.IsNullOrWhiteSpace(companionExtensionId))
+            {
+                var extPolicySubPath = $@"3rdparty\extensions\{companionExtensionId}\policy";
+                if (!string.IsNullOrWhiteSpace(commitmentNote))
+                {
+                    using var extKey = baseKey.CreateSubKey(extPolicySubPath, writable: true);
+                    var currentNote = extKey.GetValue("commitmentNote") as string;
+                    if (!string.Equals(currentNote, commitmentNote, StringComparison.Ordinal))
+                    {
+                        extKey.SetValue("commitmentNote", commitmentNote, RegistryValueKind.String);
+                    }
+                }
+                else if (baseKey.OpenSubKey(extPolicySubPath, writable: false) is not null)
+                {
+                    using var extKey = baseKey.OpenSubKey(extPolicySubPath, writable: true);
+                    extKey?.DeleteValue("commitmentNote", throwOnMissingValue: false);
+                }
+            }
 
             var hasAnyPolicy = plan.DwordPolicies.Count > 0 ||
                                plan.StringPolicies.Count > 0 ||

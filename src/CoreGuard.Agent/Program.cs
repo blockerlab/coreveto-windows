@@ -352,16 +352,18 @@ internal static class Program
                 {
                     var includeFocusedText = policy.WebFilter.ScanTypedTextFields &&
                         policy.WebFilter.KeywordScope == KeywordBlockingScope.BrowsersAndWindowContent;
-                    var scanWindowContent = policy.WebFilter.KeywordScope == KeywordBlockingScope.BrowsersAndWindowContent &&
-                        (++fullScanTick % 2 == 0);
+                    var onContentTick = ++fullScanTick % 2 == 0;
+                    var scanBrowserWebContent = onContentTick;
+                    var scanNonBrowserWindowContent = policy.WebFilter.KeywordScope == KeywordBlockingScope.BrowsersAndWindowContent &&
+                        onContentTick;
                     var fg = scanner.CaptureForegroundWindow(
                         includeFocusedText,
                         shouldSkipUia: (pid, name, exePath) =>
                             scanner.TrustVerifier.IsScannerExemptProcess(pid, name, exePath, policy.WebFilter),
                         scanBrowserAddressBar: true,
                         includeFocusedTextForBrowsers: policy.WebFilter.ScanTypedTextFields,
-                        scanBrowserWebContent: scanWindowContent,
-                        scanNonBrowserWindowContent: scanWindowContent);
+                        scanBrowserWebContent: scanBrowserWebContent,
+                        scanNonBrowserWindowContent: scanNonBrowserWindowContent);
 
                     if (fg is not null &&
                         !scanner.TrustVerifier.IsScannerExemptProcess(fg.ProcessId, fg.ProcessName, fg.ExecutablePath, policy.WebFilter))

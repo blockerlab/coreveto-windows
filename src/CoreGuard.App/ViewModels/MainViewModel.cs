@@ -640,6 +640,7 @@ public sealed partial class MainViewModel : ObservableObject
     public ObservableCollection<PendingChangeDisplayItem> PendingChanges { get; } = [];
     public List<PendingChangeDisplayItem> SelectedPendingChangesList { get; } = [];
     public ObservableCollection<AuditEntry> AuditEntries { get; } = [];
+    public ObservableCollection<AuditEntry> RecentAuditEntries { get; } = [];
     public ObservableCollection<BlockedEventRecord> RecentBlockedEvents { get; } = [];
     public ObservableCollection<AuditEntry> FilteredAuditEntries { get; } = [];
     public ObservableCollection<BlockedEventRecord> FilteredBlockedEvents { get; } = [];
@@ -1078,6 +1079,12 @@ public sealed partial class MainViewModel : ObservableObject
     private bool _blockVirtualizationAndWslWhenLocked;
 
     [ObservableProperty]
+    private bool _blockRemoteDesktopWhenLocked;
+
+    [ObservableProperty]
+    private bool _blockSshTunnelsWhenLocked;
+
+    [ObservableProperty]
     private bool _blockUsbBootAndDiskToolsWhenLocked;
 
     [ObservableProperty]
@@ -1363,6 +1370,53 @@ public sealed partial class MainViewModel : ObservableObject
 
     [ObservableProperty]
     private bool _isCooldownAdvancedExpanded;
+
+    [ObservableProperty]
+    private bool _isAccountabilityExpanded;
+
+    [ObservableProperty]
+    private bool _hasCustodianEnrolled;
+
+    [ObservableProperty]
+    private string _custodianStatusText = "No offline P-256 Custodian key enrolled.";
+
+    [ObservableProperty]
+    private string _custodianLabelInput = string.Empty;
+
+    [ObservableProperty]
+    private string _custodianPublicKeyInput = string.Empty;
+
+    [ObservableProperty]
+    private string _witnessWebhookUrlInput = string.Empty;
+
+    [ObservableProperty]
+    private bool _witnessNotifyOnTamper = true;
+
+    [ObservableProperty]
+    private bool _witnessNotifyOnCooldown = true;
+
+    [ObservableProperty]
+    private bool _witnessNotifyOnOverride = true;
+
+    [ObservableProperty]
+    private bool _witnessNotifyOnUninstall = true;
+
+    [ObservableProperty]
+    private string _commitmentNoteInput = string.Empty;
+
+    [ObservableProperty]
+    private int _selectedReflectionSeconds;
+
+    [ObservableProperty]
+    private string _custodianOverrideTokenInput = string.Empty;
+
+    [ObservableProperty]
+    private bool _showDashboardUpdateBanner;
+
+    [ObservableProperty]
+    private bool _hasRecentAuditEntries;
+
+    public IReadOnlyList<int> ReflectionSecondsOptions { get; } = [0, 30, 60];
 
     [ObservableProperty]
     private TamperProtectionTier? _effectiveTamperProtectionTier = TamperProtectionTier.Off;
@@ -2138,9 +2192,9 @@ public sealed partial class MainViewModel : ObservableObject
             var scannerLabel = status.AgentConnected ? "Scanner Active" : "Desktop Agent Standby";
             var scopeLabel = cfg.WebFilter.KeywordScope switch
             {
-                KeywordBlockingScope.BrowsersAndWindowContent => "Visible Content",
-                KeywordBlockingScope.BrowsersAndApps => "Titles Only (Apps + Browsers)",
-                _ => "Titles & URLs Only"
+                KeywordBlockingScope.BrowsersAndWindowContent => "Browser Pages + Desktop Chat Content",
+                KeywordBlockingScope.BrowsersAndApps => "Browser Pages + Desktop App Titles",
+                _ => "Browser Pages, Titles & URLs"
             };
             KeywordFilterStatusText = totalKwCount == 0
                 ? (cfg.RemoteLists.Enabled
@@ -2567,7 +2621,9 @@ public sealed partial class MainViewModel : ObservableObject
                 BlockVirtualizationAndWslWhenLocked: s.BlockVirtualizationAndWslWhenLocked,
                 BlockUsbBootAndDiskToolsWhenLocked: s.BlockUsbBootAndDiskToolsWhenLocked,
                 BlockRemovableUsbStorageWhenLocked: s.BlockRemovableUsbStorageWhenLocked,
-                ProtectRecoveryAndBootEntryWhenLocked: false),
+                ProtectRecoveryAndBootEntryWhenLocked: false,
+                BlockRemoteDesktopWhenLocked: s.BlockRemoteDesktopWhenLocked,
+                BlockSshTunnelsWhenLocked: s.BlockSshTunnelsWhenLocked),
             TamperProtectionTier.Standard => new ShieldsCoreUpdateDto(
                 ServiceDaclHardeningEnabled: true,
                 SafeModeRegistrationEnabled: true,
@@ -2581,7 +2637,9 @@ public sealed partial class MainViewModel : ObservableObject
                 BlockVirtualizationAndWslWhenLocked: s.BlockVirtualizationAndWslWhenLocked,
                 BlockUsbBootAndDiskToolsWhenLocked: s.BlockUsbBootAndDiskToolsWhenLocked,
                 BlockRemovableUsbStorageWhenLocked: s.BlockRemovableUsbStorageWhenLocked,
-                ProtectRecoveryAndBootEntryWhenLocked: false),
+                ProtectRecoveryAndBootEntryWhenLocked: false,
+                BlockRemoteDesktopWhenLocked: s.BlockRemoteDesktopWhenLocked,
+                BlockSshTunnelsWhenLocked: s.BlockSshTunnelsWhenLocked),
             _ => new ShieldsCoreUpdateDto(
                 ServiceDaclHardeningEnabled: true,
                 SafeModeRegistrationEnabled: true,
@@ -2595,7 +2653,9 @@ public sealed partial class MainViewModel : ObservableObject
                 BlockVirtualizationAndWslWhenLocked: s.BlockVirtualizationAndWslWhenLocked,
                 BlockUsbBootAndDiskToolsWhenLocked: s.BlockUsbBootAndDiskToolsWhenLocked,
                 BlockRemovableUsbStorageWhenLocked: s.BlockRemovableUsbStorageWhenLocked,
-                ProtectRecoveryAndBootEntryWhenLocked: true)
+                ProtectRecoveryAndBootEntryWhenLocked: true,
+                BlockRemoteDesktopWhenLocked: s.BlockRemoteDesktopWhenLocked,
+                BlockSshTunnelsWhenLocked: s.BlockSshTunnelsWhenLocked)
         };
         return SendMutationAsync(IpcCommandType.SetShieldsCore, dto, cancellationToken);
     }
@@ -2964,7 +3024,9 @@ public sealed partial class MainViewModel : ObservableObject
             CliSelfProtectionLevel: currentShields.CliSelfProtectionLevel,
             BlockUsbBootAndDiskToolsWhenLocked: currentShields.BlockUsbBootAndDiskToolsWhenLocked,
             BlockRemovableUsbStorageWhenLocked: currentShields.BlockRemovableUsbStorageWhenLocked,
-            ProtectRecoveryAndBootEntryWhenLocked: currentShields.ProtectRecoveryAndBootEntryWhenLocked);
+            ProtectRecoveryAndBootEntryWhenLocked: currentShields.ProtectRecoveryAndBootEntryWhenLocked,
+            BlockRemoteDesktopWhenLocked: currentShields.BlockRemoteDesktopWhenLocked,
+            BlockSshTunnelsWhenLocked: currentShields.BlockSshTunnelsWhenLocked);
         return SendMutationAsync(IpcCommandType.SetShieldsCore, dto, cancellationToken);
     }
 
@@ -2996,7 +3058,9 @@ public sealed partial class MainViewModel : ObservableObject
             CliSelfProtectionLevel: currentShields.CliSelfProtectionLevel,
             BlockUsbBootAndDiskToolsWhenLocked: currentShields.BlockUsbBootAndDiskToolsWhenLocked,
             BlockRemovableUsbStorageWhenLocked: currentShields.BlockRemovableUsbStorageWhenLocked,
-            ProtectRecoveryAndBootEntryWhenLocked: currentShields.ProtectRecoveryAndBootEntryWhenLocked);
+            ProtectRecoveryAndBootEntryWhenLocked: currentShields.ProtectRecoveryAndBootEntryWhenLocked,
+            BlockRemoteDesktopWhenLocked: currentShields.BlockRemoteDesktopWhenLocked,
+            BlockSshTunnelsWhenLocked: currentShields.BlockSshTunnelsWhenLocked);
         return SendMutationAsync(IpcCommandType.SetShieldsCore, dto, cancellationToken);
     }
 
@@ -3132,7 +3196,9 @@ public sealed partial class MainViewModel : ObservableObject
                         : CliSelfProtectionLevel.Balanced,
                     BlockUsbBootAndDiskToolsWhenLocked: curShields.BlockUsbBootAndDiskToolsWhenLocked,
                     BlockRemovableUsbStorageWhenLocked: curShields.BlockRemovableUsbStorageWhenLocked,
-                    ProtectRecoveryAndBootEntryWhenLocked: selection.EnableSafeModeAndTimeSync || curShields.ProtectRecoveryAndBootEntryWhenLocked)));
+                    ProtectRecoveryAndBootEntryWhenLocked: selection.EnableSafeModeAndTimeSync || curShields.ProtectRecoveryAndBootEntryWhenLocked,
+                    BlockRemoteDesktopWhenLocked: curShields.BlockRemoteDesktopWhenLocked,
+                    BlockSshTunnelsWhenLocked: curShields.BlockSshTunnelsWhenLocked)));
             }
 
             if (selection.EnableOsTamperLocks)
@@ -4475,7 +4541,9 @@ public sealed partial class MainViewModel : ObservableObject
                 CliSelfProtectionLevel: SelectedCliSelfProtectionLevel,
                 BlockUsbBootAndDiskToolsWhenLocked: BlockUsbBootAndDiskToolsWhenLocked,
                 BlockRemovableUsbStorageWhenLocked: BlockRemovableUsbStorageWhenLocked,
-                ProtectRecoveryAndBootEntryWhenLocked: ProtectRecoveryAndBootEntryWhenLocked);
+                ProtectRecoveryAndBootEntryWhenLocked: ProtectRecoveryAndBootEntryWhenLocked,
+                BlockRemoteDesktopWhenLocked: BlockRemoteDesktopWhenLocked,
+                BlockSshTunnelsWhenLocked: BlockSshTunnelsWhenLocked);
             var shieldsResp = await SendSingleAsync(IpcCommandType.SetShieldsCore, dto, cancellationToken);
             if (!shieldsResp.Ok)
             {
@@ -5202,6 +5270,117 @@ public sealed partial class MainViewModel : ObservableObject
             string.IsNullOrWhiteSpace(currentPasscode) ? null : currentPasscode.Trim(),
             cancellationToken);
 
+    [RelayCommand]
+    private async Task ApplyEscapeHatchShieldsAsync(CancellationToken cancellationToken)
+    {
+        var s = _localPolicy.Configuration.Shields;
+        var dto = new ShieldsCoreUpdateDto(
+            ServiceDaclHardeningEnabled: s.ServiceDaclHardeningEnabled,
+            SafeModeRegistrationEnabled: s.SafeModeRegistrationEnabled,
+            SystemTimeAndAuthProtectionEnabled: s.SystemTimeAndAuthProtectionEnabled,
+            BlockShellsAndAdminToolsWhenLocked: s.BlockShellsAndAdminToolsWhenLocked,
+            LockEnforcementFilesImmutable: s.LockEnforcementFilesImmutable,
+            BlockVpnAndProxyAppsWhenLocked: s.BlockVpnAndProxyAppsWhenLocked,
+            ProtectSensitiveSettingsPanesWhenLocked: s.ProtectSensitiveSettingsPanesWhenLocked,
+            BlockedSettingsItems: s.BlockedSettingsItems.ToList(),
+            BlockVirtualizationAndWslWhenLocked: s.BlockVirtualizationAndWslWhenLocked,
+            CliSelfProtectionLevel: s.CliSelfProtectionLevel,
+            BlockUsbBootAndDiskToolsWhenLocked: s.BlockUsbBootAndDiskToolsWhenLocked,
+            BlockRemovableUsbStorageWhenLocked: s.BlockRemovableUsbStorageWhenLocked,
+            ProtectRecoveryAndBootEntryWhenLocked: s.ProtectRecoveryAndBootEntryWhenLocked,
+            BlockRemoteDesktopWhenLocked: BlockRemoteDesktopWhenLocked,
+            BlockSshTunnelsWhenLocked: BlockSshTunnelsWhenLocked);
+        await SendMutationAsync(IpcCommandType.SetShieldsCore, dto, cancellationToken);
+    }
+
+    [RelayCommand]
+    private async Task SaveAccountabilitySettingsAsync(CancellationToken cancellationToken)
+    {
+        var next = new AccountabilitySettings
+        {
+            CustodianPublicKeyBase64 = string.IsNullOrWhiteSpace(CustodianPublicKeyInput) ? null : CustodianPublicKeyInput.Trim(),
+            CustodianLabel = string.IsNullOrWhiteSpace(CustodianLabelInput) ? null : CustodianLabelInput.Trim(),
+            WitnessWebhookUrl = string.IsNullOrWhiteSpace(WitnessWebhookUrlInput) ? null : WitnessWebhookUrlInput.Trim(),
+            WitnessNotifyOnTamper = WitnessNotifyOnTamper,
+            WitnessNotifyOnCooldown = WitnessNotifyOnCooldown,
+            WitnessNotifyOnOverride = WitnessNotifyOnOverride,
+            WitnessNotifyOnUninstall = WitnessNotifyOnUninstall,
+            CommitmentNote = CommitmentNoteInput ?? string.Empty,
+            CooldownReflectionSeconds = SelectedReflectionSeconds
+        };
+        await SendMutationAsync(IpcCommandType.SetAccountabilitySettings, new SetAccountabilitySettingsDto(next), cancellationToken);
+    }
+
+    [RelayCommand]
+    private async Task RemoveCustodianAsync(CancellationToken cancellationToken)
+    {
+        var current = (_localPolicy.Configuration.Accountability ?? new AccountabilitySettings()).Normalized();
+        var next = current with { CustodianPublicKeyBase64 = null, CustodianLabel = null };
+        await SendMutationAsync(IpcCommandType.SetAccountabilitySettings, new SetAccountabilitySettingsDto(next), cancellationToken);
+    }
+
+    [RelayCommand]
+    private async Task SendWitnessTestPingAsync(CancellationToken cancellationToken)
+    {
+        var url = WitnessWebhookUrlInput?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            SetFeedback("Enter an https:// Witness webhook URL first.", "Warning");
+            return;
+        }
+        var resp = await SendSingleAsync(IpcCommandType.SendWitnessTestPing, new SendWitnessTestPingDto(url), cancellationToken);
+        SetFeedback(resp.Message ?? (resp.Ok ? "Test ping sent." : "Test ping failed."), resp.Ok ? "Success" : "Error");
+    }
+
+    public async Task<bool> EnrollGeneratedCustodianAsync(string publicKeyBase64, string? label, CancellationToken cancellationToken)
+    {
+        var current = (_localPolicy.Configuration.Accountability ?? new AccountabilitySettings()).Normalized();
+        var next = current with
+        {
+            CustodianPublicKeyBase64 = publicKeyBase64,
+            CustodianLabel = string.IsNullOrWhiteSpace(label) ? current.CustodianLabel : label.Trim()
+        };
+        var ok = await SendMutationAsync(IpcCommandType.SetAccountabilitySettings, new SetAccountabilitySettingsDto(next), cancellationToken);
+        if (ok)
+        {
+            CustodianPublicKeyInput = publicKeyBase64;
+        }
+        return ok;
+    }
+
+    public string? BuildChallengeForSelectedPending()
+    {
+        var item = SelectedPendingChange ?? PendingChanges.FirstOrDefault();
+        var pub = _localPolicy.Configuration.Accountability?.CustodianPublicKeyBase64;
+        if (item is null || string.IsNullOrWhiteSpace(pub) || !CustodianCrypto.ValidatePublicKeyBase64(pub, out _))
+        {
+            return null;
+        }
+        return CustodianCrypto.BuildChallenge(item.Id, pub, DateTimeOffset.UtcNow, 60);
+    }
+
+    [RelayCommand]
+    private async Task OverrideSelectedPendingWithCustodianAsync(CancellationToken cancellationToken)
+    {
+        var item = SelectedPendingChange ?? PendingChanges.FirstOrDefault();
+        var token = CustodianOverrideTokenInput?.Trim() ?? string.Empty;
+        if (item is null || string.IsNullOrWhiteSpace(token))
+        {
+            SetFeedback("Select a pending change and paste a CVTOK1 unlock token.", "Warning");
+            return;
+        }
+        var resp = await SendSingleAsync(
+            IpcCommandType.OverridePendingChangeWithCustodian,
+            new OverridePendingChangeWithCustodianDto(item.Id, token),
+            cancellationToken);
+        SetFeedback(resp.Message ?? (resp.Ok ? "Custodian override succeeded." : "Custodian override failed."), resp.Ok ? "Success" : "Error");
+        if (resp.Ok)
+        {
+            CustodianOverrideTokenInput = string.Empty;
+            await RefreshInternalAsync(isAutoRefresh: false, cancellationToken);
+        }
+    }
+
     public async Task<bool> OverrideSelectedPendingAsync(string passcode, CancellationToken cancellationToken)
     {
         var items = GetEffectiveSelectedPendingItems();
@@ -5756,6 +5935,9 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         SyncCollection(AuditEntries, snapshot.AuditLog.AsEnumerable().Reverse().ToList(), e => e.Id);
+        SyncCollection(RecentAuditEntries, snapshot.AuditLog.AsEnumerable().Reverse().Take(6).ToList(), e => e.Id);
+        HasRecentAuditEntries = RecentAuditEntries.Count > 0;
+        ShowDashboardUpdateBanner = IsUpdateAvailable || IsUpdateBusy;
         SyncCollection(RecentBlockedEvents, snapshot.Stats.RecentBlockedEvents.AsEnumerable().Reverse().ToList(), e => e.Id);
         RefreshAuditFilters();
         ConfirmSelectedPendingCommand.NotifyCanExecuteChanged();
@@ -5812,12 +5994,32 @@ public sealed partial class MainViewModel : ObservableObject
             BlockVpnAndProxyAppsWhenLocked = shields.BlockVpnAndProxyAppsWhenLocked;
             ProtectSensitiveSettingsPanesWhenLocked = shields.ProtectSensitiveSettingsPanesWhenLocked;
             BlockVirtualizationAndWslWhenLocked = shields.BlockVirtualizationAndWslWhenLocked;
+            BlockRemoteDesktopWhenLocked = shields.BlockRemoteDesktopWhenLocked;
+            BlockSshTunnelsWhenLocked = shields.BlockSshTunnelsWhenLocked;
             BlockUsbBootAndDiskToolsWhenLocked = shields.BlockUsbBootAndDiskToolsWhenLocked;
             BlockRemovableUsbStorageWhenLocked = shields.BlockRemovableUsbStorageWhenLocked;
             ProtectRecoveryAndBootEntryWhenLocked = shields.ProtectRecoveryAndBootEntryWhenLocked;
             SelectedCliSelfProtectionLevel = shields.CliSelfProtectionLevel;
             BlockedSettingsItemsInput = string.Join(Environment.NewLine, shields.BlockedSettingsItems.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
             SyncSettingsCheckboxesFromInput(BlockedSettingsItemsInput);
+        }
+
+        if (ShouldHydrateSection("Accountability"))
+        {
+            var acct = (snapshot.Configuration.Accountability ?? new AccountabilitySettings()).Normalized();
+            HasCustodianEnrolled = acct.HasCustodian;
+            CustodianStatusText = acct.HasCustodian
+                ? $"Enrolled: {(string.IsNullOrWhiteSpace(acct.CustodianLabel) ? "Trusted Custodian" : acct.CustodianLabel)} (fingerprint {acct.CustodianFingerprintHex ?? "invalid"})"
+                : "No offline P-256 Custodian key enrolled.";
+            CustodianPublicKeyInput = acct.CustodianPublicKeyBase64 ?? string.Empty;
+            CustodianLabelInput = acct.CustodianLabel ?? string.Empty;
+            WitnessWebhookUrlInput = acct.WitnessWebhookUrl ?? string.Empty;
+            WitnessNotifyOnTamper = acct.WitnessNotifyOnTamper;
+            WitnessNotifyOnCooldown = acct.WitnessNotifyOnCooldown;
+            WitnessNotifyOnOverride = acct.WitnessNotifyOnOverride;
+            WitnessNotifyOnUninstall = acct.WitnessNotifyOnUninstall;
+            CommitmentNoteInput = acct.CommitmentNote;
+            SelectedReflectionSeconds = acct.CooldownReflectionSeconds;
         }
 
         if (ShouldHydrateSection("OsLocks"))

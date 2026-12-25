@@ -420,6 +420,106 @@ public static partial class ScriptAndLolBinInspector
                key.Equals("TunnelDevice", StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>
+    /// Surgical SSH tunnel-flag guard matching CoreVeto macOS v1.9.0:
+    /// blocks -D, -L, -R, -w and -o DynamicForward|LocalForward|RemoteForward|Tunnel|TunnelDevice,
+    /// while sparing normal ssh, -J (ProxyJump), -W (stdio forward), and lowercase -l (username).
+    /// </summary>
+    public static bool HasSshTunnelFlag(string commandLine)
+    {
+        var tokens = TokenizeCommandLine(commandLine);
+        var startIndex = tokens.Count > 0 && !tokens[0].StartsWith('-') ? 1 : 0;
+        var skipNextArg = false;
+        var expectOptionValue = false;
+
+        for (var i = startIndex; i < tokens.Count; i++)
+        {
+            var tok = tokens[i];
+            if (expectOptionValue)
+            {
+                if (IsSurgicalBlockedSshConfigOption(tok))
+                {
+                    return true;
+                }
+
+                expectOptionValue = false;
+                continue;
+            }
+
+            if (skipNextArg)
+            {
+                skipNextArg = false;
+                continue;
+            }
+
+            if (tok == "--" || !tok.StartsWith('-') || tok == "-")
+            {
+                break;
+            }
+
+            if (tok.StartsWith("--", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            for (var j = 1; j < tok.Length; j++)
+            {
+                var ch = tok[j];
+                if (ch is 'D' or 'L' or 'R' or 'w')
+                {
+                    return true;
+                }
+
+                if (ch == 'o')
+                {
+                    if (j + 1 < tok.Length)
+                    {
+                        if (IsSurgicalBlockedSshConfigOption(tok[(j + 1)..]))
+                        {
+                            return true;
+                        }
+                    }
+                    else
+                    {
+                        expectOptionValue = true;
+                    }
+
+                    break;
+                }
+
+                // Short options that consume a value (attached or next token), including -J and -W which are spared.
+                if (ch is 'B' or 'b' or 'c' or 'E' or 'e' or 'F' or 'I' or 'i' or 'J' or 'l' or 'm' or 'O' or 'p' or 'Q' or 'S' or 'W')
+                {
+                    if (j == tok.Length - 1)
+                    {
+                        skipNextArg = true;
+                    }
+
+                    break;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsSurgicalBlockedSshConfigOption(string rawOption)
+    {
+        var trimmed = rawOption.Trim().Trim('"', '\'');
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            return false;
+        }
+
+        var sep = trimmed.IndexOfAny(['=', ' ', '\t']);
+        var key = sep > 0 ? trimmed[..sep].Trim() : trimmed;
+        return key.Equals("DynamicForward", StringComparison.OrdinalIgnoreCase) ||
+               key.Equals("LocalForward", StringComparison.OrdinalIgnoreCase) ||
+               key.Equals("RemoteForward", StringComparison.OrdinalIgnoreCase) ||
+               key.Equals("Tunnel", StringComparison.OrdinalIgnoreCase) ||
+               key.Equals("TunnelDevice", StringComparison.OrdinalIgnoreCase);
+    }
+
     internal static List<string> TokenizeCommandLine(string commandLine)
     {
         var tokens = new List<string>();

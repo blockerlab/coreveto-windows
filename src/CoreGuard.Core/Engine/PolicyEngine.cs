@@ -2,6 +2,7 @@ using System.Text.Json;
 using CoreGuard.Core.Dns;
 using CoreGuard.Core.Models;
 using CoreGuard.Core.Processes;
+using CoreGuard.Core.Security;
 
 namespace CoreGuard.Core.Engine;
 
@@ -90,7 +91,7 @@ public sealed class PolicyEngine
     [
         "system.", "passcode.", "dns.", "shields.", "appBlocker.",
         "cooldown.", "resource.", "browser.", "web.filter", "osLocks.",
-        "appLocker.", "allowance.", "backup."
+        "appLocker.", "allowance.", "backup.", "accountability."
     ];
 
     private static void EnsureDefined<TEnum>(TEnum value, string paramName) where TEnum : struct, Enum
@@ -1242,6 +1243,8 @@ public sealed class PolicyEngine
             (current.BlockUsbBootAndDiskToolsWhenLocked && !dto.BlockUsbBootAndDiskToolsWhenLocked) ||
             (current.BlockRemovableUsbStorageWhenLocked && !dto.BlockRemovableUsbStorageWhenLocked) ||
             (current.ProtectRecoveryAndBootEntryWhenLocked && !dto.ProtectRecoveryAndBootEntryWhenLocked) ||
+            (current.BlockRemoteDesktopWhenLocked && !dto.BlockRemoteDesktopWhenLocked) ||
+            (current.BlockSshTunnelsWhenLocked && !dto.BlockSshTunnelsWhenLocked) ||
             dto.CliSelfProtectionLevel < current.CliSelfProtectionLevel ||
             settingsItemsLoosened;
 
@@ -1258,7 +1261,9 @@ public sealed class PolicyEngine
             current.CliSelfProtectionLevel,
             current.BlockUsbBootAndDiskToolsWhenLocked,
             current.BlockRemovableUsbStorageWhenLocked,
-            current.ProtectRecoveryAndBootEntryWhenLocked);
+            current.ProtectRecoveryAndBootEntryWhenLocked,
+            current.BlockRemoteDesktopWhenLocked,
+            current.BlockSshTunnelsWhenLocked);
         var normalizedDto = dto with { BlockedSettingsItems = [.. nextItems] };
 
         if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
@@ -1279,6 +1284,8 @@ public sealed class PolicyEngine
                     BlockUsbBootAndDiskToolsWhenLocked = dto.BlockUsbBootAndDiskToolsWhenLocked,
                     BlockRemovableUsbStorageWhenLocked = dto.BlockRemovableUsbStorageWhenLocked,
                     ProtectRecoveryAndBootEntryWhenLocked = dto.ProtectRecoveryAndBootEntryWhenLocked,
+                    BlockRemoteDesktopWhenLocked = dto.BlockRemoteDesktopWhenLocked,
+                    BlockSshTunnelsWhenLocked = dto.BlockSshTunnelsWhenLocked,
                     CliSelfProtectionLevel = dto.CliSelfProtectionLevel
                 }
             };
@@ -3386,6 +3393,118 @@ public sealed class PolicyEngine
         return new ConfirmationResult(true, pending, "Pending change overridden with emergency passcode.");
     }
 
+    public ChangeSubmissionResult SetAccountabilitySettings(AccountabilitySettings next, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var normalized = (next ?? new AccountabilitySettings()).Normalized();
+
+        if (normalized.HasCustodian && !CustodianCrypto.ValidatePublicKeyBase64(normalized.CustodianPublicKeyBase64, out _))
+        {
+            throw new ArgumentException("Custodian public key must be a valid Base64-encoded 65-byte P-256 X9.63 key.");
+        }
+
+        if (normalized.HasWitnessWebhook && !WitnessWebhookValidator.ValidateHttpsUrl(normalized.WitnessWebhookUrl, out var validUrl, out var urlErr))
+        {
+            throw new ArgumentException(urlErr);
+        }
+        else if (normalized.HasWitnessWebhook)
+        {
+            WitnessWebhookValidator.ValidateHttpsUrl(normalized.WitnessWebhookUrl, out var cleanedUrl, out _);
+            normalized = normalized with { WitnessWebhookUrl = cleanedUrl };
+        }
+
+        var current = (Configuration.Accountability ?? new AccountabilitySettings()).Normalized();
+
+        var isLoosening =
+            (current.HasCustodian && !string.Equals(current.CustodianPublicKeyBase64, normalized.CustodianPublicKeyBase64, StringComparison.Ordinal)) ||
+            (current.HasWitnessWebhook && !string.Equals(current.WitnessWebhookUrl, normalized.WitnessWebhookUrl, StringComparison.Ordinal)) ||
+            (current.HasWitnessWebhook && current.WitnessNotifyOnTamper && !normalized.WitnessNotifyOnTamper) ||
+            (current.HasWitnessWebhook && current.WitnessNotifyOnCooldown && !normalized.WitnessNotifyOnCooldown) ||
+            (current.HasWitnessWebhook && current.WitnessNotifyOnOverride && !normalized.WitnessNotifyOnOverride) ||
+            (current.HasWitnessWebhook && current.WitnessNotifyOnUninstall && !normalized.WitnessNotifyOnUninstall) ||
+            normalized.CooldownReflectionSeconds < current.CooldownReflectionSeconds;
+
+        if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
+        {
+            Configuration = Configuration with { Accountability = normalized };
+            CancelPendingByKey("accountability.settings", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, "Updated Accountability & Relapse Friction settings");
+            return new ChangeSubmissionResult(true, null, "Accountability settings applied immediately.");
+        }
+
+        return QueuePending(
+            "accountability.settings",
+            "Relax Accountability, Custodian, or Witness settings",
+            PolicyChangeSeverity.Critical,
+            JsonSerializer.Serialize(normalized, PolicyEngineJson.Options),
+            now);
+    }
+
+    public ConfirmationResult OverridePendingChangeWithCustodianToken(Guid changeId, string token, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var acct = (Configuration.Accountability ?? new AccountabilitySettings()).Normalized();
+        if (!acct.HasCustodian)
+        {
+            return new ConfirmationResult(false, null, "No offline P-256 Custodian key is enrolled.");
+        }
+
+        if (PasscodeLockoutUntil is { } lockUntil && now < lockUntil)
+        {
+            var remainingMins = Math.Max(1, (int)Math.Ceiling((lockUntil - now).TotalMinutes));
+            return new ConfirmationResult(false, null, $"Too many failed override attempts. Try again in {remainingMins} min.");
+        }
+
+        if (!CustodianCrypto.VerifyUnlockToken(token, changeId, acct.CustodianPublicKeyBase64, now, out var verifyErr))
+        {
+            FailedPasscodeAttempts++;
+            if (FailedPasscodeAttempts >= 5)
+            {
+                PasscodeLockoutUntil = now.AddMinutes(15);
+                FailedPasscodeAttempts = 0;
+                AppendAudit(now, AuditActionKind.OverrideFailedInvalidPasscode, "Locked overrides for 15 minutes after 5 failed attempts");
+                return new ConfirmationResult(false, null, $"{verifyErr} Overrides locked for 15 minutes.");
+            }
+
+            AppendAudit(now, AuditActionKind.OverrideFailedInvalidPasscode, $"Failed Custodian override for {changeId}");
+            return new ConfirmationResult(false, null, verifyErr);
+        }
+
+        FailedPasscodeAttempts = 0;
+        PasscodeLockoutUntil = null;
+
+        var index = PendingChanges.FindIndex(c => c.Id == changeId);
+        if (index < 0)
+        {
+            return new ConfirmationResult(false, null, "Pending change not found or already expired.");
+        }
+
+        var pending = PendingChanges[index];
+        PendingChanges.RemoveAt(index);
+        ApplyPendingPayload(pending, now);
+        var auditKind = pending.DeduplicationKey == "system.uninstall"
+            ? AuditActionKind.UninstallAuthorized
+            : AuditActionKind.OverriddenWithCustodian;
+        AppendAudit(now, auditKind, pending.Summary);
+        return new ConfirmationResult(true, pending, "Pending change overridden with offline Custodian token.");
+    }
+
+    public void RecordLocalReflectionNote(Guid changeId, string note, DateTimeOffset now)
+    {
+        var trimmed = (note ?? string.Empty).Trim();
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            return;
+        }
+
+        if (trimmed.Length > AccountabilitySettings.MaxCommitmentNoteLength)
+        {
+            trimmed = trimmed[..AccountabilitySettings.MaxCommitmentNoteLength];
+        }
+
+        AppendAudit(now, AuditActionKind.ReflectionNoteRecorded, $"Local reflection note saved for {changeId}", trimmed);
+    }
+
     public bool CancelPendingChange(Guid changeId, DateTimeOffset now)
     {
         var index = PendingChanges.FindIndex(c => c.Id == changeId);
@@ -4870,6 +4989,8 @@ public sealed class PolicyEngine
                             BlockUsbBootAndDiskToolsWhenLocked = shieldDto.BlockUsbBootAndDiskToolsWhenLocked,
                             BlockRemovableUsbStorageWhenLocked = shieldDto.BlockRemovableUsbStorageWhenLocked,
                             ProtectRecoveryAndBootEntryWhenLocked = shieldDto.ProtectRecoveryAndBootEntryWhenLocked,
+                            BlockRemoteDesktopWhenLocked = shieldDto.BlockRemoteDesktopWhenLocked,
+                            BlockSshTunnelsWhenLocked = shieldDto.BlockSshTunnelsWhenLocked,
                             CliSelfProtectionLevel = shieldDto.CliSelfProtectionLevel
                         }
                     };
@@ -5036,6 +5157,13 @@ public sealed class PolicyEngine
                                 StringComparer.OrdinalIgnoreCase)
                         }
                     };
+                }
+                break;
+
+            case "accountability.settings":
+                if (JsonSerializer.Deserialize<AccountabilitySettings>(pending.PayloadJson, PolicyEngineJson.Options) is { } acctDto)
+                {
+                    Configuration = Configuration with { Accountability = acctDto.Normalized() };
                 }
                 break;
 
@@ -5403,7 +5531,9 @@ public sealed class PolicyEngine
             PickDelta(prev.CliSelfProtectionLevel, next.CliSelfProtectionLevel, pending.CliSelfProtectionLevel),
             PickDelta(prev.BlockUsbBootAndDiskToolsWhenLocked, next.BlockUsbBootAndDiskToolsWhenLocked, pending.BlockUsbBootAndDiskToolsWhenLocked),
             PickDelta(prev.BlockRemovableUsbStorageWhenLocked, next.BlockRemovableUsbStorageWhenLocked, pending.BlockRemovableUsbStorageWhenLocked),
-            PickDelta(prev.ProtectRecoveryAndBootEntryWhenLocked, next.ProtectRecoveryAndBootEntryWhenLocked, pending.ProtectRecoveryAndBootEntryWhenLocked));
+            PickDelta(prev.ProtectRecoveryAndBootEntryWhenLocked, next.ProtectRecoveryAndBootEntryWhenLocked, pending.ProtectRecoveryAndBootEntryWhenLocked),
+            PickDelta(prev.BlockRemoteDesktopWhenLocked, next.BlockRemoteDesktopWhenLocked, pending.BlockRemoteDesktopWhenLocked),
+            PickDelta(prev.BlockSshTunnelsWhenLocked, next.BlockSshTunnelsWhenLocked, pending.BlockSshTunnelsWhenLocked));
 
     private static bool AreShieldsCoreDtosEqual(Ipc.ShieldsCoreUpdateDto a, Ipc.ShieldsCoreUpdateDto b) =>
         a.ServiceDaclHardeningEnabled == b.ServiceDaclHardeningEnabled &&
@@ -5418,6 +5548,8 @@ public sealed class PolicyEngine
         a.BlockUsbBootAndDiskToolsWhenLocked == b.BlockUsbBootAndDiskToolsWhenLocked &&
         a.BlockRemovableUsbStorageWhenLocked == b.BlockRemovableUsbStorageWhenLocked &&
         a.ProtectRecoveryAndBootEntryWhenLocked == b.ProtectRecoveryAndBootEntryWhenLocked &&
+        a.BlockRemoteDesktopWhenLocked == b.BlockRemoteDesktopWhenLocked &&
+        a.BlockSshTunnelsWhenLocked == b.BlockSshTunnelsWhenLocked &&
         CleanStringSet(a.BlockedSettingsItems).SetEquals(CleanStringSet(b.BlockedSettingsItems));
 
     private static OsTamperLockOptions MergeOsTamperLocksDelta(

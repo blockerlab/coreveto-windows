@@ -590,6 +590,49 @@ public partial class MainWindow : Window
         }
     }
 
+    private async void OnGenerateCustodianHtmlClick(object sender, RoutedEventArgs e)
+    {
+        if (!_viewModel.CanSubmitActions) return;
+        try
+        {
+            var dialog = new Microsoft.Win32.SaveFileDialog
+            {
+                Title = "Save Offline Custodian Signer HTML",
+                FileName = "CoreVeto-Custodian.html",
+                Filter = "HTML Files (*.html)|*.html"
+            };
+            if (dialog.ShowDialog(this) != true) return;
+
+            var (pubB64, jwkJson, fp) = CoreGuard.Core.Security.CustodianCrypto.GenerateKeyPair();
+            var label = string.IsNullOrWhiteSpace(_viewModel.CustodianLabelInput) ? "Trusted Custodian" : _viewModel.CustodianLabelInput.Trim();
+            var html = CoreGuard.Core.Security.CustodianCrypto.GenerateOfflineCustodianHtml(jwkJson, label, fp);
+            await System.IO.File.WriteAllTextAsync(dialog.FileName, html, System.Text.Encoding.UTF8);
+            await _viewModel.EnrollGeneratedCustodianAsync(pubB64, label, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
+    }
+
+    private void OnCopyCustodianChallengeClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var challenge = _viewModel.BuildChallengeForSelectedPending();
+            if (string.IsNullOrEmpty(challenge))
+            {
+                _viewModel.ReportUiError(new InvalidOperationException("Select a pending change with an enrolled Custodian key first."));
+                return;
+            }
+            Clipboard.SetText(challenge);
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
+    }
+
     private void OnPendingChangesSelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
     {
         if (sender is System.Windows.Controls.ListBox listBox)

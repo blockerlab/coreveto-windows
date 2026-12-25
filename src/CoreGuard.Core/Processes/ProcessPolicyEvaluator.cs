@@ -129,9 +129,23 @@ public static class ProcessPolicyEvaluator
         "virtualbox", "virtualboxvm", "vboxheadless", "vmware", "vmwarevmx",
         "qemusystemx8664", "qemusystemaarch64", "qemusystemi386", "qemu",
         "vmconnect", "virtmgmt", "vmcreate",
-        "dockerdesktop", "comdockerbackend", "podmandesktop", "rancherdesktop", "utm",
+        "podmandesktop", "rancherdesktop", "utm",
         "bluestacks", "hdplayer", "nox", "ldplayer", "dnplayer", "memu", "genymotion",
         "sandboxie", "sandman", "sbiecontrol"
+    };
+
+    public static readonly IReadOnlySet<string> RemoteDesktopTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "anydesk", "teamviewer", "rustdesk", "parsec", "mstsc",
+        "ultravnc", "tightvnc", "realvnc", "vncviewer", "tigervnc",
+        "splashtop", "nomachine", "nxplayer", "nxnode", "moonlight",
+        "jump", "jumpdesktop", "remoting_host", "chromeremotedesktop",
+        "screenconnect", "logmein", "ammyy", "supremo"
+    };
+
+    public static readonly IReadOnlySet<string> SshTunnelToolTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "autossh", "sshuttle"
     };
 
     private static readonly HashSet<string> UsbBootAndDiskToolTokens = new(StringComparer.OrdinalIgnoreCase)
@@ -446,6 +460,55 @@ public static class ProcessPolicyEvaluator
                     IsReversibleViaAllow: false,
                     DeepLinkSection: "Shields",
                     RuleBadge: "Shield Lock · VM/WSL");
+            }
+        }
+
+        if (config.Shields.BlockRemoteDesktopWhenLocked && shieldsLocked && !isTrustedVmGuest)
+        {
+            var rdpHit = canonicalTokens.FirstOrDefault(RemoteDesktopTokens.Contains);
+            if (rdpHit is not null)
+            {
+                return new ProcessEnforcementDecision(
+                    ShouldTerminate: true,
+                    Reason: $"Blocked remote desktop client while locked ({rdpHit}).",
+                    EventKind: BlockedEventKind.TamperAttempt,
+                    MatchedRule: ProcessRuleId.Tier2ShieldRemoteDesktop,
+                    ShouldRecordInInbox: true,
+                    IsReversibleViaAllow: false,
+                    DeepLinkSection: "Shields",
+                    RuleBadge: "Shield Lock · Remote Desktop");
+            }
+        }
+
+        if (config.Shields.BlockSshTunnelsWhenLocked && shieldsLocked)
+        {
+            var tunnelToolHit = canonicalTokens.FirstOrDefault(SshTunnelToolTokens.Contains);
+            if (tunnelToolHit is not null)
+            {
+                return new ProcessEnforcementDecision(
+                    ShouldTerminate: true,
+                    Reason: $"Blocked SSH tunnel tool while locked ({tunnelToolHit}).",
+                    EventKind: BlockedEventKind.TamperAttempt,
+                    MatchedRule: ProcessRuleId.Tier2ShieldSshTunnel,
+                    ShouldRecordInInbox: true,
+                    IsReversibleViaAllow: false,
+                    DeepLinkSection: "Shields",
+                    RuleBadge: "Shield Lock · SSH Tunnel");
+            }
+
+            var isSsh = canonicalTokens.Contains("ssh");
+            if (isSsh && !string.IsNullOrWhiteSpace(proc.CommandLine) &&
+                ScriptAndLolBinInspector.HasSshTunnelFlag(proc.CommandLine))
+            {
+                return new ProcessEnforcementDecision(
+                    ShouldTerminate: true,
+                    Reason: "Blocked SSH tunnel/port-forwarding flags (-D/-L/-R/-w) while locked.",
+                    EventKind: BlockedEventKind.TamperAttempt,
+                    MatchedRule: ProcessRuleId.Tier2ShieldSshTunnel,
+                    ShouldRecordInInbox: true,
+                    IsReversibleViaAllow: false,
+                    DeepLinkSection: "Shields",
+                    RuleBadge: "Shield Lock · SSH Tunnel");
             }
         }
 

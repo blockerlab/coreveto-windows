@@ -1731,7 +1731,7 @@ public sealed class WindowsProcessEnforcer(
         "node", "deno", "bun", "dotnet", "java", "javaw", "ruby", "perl", "bash", "sh", "mintty", "wsl",
         "regsvr32", "msiexec", "msbuild", "certutil", "bitsadmin", "forfiles", "pcalua",
         "schtasks", "wevtutil", "diskpart",
-        "curl", "ssh", "hh", "winget", "appinstallercli"
+        "curl", "ssh", "autossh", "sshuttle", "hh", "winget", "appinstallercli"
     };
 
     private static bool ShouldInspectCommandLine(

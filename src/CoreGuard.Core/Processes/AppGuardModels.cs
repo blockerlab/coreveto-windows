@@ -207,6 +207,8 @@ public enum ProcessRuleId
     Tier2ShieldUsbBootOrDisk = 23,
     Tier2ShieldRecoveryEscape = 24,
     Tier2ShieldVpnOrProxy = 25,
+    Tier2ShieldRemoteDesktop = 26,
+    Tier2ShieldSshTunnel = 27,
     Tier3ExplicitAlwaysBlocked = 30,
     Tier3ExplicitMixedService = 31,
     Tier3ExplicitFocusOrSchedule = 32,

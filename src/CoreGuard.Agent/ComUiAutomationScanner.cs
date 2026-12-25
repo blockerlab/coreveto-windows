@@ -7,6 +7,7 @@ using CoreGuard.Core.Security;
 using Windows.Win32;
 using Windows.Win32.Foundation;
 using Windows.Win32.System.Threading;
+using Windows.Win32.System.Variant;
 using Windows.Win32.UI.Accessibility;
 using Windows.Win32.UI.Input.KeyboardAndMouse;
 using Windows.Win32.UI.WindowsAndMessaging;
@@ -440,10 +441,84 @@ public sealed class ComUiAutomationScanner
 
             var secondaryDocs = new List<(IUIAutomationElement Element, bool IsOnScreen, long Area, RECT Bounds)>(6);
 
-            // Fast path: directly target Chromium/Edge visible Chrome_RenderWidgetHostHWND child windows
+            // Fast native path: IUIAutomation.FindAll(TreeScope_Descendants, ControlType=Document)
+            // directly finds Chromium/Edge/Firefox Document elements even beneath Tab/Sidebar chrome.
+            IUIAutomationElement? findRoot = null;
+            IUIAutomationCondition? docCondition = null;
+            IUIAutomationElementArray? foundDocs = null;
+            try
+            {
+                findRoot = uia.ElementFromHandle(hwnd);
+                if (findRoot is not null)
+                {
+                    var variant = new VARIANT
+                    {
+                        Anonymous =
+                        {
+                            vt = VARENUM.VT_I4,
+                            lVal = (int)UIA_CONTROLTYPE_ID.UIA_DocumentControlTypeId
+                        }
+                    };
+                    docCondition = uia.CreatePropertyCondition(UIA_PROPERTY_ID.UIA_ControlTypePropertyId, variant);
+                    if (docCondition is not null)
+                    {
+                        foundDocs = findRoot.FindAll(TreeScope.TreeScope_Descendants, docCondition);
+                        if (foundDocs is not null)
+                        {
+                            var count = Math.Min(16, foundDocs.Length);
+                            for (var i = 0; i < count; i++)
+                            {
+                                IUIAutomationElement? el = null;
+                                var kept = false;
+                                try
+                                {
+                                    el = foundDocs.GetElement(i);
+                                    if (el is null)
+                                    {
+                                        continue;
+                                    }
+
+                                    var r = el.CurrentBoundingRectangle;
+                                    var rw = Math.Max(0, r.right - r.left);
+                                    var rh = Math.Max(0, r.bottom - r.top);
+                                    if (rw >= 150 && rh >= 100 && !HasMatchingBounds(candidates, secondaryDocs, r))
+                                    {
+                                        secondaryDocs.Add((el, el.CurrentIsOffscreen == 0, (long)rw * rh, r));
+                                        kept = true;
+                                    }
+                                }
+                                catch
+                                {
+                                }
+                                finally
+                                {
+                                    if (!kept)
+                                    {
+                                        ReleaseCom(el);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Fall back to direct render-host / BFS discovery below.
+            }
+            finally
+            {
+                ReleaseCom(foundDocs);
+                ReleaseCom(docCondition);
+                ReleaseCom(findRoot);
+            }
+
+            // Fallback 1: directly target Chromium/Edge visible Chrome_RenderWidgetHostHWND child windows
             // to wake Blink's UIA tree immediately without getting stuck behind Edge's Fluent chrome/sidebar.
-            var renderHosts = FindChromiumRenderHostWindows(hwnd);
-            foreach (var renderHwnd in renderHosts)
+            if (candidates.Count + secondaryDocs.Count == 0)
+            {
+                var renderHosts = FindChromiumRenderHostWindows(hwnd);
+                foreach (var renderHwnd in renderHosts)
             {
                 if (candidates.Count + secondaryDocs.Count >= 6)
                 {
@@ -544,8 +619,9 @@ public sealed class ComUiAutomationScanner
                     ReleaseCom(renderEl);
                 }
             }
+            }
 
-            if (candidates.Count + secondaryDocs.Count < 4)
+            if (candidates.Count + secondaryDocs.Count == 0)
             {
                 root = uia.ElementFromHandle(hwnd);
                 if (root is not null)
@@ -843,30 +919,37 @@ public sealed class ComUiAutomationScanner
                         if (isTruncated)
                         {
                             var parts = new List<string>(3);
+                            var used = 0;
+
                             var viewport = TryExtractVisibleRangesText(textPattern, Math.Min(32_768, maxChars));
                             if (!string.IsNullOrEmpty(viewport))
                             {
                                 parts.Add(viewport);
+                                used += viewport.Length + 1;
                             }
 
                             try
                             {
-                                var tailLen = Math.Min(32_768, maxChars);
-                                tailRange = docRange.Clone();
-                                if (tailRange is not null)
+                                var tailLen = Math.Min(32_768, Math.Max(0, maxChars - used));
+                                if (tailLen >= 256)
                                 {
-                                    tailRange.MoveEndpointByRange(
-                                        TextPatternRangeEndpoint.TextPatternRangeEndpoint_Start,
-                                        docRange,
-                                        TextPatternRangeEndpoint.TextPatternRangeEndpoint_End);
-                                    _ = tailRange.MoveEndpointByUnit(
-                                        TextPatternRangeEndpoint.TextPatternRangeEndpoint_Start,
-                                        TextUnit.TextUnit_Character,
-                                        -tailLen);
-                                    var tail = BrowserWebContentSampler.SanitizeExtractedText(SafeBstr(tailRange.GetText(tailLen)));
-                                    if (!string.IsNullOrEmpty(tail))
+                                    tailRange = docRange.Clone();
+                                    if (tailRange is not null)
                                     {
-                                        parts.Add(tail);
+                                        tailRange.MoveEndpointByRange(
+                                            TextPatternRangeEndpoint.TextPatternRangeEndpoint_Start,
+                                            docRange,
+                                            TextPatternRangeEndpoint.TextPatternRangeEndpoint_End);
+                                        _ = tailRange.MoveEndpointByUnit(
+                                            TextPatternRangeEndpoint.TextPatternRangeEndpoint_Start,
+                                            TextUnit.TextUnit_Character,
+                                            -tailLen);
+                                        var tail = BrowserWebContentSampler.SanitizeExtractedText(SafeBstr(tailRange.GetText(tailLen)));
+                                        if (!string.IsNullOrEmpty(tail))
+                                        {
+                                            parts.Add(tail);
+                                            used += tail.Length + 1;
+                                        }
                                     }
                                 }
                             }
@@ -874,15 +957,16 @@ public sealed class ComUiAutomationScanner
                             {
                             }
 
-                            if (!string.IsNullOrEmpty(head))
+                            var remainingForHead = maxChars - used;
+                            if (remainingForHead > 0 && !string.IsNullOrEmpty(head))
                             {
-                                parts.Add(head);
+                                parts.Add(head.Length > remainingForHead ? head[..remainingForHead] : head);
                             }
 
                             var merged = string.Join('\n', parts);
                             if (BrowserWebContentSampler.CountAlphaNumericChars(merged) >= 32)
                             {
-                                return merged.Length > maxChars ? BrowserWebContentSampler.SampleVisibleText(merged, maxChars) : merged;
+                                return merged.Length > maxChars ? merged[..maxChars] : merged;
                             }
                         }
                     }
