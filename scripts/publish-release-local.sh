@@ -222,3 +222,11 @@ else
 fi
 
 echo "Live URL: https://gitlab.com/blockerlab/coreguard-windows/-/releases/${TAG}"
+
+if [[ "${COREGUARD_SKIP_GITHUB_MIRROR:-0}" != "1" && -f "${REPO_ROOT}/scripts/mirror-github-local.sh" ]]; then
+  if [[ -n "${GITHUB_TOKEN:-}" ]] || security find-generic-password -a "$USER" -s "com.blockerlab.coreveto.github-mirror-token" >/dev/null 2>&1; then
+    echo ""
+    echo "Mirroring release ${TAG} to GitHub..."
+    bash "${REPO_ROOT}/scripts/mirror-github-local.sh" "${TAG}"
+  fi
+fi
