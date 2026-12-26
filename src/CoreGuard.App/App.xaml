@@ -200,20 +200,6 @@
                 <Setter Property="FontWeight" Value="Bold" />
             </Style>
 
-            <Style x:Key="CriticalDelayBadgeBorderStyle" TargetType="Border" BasedOn="{StaticResource CautionBadgeBorderStyle}">
-                <Setter Property="ToolTip" Value="Weakening or disabling settings in this section waits for your Critical Delay cooldown (and is always at least Standard Delay)." />
-            </Style>
-            <Style x:Key="CriticalDelayBadgeTextStyle" TargetType="TextBlock" BasedOn="{StaticResource CautionBadgeTextStyle}">
-                <Setter Property="Text" Value="CRITICAL DELAY" />
-            </Style>
-
-            <Style x:Key="StandardDelayBadgeBorderStyle" TargetType="Border" BasedOn="{StaticResource AdvancedBadgeBorderStyle}">
-                <Setter Property="ToolTip" Value="Weakening or removing rules in this section waits for your Standard Delay cooldown." />
-            </Style>
-            <Style x:Key="StandardDelayBadgeTextStyle" TargetType="TextBlock" BasedOn="{StaticResource AdvancedBadgeTextStyle}">
-                <Setter Property="Text" Value="STANDARD DELAY" />
-            </Style>
-
             <Style x:Key="CoreGuardInfoButtonStyle" TargetType="Button">
                 <Setter Property="Content" Value="ⓘ" />
                 <Setter Property="Width" Value="20" />

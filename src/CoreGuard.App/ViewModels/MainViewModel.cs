@@ -563,6 +563,8 @@ public sealed partial class MainViewModel : ObservableObject
         TrayFlyoutSummaryBuilder.Build(null, null, DateTimeOffset.UtcNow);
 
     public Func<string, string, bool>? ConfirmAction { get; set; }
+    public Func<string, int, string, Task<(bool Confirmed, string? Note)>>? RequestUnlockPauseConfirmationAsync { get; set; }
+    public Action<string>? CopyTextToClipboardRequested { get; set; }
 
     public ObservableCollection<string> NavigationTabs { get; } =
     [
@@ -933,7 +935,7 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(StandardDelayPreviewText))]
     [NotifyPropertyChangedFor(nameof(CriticalDelayPreviewText))]
-    private string _standardDelayMinutesText = "0";
+    private string _standardDelayMinutesText = "15";
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CriticalDelayPreviewText))]
@@ -1387,7 +1389,12 @@ public sealed partial class MainViewModel : ObservableObject
     private string _custodianPublicKeyInput = string.Empty;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ExtractedNtfyTopic))]
+    [NotifyPropertyChangedFor(nameof(HasNtfyTopic))]
     private string _witnessWebhookUrlInput = string.Empty;
+
+    public string? ExtractedNtfyTopic => WitnessWebhookValidator.ExtractNtfyTopic(WitnessWebhookUrlInput);
+    public bool HasNtfyTopic => !string.IsNullOrWhiteSpace(ExtractedNtfyTopic);
 
     [ObservableProperty]
     private bool _witnessNotifyOnTamper = true;
@@ -1405,7 +1412,27 @@ public sealed partial class MainViewModel : ObservableObject
     private string _commitmentNoteInput = string.Empty;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(UnlockPauseDurationLabel))]
     private int _selectedReflectionSeconds;
+
+    public string UnlockPauseDurationLabel =>
+        SelectedReflectionSeconds <= 0 ? "Off" : $"{SelectedReflectionSeconds}s";
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsUnlockPauseScopeAll))]
+    private bool _cooldownReflectionCriticalOnly = true;
+
+    public bool IsUnlockPauseScopeAll
+    {
+        get => !CooldownReflectionCriticalOnly;
+        set
+        {
+            if (value && CooldownReflectionCriticalOnly)
+            {
+                CooldownReflectionCriticalOnly = false;
+            }
+        }
+    }
 
     [ObservableProperty]
     private string _custodianOverrideTokenInput = string.Empty;
@@ -1766,6 +1793,18 @@ public sealed partial class MainViewModel : ObservableObject
 
     public bool IsUnknownSignedKeepOffline => EffectiveUnknownSignedAppBehavior == UnknownSignedAppHandling.KeepOffline;
     public bool IsUnknownSignedBlockCompletely => EffectiveUnknownSignedAppBehavior == UnknownSignedAppHandling.BlockCompletely;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsSmartScopeWebOnly))]
+    [NotifyPropertyChangedFor(nameof(IsSmartScopeAllNewApps))]
+    [NotifyPropertyChangedFor(nameof(SmartScopeDescriptionText))]
+    private SmartQuarantineScope _effectiveSmartQuarantineScope = SmartQuarantineScope.AllNewApps;
+
+    public bool IsSmartScopeWebOnly => EffectiveSmartQuarantineScope == SmartQuarantineScope.WebAndDownloaderApps;
+    public bool IsSmartScopeAllNewApps => EffectiveSmartQuarantineScope == SmartQuarantineScope.AllNewApps;
+    public string SmartScopeDescriptionText => IsSmartScopeWebOnly
+        ? "Only new browsers, WebView2/Electron apps, and media/P2P downloaders are quarantined or sandboxed — ordinary offline apps run freely."
+        : "Every newly downloaded or post-baseline executable is quarantined or kept offline until approved in App Inbox.";
 
     [ObservableProperty]
     private int _offlineSandboxedAppCount;
@@ -3263,22 +3302,51 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
+    private void GeneratePortableWebRulesPreview()
+    {
+        var portable = PortableWebRulesPayload.Export(_localPolicy.Configuration, DateTimeOffset.UtcNow);
+        BackupPreviewJson = portable.Serialize();
+        SetFeedback("Generated cross-platform Portable Web Rules JSON (Mac / Windows / Android).", "Success");
+    }
+
+    [RelayCommand]
     private async Task ImportBackupJsonAsync(CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(BackupPreviewJson))
         {
-            SetFeedback("Paste a CoreVeto JSON backup payload before importing.", "Warning");
+            SetFeedback("Paste a CoreVeto JSON backup or Portable Web Rules payload before importing.", "Warning");
             return;
         }
 
         try
         {
+            if (PortableWebRulesPayload.IsPortableWebRulesJson(BackupPreviewJson))
+            {
+                if (!PortableWebRulesPayload.TryDeserialize(BackupPreviewJson, out var webRules, out var error) ||
+                    webRules is null)
+                {
+                    SetFeedback(error, "Error");
+                    return;
+                }
+
+                var mergedConfig = webRules.ApplyOnto(_localPolicy.Configuration);
+                var wrappedBackup = new CoreGuardBackupPayload
+                {
+                    SchemaVersion = CoreGuardBackupPayload.CurrentSchemaVersion,
+                    ExportedAt = DateTimeOffset.UtcNow,
+                    Configuration = mergedConfig,
+                    Cooldown = _localPolicy.Cooldown
+                };
+                await SendMutationAsync(IpcCommandType.ImportBackup, wrappedBackup, cancellationToken);
+                return;
+            }
+
             var payload = PolicyEngineJson.DeserializeBackup(BackupPreviewJson);
             await SendMutationAsync(IpcCommandType.ImportBackup, payload, cancellationToken);
         }
         catch (Exception ex)
         {
-            SetFeedback($"Invalid backup JSON: {ex.Message}", "Error");
+            SetFeedback($"Invalid JSON payload: {ex.Message}", "Error");
         }
     }
 
@@ -3446,8 +3514,56 @@ public sealed partial class MainViewModel : ObservableObject
         return await SendMutationAsync(IpcCommandType.SetCooldownSettings, settings, cancellationToken);
     }
 
-    public Task ConfirmPendingChangeByIdAsync(Guid changeId, CancellationToken cancellationToken = default) =>
-        SendMutationAsync(IpcCommandType.ConfirmPendingChange, changeId, cancellationToken);
+    public async Task ConfirmPendingChangeByIdAsync(Guid changeId, CancellationToken cancellationToken = default)
+    {
+        var item = PendingChanges.FirstOrDefault(p => p.Id == changeId);
+        if (item is not null && !await RunUnlockPauseGateIfNeededAsync([item], cancellationToken))
+        {
+            return;
+        }
+
+        await SendMutationAsync(IpcCommandType.ConfirmPendingChange, changeId, cancellationToken);
+    }
+
+    private async Task<bool> RunUnlockPauseGateIfNeededAsync(
+        IReadOnlyList<PendingChangeDisplayItem> readyItems,
+        CancellationToken cancellationToken)
+    {
+        if (readyItems.Count == 0 || RequestUnlockPauseConfirmationAsync is null)
+        {
+            return true;
+        }
+
+        var acct = (_localPolicy.Configuration.Accountability ?? new AccountabilitySettings()).Normalized();
+        var needsPause = readyItems.Any(item => acct.ShouldRequireUnlockPause(item.Severity));
+        if (!needsPause)
+        {
+            return true;
+        }
+
+        var summary = readyItems.Count == 1
+            ? readyItems[0].Summary
+            : $"{readyItems.Count} pending changes ({readyItems[0].Summary}…)";
+        var (confirmed, note) = await RequestUnlockPauseConfirmationAsync(
+            summary,
+            acct.CooldownReflectionSeconds,
+            acct.CommitmentNote);
+        if (!confirmed)
+        {
+            SetFeedback("Unlock cancelled — protection kept active.", "Info");
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(note))
+        {
+            await SendSingleAsync(
+                IpcCommandType.RecordLocalReflectionNote,
+                new RecordLocalReflectionNoteDto(readyItems[0].Id, note.Trim()),
+                cancellationToken);
+        }
+
+        return true;
+    }
 
     public Task EnableFocusModeNowAsync(CancellationToken cancellationToken = default)
     {
@@ -3525,6 +3641,11 @@ public sealed partial class MainViewModel : ObservableObject
         if (readyItems.Count == 0)
         {
             SetFeedback("Select at least one ready pending change to confirm.", "Warning");
+            return;
+        }
+
+        if (!await RunUnlockPauseGateIfNeededAsync(readyItems, cancellationToken))
+        {
             return;
         }
 
@@ -4262,6 +4383,20 @@ public sealed partial class MainViewModel : ObservableObject
             new SetUnknownSignedAppBehaviorDto(UnknownSignedAppHandling.BlockCompletely),
             cancellationToken);
 
+    [RelayCommand]
+    private Task SelectSmartScopeWebAndDownloadersAsync(CancellationToken cancellationToken) =>
+        SendMutationAsync(
+            IpcCommandType.SetSmartQuarantineScope,
+            new SetSmartQuarantineScopeDto(SmartQuarantineScope.WebAndDownloaderApps),
+            cancellationToken);
+
+    [RelayCommand]
+    private Task SelectSmartScopeAllNewAppsAsync(CancellationToken cancellationToken) =>
+        SendMutationAsync(
+            IpcCommandType.SetSmartQuarantineScope,
+            new SetSmartQuarantineScopeDto(SmartQuarantineScope.AllNewApps),
+            cancellationToken);
+
     public Task RequestInstallWindowMinutesAsync(int minutes, CancellationToken cancellationToken = default) =>
         SendMutationAsync(IpcCommandType.RequestInstallWindow, new RequestInstallWindowDto(minutes), cancellationToken);
 
@@ -4810,7 +4945,7 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task RequestUninstallAsync(CancellationToken cancellationToken)
     {
-        if (!Confirm("Confirm Uninstall Request", "Request uninstall authorization? Under active protections this queues at Critical cooldown (or can be overridden with your emergency passcode) so service cleanup can proceed once confirmed."))
+        if (!Confirm("Confirm Uninstall Request", "Request uninstall authorization? Under active protections this queues at your Cooldown Delay (or can be overridden with your emergency passcode) so service cleanup can proceed once confirmed."))
         {
             return;
         }
@@ -5306,9 +5441,36 @@ public sealed partial class MainViewModel : ObservableObject
             WitnessNotifyOnOverride = WitnessNotifyOnOverride,
             WitnessNotifyOnUninstall = WitnessNotifyOnUninstall,
             CommitmentNote = CommitmentNoteInput ?? string.Empty,
-            CooldownReflectionSeconds = SelectedReflectionSeconds
+            CooldownReflectionSeconds = AccountabilitySettings.NormalizeReflectionSeconds(SelectedReflectionSeconds),
+            CooldownReflectionCriticalOnly = CooldownReflectionCriticalOnly
         };
         await SendMutationAsync(IpcCommandType.SetAccountabilitySettings, new SetAccountabilitySettingsDto(next), cancellationToken);
+    }
+
+    [RelayCommand]
+    private void GeneratePrivateNtfyTopic()
+    {
+        var url = WitnessWebhookValidator.GeneratePrivateNtfyUrl();
+        WitnessWebhookUrlInput = url;
+        var topic = WitnessWebhookValidator.ExtractNtfyTopic(url);
+        if (!string.IsNullOrWhiteSpace(topic))
+        {
+            CopyTextToClipboardRequested?.Invoke(topic);
+            SetFeedback($"Generated private ntfy topic '{topic}' and copied it — paste in the ntfy app, then Save.", "Success");
+        }
+    }
+
+    [RelayCommand]
+    private void CopyNtfyTopic()
+    {
+        var topic = ExtractedNtfyTopic;
+        if (string.IsNullOrWhiteSpace(topic))
+        {
+            return;
+        }
+
+        CopyTextToClipboardRequested?.Invoke(topic);
+        SetFeedback($"Copied ntfy topic '{topic}'.", "Info");
     }
 
     [RelayCommand]
@@ -5522,6 +5684,7 @@ public sealed partial class MainViewModel : ObservableObject
         IpcCommandType.SetBlockNotificationMode => "BlockNotifications",
         IpcCommandType.SetAppBlocker or IpcCommandType.ApplyBaselineTrustRules or
         IpcCommandType.SetAppProtectionMode or IpcCommandType.SetUnknownSignedAppBehavior or
+        IpcCommandType.SetSmartQuarantineScope or
         IpcCommandType.RequestInstallWindow or
         IpcCommandType.EndInstallWindowEarly or IpcCommandType.AddDeveloperWorkspace or
         IpcCommandType.RemoveDeveloperWorkspace or IpcCommandType.PromoteStrictLockdownNow => "AppBlocker",
@@ -5813,6 +5976,7 @@ public sealed partial class MainViewModel : ObservableObject
         // Sync v1.2.0 unified App Protection mode, Offline Sandbox handling, Hardened Install Window, Strict Auto-Learn, and Developer Workspaces.
         EffectiveAppProtectionMode = ab.EffectiveProtectionMode;
         EffectiveUnknownSignedAppBehavior = ab.EffectiveUnknownSignedAppBehavior;
+        EffectiveSmartQuarantineScope = ab.SmartQuarantineScope;
         UpdateOfflineSandboxStatusSummary();
         var isCommittedLocked = ab.IsLocked(nowUtc);
         var winActive = ab.ActiveInstallWindow.IsActive(nowUtc) && !isCommittedLocked;
@@ -6020,6 +6184,7 @@ public sealed partial class MainViewModel : ObservableObject
             WitnessNotifyOnUninstall = acct.WitnessNotifyOnUninstall;
             CommitmentNoteInput = acct.CommitmentNote;
             SelectedReflectionSeconds = acct.CooldownReflectionSeconds;
+            CooldownReflectionCriticalOnly = acct.CooldownReflectionCriticalOnly;
         }
 
         if (ShouldHydrateSection("OsLocks"))

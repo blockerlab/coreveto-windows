@@ -23,6 +23,12 @@ public static class UpdatePackageValidator
     public const string GitLabReleasesWebUrl =
         "https://gitlab.com/blockerlab/coreguard-windows/-/releases";
 
+    public const string GitHubLatestReleaseApiUrl =
+        "https://api.github.com/repos/blockerlab/coreveto-windows/releases/latest";
+
+    public const string GitHubReleasesWebUrl =
+        "https://github.com/blockerlab/coreveto-windows/releases";
+
     public const int MaxReleaseJsonBytes = 512 * 1024;
     public const int MaxSignatureBytes = 128 * 1024;
     public const long MaxPackageZipBytes = 350L * 1024 * 1024;
@@ -74,6 +80,167 @@ public static class UpdatePackageValidator
 
         uri = parsed;
         return true;
+    }
+
+    public static bool TryValidateGitHubAssetUrl(string? rawUrl, out Uri? uri)
+    {
+        uri = null;
+        if (string.IsNullOrWhiteSpace(rawUrl) ||
+            !Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out var parsed))
+        {
+            return false;
+        }
+
+        if (!string.Equals(parsed.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+            !parsed.IsDefaultPort)
+        {
+            return false;
+        }
+
+        var host = parsed.Host;
+        var path = parsed.AbsolutePath;
+        if (string.Equals(host, "api.github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!path.StartsWith("/repos/blockerlab/coreveto-windows/", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+        else if (string.Equals(host, "github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!path.StartsWith("/blockerlab/coreveto-windows/", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+        else if (!string.Equals(host, "objects.githubusercontent.com", StringComparison.OrdinalIgnoreCase) &&
+                 !string.Equals(host, "release-assets.githubusercontent.com", StringComparison.OrdinalIgnoreCase) &&
+                 !string.Equals(host, "github-releases.githubusercontent.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        uri = parsed;
+        return true;
+    }
+
+    public static bool TryValidateOfficialAssetUrl(string? rawUrl, out Uri? uri) =>
+        TryValidateGitLabAssetUrl(rawUrl, out uri) || TryValidateGitHubAssetUrl(rawUrl, out uri);
+
+    public static bool TryParseGitHubLatestReleaseAssets(
+        string releaseJson,
+        string runtimeId,
+        out GitLabReleaseAssetSelection? selection,
+        out string? error)
+    {
+        selection = null;
+        error = null;
+
+        if (string.IsNullOrWhiteSpace(releaseJson))
+        {
+            error = "GitHub Releases response was empty.";
+            return false;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(releaseJson);
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("tag_name", out var tagEl) ||
+                tagEl.ValueKind != JsonValueKind.String)
+            {
+                error = "GitHub Releases response is missing tag_name.";
+                return false;
+            }
+
+            var tagName = tagEl.GetString()?.Trim() ?? string.Empty;
+            if (!SemanticVersion.TryParse(tagName, out var semver))
+            {
+                error = $"Latest GitHub release tag '{tagName}' is not a valid semantic version.";
+                return false;
+            }
+
+            var version = semver.ToString();
+            DateTimeOffset? publishedAt = null;
+            if (root.TryGetProperty("published_at", out var pubEl) &&
+                pubEl.ValueKind == JsonValueKind.String &&
+                DateTimeOffset.TryParse(pubEl.GetString(), out var parsedPub))
+            {
+                publishedAt = parsedPub.ToUniversalTime();
+            }
+
+            string? releaseWebUrl = null;
+            if (root.TryGetProperty("html_url", out var htmlEl) &&
+                htmlEl.ValueKind == JsonValueKind.String &&
+                TryValidateGitHubAssetUrl(htmlEl.GetString(), out var validWeb))
+            {
+                releaseWebUrl = validWeb!.AbsoluteUri;
+            }
+
+            if (!root.TryGetProperty("assets", out var assetsEl) ||
+                assetsEl.ValueKind != JsonValueKind.Array)
+            {
+                error = "GitHub Releases response is missing assets array.";
+                return false;
+            }
+
+            var expectedZipName = $"CoreGuard-Windows-{runtimeId}-{version}.zip";
+            var renamedZipName = $"CoreVeto-Windows-{runtimeId}-{version}.zip";
+            string? sigUrl = null;
+            string? zipUrl = null;
+
+            foreach (var asset in assetsEl.EnumerateArray())
+            {
+                var name = asset.TryGetProperty("name", out var nEl) && nEl.ValueKind == JsonValueKind.String
+                    ? nEl.GetString()?.Trim()
+                    : null;
+                var dlUrl = asset.TryGetProperty("browser_download_url", out var uEl) && uEl.ValueKind == JsonValueKind.String
+                    ? uEl.GetString()?.Trim()
+                    : null;
+                if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(dlUrl))
+                {
+                    continue;
+                }
+
+                if (string.Equals(name, "ReleaseSignature.json", StringComparison.OrdinalIgnoreCase) &&
+                    TryValidateGitHubAssetUrl(dlUrl, out var validSig))
+                {
+                    sigUrl = validSig!.AbsoluteUri;
+                }
+                else if ((string.Equals(name, expectedZipName, StringComparison.OrdinalIgnoreCase) ||
+                          string.Equals(name, renamedZipName, StringComparison.OrdinalIgnoreCase)) &&
+                         TryValidateGitHubAssetUrl(dlUrl, out var validZip))
+                {
+                    zipUrl = validZip!.AbsoluteUri;
+                }
+            }
+
+            if (sigUrl is null)
+            {
+                error = $"GitHub release {tagName} is missing signed asset ReleaseSignature.json.";
+                return false;
+            }
+
+            if (zipUrl is null)
+            {
+                error = $"GitHub release {tagName} does not contain package {expectedZipName}.";
+                return false;
+            }
+
+            selection = new GitLabReleaseAssetSelection(
+                TagName: tagName,
+                Version: version,
+                PublishedAtUtc: publishedAt,
+                SignatureUrl: sigUrl,
+                PackageZipUrl: zipUrl,
+                ReleaseWebUrl: releaseWebUrl ?? GitHubReleasesWebUrl);
+            return true;
+        }
+        catch (JsonException ex)
+        {
+            error = $"Failed to parse GitHub Releases metadata: {ex.Message}";
+            return false;
+        }
     }
 
     public static bool TryParseGitLabLatestReleaseAssets(

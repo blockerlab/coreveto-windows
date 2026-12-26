@@ -55,15 +55,22 @@ public sealed class CatalogAndSecurityTests
         var chromeUrl = BrowserExtensionParser.Parse(
             "https://chromewebstore.google.com/detail/ublock-origin-lite/ddkjiahejlhfcafbddmgiahcphecmpfh");
         Assert.NotNull(chromeUrl);
-        Assert.Equal(ExtensionStoreKind.ChromeWebStore, chromeUrl!.Store);
-        Assert.Equal($"ddkjiahejlhfcafbddmgiahcphecmpfh;{BrowserExtensionParser.ChromeUpdateUrl}", chromeUrl.NormalizedRule);
-        Assert.Equal("Ublock Origin Lite", chromeUrl.FriendlyName);
+        Assert.Equal(ExtensionStoreKind.BuiltInPreset, chromeUrl!.Store);
+        Assert.Equal("uBlock Origin Lite", chromeUrl.NormalizedRule);
+        Assert.Equal("uBlock Origin Lite", chromeUrl.FriendlyName);
+
+        var customChromeUrl = BrowserExtensionParser.Parse(
+            "https://chromewebstore.google.com/detail/focus-helper/abcdefghijklmnopabcdefghijklmnop");
+        Assert.NotNull(customChromeUrl);
+        Assert.Equal(ExtensionStoreKind.ChromeWebStore, customChromeUrl!.Store);
+        Assert.Equal($"abcdefghijklmnopabcdefghijklmnop;{BrowserExtensionParser.ChromeUpdateUrl}", customChromeUrl.NormalizedRule);
+        Assert.Equal("Focus Helper", customChromeUrl.FriendlyName);
 
         var edgeUrl = BrowserExtensionParser.Parse(
             "https://microsoftedge.microsoft.com/addons/detail/ublock-origin/odfafepnkmbhccpbejgmiehpchacaeak");
         Assert.NotNull(edgeUrl);
-        Assert.Equal(ExtensionStoreKind.EdgeAddons, edgeUrl!.Store);
-        Assert.Equal($"odfafepnkmbhccpbejgmiehpchacaeak;{BrowserExtensionParser.EdgeUpdateUrl}", edgeUrl.NormalizedRule);
+        Assert.Equal(ExtensionStoreKind.BuiltInPreset, edgeUrl!.Store);
+        Assert.Equal("uBlock Origin", edgeUrl.NormalizedRule);
 
         var firefox = BrowserExtensionParser.Parse("uBlock0@raymondhill.net");
         Assert.NotNull(firefox);

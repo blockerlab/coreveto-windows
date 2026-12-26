@@ -11,6 +11,17 @@ public sealed record RemoteBlocklistFeed(
         var normalized = baseUrl.TrimEnd('/');
         return new Uri($"{normalized}/{FileName}");
     }
+
+    public Uri? ResolveFallbackUri(string baseUrl = CoreGuardConstants.DefaultRemoteListsBaseUrl)
+    {
+        var normalized = baseUrl.TrimEnd('/');
+        if (string.Equals(normalized, CoreGuardConstants.DefaultRemoteListsBaseUrl, StringComparison.OrdinalIgnoreCase))
+        {
+            return new Uri($"{CoreGuardConstants.DefaultRemoteListsFallbackBaseUrl}/{FileName}");
+        }
+
+        return null;
+    }
 }
 
 /// <summary>

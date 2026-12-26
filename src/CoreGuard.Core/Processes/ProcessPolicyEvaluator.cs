@@ -213,6 +213,61 @@ public static class ProcessPolicyEvaluator
         "runasdate", "nettime", "go", "busybox", "winget", "appinstallercli", "tar"
     };
 
+    private static readonly HashSet<string> MediaAndP2pDownloaderTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "yt-dlp", "ytdlp", "yt-dlp_x86", "ytdlpx86", "yt-dlp_arm64", "ytdlparm64",
+        "youtube-dl", "youtubedl", "gallery-dl", "gallerydl", "aria2c",
+        "qbittorrent", "utorrent", "bittorrent", "transmission-qt", "transmissionqt",
+        "deluge", "jdownloader", "jdownloader2", "idman", "fdm",
+        "4kvideodownloader", "4kvideodownloaderplus", "stacher", "parabolic", "tartube", "nicotine"
+    };
+
+    private static readonly string[] CliDownloaderCommandMarkers =
+    [
+        "-m yt_dlp", "-m youtube_dl", "-m gallery_dl",
+        "yt-dlp", "youtube-dl", "gallery-dl"
+    ];
+
+    /// <summary>
+    /// Classifies why an executable is targeted by Smart Protection's WebAndDownloaderApps scope.
+    /// Returns null for ordinary non-browser, non-downloader apps (and never flags general dev tools like curl/wget/ffmpeg).
+    /// </summary>
+    public static string? DetectSmartQuarantineRiskCategory(
+        ProcessInspectionInfo proc,
+        IReadOnlySet<string> canonicalTokens)
+    {
+        if (AppGroupKeyBuilder.IsBrowserLauncher(proc.ProcessName, proc.ExecutablePath))
+        {
+            return "Browser";
+        }
+
+        if (proc.HasWebView2Engine || proc.HasEmbeddedBrowserEngine)
+        {
+            return "Web Engine (WebView2 / Electron)";
+        }
+
+        foreach (var token in canonicalTokens)
+        {
+            if (MediaAndP2pDownloaderTokens.Contains(token))
+            {
+                return "Media Downloader / P2P";
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(proc.CommandLine))
+        {
+            foreach (var marker in CliDownloaderCommandMarkers)
+            {
+                if (proc.CommandLine.Contains(marker, StringComparison.OrdinalIgnoreCase))
+                {
+                    return "CLI Downloader";
+                }
+            }
+        }
+
+        return null;
+    }
+
     private static readonly Dictionary<ManagedBrowserKind, string[]> ManagedBrowserTokens = new()
     {
         [ManagedBrowserKind.Chrome] = ["chrome", "googlechrome"],
@@ -1009,11 +1064,29 @@ public static class ProcessPolicyEvaluator
 
             if (!allowedByPreBaseline)
             {
+                string? smartScopeRisk = null;
+                if (protectionMode == AppProtectionMode.SmartProtection &&
+                    config.AppBlocker.SmartQuarantineScope == SmartQuarantineScope.WebAndDownloaderApps)
+                {
+                    smartScopeRisk = DetectSmartQuarantineRiskCategory(proc, canonicalTokens);
+                    if (smartScopeRisk is null)
+                    {
+                        return new ProcessEnforcementDecision(
+                            ShouldTerminate: false,
+                            Reason: null,
+                            MatchedRule: ProcessRuleId.None);
+                    }
+                }
+
+                var riskTag = smartScopeRisk is not null ? $"New-App Guard · {smartScopeRisk}" : null;
+
                 if (effectiveNewAppMode == GuardEnforcementMode.AuditLearning || demoteTier6ToAudit)
                 {
                     return new ProcessEnforcementDecision(
                         ShouldTerminate: false,
-                        Reason: $"[Safe Mode] Would quarantine unapproved app ({proc.ProcessName}).",
+                        Reason: riskTag is not null
+                            ? $"[Safe Mode] {riskTag}: would quarantine unapproved app ({proc.ProcessName})."
+                            : $"[Safe Mode] Would quarantine unapproved app ({proc.ProcessName}).",
                         EventKind: BlockedEventKind.ProcessTerminated,
                         MatchedRule: ProcessRuleId.Tier6NewAppQuarantine,
                         IsDryRunAudit: true,
@@ -1032,7 +1105,9 @@ public static class ProcessPolicyEvaluator
                 {
                     return new ProcessEnforcementDecision(
                         ShouldTerminate: false,
-                        Reason: $"Kept offline in CoreVeto WFP Sandbox ({proc.ProcessName}) — internet and LAN access blocked until allowed.",
+                        Reason: riskTag is not null
+                            ? $"{riskTag}: kept offline in CoreVeto WFP Sandbox ({proc.ProcessName}) — internet and LAN access blocked until allowed."
+                            : $"Kept offline in CoreVeto WFP Sandbox ({proc.ProcessName}) — internet and LAN access blocked until allowed.",
                         EventKind: BlockedEventKind.AppNetworkBlocked,
                         MatchedRule: ProcessRuleId.Tier6OfflineSandbox,
                         ShouldRecordInInbox: false,
@@ -1044,9 +1119,11 @@ public static class ProcessPolicyEvaluator
                 var badge = proc.MotwZoneId >= 3
                     ? "Downloaded App"
                     : (isStrictFullyPromoted ? "Unapproved App" : "New App");
-                var reason = isUnifiedMode
-                    ? $"Quarantined unapproved app ({proc.ProcessName}) — review in App Inbox to allow."
-                    : $"Blocked by Smart Quarantine ({config.AppBlocker.NewAppGuard}): unapproved app {proc.ProcessName}.";
+                var reason = riskTag is not null
+                    ? $"{riskTag}: quarantined unapproved app ({proc.ProcessName}) — review in App Inbox to allow."
+                    : (isUnifiedMode
+                        ? $"Quarantined unapproved app ({proc.ProcessName}) — review in App Inbox to allow."
+                        : $"Blocked by Smart Quarantine ({config.AppBlocker.NewAppGuard}): unapproved app {proc.ProcessName}.");
 
                 return new ProcessEnforcementDecision(
                     ShouldTerminate: true,

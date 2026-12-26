@@ -49,7 +49,17 @@ public partial class MainWindow : Window
         _viewModel = new MainViewModel
         {
             ConfirmAction = (title, message) =>
-                System.Windows.MessageBox.Show(this, message, title, MessageBoxButton.YesNo, MessageBoxImage.Warning) == MessageBoxResult.Yes
+                System.Windows.MessageBox.Show(this, message, title, MessageBoxButton.YesNo, MessageBoxImage.Warning) == MessageBoxResult.Yes,
+            CopyTextToClipboardRequested = text =>
+                Dispatcher.Invoke(() => System.Windows.Clipboard.SetText(text)),
+            RequestUnlockPauseConfirmationAsync = (summary, seconds, note) =>
+                Dispatcher.InvokeAsync(() =>
+                {
+                    RestoreFromTray();
+                    var dlg = new UnlockPauseDialog(summary, seconds, note) { Owner = this };
+                    var ok = dlg.ShowDialog() == true;
+                    return (ok, ok ? dlg.OptionalReflectionNote : (string?)null);
+                }).Task
         };
         DataContext = _viewModel;
         _viewModel.NewBlockedEventToast += OnNewBlockedEventToast;

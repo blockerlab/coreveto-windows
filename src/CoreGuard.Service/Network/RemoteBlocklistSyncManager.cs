@@ -197,8 +197,25 @@ public sealed class RemoteBlocklistSyncManager(
 
             first = false;
             var uri = feed.ResolveUri(policy.BaseUrl);
+            var fallbackUri = feed.ResolveFallbackUri(policy.BaseUrl);
             var targetPath = Path.Combine(CacheDirectory, feed.FileName);
-            if (await TryDownloadFeedAsync(uri, targetPath, cancellationToken))
+            var fetchedOk = await TryDownloadFeedAsync(
+                uri,
+                targetPath,
+                cancellationToken,
+                useConditionalHeaders: true,
+                recordRateLimitBackoff: fallbackUri is null);
+            if (!fetchedOk && fallbackUri is not null)
+            {
+                logger.LogWarning("Primary feed {Feed} failed on GitLab; trying GitHub mirror.", feed.FileName);
+                fetchedOk = await TryDownloadFeedAsync(
+                    fallbackUri,
+                    targetPath,
+                    cancellationToken,
+                    useConditionalHeaders: false,
+                    recordRateLimitBackoff: true);
+            }
+            if (fetchedOk)
             {
                 succeeded++;
             }
@@ -248,14 +265,19 @@ public sealed class RemoteBlocklistSyncManager(
 
     private sealed record FeedCacheMeta(string? ETag, DateTimeOffset? LastModified);
 
-    private async Task<bool> TryDownloadFeedAsync(Uri uri, string destinationPath, CancellationToken cancellationToken)
+    private async Task<bool> TryDownloadFeedAsync(
+        Uri uri,
+        string destinationPath,
+        CancellationToken cancellationToken,
+        bool useConditionalHeaders = true,
+        bool recordRateLimitBackoff = true)
     {
         var tmp = destinationPath + ".tmp";
         var metaPath = destinationPath + ".meta.json";
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-            if (File.Exists(destinationPath) && File.Exists(metaPath))
+            if (useConditionalHeaders && File.Exists(destinationPath) && File.Exists(metaPath))
             {
                 try
                 {
@@ -305,6 +327,12 @@ public sealed class RemoteBlocklistSyncManager(
 
             if (resp.StatusCode == HttpStatusCode.TooManyRequests)
             {
+                if (!recordRateLimitBackoff)
+                {
+                    logger.LogWarning("Remote feed rate-limited (HTTP 429) for {Uri}; trying fallback mirror before backing off.", uri);
+                    return false;
+                }
+
                 var nowUtc = DateTimeOffset.UtcNow;
                 var hint = HttpRateLimitBackoff.ParseRetryAfter(
                     resp.Headers.RetryAfter?.Delta,

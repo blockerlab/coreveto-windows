@@ -70,6 +70,7 @@ public enum IpcCommandType
     RemoveDeveloperWorkspace,
     PromoteStrictLockdownNow,
     SetUnknownSignedAppBehavior,
+    SetSmartQuarantineScope,
     SetDnsProtectionBundle,
     SetUnifiedCooldownDelay,
     SetAccountabilitySettings,
@@ -154,6 +155,7 @@ public sealed record BackupCustomDelaysDto(
     IReadOnlyDictionary<string, TimeSpan> SettingsRuleCustomDelays);
 
 public sealed record SetUnknownSignedAppBehaviorDto(UnknownSignedAppHandling Behavior);
+public sealed record SetSmartQuarantineScopeDto(SmartQuarantineScope Scope);
 
 public sealed record RequestInstallWindowDto(int DurationMinutes = 15);
 

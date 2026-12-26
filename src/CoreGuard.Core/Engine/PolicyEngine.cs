@@ -2470,6 +2470,61 @@ public sealed class PolicyEngine
     };
 
     /// <summary>
+    /// Updates Smart Protection quarantine scope (WebAndDownloaderApps vs. AllNewApps).
+    /// Tightening (WebAndDownloaderApps -> AllNewApps) or changing while Off applies immediately;
+    /// loosening (AllNewApps -> WebAndDownloaderApps) while active queues a Standard cooldown change.
+    /// </summary>
+    public ChangeSubmissionResult SetSmartQuarantineScope(SmartQuarantineScope targetScope, DateTimeOffset now)
+    {
+        EnsureDefined(targetScope, nameof(targetScope));
+        PruneExpiredPendingChanges(now);
+
+        var current = Configuration.AppBlocker;
+        if (current.SmartQuarantineScope == targetScope)
+        {
+            CancelPendingByKey("appBlocker.smartQuarantineScope", now);
+            return new ChangeSubmissionResult(
+                true,
+                null,
+                $"Smart Protection scope is already set to {FormatSmartQuarantineScope(targetScope)}.");
+        }
+
+        var isLoosening = current.EffectiveProtectionMode != AppProtectionMode.Off &&
+                          current.SmartQuarantineScope == SmartQuarantineScope.AllNewApps &&
+                          targetScope == SmartQuarantineScope.WebAndDownloaderApps;
+
+        if ((!isLoosening && Cooldown.PermitDirectTightening) ||
+            current.EffectiveProtectionMode == AppProtectionMode.Off ||
+            !Configuration.HasActiveRestrictions)
+        {
+            Configuration = Configuration with
+            {
+                AppBlocker = current with { SmartQuarantineScope = targetScope }
+            };
+            CancelPendingByKey("appBlocker.smartQuarantineScope", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Set Smart Protection Scope to {targetScope}");
+            return new ChangeSubmissionResult(
+                true,
+                null,
+                $"Smart Protection scope switched to {FormatSmartQuarantineScope(targetScope)}.");
+        }
+
+        return QueuePending(
+            "appBlocker.smartQuarantineScope",
+            $"Switch Smart Protection scope to {FormatSmartQuarantineScope(targetScope)}",
+            PolicyChangeSeverity.Standard,
+            JsonSerializer.Serialize(new Ipc.SetSmartQuarantineScopeDto(targetScope), PolicyEngineJson.Options),
+            now);
+    }
+
+    private static string FormatSmartQuarantineScope(SmartQuarantineScope scope) => scope switch
+    {
+        SmartQuarantineScope.WebAndDownloaderApps => "Web, In-App Browsers & Downloaders",
+        SmartQuarantineScope.AllNewApps => "All New Apps",
+        _ => scope.ToString()
+    };
+
+    /// <summary>
     /// Requests a hardened temporary Install New App window (15m / 30m / 60m) (Decision 4).
     /// Completely disabled while Commitment Lock is active, and obeys global Cooldown before activating.
     /// NEVER advances global WatermarkUsn and NEVER disables Tiers 2-4.
@@ -3422,13 +3477,14 @@ public sealed class PolicyEngine
             (current.HasWitnessWebhook && current.WitnessNotifyOnCooldown && !normalized.WitnessNotifyOnCooldown) ||
             (current.HasWitnessWebhook && current.WitnessNotifyOnOverride && !normalized.WitnessNotifyOnOverride) ||
             (current.HasWitnessWebhook && current.WitnessNotifyOnUninstall && !normalized.WitnessNotifyOnUninstall) ||
-            normalized.CooldownReflectionSeconds < current.CooldownReflectionSeconds;
+            normalized.CooldownReflectionSeconds < current.CooldownReflectionSeconds ||
+            (current.CooldownReflectionSeconds > 0 && !current.CooldownReflectionCriticalOnly && normalized.CooldownReflectionCriticalOnly);
 
         if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
         {
             Configuration = Configuration with { Accountability = normalized };
             CancelPendingByKey("accountability.settings", now);
-            AppendAudit(now, AuditActionKind.AppliedImmediately, "Updated Accountability & Relapse Friction settings");
+            AppendAudit(now, AuditActionKind.AppliedImmediately, "Updated Accountability, Alert & Unlock Pause settings");
             return new ChangeSubmissionResult(true, null, "Accountability settings applied immediately.");
         }
 
@@ -3940,6 +3996,11 @@ public sealed class PolicyEngine
             incomingUnknownBehavior != (Configuration.AppBlocker.UnknownSignedAppBehavior ?? UnknownSignedAppHandling.BlockCompletely))
         {
             Track(SetUnknownSignedAppBehavior(incomingUnknownBehavior, now));
+        }
+
+        if (incomingAb.SmartQuarantineScope != Configuration.AppBlocker.SmartQuarantineScope)
+        {
+            Track(SetSmartQuarantineScope(incomingAb.SmartQuarantineScope, now));
         }
 
         var inSh = incomingCfg.Shields;
@@ -4896,6 +4957,17 @@ public sealed class PolicyEngine
                 }
                 break;
 
+            case "appBlocker.smartQuarantineScope":
+                if (JsonSerializer.Deserialize<Ipc.SetSmartQuarantineScopeDto>(pending.PayloadJson, PolicyEngineJson.Options) is { } scopeDto)
+                {
+                    EnsureDefined(scopeDto.Scope, nameof(scopeDto.Scope));
+                    Configuration = Configuration with
+                    {
+                        AppBlocker = Configuration.AppBlocker with { SmartQuarantineScope = scopeDto.Scope }
+                    };
+                }
+                break;
+
             case "appBlocker.installWindow":
                 if (JsonSerializer.Deserialize<Ipc.RequestInstallWindowDto>(pending.PayloadJson, PolicyEngineJson.Options) is { } winDto)
                 {
@@ -5702,6 +5774,7 @@ public sealed class PolicyEngine
             // preserve existing active protections and promote ProtectionMode so unified v1.2.0 guards run immediately.
             ProtectionMode = migratedProtectionMode,
             UnknownSignedAppBehavior = migratedUnknownSignedBehavior,
+            SmartQuarantineScope = ab.SmartQuarantineScope,
             UnsignedGuardMode = migratedUnsignedMode,
             BlockUnsignedOrTamperedApps = ab.UnsignedGuardMode != GuardEnforcementMode.Off || ab.BlockUnsignedOrTamperedApps,
             NewAppGuardEnforcementMode = migratedNewAppMode,

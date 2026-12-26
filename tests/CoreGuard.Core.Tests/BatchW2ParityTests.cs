@@ -207,6 +207,6 @@ public sealed class BatchW2ParityTests
 
         var (std, crit, _) = QuickSetupPresetCatalog.ResolveDelays(QuickSetupDelayPreset.BalancedRecommended);
         Assert.Equal(TimeSpan.FromMinutes(15), std);
-        Assert.Equal(TimeSpan.FromHours(4), crit);
+        Assert.Equal(TimeSpan.FromMinutes(15), crit);
     }
 }

@@ -3,11 +3,13 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
+using CoreGuard.Core.Models;
+
 namespace CoreGuard.Core.Security;
 
 /// <summary>
 /// Zero-server accountability, offline P-256 Custodian challenge-response, Witness webhook,
-/// and relapse-moment friction settings (wire-compatible with CoreVeto macOS v1.9.0).
+/// and configurable unlock-pause settings (wire-compatible with CoreVeto macOS v1.9.0+).
 /// </summary>
 public sealed record AccountabilitySettings
 {
@@ -25,6 +27,14 @@ public sealed record AccountabilitySettings
     public bool WitnessNotifyOnUninstall { get; init; } = true;
     public string CommitmentNote { get; init; } = string.Empty;
     public int CooldownReflectionSeconds { get; init; }
+    public bool CooldownReflectionCriticalOnly { get; init; } = true;
+
+    public static int NormalizeReflectionSeconds(int raw) =>
+        ((Math.Clamp(raw, 0, 60) + 2) / 5) * 5;
+
+    public bool ShouldRequireUnlockPause(PolicyChangeSeverity severity) =>
+        NormalizeReflectionSeconds(CooldownReflectionSeconds) > 0 &&
+        (!CooldownReflectionCriticalOnly || severity == PolicyChangeSeverity.Critical);
 
     [JsonIgnore]
     public bool HasCustodian => !string.IsNullOrWhiteSpace(CustodianPublicKeyBase64);
@@ -57,9 +67,7 @@ public sealed record AccountabilitySettings
             note = note[..MaxCommitmentNoteLength];
         }
 
-        var reflection = CooldownReflectionSeconds >= 60
-            ? 60
-            : (CooldownReflectionSeconds >= 30 ? 30 : 0);
+        var reflection = NormalizeReflectionSeconds(CooldownReflectionSeconds);
 
         return this with
         {
@@ -67,7 +75,8 @@ public sealed record AccountabilitySettings
             CustodianLabel = label,
             WitnessWebhookUrl = webhook,
             CommitmentNote = note,
-            CooldownReflectionSeconds = reflection
+            CooldownReflectionSeconds = reflection,
+            CooldownReflectionCriticalOnly = CooldownReflectionCriticalOnly
         };
     }
 
@@ -119,6 +128,51 @@ public static class WitnessWebhookValidator
 
         normalizedUrl = trimmed;
         return true;
+    }
+
+    public static string GeneratePrivateNtfyUrl()
+    {
+        var bytes = RandomNumberGenerator.GetBytes(6);
+        return $"https://ntfy.sh/coreveto-{Convert.ToHexString(bytes).ToLowerInvariant()}";
+    }
+
+    public static string? ExtractNtfyTopic(string? rawUrl)
+    {
+        if (string.IsNullOrWhiteSpace(rawUrl))
+        {
+            return null;
+        }
+
+        var trimmed = rawUrl.Trim();
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) ||
+            !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+            string.IsNullOrWhiteSpace(uri.Host) ||
+            !uri.Host.Contains("ntfy", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var topic = uri.AbsolutePath.Trim('/');
+        if (string.IsNullOrEmpty(topic) || topic.Contains('/') || topic.Any(char.IsWhiteSpace))
+        {
+            return null;
+        }
+
+        return topic;
+    }
+
+    public static string BuildJsonWebhookPayload(string eventKind, string summary, DateTimeOffset timestampUtc)
+    {
+        var formatted = $"[CoreVeto Windows] {eventKind}: {summary}";
+        return JsonSerializer.Serialize(new
+        {
+            @event = eventKind,
+            device = "CoreVeto-Windows",
+            summary,
+            content = formatted,
+            text = formatted,
+            timestampUtc = timestampUtc.ToString("O")
+        });
     }
 }
 

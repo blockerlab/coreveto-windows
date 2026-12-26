@@ -30,6 +30,10 @@ public static class BrowserExtensionParser
     public const string CoreVetoEdgeExtensionId = "ojggippnioiklpoieenpbgkndnnmobel";
     public const string CoreVetoFirefoxExtensionId = "coreveto@blockerlab.com";
     public const string CoreVetoFirefoxInstallUrl = "https://addons.mozilla.org/firefox/downloads/latest/coreveto/latest.xpi";
+    public const string UBlockOriginLiteChromeExtensionId = "ddkjiahejlhfcafbddmgiahcphecmpfh";
+    public const string UBlockOriginLiteEdgeExtensionId = "cimighlppcgcoapaliogpjjdehbnofhn";
+    public const string AdGuardChromeExtensionId = "bgnkhhnnamicmpeenaelnjfhikgbkllg";
+    public const string AdGuardEdgeExtensionId = "pdffkfellgipmhklpdmokmckkkfcopbh";
 
     private static readonly Dictionary<string, string> BuiltInPresets = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -52,12 +56,45 @@ public static class BrowserExtensionParser
             ["coreveto"] = [CoreVetoChromeExtensionId, CoreVetoEdgeExtensionId],
             ["coreveto companion"] = [CoreVetoChromeExtensionId, CoreVetoEdgeExtensionId],
             ["ublock origin"] = ["cjpalhdlnbpafiamejdnhcphjbkeiagm", "odfafepnkmbhccpbejgmiehpchacaeak"],
-            ["ublock origin lite"] = ["ddkjiahejlhfcafbddmgiahcphecmpfh", "ddkjannfhhnihujecfhbmklehcfjeoed"],
+            ["ublock origin lite"] = [UBlockOriginLiteChromeExtensionId, UBlockOriginLiteEdgeExtensionId],
             ["plucky lite"] = ["mbiehjpcjnckjbpegnahbjgeddpmeigj"],
-            ["adguard adblocker"] = ["bgnkhhnnamicmpeenaelnjfhikgbkllg"],
+            ["adguard adblocker"] = [AdGuardChromeExtensionId, AdGuardEdgeExtensionId],
             ["blocksite"] = ["eiimnmioipafcokbfikbljfdeojpcgbh"],
             ["blocksi ai web filter"] = ["celjchjgliegnlalhjegfcaacphgdkij"]
         };
+
+    private static readonly Dictionary<string, string> ChromiumIdToCanonicalPreset =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            [CoreVetoChromeExtensionId] = "CoreVeto",
+            [CoreVetoEdgeExtensionId] = "CoreVeto",
+            ["cjpalhdlnbpafiamejdnhcphjbkeiagm"] = "uBlock Origin",
+            ["odfafepnkmbhccpbejgmiehpchacaeak"] = "uBlock Origin",
+            [UBlockOriginLiteChromeExtensionId] = "uBlock Origin Lite",
+            [UBlockOriginLiteEdgeExtensionId] = "uBlock Origin Lite",
+            ["ddkjannfhhnihujecfhbmklehcfjeoed"] = "uBlock Origin Lite",
+            ["mbiehjpcjnckjbpegnahbjgeddpmeigj"] = "Plucky Lite",
+            [AdGuardChromeExtensionId] = "AdGuard AdBlocker",
+            [AdGuardEdgeExtensionId] = "AdGuard AdBlocker",
+            ["pdffkfellgipmehijdggdmepdgocfagm"] = "AdGuard AdBlocker",
+            ["eiimnmioipafcokbfikbljfdeojpcgbh"] = "BlockSite",
+            ["celjchjgliegnlalhjegfcaacphgdkij"] = "Blocksi AI Web Filter"
+        };
+
+    private static ParsedBrowserExtension? TryPromotePresetById(string chromiumId)
+    {
+        if (ChromiumIdToCanonicalPreset.TryGetValue(chromiumId, out var canonicalPreset))
+        {
+            return new ParsedBrowserExtension(
+                NormalizedRule: canonicalPreset,
+                ExtensionId: null,
+                UpdateUrl: null,
+                Store: ExtensionStoreKind.BuiltInPreset,
+                FriendlyName: canonicalPreset);
+        }
+
+        return null;
+    }
 
     private static readonly HashSet<string> ChromeIgnoredSlugs = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -114,6 +151,11 @@ public static class BrowserExtensionParser
                 Uri.TryCreate(right, UriKind.Absolute, out var updateUri) &&
                 string.Equals(updateUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
             {
+                if (TryPromotePresetById(left) is { } promotedPair)
+                {
+                    return promotedPair;
+                }
+
                 var rightHost = updateUri.Host.ToLowerInvariant();
                 var store = rightHost is "edge.microsoft.com" or "microsoftedge.microsoft.com"
                     ? ExtensionStoreKind.EdgeAddons
@@ -138,6 +180,11 @@ public static class BrowserExtensionParser
 
             if (scheme is "extension" or "chrome-extension" && IsValidChromiumExtensionId(host))
             {
+                if (TryPromotePresetById(host) is { } promotedExt)
+                {
+                    return promotedExt;
+                }
+
                 var isEdgePlucky = string.Equals(host, "mbiehjpcjnckjbpegnahbjgeddpmeigj", StringComparison.Ordinal);
                 var updateUrl = isEdgePlucky ? EdgeUpdateUrl : ChromeUpdateUrl;
                 var store = isEdgePlucky ? ExtensionStoreKind.EdgeAddons : ExtensionStoreKind.ChromeWebStore;
@@ -153,6 +200,11 @@ public static class BrowserExtensionParser
                 var match = ExtractStoreMatch(segments, ChromeIgnoredSlugs);
                 if (match is not null)
                 {
+                    if (TryPromotePresetById(match.Value.Id) is { } promotedChrome)
+                    {
+                        return promotedChrome;
+                    }
+
                     return new ParsedBrowserExtension(
                         NormalizedRule: $"{match.Value.Id};{ChromeUpdateUrl}",
                         ExtensionId: match.Value.Id,
@@ -166,6 +218,11 @@ public static class BrowserExtensionParser
                 var match = ExtractStoreMatch(segments, EdgeIgnoredSlugs);
                 if (match is not null)
                 {
+                    if (TryPromotePresetById(match.Value.Id) is { } promotedEdge)
+                    {
+                        return promotedEdge;
+                    }
+
                     return new ParsedBrowserExtension(
                         NormalizedRule: $"{match.Value.Id};{EdgeUpdateUrl}",
                         ExtensionId: match.Value.Id,
@@ -217,6 +274,11 @@ public static class BrowserExtensionParser
         var lower = trimmed.ToLowerInvariant();
         if (IsValidChromiumExtensionId(lower))
         {
+            if (TryPromotePresetById(lower) is { } promotedBare)
+            {
+                return promotedBare;
+            }
+
             return new ParsedBrowserExtension(
                 NormalizedRule: lower,
                 ExtensionId: lower,

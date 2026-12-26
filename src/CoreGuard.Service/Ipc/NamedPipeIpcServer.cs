@@ -1090,14 +1090,6 @@ public sealed class NamedPipeIpcServer(
                     {
                         tamperWatcher.RequestImmediateReconcile("IPC SetAccountabilitySettings");
                     }
-                    else if (res.QueuedChange is not null)
-                    {
-                        var acct = stateStore.CurrentSnapshot.Configuration.Accountability;
-                        if (acct.HasWitnessWebhook && acct.WitnessNotifyOnCooldown)
-                        {
-                            _ = witnessNotifier.SendEventAsync(acct, "Cooldown Requested", res.QueuedChange.Summary, "default", CancellationToken.None);
-                        }
-                    }
                     return BuildChangeResponse(request.RequestId, res);
                 }
 
@@ -1422,11 +1414,19 @@ public sealed class NamedPipeIpcServer(
                         return e.SetUnknownSignedAppBehavior(dto.Behavior, now);
                     }, cancellationToken);
                     if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetUnknownSignedAppBehavior");
-                    return new IpcResponse(
-                        request.RequestId,
-                        Ok: res.AppliedImmediately || res.QueuedChange is not null,
-                        Message: res.Message,
-                        PayloadJson: JsonSerializer.Serialize(res, PolicyEngineJson.Options));
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.SetSmartQuarantineScope:
+                {
+                    var dto = DeserializePayload<SetSmartQuarantineScopeDto>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e =>
+                    {
+                        DefendClockBeforeAction(e, now);
+                        return e.SetSmartQuarantineScope(dto.Scope, now);
+                    }, cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetSmartQuarantineScope");
+                    return BuildChangeResponse(request.RequestId, res);
                 }
 
                 case IpcCommandType.RequestInstallWindow:
@@ -1635,12 +1635,28 @@ public sealed class NamedPipeIpcServer(
         return [.. list];
     }
 
-    private static IpcResponse BuildChangeResponse(Guid requestId, ChangeSubmissionResult res) =>
-        new(
+    private IpcResponse BuildChangeResponse(Guid requestId, ChangeSubmissionResult res)
+    {
+        if (res.QueuedChange is not null)
+        {
+            var acct = stateStore.CurrentSnapshot.Configuration.Accountability;
+            if (acct is { HasWitnessWebhook: true, WitnessNotifyOnCooldown: true })
+            {
+                _ = witnessNotifier.SendEventAsync(
+                    acct,
+                    "Cooldown Requested",
+                    res.QueuedChange.Summary,
+                    "default",
+                    CancellationToken.None);
+            }
+        }
+
+        return new IpcResponse(
             requestId,
             Ok: res.AppliedImmediately || res.QueuedChange is not null,
             Message: res.Message,
             PayloadJson: JsonSerializer.Serialize(res, PolicyEngineJson.Options));
+    }
 
     private static T DeserializePayload<T>(string? payloadJson)
     {

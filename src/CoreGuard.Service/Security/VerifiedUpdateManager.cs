@@ -613,31 +613,87 @@ public sealed class VerifiedUpdateManager : IDisposable
         string releaseJson;
         string? newReleaseETag = cache.ReleaseApiETag;
         DateTimeOffset? newReleaseLastMod = cache.ReleaseApiLastModified;
+        var usedGitHubMirror = false;
+        GitLabReleaseAssetSelection? selection = null;
+        string? parseErr = null;
 
         if (canUseReleaseCache)
         {
             releaseJson = cache.CachedReleaseJson!;
+            if (!UpdatePackageValidator.TryParseGitLabLatestReleaseAssets(releaseJson, _runtimeId, out selection, out parseErr))
+            {
+                _ = UpdatePackageValidator.TryParseGitHubLatestReleaseAssets(releaseJson, _runtimeId, out selection, out parseErr);
+            }
         }
         else
         {
             var cachedBytes = !string.IsNullOrWhiteSpace(cache.CachedReleaseJson)
                 ? System.Text.Encoding.UTF8.GetBytes(cache.CachedReleaseJson)
                 : null;
-            var releaseFetch = await DownloadBoundedBytesConditionalAsync(
-                UpdatePackageValidator.GitLabLatestReleaseApiUrl,
-                UpdatePackageValidator.MaxReleaseJsonBytes,
-                cachedBytes is not null ? cache.ReleaseApiETag : null,
-                cachedBytes is not null ? cache.ReleaseApiLastModified : null,
-                cachedBytes,
-                "GitLab Releases API",
-                cancellationToken);
-            releaseJson = System.Text.Encoding.UTF8.GetString(releaseFetch.Bytes);
-            newReleaseETag = releaseFetch.ETag ?? cache.ReleaseApiETag;
-            newReleaseLastMod = releaseFetch.LastModified ?? cache.ReleaseApiLastModified;
+            Exception? primaryError = null;
+            try
+            {
+                var releaseFetch = await DownloadBoundedBytesConditionalAsync(
+                    UpdatePackageValidator.GitLabLatestReleaseApiUrl,
+                    UpdatePackageValidator.MaxReleaseJsonBytes,
+                    cachedBytes is not null ? cache.ReleaseApiETag : null,
+                    cachedBytes is not null ? cache.ReleaseApiLastModified : null,
+                    cachedBytes,
+                    "GitLab Releases API",
+                    cancellationToken);
+                releaseJson = System.Text.Encoding.UTF8.GetString(releaseFetch.Bytes);
+                newReleaseETag = releaseFetch.ETag ?? cache.ReleaseApiETag;
+                newReleaseLastMod = releaseFetch.LastModified ?? cache.ReleaseApiLastModified;
+                if (!UpdatePackageValidator.TryParseGitLabLatestReleaseAssets(releaseJson, _runtimeId, out selection, out parseErr))
+                {
+                    primaryError = new InvalidOperationException(parseErr ?? "Unable to parse GitLab Releases metadata.");
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                primaryError = ex;
+                releaseJson = string.Empty;
+            }
+
+            if (selection is null)
+            {
+                _logger.LogWarning(primaryError, "Primary GitLab Releases API failed; trying GitHub release mirror.");
+                try
+                {
+                    var ghFetch = await DownloadBoundedBytesConditionalAsync(
+                        UpdatePackageValidator.GitHubLatestReleaseApiUrl,
+                        UpdatePackageValidator.MaxReleaseJsonBytes,
+                        null,
+                        null,
+                        null,
+                        "GitHub Releases API (mirror)",
+                        cancellationToken);
+                    var ghJson = System.Text.Encoding.UTF8.GetString(ghFetch.Bytes);
+                    if (UpdatePackageValidator.TryParseGitHubLatestReleaseAssets(ghJson, _runtimeId, out selection, out parseErr) &&
+                        selection is not null)
+                    {
+                        releaseJson = ghJson;
+                        newReleaseETag = null;
+                        newReleaseLastMod = null;
+                        usedGitHubMirror = true;
+                    }
+                }
+                catch (UpdateRateLimitedException) when (primaryError is UpdateRateLimitedException)
+                {
+                    throw;
+                }
+                catch (Exception ghEx) when (ghEx is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                {
+                    _logger.LogWarning(ghEx, "GitHub release mirror fallback also failed.");
+                    if (primaryError is not null)
+                    {
+                        throw primaryError;
+                    }
+                }
+            }
         }
 
-        if (!UpdatePackageValidator.TryParseGitLabLatestReleaseAssets(releaseJson, _runtimeId, out var selection, out var parseErr) ||
-            selection is null)
+        if (selection is null)
         {
             return (new UpdateStatusDto(
                 CurrentVersion: _currentVersion,
@@ -645,12 +701,12 @@ public sealed class VerifiedUpdateManager : IDisposable
                 UpdateAvailable: false,
                 LastCheckedUtc: checkedAt,
                 State: "Error",
-                StatusMessage: parseErr ?? "Unable to parse GitLab Releases metadata."), null);
+                StatusMessage: parseErr ?? "Unable to parse release metadata from GitLab or GitHub mirror."), null);
         }
 
         byte[] sigBytes;
-        string? newSigETag = cache.SignatureETag;
-        DateTimeOffset? newSigLastMod = cache.SignatureLastModified;
+        string? newSigETag = usedGitHubMirror ? null : cache.SignatureETag;
+        DateTimeOffset? newSigLastMod = usedGitHubMirror ? null : cache.SignatureLastModified;
         if (canUseReleaseCache && TryDecodeBase64(cache.CachedSignatureBase64, out var freshSigBytes))
         {
             sigBytes = freshSigBytes!;
@@ -661,14 +717,14 @@ public sealed class VerifiedUpdateManager : IDisposable
             var sigFetch = await DownloadBoundedBytesConditionalAsync(
                 selection.SignatureUrl,
                 UpdatePackageValidator.MaxSignatureBytes,
-                cachedSigBytes is not null ? cache.SignatureETag : null,
-                cachedSigBytes is not null ? cache.SignatureLastModified : null,
-                cachedSigBytes,
+                (!usedGitHubMirror && cachedSigBytes is not null) ? cache.SignatureETag : null,
+                (!usedGitHubMirror && cachedSigBytes is not null) ? cache.SignatureLastModified : null,
+                usedGitHubMirror ? null : cachedSigBytes,
                 "ReleaseSignature.json",
                 cancellationToken);
             sigBytes = sigFetch.Bytes;
-            newSigETag = sigFetch.ETag ?? cache.SignatureETag;
-            newSigLastMod = sigFetch.LastModified ?? cache.SignatureLastModified;
+            newSigETag = usedGitHubMirror ? null : (sigFetch.ETag ?? cache.SignatureETag);
+            newSigLastMod = usedGitHubMirror ? null : (sigFetch.LastModified ?? cache.SignatureLastModified);
         }
 
         // Always verify against the hardcoded pinned Ed25519 public key before trusting anything.
@@ -974,22 +1030,32 @@ public sealed class VerifiedUpdateManager : IDisposable
         string? ifNoneMatch = null,
         DateTimeOffset? ifModifiedSince = null)
     {
-        if (!UpdatePackageValidator.TryValidateGitLabAssetUrl(url, out var currentUri) || currentUri is null)
+        if (!UpdatePackageValidator.TryValidateOfficialAssetUrl(url, out var currentUri) || currentUri is null)
         {
-            throw new InvalidOperationException($"Refused non-GitLab update URL: {url}");
+            throw new InvalidOperationException($"Refused untrusted update URL: {url}");
         }
 
+        var initialHost = currentUri.Host;
         for (var hop = 0; hop < 5; hop++)
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, currentUri);
-            if (!string.IsNullOrWhiteSpace(ifNoneMatch) &&
-                EntityTagHeaderValue.TryParse(ifNoneMatch, out var etagVal))
+            if (string.Equals(currentUri.Host, "api.github.com", StringComparison.OrdinalIgnoreCase))
             {
-                req.Headers.IfNoneMatch.Add(etagVal);
+                req.Headers.Accept.TryParseAdd("application/vnd.github+json");
+                req.Headers.UserAgent.TryParseAdd("CoreVeto-Windows-Updater/1.0");
             }
-            else if (ifModifiedSince is { } modSince)
+
+            if (string.Equals(currentUri.Host, initialHost, StringComparison.OrdinalIgnoreCase))
             {
-                req.Headers.IfModifiedSince = modSince;
+                if (!string.IsNullOrWhiteSpace(ifNoneMatch) &&
+                    EntityTagHeaderValue.TryParse(ifNoneMatch, out var etagVal))
+                {
+                    req.Headers.IfNoneMatch.Add(etagVal);
+                }
+                else if (ifModifiedSince is { } modSince)
+                {
+                    req.Headers.IfModifiedSince = modSince;
+                }
             }
 
             var resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
@@ -998,7 +1064,7 @@ public sealed class VerifiedUpdateManager : IDisposable
             {
                 var nextUri = loc.IsAbsoluteUri ? loc : new Uri(currentUri, loc);
                 resp.Dispose();
-                if (!UpdatePackageValidator.TryValidateGitLabAssetUrl(nextUri.AbsoluteUri, out var validatedNext) || validatedNext is null)
+                if (!UpdatePackageValidator.TryValidateOfficialAssetUrl(nextUri.AbsoluteUri, out var validatedNext) || validatedNext is null)
                 {
                     throw new InvalidOperationException($"Refused unsafe redirect to '{nextUri.Host}'.");
                 }
@@ -1010,7 +1076,7 @@ public sealed class VerifiedUpdateManager : IDisposable
             return resp;
         }
 
-        throw new InvalidOperationException("Too many HTTP redirects while contacting GitLab Releases.");
+        throw new InvalidOperationException("Too many HTTP redirects while contacting release server.");
     }
 
     public void Dispose()

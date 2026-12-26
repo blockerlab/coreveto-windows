@@ -27,6 +27,11 @@ public static class CoreGuardConstants
     public const string DefaultRemoteListsBaseUrl = "https://gitlab.com/blockerlab/coredpc/-/raw/main/lists";
 
     /// <summary>
+    /// Secondary GitHub mirror base URL used automatically if GitLab is unreachable or rate-limited (HTTP 429).
+    /// </summary>
+    public const string DefaultRemoteListsFallbackBaseUrl = "https://raw.githubusercontent.com/blockerlab/coredpc/main/lists";
+
+    /// <summary>
     /// HaGeZi DoH bypass IP feed used in strict anti-bypass WFP mode.
     /// </summary>
     public const string HageziDohBypassIpsUrl = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/ips/doh.txt";

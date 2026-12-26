@@ -346,7 +346,11 @@ public static class BrowserPolicyPayloadBuilder
                             chromiumUpdateUrl);
                         break;
                     case "uBlock Origin Lite":
-                        Emit("ddkjiahejlhfcafbddmgiahcphecmpfh", BrowserExtensionParser.ChromeUpdateUrl);
+                        Emit(
+                            browserKind == ManagedBrowserKind.Edge
+                                ? BrowserExtensionParser.UBlockOriginLiteEdgeExtensionId
+                                : BrowserExtensionParser.UBlockOriginLiteChromeExtensionId,
+                            chromiumUpdateUrl);
                         break;
                     case "uBlock Origin":
                         // Chrome deprecated MV2 uBlock Origin; map Chrome to uBlock Origin Lite automatically.

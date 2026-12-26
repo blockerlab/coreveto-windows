@@ -187,9 +187,9 @@ public sealed class Phase1Batch2RegressionTests
     [Fact]
     public void PolicyEngine_EnforcesCriticalOnHighImpactAppGuards_QuarantineDefault_ImportBackupRemoteLists_AndCumulativeClockDrift()
     {
-        // With StandardDelay=0 and CriticalMinimumDelay=15m, disabling BlockUnsigned/NewAppGuard/AlwaysBlocked uses Critical 15m,
-        // and RecordPendingNewApp defaults to CriticalMinimumDelay (15m) when StandardDelay == 0.
+        // With an explicit 15m unified delay, disabling BlockUnsigned/NewAppGuard/AlwaysBlocked and RecordPendingNewApp wait 15m.
         var engine = new PolicyEngine();
+        engine.SetCooldownSettings(TimeSpan.FromMinutes(15), TimeSpan.FromMinutes(15), true, BaseTime);
         Assert.True(engine.SetAppBlocker(
             new AppBlockerUpdateDto(
                 NewAppGuardMode.DelayBeforeLaunch,

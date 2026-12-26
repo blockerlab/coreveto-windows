@@ -116,6 +116,17 @@ public enum UnknownSignedAppHandling
 }
 
 /// <summary>
+/// Controls which newly introduced apps are intercepted by Smart Protection (Tier 6d).
+/// WebAndDownloaderApps focuses on browsers, embedded WebView2/Electron apps, and media/P2P downloaders;
+/// AllNewApps preserves the legacy behavior of guarding every post-watermark/MOTW executable.
+/// </summary>
+public enum SmartQuarantineScope
+{
+    WebAndDownloaderApps = 0,
+    AllNewApps = 1
+}
+
+/// <summary>
 /// Safe Self-Update verification channel matched for a post-watermark signed binary.
 /// </summary>
 public enum SafeSelfUpdateChannel

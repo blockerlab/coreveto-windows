@@ -1,0 +1,37 @@
+# CoreVeto for Windows
+
+> Open-source, Apache 2.0, zero-telemetry self-control app, loopback DNS-over-HTTPS server, kernel WFP firewall, browser hardener, and tamper-resistant commitment locker for Windows 10/11 (plus CoreVeto Classic C11 Win32 for XP SP3 – Windows 8.1).
+
+CoreVeto for Windows runs locally as a hardened `LocalSystem` service (`CoreGuardService`, Session 0) paired with a Session 1 UI Guard and Fluent Design WPF dashboard. Tightening protections applies immediately; loosening or uninstalling waits out a single unified Cooldown Delay (0m–48h) with optional salted SHA-256 emergency override passcode.
+
+## Official Links
+- Primary repository & releases (GitLab): https://gitlab.com/blockerlab/coreguard-windows
+- Mirror repository & CI (GitHub): https://github.com/blockerlab/coreveto-windows
+- Website & docs: https://blockerlab.com/windows/coreveto/
+- Privacy policy: https://blockerlab.com/privacy/
+- Security policy: https://github.com/blockerlab/coreveto-windows/blob/main/SECURITY.md
+- License: Apache License 2.0
+
+## Key Capabilities
+- Loopback encrypted DoH DNS server (`127.0.0.1:53` & `[::1]:53`) + kernel WFP leak protection (ports 53/853, QUIC UDP/443, DoH bypass IPs)
+- Managed `HKLM` browser policies & forced extensions for Chrome, Edge, Brave, and Firefox
+- 3-way YouTube Restricted Mode (Unrestricted / Moderate / Strict) & SafeSearch locks
+- Smart Protection Scope (All New Apps or Web, In-App Browsers & Downloaders including Electron `app.asar` & WebView2) with App Inbox
+- Live Element Picker (`F8`) for Windows Settings controls & desktop apps
+- Optional 0s–60s Unlock Pause (Core Shields & Uninstall Only) & 1-click `ntfy.sh` / Discord / Slack webhook setup
+- Portable Web-Rules JSON v1 (`format: "coreveto-web-rules"`, `schemaVersion: 1`) compatible with CoreVeto macOS and CoreDPC Android
+- Automatic GitLab-to-GitHub mirror fallback for updates and blocklist feeds with Ed25519 + SHA-256 verification
+
+## Supported Systems
+- Windows 10 (1607+), Windows 11, Windows Server 2016–2025 (`win-x64`, `win-arm64`, native `win-x86`)
+- Windows XP SP3, Vista, 7, 8 & 8.1 — `CoreVeto Classic` (`legacy/`)
+
+## Verification & Local Commands
+- Source & architecture audit: `bash ./scripts/audit-source.sh`
+- Build & xUnit test suite: `bash ./scripts/test.sh`
+
+## Ecosystem (Blocker Lab)
+- CoreVeto for macOS: https://github.com/blockerlab/coreveto-mac
+- CoreDPC for Android: https://github.com/blockerlab/coredpc
+- CoreVeto Extension (Edge): https://microsoftedge.microsoft.com/addons/detail/coreveto/ojggippnioiklpoieenpbgkndnnmobel
+- CoreVeto Extension (Firefox): https://addons.mozilla.org/en-US/firefox/addon/coreveto/

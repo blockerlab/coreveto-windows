@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -12,6 +13,10 @@ namespace CoreGuard.Service.Network;
 /// </summary>
 public sealed class WitnessNotifier(ILogger<WitnessNotifier> logger) : IDisposable
 {
+    private static readonly TimeSpan TamperThrottleWindow = TimeSpan.FromMinutes(5);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _lastTamperAlertUtc =
+        new(StringComparer.OrdinalIgnoreCase);
+
     private readonly HttpClient _http = new(new HttpClientHandler
     {
         UseCookies = false,
@@ -36,6 +41,28 @@ public sealed class WitnessNotifier(ILogger<WitnessNotifier> logger) : IDisposab
         return await PostWebhookAsync(settings.WitnessWebhookUrl!, eventKind, summary, priority, cancellationToken);
     }
 
+    public Task<(bool Ok, string Message)> SendTamperEventThrottledAsync(
+        AccountabilitySettings settings,
+        string throttleKey,
+        string summary,
+        CancellationToken cancellationToken = default)
+    {
+        if (!settings.HasWitnessWebhook || !settings.WitnessNotifyOnTamper)
+        {
+            return Task.FromResult((false, "Tamper alerts disabled."));
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var key = string.IsNullOrWhiteSpace(throttleKey) ? "tamper" : throttleKey.Trim();
+        if (_lastTamperAlertUtc.TryGetValue(key, out var last) && (now - last) < TamperThrottleWindow)
+        {
+            return Task.FromResult((false, "Tamper alert throttled."));
+        }
+
+        _lastTamperAlertUtc[key] = now;
+        return SendEventAsync(settings, "Tamper Attempt", summary, "high", cancellationToken);
+    }
+
     public Task<(bool Ok, string Message)> SendTestPingAsync(
         string webhookUrl,
         CancellationToken cancellationToken = default) =>
@@ -54,8 +81,7 @@ public sealed class WitnessNotifier(ILogger<WitnessNotifier> logger) : IDisposab
         }
 
         var uri = new Uri(url);
-        var isNtfy = uri.Host.Equals("ntfy.sh", StringComparison.OrdinalIgnoreCase) ||
-                     uri.Host.EndsWith(".ntfy.sh", StringComparison.OrdinalIgnoreCase);
+        var isNtfy = uri.Host.Contains("ntfy", StringComparison.OrdinalIgnoreCase);
 
         using var req = new HttpRequestMessage(HttpMethod.Post, uri);
         req.Headers.UserAgent.ParseAdd("CoreVeto-Windows-Witness/1.7.0");
@@ -68,13 +94,7 @@ public sealed class WitnessNotifier(ILogger<WitnessNotifier> logger) : IDisposab
         }
         else
         {
-            var payload = JsonSerializer.Serialize(new
-            {
-                @event = eventKind,
-                device = "CoreVeto-Windows",
-                summary,
-                timestampUtc = DateTimeOffset.UtcNow.ToString("O")
-            });
+            var payload = WitnessWebhookValidator.BuildJsonWebhookPayload(eventKind, summary, DateTimeOffset.UtcNow);
             req.Content = new StringContent(payload, Encoding.UTF8, "application/json");
         }
 

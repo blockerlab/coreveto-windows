@@ -44,9 +44,9 @@
                                    Foreground="{StaticResource CoreGuardTextSecondary}"
                                    Margin="0,0,0,4" />
                         <ComboBox x:Name="DelayPresetComboBox" SelectedIndex="1" Margin="0,0,0,8">
-                            <ComboBoxItem Content="Testing (0m Standard / 0m Critical)" Tag="TestingZeroDelay" />
-                            <ComboBoxItem Content="Balanced (15m Standard / 4h Critical — Recommended)" Tag="BalancedRecommended" />
-                            <ComboBoxItem Content="Strict (1h Standard / 24h Critical)" Tag="StrictLockdown" />
+                            <ComboBoxItem Content="Testing (0m — Instant)" Tag="TestingZeroDelay" />
+                            <ComboBoxItem Content="Balanced (15m Cooldown — Recommended)" Tag="BalancedRecommended" />
+                            <ComboBoxItem Content="Strict (4h Cooldown)" Tag="StrictLockdown" />
                         </ComboBox>
 
                         <CheckBox x:Name="SafeModeClockCheckBox" Content="Keep CoreVeto Active in Safe Mode + Time Tamper Sync" IsChecked="True" FontWeight="SemiBold" />

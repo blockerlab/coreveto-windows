@@ -57,6 +57,7 @@ public sealed class CoreGuardEnforcementWorker(
     BootHealthCircuitBreaker bootCircuitBreaker,
     NtfsUsnOriginTracker usnOriginTracker,
     VerifiedUpdateManager verifiedUpdateManager,
+    WitnessNotifier witnessNotifier,
     HttpClient httpClient,
     ILogger<CoreGuardEnforcementWorker> logger) : BackgroundService
 {
@@ -1231,6 +1232,20 @@ public sealed class CoreGuardEnforcementWorker(
                     },
                     _ => updated,
                     cancellationToken);
+
+                if (resourceTamperEvents.Count > 0)
+                {
+                    var acct = stateStore.CurrentSnapshot.Configuration.Accountability;
+                    if (acct is { HasWitnessWebhook: true, WitnessNotifyOnTamper: true })
+                    {
+                        var first = resourceTamperEvents[0];
+                        _ = witnessNotifier.SendTamperEventThrottledAsync(
+                            acct,
+                            first.Target,
+                            first.Reason,
+                            CancellationToken.None);
+                    }
+                }
             }, cancellationToken);
         }
 

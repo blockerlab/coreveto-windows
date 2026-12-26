@@ -972,7 +972,6 @@
                                                 Style="{StaticResource CoreGuardInfoButtonStyle}"
                                                 Click="OnInfoButtonClick"
                                                 Tag="Pins any domain to a custom destination (CNAME or static IP) at CoreVeto's DNS server and optionally mirrors non-wildcard static IPs into Windows' hosts file (locked read-only in Settings &amp; System Locks)." />
-                                        <Border DockPanel.Dock="Right" Style="{StaticResource CriticalDelayBadgeBorderStyle}"><TextBlock Style="{StaticResource CriticalDelayBadgeTextStyle}" /></Border>
                                         <TextBlock Text="Custom Locked DNS &amp; Hosts Overrides (Domain → Static IP or Target CNAME)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
                                     </DockPanel>
                                     <TextBlock Text="Pin any custom domain (e.g. intranet.local or *.example.com) to a target CNAME or static IP at CoreVeto's DNS server. For YouTube Restricted Mode or Google/Bing/DuckDuckGo SafeSearch, use the built-in controls in the card above. Removing or editing an active rule requires Critical Delay."
@@ -1038,7 +1037,6 @@
                                                 Style="{StaticResource CoreGuardInfoButtonStyle}"
                                                 Click="OnInfoButtonClick"
                                                 Tag="Unlike App Blocker (which closes the app completely), Offline Firewall Lock lets the app stay open and run locally while the Windows firewall blocks every internet connection it tries to make." />
-                                        <Border DockPanel.Dock="Right" Style="{StaticResource StandardDelayBadgeBorderStyle}"><TextBlock Style="{StaticResource StandardDelayBadgeTextStyle}" /></Border>
                                         <TextBlock Text="Block Internet for Specific Apps (Offline Firewall Lock)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
                                     </DockPanel>
                                     <TextBlock Text="Blocks an app's internet access at the Windows system firewall while letting the app still run offline (for example, using a local editor or game offline)."
@@ -1448,10 +1446,11 @@
                                 </StackPanel>
                             </Border>
 
+                            <!-- Card 1: Allowed Browsers & Embedded App Containment -->
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel IsEnabled="{Binding CanSubmitActions}">
-                                    <TextBlock Text="Allowed Browsers" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,4" />
-                                    <TextBlock Text="Choose which supported browsers are allowed on this PC and block every other unmanaged browser." Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,8" />
+                                    <TextBlock Text="Allowed Browsers &amp; Embedded Apps" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,4" />
+                                    <TextBlock Text="Choose which supported browsers are allowed on this PC and control embedded in-app web engines." Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,8" />
 
                                     <UniformGrid Columns="4" Margin="-4,0,-4,8">
                                         <CheckBox IsChecked="{Binding AllowChromeBrowser}" Content="Google Chrome" Margin="4" />
@@ -1469,13 +1468,72 @@
                                         <ui:Button Content="Firefox Only" Appearance="Secondary" Command="{Binding SelectSingleBrowserCommand}" CommandParameter="Firefox" Margin="0,0,6,4" />
                                     </WrapPanel>
 
-                                    <CheckBox IsChecked="{Binding BlockUnmanagedBrowsers}" Content="Block all other unmanaged browsers (Opera, Vivaldi, Tor, Arc, etc.)" Margin="0,0,0,4" />
-                                    <TextBlock Text="Prevents bypassing CoreVeto's SafeSearch, blocklists, or extension rules with an unsupported browser." Style="{StaticResource CoreGuardCheckboxHintStyle}" Margin="24,0,0,8" />
+                                    <CheckBox IsChecked="{Binding BlockUnmanagedBrowsers}" Content="Block all other unmanaged browsers (Opera, Vivaldi, Tor, Arc, etc.)" Margin="0,0,0,2" />
+                                    <TextBlock Text="Prevents bypassing CoreVeto's SafeSearch, blocklists, or extension rules with an unsupported browser." Style="{StaticResource CoreGuardCheckboxHintStyle}" Margin="24,0,0,6" />
+
+                                    <CheckBox IsChecked="{Binding BlockEmbeddedWebViewApps}" Content="Embedded App Containment: Block unapproved in-app web engines (WebView2, Electron)" Margin="0,0,0,2" />
+                                    <TextBlock Text="Allowed apps stay unaffected; blocked apps appear in App Inbox with instant notifications." Style="{StaticResource CoreGuardCheckboxHintStyle}" Margin="24,0,0,8" />
+
                                     <ui:Button Content="Save Allowed Browsers" Appearance="Secondary" Command="{Binding ApplyBrowserHardeningCommand}" HorizontalAlignment="Left" />
                                 </StackPanel>
                             </Border>
 
+                            <!-- Card 2: Enforced Extensions (Promoted to top-level) -->
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
+                                <StackPanel IsEnabled="{Binding CanSubmitActions}">
+                                    <TextBlock Text="Enforced Extensions" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Margin="0,0,0,4" />
+                                    <TextBlock Text="Force-install extensions across Chrome, Edge, Brave, and Firefox. Known Chrome/Edge URLs auto-map to the right store ID per browser." Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,8" />
+
+                                    <Grid Margin="0,0,0,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <ui:TextBox Grid.Column="0" PlaceholderText="Paste Chrome/Edge/Firefox store URL, extension ID, or preset name..." Text="{Binding ExtensionRuleInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0" />
+                                        <ui:Button Grid.Column="1" Content="Lookup &amp; Add" Appearance="Secondary" Command="{Binding FetchAndAddExtensionCommand}" />
+                                    </Grid>
+                                    <WrapPanel Margin="0,0,0,8">
+                                        <TextBlock Text="Quick Add:" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource CoreGuardTextSecondary}" Margin="0,0,8,6" />
+                                        <ui:Button Content="+ CoreVeto" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="CoreVeto" Margin="0,0,6,6" />
+                                        <ui:Button Content="+ uBlock Origin" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="uBlock Origin" Margin="0,0,6,6" />
+                                        <ui:Button Content="+ uBlock Origin Lite" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="uBlock Origin Lite" Margin="0,0,6,6" />
+                                        <ui:Button Content="+ AdGuard" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="AdGuard AdBlocker" Margin="0,0,6,6" />
+                                        <ui:Button Content="+ BlockSite" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="BlockSite" Margin="0,0,6,6" />
+                                        <ui:Button Content="+ Blocksi" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="Blocksi AI Web Filter" Margin="0,0,6,6" />
+                                        <ui:Button Content="+ Plucky Lite (Edge)" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="Plucky Lite" Margin="0,0,6,6" />
+                                    </WrapPanel>
+                                    <TextBlock Text="{Binding ExtensionParsePreview}" TextWrapping="Wrap" Foreground="{StaticResource CoreGuardTextSecondary}" FontSize="11.5" Margin="0,0,0,6" />
+                                    <ListBox ItemsSource="{Binding ForcedExtensionItems}"
+                                             SelectedItem="{Binding SelectedForcedExtension, Mode=TwoWay}"
+                                             ItemContainerStyle="{StaticResource CoreGuardListItemStyle}"
+                                             MinHeight="64" MaxHeight="160"
+                                             Background="{StaticResource CoreGuardWindowBackground}"
+                                             BorderBrush="{StaticResource CoreGuardBorderBrush}"
+                                             BorderThickness="1"
+                                             Margin="0,0,0,6">
+                                        <ListBox.ItemTemplate>
+                                            <DataTemplate>
+                                                <StackPanel>
+                                                    <TextBlock Text="{Binding DisplayLabel}" FontWeight="SemiBold" FontSize="12.5" />
+                                                    <TextBlock Text="{Binding TargetBrowsers}" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" />
+                                                </StackPanel>
+                                            </DataTemplate>
+                                        </ListBox.ItemTemplate>
+                                    </ListBox>
+                                    <ui:Button Content="Remove Selected Extension" Appearance="Secondary" Command="{Binding RemoveSelectedForcedExtensionCommand}" HorizontalAlignment="Left" Margin="0,0,0,10" />
+
+                                    <CheckBox IsChecked="{Binding BlockUnapprovedExtensions}" Content="Block Unapproved Extensions (Allow Forced Only)" Margin="0,2" />
+                                    <TextBlock Text="Stops installing unapproved VPN or bypass extensions." Style="{StaticResource CoreGuardCheckboxHintStyle}" Margin="24,0,0,6" />
+
+                                    <CheckBox IsChecked="{Binding ProtectForcedExtensionSettingsOnDisk}" Content="Protect Forced Extension Policy Files on Disk" Margin="0,2" />
+                                    <TextBlock Text="Tamper-locks enterprise extension policy files against manual edits." Style="{StaticResource CoreGuardCheckboxHintStyle}" Margin="24,0,0,8" />
+
+                                    <ui:Button Content="Save Enforced Extensions" Appearance="Secondary" Command="{Binding ApplyBrowserHardeningCommand}" HorizontalAlignment="Left" />
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Card 3: Unified Browser Protections -->
+                            <Border Style="{StaticResource CoreGuardCardStyle}">
                                 <StackPanel IsEnabled="{Binding CanSubmitActions}">
                                     <DockPanel Margin="0,0,0,8">
                                         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
@@ -1500,95 +1558,29 @@
                                     <CheckBox IsChecked="{Binding LockBrowserProxyDirect}" Content="Block Browser Proxy Extensions &amp; Custom Proxies" Margin="0,2" />
                                     <TextBlock Text="Locks Chromium ProxyMode=direct and Firefox Proxy.Mode=none so proxy extensions cannot bypass filtering." Style="{StaticResource CoreGuardCheckboxHintStyle}" Margin="24,0,0,6" />
 
-                                    <CheckBox IsChecked="{Binding BlockUnapprovedExtensions}" Content="Block Unapproved Extensions (Allow Forced Only)" Margin="0,2" />
-                                    <TextBlock Text="Stops installing unapproved VPN or bypass extensions." Style="{StaticResource CoreGuardCheckboxHintStyle}" Margin="24,0,0,6" />
-
                                     <CheckBox IsChecked="{Binding BlockInternalEscapeRoutes}" Content="Block Internal Browser Escape Pages (chrome://extensions, about:config)" Margin="0,2" />
                                     <TextBlock Text="Blocks internal flags, extensions, and debugger pages." Style="{StaticResource CoreGuardCheckboxHintStyle}" Margin="24,0,0,6" />
 
                                     <CheckBox IsChecked="{Binding LockSafeSearchUrlParameters}" Content="Lock SafeSearch URL Bypass Parameters" Margin="0,2" />
                                     <TextBlock Text="Blocks query flags like safe=off, kp=-1, or adlt=off." Style="{StaticResource CoreGuardCheckboxHintStyle}" Margin="24,0,0,6" />
 
-                                    <CheckBox IsChecked="{Binding ProtectForcedExtensionSettingsOnDisk}" Content="Protect Forced Extension Policy Files on Disk" Margin="0,2" />
-                                    <TextBlock Text="Tamper-locks enterprise extension policy files against manual edits." Style="{StaticResource CoreGuardCheckboxHintStyle}" Margin="24,0,0,10" />
+                                    <CheckBox IsChecked="{Binding DisableHistoryDeletion}" Content="Disable Browser History Deletion" Margin="0,2" />
+                                    <CheckBox IsChecked="{Binding DisableDeveloperTools}" Content="Disable Browser Developer Tools (DOM &amp; Extension Inspector)" Margin="0,4,0,2" />
+                                    <CheckBox IsChecked="{Binding BlockInstallerDownloads}" Content="Block Dangerous Installer Downloads in Browsers" Margin="0,4,0,10" />
 
                                     <ui:Button Content="Save Browser Protections" Appearance="Primary" Command="{Binding ApplyBrowserHardeningCommand}" HorizontalAlignment="Left" Margin="0,0,0,10" />
 
-                                    <Expander Header="What this enforces" IsExpanded="False">
-                                        <TextBlock Text="Writes HKLM enterprise policies for Chrome, Edge, and Brave plus Firefox policies.json: IncognitoModeAvailability=1, BrowserGuestModeEnabled=0, ProxyMode=direct, ExtensionInstallBlocklist=[&quot;*&quot;], internal escape URL blocks, and SafeSearch opt-out URL blocks."
-                                                   FontSize="11.5" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" Margin="6,2,6,4" />
+                                    <Expander Header="Advanced &amp; Troubleshooting" IsExpanded="False">
+                                        <StackPanel Margin="6,4,6,4">
+                                            <CheckBox IsChecked="{Binding ManagedBrowsersEnabled}" Content="Managed Browser Policy Engine Active" Margin="0,2" />
+                                            <CheckBox IsChecked="{Binding ForceBrowserDoH}" Content="Force Direct Browser DoH (Off by default for local DNS proxy &amp; Split-DNS)" IsEnabled="{Binding IsBrowserDohFallbackEditable}" Margin="0,2" />
+                                            <TextBlock Text="Keep Direct Browser DoH off when using CoreVeto's local DNS filter and YouTube Split-DNS; turning it on routes browsers straight to the DNS provider's HTTPS endpoint."
+                                                       Style="{StaticResource CoreGuardCheckboxHintStyle}" Margin="24,0,0,8" />
+                                            <TextBlock Text="What this enforces: writes HKLM enterprise policies for Chrome, Edge, and Brave plus Firefox policies.json (IncognitoModeAvailability=1, BrowserGuestModeEnabled=0, ProxyMode=direct, ExtensionInstallBlocklist=[&quot;*&quot;], internal escape URL blocks, and SafeSearch opt-out URL blocks). YouTube Filtering mode lives in DNS &amp; Firewall."
+                                                       FontSize="11.5" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" />
+                                        </StackPanel>
                                     </Expander>
-
-                                    <Border Background="{StaticResource CoreGuardBorderBrush}" Height="1" Margin="0,12,0,10" />
-
-                                    <DockPanel>
-                                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                                            <ui:Button Content="Normal" Appearance="Secondary" Command="{Binding SetYouTubeModeQuickCommand}" CommandParameter="Unrestricted" Margin="0,0,6,0" />
-                                            <ui:Button Content="Moderate" Appearance="Secondary" Command="{Binding SetYouTubeModeQuickCommand}" CommandParameter="Moderate" />
-                                        </StackPanel>
-                                        <StackPanel>
-                                            <TextBlock Text="YouTube Filtering" FontSize="13.5" FontWeight="SemiBold" />
-                                            <TextBlock Text="Normal YouTube with comments enabled (uses Split-DNS when needed), or Moderate to filter mature videos." FontSize="11.5" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" />
-                                        </StackPanel>
-                                    </DockPanel>
                                 </StackPanel>
-                            </Border>
-
-                            <Border Style="{StaticResource CoreGuardCardStyle}">
-                                <Expander Header="More Browser Locks &amp; Extensions" IsExpanded="False">
-                                    <StackPanel IsEnabled="{Binding CanSubmitActions}">
-                                        <TextBlock Text="Forced Extensions (Chrome / Edge / Brave / Firefox)" FontSize="14" FontWeight="SemiBold" Margin="0,4,0,4" />
-                                        <Grid Margin="0,0,0,8">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="Auto" />
-                                            </Grid.ColumnDefinitions>
-                                            <ui:TextBox Grid.Column="0" PlaceholderText="Paste Chrome/Edge/Firefox store URL, extension ID, or slug..." Text="{Binding ExtensionRuleInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0" />
-                                            <ui:Button Grid.Column="1" Content="Lookup &amp; Add" Appearance="Secondary" Command="{Binding FetchAndAddExtensionCommand}" />
-                                        </Grid>
-                                        <WrapPanel Margin="0,0,0,8">
-                                            <TextBlock Text="Quick Add:" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource CoreGuardTextSecondary}" Margin="0,0,8,6" />
-                                            <ui:Button Content="+ CoreVeto" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="CoreVeto" Margin="0,0,8,6" />
-                                            <ui:Button Content="+ uBlock Origin Lite" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="uBlock Origin Lite" Margin="0,0,8,6" />
-                                            <ui:Button Content="+ AdGuard AdBlocker" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="AdGuard AdBlocker" Margin="0,0,8,6" />
-                                            <ui:Button Content="+ Blocksi" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="Blocksi AI Web Filter" Margin="0,0,8,6" />
-                                            <ui:Button Content="+ BlockSite" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="BlockSite" Margin="0,0,8,6" />
-                                            <ui:Button Content="+ Plucky Lite (Edge)" Appearance="Secondary" Command="{Binding AddExtensionPresetCommand}" CommandParameter="Plucky Lite" Margin="0,0,8,6" />
-                                        </WrapPanel>
-                                        <TextBlock Text="{Binding ExtensionParsePreview}" TextWrapping="Wrap" Foreground="{StaticResource CoreGuardTextSecondary}" FontSize="11.5" Margin="0,0,0,6" />
-                                        <ListBox ItemsSource="{Binding ForcedExtensionItems}"
-                                                 SelectedItem="{Binding SelectedForcedExtension, Mode=TwoWay}"
-                                                 ItemContainerStyle="{StaticResource CoreGuardListItemStyle}"
-                                                 MinHeight="64" MaxHeight="160"
-                                                 Background="{StaticResource CoreGuardWindowBackground}"
-                                                 BorderBrush="{StaticResource CoreGuardBorderBrush}"
-                                                 BorderThickness="1"
-                                                 Margin="0,0,0,6">
-                                            <ListBox.ItemTemplate>
-                                                <DataTemplate>
-                                                    <StackPanel>
-                                                        <TextBlock Text="{Binding DisplayLabel}" FontWeight="SemiBold" FontSize="12.5" />
-                                                        <TextBlock Text="{Binding TargetBrowsers}" FontSize="11" Foreground="{StaticResource CoreGuardTextSecondary}" />
-                                                    </StackPanel>
-                                                </DataTemplate>
-                                            </ListBox.ItemTemplate>
-                                        </ListBox>
-                                        <ui:Button Content="Remove Selected Extension" Appearance="Secondary" Command="{Binding RemoveSelectedForcedExtensionCommand}" HorizontalAlignment="Left" Margin="0,0,0,12" />
-
-                                        <Border Background="{StaticResource CoreGuardBorderBrush}" Height="1" Margin="0,4,0,10" />
-
-                                        <TextBlock Text="Strict &amp; Troubleshooting Locks" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,6" />
-                                        <ui:Button Content="Enable Strict YouTube Mode (Kids Only — Hides Comments)" Appearance="Secondary" Command="{Binding SetYouTubeModeQuickCommand}" CommandParameter="Strict" HorizontalAlignment="Left" Margin="0,0,0,8" />
-                                        <CheckBox IsChecked="{Binding ManagedBrowsersEnabled}" Content="Managed Browser Policy Engine Active" Margin="0,2" />
-                                        <CheckBox IsChecked="{Binding DisableHistoryDeletion}" Content="Disable Browser History Deletion" Margin="0,2" />
-                                        <CheckBox IsChecked="{Binding DisableDeveloperTools}" Content="Disable Browser Developer Tools (DOM &amp; Extension Inspector)" Margin="0,2" />
-                                        <CheckBox IsChecked="{Binding BlockInstallerDownloads}" Content="Block Dangerous Installer Downloads in Browsers" Margin="0,2" />
-                                        <CheckBox IsChecked="{Binding BlockEmbeddedWebViewApps}" Content="Block Unapproved Embedded Web-Engine Apps (Electron, WebView2)" Margin="0,2" />
-                                        <CheckBox IsChecked="{Binding ForceBrowserDoH}" Content="Force Direct Browser DoH (Off by default for local DNS proxy &amp; Split-DNS)" IsEnabled="{Binding IsBrowserDohFallbackEditable}" Margin="0,2" />
-
-                                        <ui:Button Content="Save All Browser Settings" Appearance="Primary" Command="{Binding ApplyBrowserHardeningCommand}" HorizontalAlignment="Left" Margin="0,10,0,0" />
-                                    </StackPanel>
-                                </Expander>
                             </Border>
                         </StackPanel>
                     </ScrollViewer>
@@ -1622,7 +1614,6 @@
                                                 Style="{StaticResource CoreGuardInfoButtonStyle}"
                                                 Click="OnInfoButtonClick"
                                                 Tag="Choose how CoreVeto protects your PC from newly downloaded apps, unsigned files, and risky scripts. Smart Protection works right away without breaking existing apps; Strict Lockdown learns your existing apps silently before locking down to approved apps only. Tampered digital signatures are always blocked." />
-                                        <Border DockPanel.Dock="Right" Style="{StaticResource CriticalDelayBadgeBorderStyle}"><TextBlock Style="{StaticResource CriticalDelayBadgeTextStyle}" /></Border>
                                         <TextBlock Text="App Protection Mode" FontSize="15.5" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
                                     </DockPanel>
 
@@ -1760,6 +1751,44 @@
                                                 </WrapPanel>
                                             </DockPanel>
                                             <TextBlock Text="{Binding OfflineSandboxStatusSummary}"
+                                                       Foreground="{StaticResource CoreGuardTextSecondary}"
+                                                       FontSize="11.5"
+                                                       TextWrapping="Wrap"
+                                                       Margin="0,0,0,8" />
+                                            <Border Background="{StaticResource CoreGuardBorderBrush}" Height="1" Margin="0,0,0,8" />
+                                            <DockPanel Margin="0,0,0,6">
+                                                <TextBlock Text="Smart Protection Scope" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" VerticalAlignment="Center" Margin="0,0,10,0" />
+                                                <WrapPanel HorizontalAlignment="Right">
+                                                    <ui:Button Content="Web, In-App Browsers &amp; Downloaders"
+                                                               Margin="0,0,6,0"
+                                                               Command="{Binding SelectSmartScopeWebAndDownloadersCommand}">
+                                                        <ui:Button.Style>
+                                                            <Style TargetType="ui:Button" BasedOn="{StaticResource {x:Type ui:Button}}">
+                                                                <Setter Property="Appearance" Value="Secondary" />
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding IsSmartScopeWebOnly}" Value="True">
+                                                                        <Setter Property="Appearance" Value="Primary" />
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </ui:Button.Style>
+                                                    </ui:Button>
+                                                    <ui:Button Content="All New Apps"
+                                                               Command="{Binding SelectSmartScopeAllNewAppsCommand}">
+                                                        <ui:Button.Style>
+                                                            <Style TargetType="ui:Button" BasedOn="{StaticResource {x:Type ui:Button}}">
+                                                                <Setter Property="Appearance" Value="Secondary" />
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding IsSmartScopeAllNewApps}" Value="True">
+                                                                        <Setter Property="Appearance" Value="Primary" />
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </ui:Button.Style>
+                                                    </ui:Button>
+                                                </WrapPanel>
+                                            </DockPanel>
+                                            <TextBlock Text="{Binding SmartScopeDescriptionText}"
                                                        Foreground="{StaticResource CoreGuardTextSecondary}"
                                                        FontSize="11.5"
                                                        TextWrapping="Wrap" />
@@ -2059,7 +2088,6 @@
                                     <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                         <StackPanel>
                                             <DockPanel Margin="0,0,0,4">
-                                                <Border DockPanel.Dock="Right" Style="{StaticResource CriticalDelayBadgeBorderStyle}"><TextBlock Style="{StaticResource CriticalDelayBadgeTextStyle}" /></Border>
                                                 <TextBlock Text="Developer Workspaces" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" />
                                             </DockPanel>
                                             <TextBlock Text="Allow locally compiled unsigned builds and local scripts inside dedicated project folders (never internet downloads, drive roots, user profile root, Downloads, Desktop, Temp, AppData, Program Files, or Windows). Adding a workspace obeys Cooldown; removing is immediate."
@@ -2257,7 +2285,6 @@
                                                 Style="{StaticResource CoreGuardInfoButtonStyle}"
                                                 Click="OnInfoButtonClick"
                                                 Tag="Enable Focus Mode here and list distraction apps (such as Spotify, Steam, or Slack) that should only be blocked while Focus Mode, a Commitment Lock, or a scheduled Deep Work window is running." />
-                                        <Border DockPanel.Dock="Right" Style="{StaticResource StandardDelayBadgeBorderStyle}"><TextBlock Style="{StaticResource StandardDelayBadgeTextStyle}" /></Border>
                                         <TextBlock Text="Focus Mode &amp; Focus-Session Blocked Apps" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
                                     </DockPanel>
                                     <CheckBox Content="Enable Focus Mode App Blocking" IsChecked="{Binding FocusModeEnabled}" />
@@ -2330,7 +2357,6 @@
                                                 Style="{StaticResource CoreGuardInfoButtonStyle}"
                                                 Click="OnInfoButtonClick"
                                                 Tag="Automatically enforces Focus app/web rules or full non-LAN internet blackout every day during your chosen bedtime or deep-work window." />
-                                        <Border DockPanel.Dock="Right" Style="{StaticResource StandardDelayBadgeBorderStyle}"><TextBlock Style="{StaticResource StandardDelayBadgeTextStyle}" /></Border>
                                         <TextBlock Text="Daily Schedule Window (Bedtime / Deep Work)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
                                     </DockPanel>
                                     <CheckBox Content="Enable Daily Schedule" IsChecked="{Binding ScheduleEnabled}" Margin="0,0,0,10" />
@@ -2390,7 +2416,6 @@
                                                 Style="{StaticResource CoreGuardInfoButtonStyle}"
                                                 Click="OnInfoButtonClick"
                                                 Tag="Lets you take timed short breaks from Focus-blocked apps or sites up to a daily minute budget. Automatically paused while a strict Commitment Lock is active." />
-                                        <Border DockPanel.Dock="Right" Style="{StaticResource StandardDelayBadgeBorderStyle}"><TextBlock Style="{StaticResource StandardDelayBadgeTextStyle}" /></Border>
                                         <TextBlock Text="Daily Allowance Budget (disabled during Commitment Lock)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
                                     </DockPanel>
                                     <TextBlock Text="{Binding DailyAllowanceStatusText}" FontSize="12" Foreground="{StaticResource CoreGuardTextSecondary}" Margin="0,0,0,10" />
@@ -2523,7 +2548,6 @@
                                                 Style="{StaticResource CoreGuardInfoButtonStyle}"
                                                 Click="OnInfoButtonClick"
                                                 Tag="How rule prefixes work:&#x0a;• lock_on: / lock_off: / lock_value: Automatically reverts the toggle or value if clicked OR changed in the background.&#x0a;• block: Blocks/closes the control or Settings page.&#x0a;• trap_close: (or trapclose:) Closes the window immediately when matched." />
-                                        <Border DockPanel.Dock="Right" Style="{StaticResource CriticalDelayBadgeBorderStyle}"><TextBlock Style="{StaticResource CriticalDelayBadgeTextStyle}" /></Border>
                                         <TextBlock Text="3. Active Guarded Rules" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
                                     </DockPanel>
                                     <TextBlock Text="lock_on: / lock_off: / lock_value: = auto-restores control (even in background)  |  No prefix / block: = closes or blocks page  |  trap_close: = closes matching window"
@@ -2594,7 +2618,6 @@
                                                 Style="{StaticResource CoreGuardInfoButtonStyle}"
                                                 Click="OnInfoButtonClick"
                                                 Tag="Core System Shields protect CoreVeto itself from being stopped, clock-cheated, or bypassed via Safe Mode, shells, VPNs, VMs, or USB boot tools." />
-                                        <Border DockPanel.Dock="Right" Style="{StaticResource CriticalDelayBadgeBorderStyle}"><TextBlock Style="{StaticResource CriticalDelayBadgeTextStyle}" /></Border>
                                         <TextBlock Text="Core Service &amp; System Shields" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
                                     </DockPanel>
                                     <TextBlock Text="Hardens CoreVeto against workarounds like stopping the service, changing system time, editing hosts, or using VPN/VM bypasses."
@@ -3022,7 +3045,7 @@
                                     <Border Background="#2A2112" BorderBrush="{StaticResource CoreGuardWarningBrush}" BorderThickness="1" CornerRadius="6" Padding="8" Margin="0,6,0,0"
                                             Visibility="{Binding HasSplitCooldownFloor, Converter={StaticResource BoolToVis}}">
                                         <DockPanel>
-                                            <ui:Button DockPanel.Dock="Right" Content="Manage in Advanced" Appearance="Secondary" Command="{Binding OpenCooldownSplitFloorAdvancedCommand}" />
+                                            <ui:Button DockPanel.Dock="Right" Content="Unify Delay Now" Appearance="Secondary" Command="{Binding ApplyUnifiedCooldownDelayCommand}" />
                                             <TextBlock Text="{Binding SplitCooldownSummaryText}" FontSize="12" Foreground="{StaticResource CoreGuardWarningBrush}" VerticalAlignment="Center" TextWrapping="Wrap" />
                                         </DockPanel>
                                     </Border>
@@ -3116,6 +3139,14 @@
                                         <ui:Button Content="Cancel Selected" Appearance="Secondary" Command="{Binding CancelSelectedPendingCommand}" Margin="0,0,8,4" />
                                         <ui:Button Content="Override Selected with Passcode" Appearance="Secondary" Click="OnOverridePendingClick" Margin="0,0,8,4" />
                                     </WrapPanel>
+                                    <StackPanel Visibility="{Binding HasCustodianEnrolled, Converter={StaticResource BoolToVis}}" Margin="0,8,0,0">
+                                        <TextBlock Text="Offline Custodian Override (P-256)" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextSecondary}" Margin="0,0,0,4" />
+                                        <DockPanel>
+                                            <ui:Button DockPanel.Dock="Right" Content="Override with Token" Appearance="Secondary" Command="{Binding OverrideSelectedPendingWithCustodianCommand}" Margin="6,0,0,0" />
+                                            <ui:Button DockPanel.Dock="Right" Content="Copy Challenge" Appearance="Secondary" Click="OnCopyCustodianChallengeClick" Margin="6,0,0,0" />
+                                            <ui:TextBox Text="{Binding CustodianOverrideTokenInput, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="Paste CVTOK1.&lt;expiry&gt;.&lt;sig&gt; token..." />
+                                        </DockPanel>
+                                    </StackPanel>
                                 </StackPanel>
                             </Border>
 
@@ -3127,7 +3158,6 @@
                                                 Style="{StaticResource CoreGuardInfoButtonStyle}"
                                                 Click="OnInfoButtonClick"
                                                 Tag="Your emergency passcode lets a trusted partner (or emergency recovery) override pending cooldown changes without waiting. Protected by a 5-attempt / 15-minute lockout." />
-                                        <Border DockPanel.Dock="Right" Style="{StaticResource CriticalDelayBadgeBorderStyle}"><TextBlock Style="{StaticResource CriticalDelayBadgeTextStyle}" /></Border>
                                         <Border DockPanel.Dock="Right" Style="{StaticResource RecommendedBadgeBorderStyle}"><TextBlock Text="RECOMMENDED" Style="{StaticResource RecommendedBadgeTextStyle}" /></Border>
                                         <TextBlock Text="Emergency Override Passcode (Masked)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
                                     </DockPanel>
@@ -3223,7 +3253,7 @@
                             </Border>
 
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
-                                <Expander Header="Accountability &amp; Relapse Friction (Zero-Server)" IsExpanded="{Binding IsAccountabilityExpanded, Mode=TwoWay}">
+                                <Expander Header="Alert Notifications, Custodian &amp; Unlock Pause (Zero-Server)" IsExpanded="{Binding IsAccountabilityExpanded, Mode=TwoWay}">
                                     <StackPanel Margin="0,8,0,0" IsEnabled="{Binding CanSubmitActions}">
                                         <TextBlock Text="{Binding CustodianStatusText}" Foreground="{StaticResource CoreGuardTextSecondary}" FontSize="12.5" TextWrapping="Wrap" Margin="0,0,0,8" />
                                         <TextBlock Text="Custodian Label (optional)" FontSize="12" FontWeight="SemiBold" Margin="0,0,0,3" />
@@ -3235,11 +3265,20 @@
                                         <TextBlock Text="Or import an existing P-256 X9.63 public key (shared with CoreVeto macOS)" FontSize="12" FontWeight="SemiBold" Margin="0,0,0,3" />
                                         <ui:TextBox Text="{Binding CustodianPublicKeyInput, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="Base64 65-byte P-256 public key" Margin="0,0,0,12" />
 
-                                        <TextBlock Text="Opt-In Witness Webhook (HTTPS only, policy metadata only)" FontSize="12" FontWeight="SemiBold" Margin="0,0,0,3" />
+                                        <TextBlock Text="Alert Notifications (Webhook — ntfy.sh, Discord, or Slack)" FontSize="12" FontWeight="SemiBold" Margin="0,0,0,2" />
+                                        <TextBlock Text="Sends instant push alerts on tamper, cooldown, override, or uninstall events. Zero websites or browsing history are ever sent." FontSize="11.5" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" Margin="0,0,0,6" />
                                         <DockPanel Margin="0,0,0,6">
                                             <ui:Button DockPanel.Dock="Right" Content="Send Test Ping" Appearance="Secondary" Command="{Binding SendWitnessTestPingCommand}" Margin="6,0,0,0" />
                                             <ui:TextBox Text="{Binding WitnessWebhookUrlInput, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="https://ntfy.sh/your-private-topic" />
                                         </DockPanel>
+                                        <WrapPanel Margin="0,0,0,6">
+                                            <ui:Button Content="Generate Private ntfy Topic" Appearance="Secondary" Command="{Binding GeneratePrivateNtfyTopicCommand}" Margin="0,0,8,4" />
+                                            <ui:Button Content="Copy Topic" Appearance="Secondary" Command="{Binding CopyNtfyTopicCommand}" Visibility="{Binding HasNtfyTopic, Converter={StaticResource BoolToVis}}" Margin="0,0,8,4" />
+                                        </WrapPanel>
+                                        <Expander Header="How to set up alerts (30 seconds)" IsExpanded="False" Margin="0,0,0,8">
+                                            <TextBlock FontSize="11.5" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" Margin="6,4,6,4"
+                                                       Text="ntfy.sh (Easiest):&#x0a;1. Click 'Generate Private ntfy Topic' above and click 'Save Settings'.&#x0a;2. Install the free ntfy app on your phone (iOS/Android) — no account needed.&#x0a;3. Tap '+' → paste the copied topic name → click 'Send Test Ping'.&#x0a;&#x0a;Discord: Server Settings → Integrations → Webhooks → New Webhook → Copy URL.&#x0a;Slack: Incoming Webhooks → Add to channel → Copy URL." />
+                                        </Expander>
                                         <WrapPanel Margin="0,0,0,12">
                                             <CheckBox Content="Tamper" IsChecked="{Binding WitnessNotifyOnTamper}" Margin="0,0,12,4" />
                                             <CheckBox Content="Cooldown Requested" IsChecked="{Binding WitnessNotifyOnCooldown}" Margin="0,0,12,4" />
@@ -3247,15 +3286,23 @@
                                             <CheckBox Content="Uninstall" IsChecked="{Binding WitnessNotifyOnUninstall}" Margin="0,0,12,4" />
                                         </WrapPanel>
 
-                                        <TextBlock Text="Personal Commitment Note (shown in CoreVeto Extension v1.7.0 blocked pages)" FontSize="12" FontWeight="SemiBold" Margin="0,0,0,3" />
-                                        <ui:TextBox Text="{Binding CommitmentNoteInput, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="Why I set these locks (max 280 chars)" Margin="0,0,0,8" />
+                                        <TextBlock Text="Block-Page Note &amp; Unlock Pause" FontSize="12" FontWeight="SemiBold" Margin="0,0,0,2" />
+                                        <TextBlock Text="Shows a personal reminder on CoreVeto block pages and adds an optional short pause before confirming unlocks." FontSize="11.5" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" Margin="0,0,0,6" />
+                                        <ui:TextBox Text="{Binding CommitmentNoteInput, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="Why I locked this (shown on block screen, max 280 chars)" Margin="0,0,0,10" />
 
-                                        <DockPanel Margin="0,0,0,10">
-                                            <TextBlock Text="Reflection Pause (seconds):" VerticalAlignment="Center" FontSize="12" FontWeight="SemiBold" Margin="0,0,8,0" />
-                                            <ComboBox ItemsSource="{Binding ReflectionSecondsOptions}" SelectedItem="{Binding SelectedReflectionSeconds}" Width="90" HorizontalAlignment="Left" />
+                                        <DockPanel Margin="0,0,0,6">
+                                            <TextBlock DockPanel.Dock="Right" Text="{Binding UnlockPauseDurationLabel}" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" Width="40" TextAlignment="Right" VerticalAlignment="Center" Margin="8,0,0,0" />
+                                            <TextBlock DockPanel.Dock="Left" Text="Unlock Pause Duration:" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,10,0" />
+                                            <Slider Minimum="0" Maximum="60" TickFrequency="5" IsSnapToTickEnabled="True" Value="{Binding SelectedReflectionSeconds, Mode=TwoWay}" VerticalAlignment="Center" />
                                         </DockPanel>
+                                        <WrapPanel Margin="0,0,0,4">
+                                            <RadioButton GroupName="UnlockPauseScopeGroup" Content="Core Shields &amp; Uninstall Only (Recommended)" IsChecked="{Binding CooldownReflectionCriticalOnly, Mode=TwoWay}" Margin="0,0,16,4" />
+                                            <RadioButton GroupName="UnlockPauseScopeGroup" Content="All Pending Unlocks" IsChecked="{Binding IsUnlockPauseScopeAll, Mode=TwoWay}" Margin="0,0,0,4" />
+                                        </WrapPanel>
+                                        <TextBlock Text="Recommended: skips the pause on accidental website, keyword, or app false positives while still pausing before disabling core shields or uninstalling."
+                                                   FontSize="11.5" Foreground="{StaticResource CoreGuardTextSecondary}" TextWrapping="Wrap" Margin="0,0,0,12" />
 
-                                        <ui:Button Content="Save Accountability Settings" Appearance="Primary" Command="{Binding SaveAccountabilitySettingsCommand}" HorizontalAlignment="Left" />
+                                        <ui:Button Content="Save Settings" Appearance="Primary" Command="{Binding SaveAccountabilitySettingsCommand}" HorizontalAlignment="Left" />
                                     </StackPanel>
                                 </Expander>
                             </Border>
@@ -3276,24 +3323,6 @@
                                                 </DockPanel>
                                             </StackPanel>
                                         </Border>
-                                        <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,4,0,12">
-                                            <StackPanel IsEnabled="{Binding CanSubmitActions}">
-                                                <TextBlock Text="Separate Minimum Delay for Critical Shields &amp; Uninstall (Optional)" FontSize="13.5" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                                <TextBlock Text="By default, both everyday filters and critical shields share the single Cooldown Delay above." Style="{StaticResource CoreGuardFieldHintStyle}" Margin="0,0,0,8" />
-                                                <UniformGrid Columns="2" Margin="0,0,0,8">
-                                                    <StackPanel Margin="0,0,8,0">
-                                                        <TextBlock Text="Standard Delay (minutes)" FontSize="12" Margin="0,0,0,3" />
-                                                        <ui:TextBox Text="{Binding StandardDelayMinutesText, UpdateSourceTrigger=PropertyChanged}" />
-                                                    </StackPanel>
-                                                    <StackPanel Margin="8,0,0,0">
-                                                        <TextBlock Text="Critical Shield Floor (minutes)" FontSize="12" Margin="0,0,0,3" />
-                                                        <ui:TextBox Text="{Binding CriticalDelayMinutesText, UpdateSourceTrigger=PropertyChanged}" />
-                                                    </StackPanel>
-                                                </UniformGrid>
-                                                <CheckBox IsChecked="{Binding PermitDirectTightening}" Content="Allow Tightening Protections Immediately Without Waiting" Margin="0,0,0,8" />
-                                                <ui:Button Content="Save Separate Delays" Appearance="Secondary" Command="{Binding ApplyCooldownSettingsCommand}" HorizontalAlignment="Left" />
-                                            </StackPanel>
-                                        </Border>
                             <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,14">
                                 <StackPanel>
                                     <DockPanel Margin="0,0,0,4">
@@ -3301,7 +3330,6 @@
                                                 Style="{StaticResource CoreGuardInfoButtonStyle}"
                                                 Click="OnInfoButtonClick"
                                                 Tag="Windows accounts are either Standard User or full Administrator. CoreVeto lets you stay a Standard User most of the time so UAC blocks impulsive system edits, then request a timed Administrator window whenever you need to install software or update drivers." />
-                                        <Border DockPanel.Dock="Right" Style="{StaticResource CriticalDelayBadgeBorderStyle}"><TextBlock Style="{StaticResource CriticalDelayBadgeTextStyle}" /></Border>
                                         <Border DockPanel.Dock="Right" Style="{StaticResource AdvancedBadgeBorderStyle}"><TextBlock Text="PRIVILEGE GUARD" Style="{StaticResource AdvancedBadgeTextStyle}" /></Border>
                                         <TextBlock Text="Smart Admin Privilege Guard (Standard-User Mode)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
                                     </DockPanel>
@@ -3345,7 +3373,6 @@
                                                 Style="{StaticResource CoreGuardInfoButtonStyle}"
                                                 Click="OnInfoButtonClick"
                                                 Tag="Applies official Windows Group Policy keys across system and user profiles. Turn these on only if you want built-in OS tools like Task Manager or Command Prompt disabled for you." />
-                                        <Border DockPanel.Dock="Right" Style="{StaticResource CriticalDelayBadgeBorderStyle}"><TextBlock Style="{StaticResource CriticalDelayBadgeTextStyle}" /></Border>
                                         <Border DockPanel.Dock="Right" Style="{StaticResource CautionBadgeBorderStyle}"><TextBlock Text="CAUTION" Style="{StaticResource CautionBadgeTextStyle}" /></Border>
                                         <TextBlock Text="Optional OS Tamper Locks (Windows Group Policies)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
                                     </DockPanel>
@@ -3390,7 +3417,6 @@
                                                 Style="{StaticResource CoreGuardInfoButtonStyle}"
                                                 Click="OnInfoButtonClick"
                                                 Tag="AppLocker uses the Windows Enterprise Application Identity (AppIDSvc) kernel driver to block executables, scripts, and installers before they launch. Windows Pro and Home editions silently ignore Enforce mode at kernel level, so CoreVeto also enforces App Blocker and Unmanaged Browser rules in real time on all Windows editions." />
-                                        <Border DockPanel.Dock="Right" Style="{StaticResource CriticalDelayBadgeBorderStyle}"><TextBlock Style="{StaticResource CriticalDelayBadgeTextStyle}" /></Border>
                                         <Border DockPanel.Dock="Right" Style="{StaticResource AdvancedBadgeBorderStyle}"><TextBlock Text="ENTERPRISE" Style="{StaticResource AdvancedBadgeTextStyle}" /></Border>
                                         <TextBlock Text="Optional Kernel Pre-Launch AppLocker (Enterprise / Education)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
                                     </DockPanel>
@@ -3573,7 +3599,6 @@
                                                 Style="{StaticResource CoreGuardInfoButtonStyle}"
                                                 Click="OnInfoButtonClick"
                                                 Tag="Lists protected vaults and folders. Permissions are re-applied automatically every 5 minutes, and reparse points/symlinks are rejected. To modify files inside a locked folder temporarily, click Grant 15m Update Window (it auto-applies as soon as cooldown finishes)." />
-                                        <Border DockPanel.Dock="Right" Style="{StaticResource CriticalDelayBadgeBorderStyle}"><TextBlock Style="{StaticResource CriticalDelayBadgeTextStyle}" /></Border>
                                         <TextBlock Text="Protected Folders" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
                                     </DockPanel>
                                     <Grid Margin="0,0,0,10">
@@ -3617,7 +3642,6 @@
                                                 Style="{StaticResource CoreGuardInfoButtonStyle}"
                                                 Click="OnInfoButtonClick"
                                                 Tag="Locks an app binary and pins its code-signing certificate thumbprint &amp; publisher so it cannot be deleted or replaced. When you need to update the app, grant a 15m Update Window (auto-applies after cooldown); CoreVeto verifies and re-pins official updates from the same verified publisher automatically." />
-                                        <Border DockPanel.Dock="Right" Style="{StaticResource CriticalDelayBadgeBorderStyle}"><TextBlock Style="{StaticResource CriticalDelayBadgeTextStyle}" /></Border>
                                         <TextBlock Text="Protected Executables (File Lock &amp; Digital Signature Pinning)" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource CoreGuardTextPrimary}" TextWrapping="Wrap" />
                                     </DockPanel>
                                     <Grid Margin="0,0,0,10">
@@ -3720,10 +3744,11 @@
                                     </DockPanel>
                                     <WrapPanel Margin="0,0,0,10">
                                         <ui:Button Content="Generate JSON Backup" Appearance="Primary" Command="{Binding GenerateBackupPreviewCommand}" Margin="0,0,8,8" />
-                                        <ui:Button Content="Import JSON Backup (Tightens Immediately)" Appearance="Secondary" IsEnabled="{Binding CanSubmitActions}" Command="{Binding ImportBackupJsonCommand}" Margin="0,0,8,8" />
+                                        <ui:Button Content="Generate Portable Web Rules (Mac / Android)" Appearance="Secondary" Command="{Binding GeneratePortableWebRulesPreviewCommand}" Margin="0,0,8,8" />
+                                        <ui:Button Content="Import JSON (Tightens Immediately)" Appearance="Secondary" IsEnabled="{Binding CanSubmitActions}" Command="{Binding ImportBackupJsonCommand}" Margin="0,0,8,8" />
                                     </WrapPanel>
                                     <ui:TextBox Text="{Binding BackupPreviewJson, UpdateSourceTrigger=PropertyChanged}"
-                                                PlaceholderText="Click 'Generate JSON Backup' or paste a CoreVeto JSON backup here..."
+                                                PlaceholderText="Click 'Generate JSON Backup', 'Generate Portable Web Rules', or paste a full backup / cross-platform web-rules JSON here..."
                                                 AcceptsReturn="True"
                                                 Height="180"
                                                 VerticalScrollBarVisibility="Auto"

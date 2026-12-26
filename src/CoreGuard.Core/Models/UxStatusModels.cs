@@ -381,14 +381,14 @@ public static class QuickSetupPresetCatalog
             QuickSetupDelayPreset.TestingZeroDelay => (
                 TimeSpan.Zero,
                 TimeSpan.Zero,
-                "Testing (0m Standard / 0m Critical)"),
+                "Testing (0m — Instant)"),
             QuickSetupDelayPreset.StrictLockdown => (
-                TimeSpan.FromHours(1),
-                TimeSpan.FromHours(24),
-                "Strict (1h Standard / 24h Critical)"),
+                TimeSpan.FromHours(4),
+                TimeSpan.FromHours(4),
+                "Strict (4h Cooldown)"),
             _ => (
                 TimeSpan.FromMinutes(15),
-                TimeSpan.FromHours(4),
-                "Balanced (15m Standard / 4h Critical — Recommended)")
+                TimeSpan.FromMinutes(15),
+                "Balanced (15m Cooldown — Recommended)")
         };
 }

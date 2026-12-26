@@ -1215,8 +1215,8 @@ public sealed class SecurityAndDnsUpgradesTests
     {
         var pluckyUri = BrowserExtensionParser.Parse("extension://mbiehjpcjnckjbpegnahbjgeddpmeigj/");
         Assert.NotNull(pluckyUri);
-        Assert.Equal("mbiehjpcjnckjbpegnahbjgeddpmeigj", pluckyUri!.ExtensionId);
-        Assert.Equal(ExtensionStoreKind.EdgeAddons, pluckyUri.Store);
+        Assert.Equal(ExtensionStoreKind.BuiltInPreset, pluckyUri!.Store);
+        Assert.Equal("Plucky Lite", pluckyUri.NormalizedRule);
 
         var config = new PolicyConfiguration
         {
@@ -1362,9 +1362,9 @@ public sealed class SecurityAndDnsUpgradesTests
     public void Release105_Defaults_EdgeExtensions_And_YouTubeDomainDetection_MatchSpec()
     {
         var cooldownDefaults = new CooldownSettings();
-        Assert.Equal(TimeSpan.Zero, cooldownDefaults.StandardDelay);
+        Assert.Equal(TimeSpan.FromMinutes(15), cooldownDefaults.StandardDelay);
         Assert.Equal(TimeSpan.FromMinutes(15), cooldownDefaults.CriticalMinimumDelay);
-        Assert.Equal(TimeSpan.Zero, cooldownDefaults.EffectiveDelay(PolicyChangeSeverity.Standard));
+        Assert.Equal(TimeSpan.FromMinutes(15), cooldownDefaults.EffectiveDelay(PolicyChangeSeverity.Standard));
         Assert.Equal(TimeSpan.FromMinutes(15), cooldownDefaults.EffectiveDelay(PolicyChangeSeverity.Critical));
 
         var configDefaults = new PolicyConfiguration();
@@ -1393,7 +1393,7 @@ public sealed class SecurityAndDnsUpgradesTests
 
         var edgePlan = BrowserPolicyPayloadBuilder.BuildChromiumPlan(extConfig, ManagedBrowserKind.Edge);
         Assert.Contains(edgePlan.ExtensionInstallForcelist, x => x == $"pdffkfellgipmhklpdmokmckkkfcopbh;{BrowserExtensionParser.EdgeUpdateUrl}");
-        Assert.Contains(edgePlan.ExtensionInstallForcelist, x => x == $"ddkjiahejlhfcafbddmgiahcphecmpfh;{BrowserExtensionParser.ChromeUpdateUrl}");
+        Assert.Contains(edgePlan.ExtensionInstallForcelist, x => x == $"{BrowserExtensionParser.UBlockOriginLiteEdgeExtensionId};{BrowserExtensionParser.EdgeUpdateUrl}");
         Assert.Contains(edgePlan.ExtensionInstallForcelist, x => x == $"eiimnmioipafcokbfikbljfdeojpcgbh;{BrowserExtensionParser.ChromeUpdateUrl}");
         Assert.Contains(edgePlan.ExtensionInstallForcelist, x => x == $"celjchjgliegnlalhjegfcaacphgdkij;{BrowserExtensionParser.ChromeUpdateUrl}");
     }

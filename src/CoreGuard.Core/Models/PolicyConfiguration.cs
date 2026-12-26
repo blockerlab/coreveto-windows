@@ -689,6 +689,7 @@ public sealed record AppBlockerPolicy
     public List<BlockedOrQuarantinedAppEntry> BlockedAndQuarantinedApps { get; init; } = [];
     public DailyAllowanceConfig DailyAllowance { get; init; } = new();
     public TemporaryAllowanceLease ActiveAllowanceLease { get; init; } = new();
+    public SmartQuarantineScope SmartQuarantineScope { get; init; } = SmartQuarantineScope.AllNewApps;
 
     /// <summary>
     /// Unified v1.2.0 App Protection Mode (Off / SmartProtection / StrictLockdown).

@@ -53,6 +53,32 @@ public sealed class ProcessArtifactInspector(
         "embeddedbrowserwebview.dll"
     };
 
+    private static bool HasElectronBundleArtifacts(string exeDir)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(exeDir))
+            {
+                return false;
+            }
+
+            var ioDir = AppGroupKeyBuilder.ToExtendedLengthIoPath(exeDir);
+            var appAsar = Path.Combine(ioDir, "resources", "app.asar");
+            var appAsarUnpacked = Path.Combine(ioDir, "resources", "app.asar.unpacked");
+            if (File.Exists(appAsar) || Directory.Exists(appAsarUnpacked))
+            {
+                return true;
+            }
+
+            return File.Exists(Path.Combine(ioDir, "v8_context_snapshot.bin")) &&
+                   File.Exists(Path.Combine(ioDir, "ffmpeg.dll"));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private readonly ConcurrentDictionary<(int Pid, long StartTicks), CachedArtifacts> _cache = new();
     private readonly ConcurrentDictionary<(string ExePath, long ExeWriteTicks), HashSet<string>> _peImportCache = new();
 
@@ -204,6 +230,11 @@ public sealed class ProcessArtifactInspector(
 
         if (!isSharedRootDropZone)
         {
+            if (HasElectronBundleArtifacts(exeDir))
+            {
+                hasBrowserEngine = true;
+            }
+
             // Check browser/WebView2 DLLs beside executable in dedicated folders / drop-zone subfolders.
             foreach (var mod in BrowserEngineModules) TryQueueSideBySide(mod, priority: 2);
             foreach (var mod in WebView2Modules) TryQueueSideBySide(mod, priority: 2);
@@ -566,6 +597,11 @@ public sealed class ProcessArtifactInspector(
                 var dir = Path.GetDirectoryName(executablePath);
                 if (!string.IsNullOrEmpty(dir))
                 {
+                    if (!StaticDllSideloadGate.IsSharedRootDropZoneDirectory(dir) &&
+                        HasElectronBundleArtifacts(dir))
+                    {
+                        hasBrowserEngine = true;
+                    }
                     if (File.Exists(Path.Combine(dir, "libcef.dll")) ||
                         File.Exists(Path.Combine(dir, "chrome_elf.dll")) ||
                         File.Exists(Path.Combine(dir, "xul.dll")))
