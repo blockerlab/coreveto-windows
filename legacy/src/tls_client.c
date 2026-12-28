@@ -190,7 +190,7 @@ int cv_https_request(
         hlen = snprintf(hdr, sizeof(hdr),
             "%s %s HTTP/1.1\r\n"
             "Host: %s\r\n"
-            "User-Agent: CoreVeto-Classic/1.7.0\r\n"
+            "User-Agent: CoreVeto-Classic/1.8.0\r\n"
             "Accept: %s\r\n"
             "Content-Type: %s\r\n"
             "Content-Length: %lu\r\n"
@@ -203,7 +203,7 @@ int cv_https_request(
         hlen = snprintf(hdr, sizeof(hdr),
             "%s %s HTTP/1.1\r\n"
             "Host: %s\r\n"
-            "User-Agent: CoreVeto-Classic/1.7.0\r\n"
+            "User-Agent: CoreVeto-Classic/1.8.0\r\n"
             "Accept: */*\r\n"
             "Connection: close\r\n\r\n",
             method, path, sni_host);
