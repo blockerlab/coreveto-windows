@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Build, package, checksum, and Ed25519-sign CoreVeto for Windows + CoreVeto Classic locally (zero GitLab CI compute).
 # Usage:
-#   bash ./scripts/build-release-local.sh [X.Y.Z] [--build-number N] [--skip-tests] [--skip-installers] [--skip-classic]
+#   bash ./scripts/build-release-local.sh [X.Y.Z] [--build-number N] [--skip-tests] [--skip-installers] [--skip-classic] [--rebuild-image]
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -19,6 +19,7 @@ BUILD_NUM=""
 SKIP_TESTS=0
 SKIP_INSTALLERS=0
 SKIP_CLASSIC=0
+REBUILD_IMAGE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -42,8 +43,11 @@ while [[ $# -gt 0 ]]; do
     --skip-classic)
       SKIP_CLASSIC=1
       ;;
+    --rebuild-image)
+      REBUILD_IMAGE=1
+      ;;
     -h|--help)
-      echo "Usage: bash ./scripts/build-release-local.sh [X.Y.Z] [--build-number N] [--skip-tests] [--skip-installers] [--skip-classic]"
+      echo "Usage: bash ./scripts/build-release-local.sh [X.Y.Z] [--build-number N] [--skip-tests] [--skip-installers] [--skip-classic] [--rebuild-image]"
       exit 0
       ;;
     -*)
@@ -140,11 +144,24 @@ else
 fi
 
 if [[ "$SKIP_CLASSIC" -eq 0 ]]; then
-  echo "5. Building CoreVeto Classic (XP SP3 – 8.1) for v${VERSION} via Docker..."
+  CLASSIC_BUILDER_IMAGE="coreveto-classic-builder:bookworm-arm64-v1"
+  if [[ "$REBUILD_IMAGE" -eq 1 ]] || ! docker image inspect "$CLASSIC_BUILDER_IMAGE" >/dev/null 2>&1; then
+    echo "5a. Building cached local ARM64 Docker builder image (${CLASSIC_BUILDER_IMAGE})..."
+    docker build --platform linux/arm64 -t "$CLASSIC_BUILDER_IMAGE" - <<'DOCKERFILE'
+FROM debian:bookworm-slim
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update \
+ && apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
+      build-essential cmake gcc-mingw-w64-i686-win32 gcc-mingw-w64-x86-64-win32 \
+      nsis python3 ca-certificates curl bzip2 zip \
+ && rm -rf /var/lib/apt/lists/*
+DOCKERFILE
+  fi
+  echo "5. Building CoreVeto Classic (XP SP3 – 8.1) for v${VERSION} via cached ${CLASSIC_BUILDER_IMAGE}..."
   docker run --rm --platform linux/arm64 \
     -v "$REPO_ROOT:/work" -w /work \
-    debian:bookworm-slim \
-    bash -lc 'set -euo pipefail; apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential cmake gcc-mingw-w64-i686-win32 gcc-mingw-w64-x86-64-win32 nsis python3 ca-certificates curl bzip2 zip >/dev/null && bash ./legacy/scripts/build-classic.sh "'"${VERSION}"'"'
+    "$CLASSIC_BUILDER_IMAGE" \
+    bash -lc 'set -euo pipefail; bash ./legacy/scripts/build-classic.sh "'"${VERSION}"'"'
 else
   echo "5. Skipping CoreVeto Classic build (--skip-classic)."
 fi
