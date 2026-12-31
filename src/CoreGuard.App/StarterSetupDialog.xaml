@@ -30,6 +30,52 @@
             </StackPanel>
 
             <StackPanel Grid.Row="1" Margin="0,0,0,14">
+                <!-- 1-Click Starter Profiles (JSON templates matching macOS CoreVeto) -->
+                <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,10">
+                    <StackPanel>
+                        <TextBlock Text="Choose a Starter Profile"
+                                   FontSize="13.5"
+                                   FontWeight="SemiBold"
+                                   Foreground="{StaticResource CoreGuardTextPrimary}"
+                                   Margin="0,0,0,4" />
+                        <TextBlock Text="Apply a ready-made profile in 1 click, or customize individual pillars below."
+                                   FontSize="11.5"
+                                   Foreground="{StaticResource CoreGuardTextSecondary}"
+                                   TextWrapping="Wrap"
+                                   Margin="0,0,0,8" />
+
+                        <ComboBox x:Name="StarterProfileComboBox"
+                                  SelectedIndex="0"
+                                  SelectionChanged="OnStarterProfileSelectionChanged"
+                                  Margin="0,0,0,8">
+                            <ComboBoxItem Content="Focus &amp; Study (15m cooldown)" Tag="FocusAndStudy" />
+                            <ComboBoxItem Content="Digital Minimalist (1h cooldown)" Tag="DigitalMinimalist" />
+                            <ComboBoxItem Content="Family / Kids Clean Device (4h cooldown)" Tag="FamilyCleanDevice" />
+                            <ComboBoxItem Content="Strict Unbypassable (24h cooldown)" Tag="StrictUnbypassable" />
+                        </ComboBox>
+
+                        <TextBlock x:Name="StarterProfilePreviewText"
+                                   FontSize="11.5"
+                                   Foreground="{StaticResource CoreGuardTextSecondary}"
+                                   TextWrapping="Wrap"
+                                   Margin="0,0,0,8" />
+
+                        <TextBlock x:Name="StarterProfileWarningText"
+                                   FontSize="11.5"
+                                   Foreground="{StaticResource CoreGuardWarningBrush}"
+                                   TextWrapping="Wrap"
+                                   Visibility="Collapsed"
+                                   Margin="0,0,0,8" />
+
+                        <WrapPanel>
+                            <ui:Button Content="Apply Starter Profile" Appearance="Primary" Click="OnApplyProfilePresetClick" Margin="0,0,8,0" />
+                            <ui:Button Content="Export Profile JSON..." Appearance="Secondary" Click="OnExportProfileJsonClick" />
+                        </WrapPanel>
+                    </StackPanel>
+                </Border>
+
+                <Expander Header="Customize individual pillars" IsExpanded="False">
+                    <StackPanel Margin="0,8,0,0">
                 <!-- Pillar 1: Cooldown & Anti-Tampering -->
                 <Border Style="{StaticResource CoreGuardCardStyle}" Margin="0,0,0,10">
                     <StackPanel>
@@ -116,14 +162,16 @@
                         </Grid>
 
                         <CheckBox x:Name="BrowserCheckBox" Content="Harden Chrome, Edge, Brave &amp; Firefox + Force uBlock Origin Lite" IsChecked="True" FontWeight="SemiBold" />
-                        <TextBlock Text="Disables Incognito, Guest Profiles, DevTools, QUIC/ECH bypasses, and locks SafeSearch URLs." Style="{StaticResource CoreGuardCheckboxHintStyle}" Margin="0" />
+                        <TextBlock Text="Disables Incognito, Guest Profiles, DevTools, QUIC/ECH bypasses, and locks SafeSearch URLs." Style="{StaticResource CoreGuardCheckboxHintStyle}" Margin="0,0,0,10" />
+                        <ui:Button Content="Apply Custom Pillars" Appearance="Secondary" Click="OnApplyClick" HorizontalAlignment="Right" />
                     </StackPanel>
                 </Border>
+                    </StackPanel>
+                </Expander>
             </StackPanel>
 
             <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right">
-                <ui:Button Content="Cancel" Appearance="Secondary" Click="OnCancelClick" Margin="0,0,8,0" />
-                <ui:Button Content="Apply Recommended Setup" Appearance="Primary" Click="OnApplyClick" />
+                <ui:Button Content="Cancel" Appearance="Secondary" Click="OnCancelClick" />
             </StackPanel>
         </Grid>
     </ScrollViewer>

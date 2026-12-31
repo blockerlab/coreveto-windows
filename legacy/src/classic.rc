@@ -7,8 +7,8 @@
 1 24 "classic.manifest"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,8,0,0
-PRODUCTVERSION 1,8,0,0
+FILEVERSION 1,9,0,0
+PRODUCTVERSION 1,9,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -21,12 +21,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Blocker Lab\0"
       VALUE "FileDescription", "CoreVeto Classic (Windows XP SP3 / Vista / 7 / 8 / 8.1)\0"
-      VALUE "FileVersion", "1.8.0.0\0"
+      VALUE "FileVersion", "1.9.0.0\0"
       VALUE "InternalName", "CoreVetoClassic\0"
       VALUE "LegalCopyright", "Copyright (c) 2026 Blocker Lab and CoreVeto Contributors (Apache 2.0)\0"
       VALUE "OriginalFilename", "CoreVetoClassic.exe\0"
       VALUE "ProductName", "CoreVeto Classic for Windows\0"
-      VALUE "ProductVersion", "1.8.0.0\0"
+      VALUE "ProductVersion", "1.9.0.0\0"
     END
   END
   BLOCK "VarFileInfo"

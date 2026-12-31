@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
 using CoreGuard.Core.Engine;
+using CoreGuard.Core.Ipc;
 using CoreGuard.Core.Models;
 using Windows.Win32;
 using Windows.Win32.UI.WindowsAndMessaging;
@@ -20,12 +21,47 @@ namespace CoreGuard.Agent;
 internal static class Program
 {
     private const uint WmSyncInputHook = 0x8000 + 1; // WM_APP + 1
+    private const uint WmSyncFrozenScreen = 0x8000 + 2; // WM_APP + 2
 
     private static volatile PolicyConfiguration? _activePolicy;
     private static volatile CompiledKeywordMatcher? _keywordMatcher;
+    private static volatile FrozenScreenSnapshot? _activeFrozenScreen;
+    private static readonly WindowsBrainTier2 _windowsBrainTier2 = new();
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LASTINPUTINFO
+    {
+        public uint cbSize;
+        public uint dwTime;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+    private static bool IsUserActiveWithinTwoMinutes()
+    {
+        try
+        {
+            var lii = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
+            if (!GetLastInputInfo(ref lii))
+            {
+                return true;
+            }
+
+            var idleMs = unchecked((uint)Environment.TickCount - lii.dwTime);
+            return idleMs < 120_000;
+        }
+        catch
+        {
+            return true;
+        }
+    }
 
     [DllImport("user32.dll")]
     private static extern bool SetProcessDpiAwarenessContext(nint dpiContext);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsDialogMessageW(nint hDlg, ref MSG lpMsg);
 
     [STAThread]
     private static unsafe void Main(string[] args)
@@ -67,12 +103,23 @@ internal static class Program
             scanner,
             () => _activePolicy,
             evt => eventChannel.Writer.TryWrite(evt));
+        using var frozenOverlay = new FrozenScreenOverlayController(
+            passcode => ipc.UnlockFrozenScreenAsync(passcode, cts.Token),
+            onUnlockedOnSta: () =>
+            {
+                _activeFrozenScreen = FrozenScreenSnapshot.Inactive;
+                inputHook.IsFrozenScreenActive = false;
+                if (_activePolicy?.Shields.ProtectSensitiveSettingsPanesWhenLocked != true)
+                {
+                    inputHook.SafeDispose();
+                }
+            });
 
         _ = Task.Run(() => DrainBlockedEventsAsync(eventChannel.Reader, ipc, cts.Token), cts.Token);
         _ = Task.Run(() => RunIpcSyncLoopAsync(ipc, hookThreadId, cts.Token), cts.Token);
 
         // Dedicated MTA scanner thread isolates COM UIA RCWs from both the STA hook pump and async IPC heartbeats.
-        var scannerThread = new Thread(() => RunScannerLoop(eventChannel.Writer, scanner, cts.Token))
+        var scannerThread = new Thread(() => RunScannerLoop(eventChannel.Writer, scanner, ipc, cts.Token))
         {
             IsBackground = true,
             Name = "CoreGuard.Agent.Scanner"
@@ -92,7 +139,10 @@ internal static class Program
                 {
                     try
                     {
-                        if (_activePolicy?.Shields.ProtectSensitiveSettingsPanesWhenLocked == true)
+                        var wantHook = _activePolicy?.Shields.ProtectSensitiveSettingsPanesWhenLocked == true ||
+                                       _activeFrozenScreen?.IsActive == true;
+                        inputHook.IsFrozenScreenActive = _activeFrozenScreen?.IsActive == true;
+                        if (wantHook)
                         {
                             inputHook.EnsureInstalled();
                         }
@@ -109,11 +159,44 @@ internal static class Program
                     continue;
                 }
 
+                if (msg.hwnd.IsNull && msg.message == WmSyncFrozenScreen)
+                {
+                    try
+                    {
+                        var frozen = _activeFrozenScreen;
+                        var isFrozen = frozen?.IsActive == true;
+                        inputHook.IsFrozenScreenActive = isFrozen;
+                        frozenOverlay.UpdateSnapshot(frozen);
+                        if (isFrozen || _activePolicy?.Shields.ProtectSensitiveSettingsPanesWhenLocked == true)
+                        {
+                            inputHook.EnsureInstalled();
+                        }
+                        else
+                        {
+                            inputHook.SafeDispose();
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        // Best-effort Frozen Screen overlay sync.
+                    }
+
+                    continue;
+                }
+
                 if (msg.hwnd.IsNull && msg.message == PInvoke.WM_TIMER)
                 {
                     try
                     {
-                        if (_activePolicy?.Shields.ProtectSensitiveSettingsPanesWhenLocked == true)
+                        var wantHook = _activePolicy?.Shields.ProtectSensitiveSettingsPanesWhenLocked == true ||
+                                       _activeFrozenScreen?.IsActive == true;
+                        inputHook.IsFrozenScreenActive = _activeFrozenScreen?.IsActive == true;
+                        if (_activeFrozenScreen?.IsActive == true)
+                        {
+                            frozenOverlay.UpdateSnapshot(_activeFrozenScreen);
+                        }
+
+                        if (wantHook)
                         {
                             inputHook.Reinstall();
                         }
@@ -130,6 +213,20 @@ internal static class Program
                     continue;
                 }
 
+                if (frozenOverlay.PrimaryWindow != nint.Zero)
+                {
+                    if (msg.message == 0x0100 && msg.wParam.Value == 0x0D)
+                    {
+                        frozenOverlay.TriggerUnlockFromEnterKey();
+                        continue;
+                    }
+
+                    if (IsDialogMessageW(frozenOverlay.PrimaryWindow, ref msg))
+                    {
+                        continue;
+                    }
+                }
+
                 PInvoke.TranslateMessage(in msg);
                 PInvoke.DispatchMessage(in msg);
             }
@@ -140,6 +237,7 @@ internal static class Program
         }
         finally
         {
+            frozenOverlay.HideAll();
             AppDomain.CurrentDomain.ProcessExit -= onProcessExit;
             cts.Cancel();
             eventChannel.Writer.TryComplete();
@@ -244,6 +342,17 @@ internal static class Program
                             }
                         }
 
+                        var status = await ipc.FetchServiceStatusAsync(ct);
+                        _activeFrozenScreen = status?.FrozenScreen;
+                        try
+                        {
+                            PInvoke.PostThreadMessage(hookThreadId, WmSyncFrozenScreen, default, default);
+                        }
+                        catch
+                        {
+                            // Ignore during teardown.
+                        }
+
                         var remoteKeywordsChanged = false;
                         if (!snapshot.Configuration.RemoteLists.Enabled)
                         {
@@ -256,7 +365,6 @@ internal static class Program
                         }
                         else
                         {
-                            var status = await ipc.FetchServiceStatusAsync(ct);
                             var serverKwVersion = status?.RemoteKeywordsVersion ?? -2;
                             if (status is null || serverKwVersion != lastRemoteKeywordsVersion)
                             {
@@ -314,11 +422,13 @@ internal static class Program
     private static void RunScannerLoop(
         ChannelWriter<BlockedEventRecord> eventWriter,
         ComUiAutomationScanner scanner,
+        AgentIpcClient ipc,
         CancellationToken ct)
     {
         var tabCloseAttempts = new Dictionary<(nint Hwnd, string HitKeyword), (string Title, int Attempts, long LastTickMs)>();
         var nonWebMinimizeCooldowns = new Dictionary<nint, long>();
         long lastFullScanTickMs = 0;
+        long lastForegroundReportTickMs = 0;
         var fullScanTick = 0;
         (nint Hwnd, string ContextKey, ulong Fingerprint, CompiledKeywordMatcher Matcher)? lastCleanVisibleContentScan = null;
 
@@ -348,24 +458,46 @@ internal static class Program
                     }
 
                 var matcher = _keywordMatcher;
-                if (matcher is not null && !matcher.IsEmpty && policy is not null)
+                var hasBlockSets = policy?.AppBlocker.IndependentBlockSets.Any(b => b.Enabled) == true;
+                if (policy is not null && ((matcher is not null && !matcher.IsEmpty) || hasBlockSets))
                 {
-                    var includeFocusedText = policy.WebFilter.ScanTypedTextFields &&
+                    var scanKeywords = matcher is not null && !matcher.IsEmpty;
+                    var includeFocusedText = scanKeywords &&
+                        policy.WebFilter.ScanTypedTextFields &&
                         policy.WebFilter.KeywordScope == KeywordBlockingScope.BrowsersAndWindowContent;
-                    var onContentTick = ++fullScanTick % 2 == 0;
-                    var scanBrowserWebContent = onContentTick;
-                    var scanNonBrowserWindowContent = policy.WebFilter.KeywordScope == KeywordBlockingScope.BrowsersAndWindowContent &&
+                    var userActive = IsUserActiveWithinTwoMinutes();
+                    var tick = ++fullScanTick;
+                    // When AFK on an already-clean window, slow content scraping to ~10s heartbeat to save CPU/battery.
+                    var onContentTick = (!userActive && lastCleanVisibleContentScan is not null)
+                        ? (tick % 16 == 0)
+                        : (tick % 2 == 0);
+                    var scanBrowserWebContent = scanKeywords && onContentTick;
+                    var scanNonBrowserWindowContent = scanKeywords &&
+                        policy.WebFilter.KeywordScope == KeywordBlockingScope.BrowsersAndWindowContent &&
                         onContentTick;
                     var fg = scanner.CaptureForegroundWindow(
                         includeFocusedText,
                         shouldSkipUia: (pid, name, exePath) =>
-                            scanner.TrustVerifier.IsScannerExemptProcess(pid, name, exePath, policy.WebFilter),
+                            !hasBlockSets && scanner.TrustVerifier.IsScannerExemptProcess(pid, name, exePath, policy.WebFilter),
                         scanBrowserAddressBar: true,
-                        includeFocusedTextForBrowsers: policy.WebFilter.ScanTypedTextFields,
+                        includeFocusedTextForBrowsers: scanKeywords && policy.WebFilter.ScanTypedTextFields,
                         scanBrowserWebContent: scanBrowserWebContent,
                         scanNonBrowserWindowContent: scanNonBrowserWindowContent);
 
-                    if (fg is not null &&
+                    if (hasBlockSets && fg is not null && loopNowMs - lastForegroundReportTickMs >= 2000)
+                    {
+                        lastForegroundReportTickMs = loopNowMs;
+                        var fgReport = new ForegroundActivityReport(
+                            fg.ProcessId,
+                            fg.ProcessName,
+                            fg.ExecutablePath,
+                            fg.BrowserAddressBarUrl,
+                            userActive,
+                            DateTimeOffset.UtcNow);
+                        _ = ipc.ReportForegroundActivityAsync(fgReport, ct);
+                    }
+
+                    if (scanKeywords && matcher is not null && fg is not null &&
                         !scanner.TrustVerifier.IsScannerExemptProcess(fg.ProcessId, fg.ProcessName, fg.ExecutablePath, policy.WebFilter))
                     {
                         var isBrowser = ComUiAutomationScanner.BrowserProcessNames.Contains(fg.ProcessName);
@@ -405,6 +537,56 @@ internal static class Program
                             }
 
                             var hit = matcher.FindMatch(textList, browserAddressBarUrl: browserUrl, restrictAllowlistToBrowserUrl: true);
+                            if (hit is not null && policy.WebFilter.ContextBrainEnabled)
+                            {
+                                var hitFromTypedInput =
+                                    !string.IsNullOrWhiteSpace(fg.FocusedElementText) &&
+                                    matcher.FindMatch([fg.FocusedElementText], browserAddressBarUrl: browserUrl, restrictAllowlistToBrowserUrl: true) is not null;
+                                var hitFromSearchUrl = ContextBrain.IsSearchQueryUrl(browserUrl);
+
+                                if (!hitFromTypedInput && !hitFromSearchUrl)
+                                {
+                                    var eval = ContextBrain.EvaluateNativeAppContext(
+                                        fg.ProcessName,
+                                        fg.WindowTitle ?? string.Empty,
+                                        browserUrl,
+                                        fg.VisiblePageText ?? string.Empty,
+                                        [hit],
+                                        isTypedInput: false,
+                                        strictTopics: policy.WebFilter.BrainStrictTopics,
+                                        allowedContextNotes: policy.WebFilter.BrainAllowedContextNotes);
+
+                                    if (eval.Verdict == ContextBrainVerdict.Allow)
+                                    {
+                                        if (scannedPageFingerprint.HasValue)
+                                        {
+                                            lastCleanVisibleContentScan = (fg.WindowHandle, contentContextKey, scannedPageFingerprint.Value, matcher);
+                                        }
+                                        hit = null;
+                                    }
+                                    else if (eval.Verdict == ContextBrainVerdict.Borderline)
+                                    {
+                                        var tier2 = _windowsBrainTier2.ClassifyBorderlineAsync(
+                                            fg.ProcessName,
+                                            browserUrl,
+                                            fg.WindowTitle ?? string.Empty,
+                                            fg.VisiblePageText ?? string.Empty,
+                                            hit,
+                                            policy.WebFilter.BrainStrictTopics,
+                                            policy.WebFilter.BrainAllowedContextNotes,
+                                            ct,
+                                            timeout: TimeSpan.FromMilliseconds(900)).GetAwaiter().GetResult();
+                                        if (tier2 == ContextBrainVerdict.Allow)
+                                        {
+                                            if (scannedPageFingerprint.HasValue)
+                                            {
+                                                lastCleanVisibleContentScan = (fg.WindowHandle, contentContextKey, scannedPageFingerprint.Value, matcher);
+                                            }
+                                            hit = null;
+                                        }
+                                    }
+                                }
+                            }
                             if (hit is not null)
                             {
                                 lastCleanVisibleContentScan = null;

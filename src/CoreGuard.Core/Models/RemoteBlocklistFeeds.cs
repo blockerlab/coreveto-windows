@@ -1,19 +1,38 @@
 namespace CoreGuard.Core.Models;
 
+public enum RemoteFeedEntryKind
+{
+    CatalogDefault = 0,
+    CommunityDnsDomain = 1
+}
+
 public sealed record RemoteBlocklistFeed(
     string Id,
     string FileName,
     string Category,
-    string Description)
+    string Description,
+    RemoteFeedEntryKind EntryKind = RemoteFeedEntryKind.CatalogDefault,
+    string? PrimaryUrl = null,
+    string? FallbackUrl = null)
 {
     public Uri ResolveUri(string baseUrl = CoreGuardConstants.DefaultRemoteListsBaseUrl)
     {
+        if (!string.IsNullOrWhiteSpace(PrimaryUrl))
+        {
+            return new Uri(PrimaryUrl);
+        }
+
         var normalized = baseUrl.TrimEnd('/');
         return new Uri($"{normalized}/{FileName}");
     }
 
     public Uri? ResolveFallbackUri(string baseUrl = CoreGuardConstants.DefaultRemoteListsBaseUrl)
     {
+        if (!string.IsNullOrWhiteSpace(PrimaryUrl))
+        {
+            return string.IsNullOrWhiteSpace(FallbackUrl) ? null : new Uri(FallbackUrl);
+        }
+
         var normalized = baseUrl.TrimEnd('/');
         if (string.Equals(normalized, CoreGuardConstants.DefaultRemoteListsBaseUrl, StringComparison.OrdinalIgnoreCase))
         {
@@ -25,10 +44,46 @@ public sealed record RemoteBlocklistFeed(
 }
 
 /// <summary>
-/// Shared 14-feed community blocklist catalog synchronized with CoreGuard for macOS.
+/// Shared 14-feed community blocklist catalog plus optional community DNS lists synchronized with CoreGuard for macOS.
 /// </summary>
 public static class RemoteBlocklistCatalog
 {
+    public static IReadOnlyList<RemoteBlocklistFeed> CommunityDnsFeeds { get; } =
+    [
+        new(
+            "community_hagezi_multi_pro",
+            "community_hagezi_multi_pro.txt",
+            "Community DNS",
+            "HaGeZi Multi PRO",
+            RemoteFeedEntryKind.CommunityDnsDomain,
+            "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/pro-onlydomains.txt",
+            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro-onlydomains.txt"),
+        new(
+            "community_hagezi_gambling",
+            "community_hagezi_gambling.txt",
+            "Community DNS",
+            "HaGeZi Gambling",
+            RemoteFeedEntryKind.CommunityDnsDomain,
+            "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/gambling.medium-onlydomains.txt",
+            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/gambling.medium-onlydomains.txt"),
+        new(
+            "community_hagezi_threat_intel",
+            "community_hagezi_threat_intel.txt",
+            "Community DNS",
+            "HaGeZi Threat Intelligence",
+            RemoteFeedEntryKind.CommunityDnsDomain,
+            "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/tif.medium-onlydomains.txt",
+            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.medium-onlydomains.txt"),
+        new(
+            "community_oisd_big",
+            "community_oisd_big.txt",
+            "Community DNS",
+            "OISD Big",
+            RemoteFeedEntryKind.CommunityDnsDomain,
+            "https://big.oisd.nl/domainswild2",
+            null)
+    ];
+
     public static IReadOnlyList<RemoteBlocklistFeed> AllFeeds { get; } =
     [
         new("adult_domains", "adult_domains.txt", "Adult", "Primary adult domains"),
@@ -45,6 +100,12 @@ public static class RemoteBlocklistCatalog
         new("search_engines_domains", "search_engines_domains.txt", "Search Engines", "Unfiltered search engine domains"),
         new("search_engines_high_priority_domains", "search_engines_high_priority_domains.txt", "Search Engines", "High-priority unfiltered search engines"),
         new("unmanaged_proxy_browsers", "unmanaged_proxy_browsers.txt", "Browsers", "Unmanaged & proxy browser identifiers")
+    ];
+
+    public static IReadOnlyList<RemoteBlocklistFeed> AllFeedsWithCommunity { get; } =
+    [
+        .. AllFeeds,
+        .. CommunityDnsFeeds
     ];
 
     /// <summary>

@@ -22,5 +22,6 @@ public interface ILocalDnsServer : IAsyncDisposable
         IReadOnlySet<string>? remoteDomains,
         bool captivePortalGraceActive = false,
         DateTimeOffset? remoteLastSyncedUtc = null);
+    void UpdateDynamicBlockedDomains(IReadOnlyCollection<string> domains) { }
     Task StopAsync(CancellationToken cancellationToken);
 }

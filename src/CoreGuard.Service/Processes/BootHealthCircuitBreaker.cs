@@ -84,24 +84,22 @@ public sealed class BootHealthCircuitBreaker(ILogger<BootHealthCircuitBreaker> l
         }
     }
 
-    public bool IsBootOrLogonGraceActive(DateTimeOffset nowUtc)
-    {
-        if (Environment.TickCount64 < BootGraceWindowMs)
-        {
-            return true;
-        }
+    public bool IsBootOrLogonGraceActive(DateTimeOffset nowUtc) =>
+        GetBootGraceRemainingSeconds(nowUtc) > 0;
 
+    public double GetBootGraceRemainingSeconds(DateTimeOffset nowUtc)
+    {
+        var uptimeRemaining = Math.Max(0.0, (BootGraceWindowMs - Environment.TickCount64) / 1000.0);
+        var logonRemaining = 0.0;
         lock (_sync)
         {
-            if (_firstInteractiveLogonUtc is { } logonUtc &&
-                nowUtc >= logonUtc &&
-                (nowUtc - logonUtc) < LogonGraceWindow)
+            if (_firstInteractiveLogonUtc is { } logonUtc && nowUtc >= logonUtc)
             {
-                return true;
+                logonRemaining = Math.Max(0.0, (LogonGraceWindow - (nowUtc - logonUtc)).TotalSeconds);
             }
         }
 
-        return false;
+        return Math.Max(uptimeRemaining, logonRemaining);
     }
 
     public bool ShouldDemoteTier6ToAudit(DateTimeOffset nowUtc) =>

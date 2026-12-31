@@ -478,7 +478,9 @@ public sealed class NamedPipeIpcServer(
         IpcCommandType.GetPolicySnapshot or
         IpcCommandType.GetRemoteKeywords or
         IpcCommandType.AgentHeartbeat or
-        IpcCommandType.ReportBlockedEvent;
+        IpcCommandType.ReportBlockedEvent or
+        IpcCommandType.ReportForegroundActivity or
+        IpcCommandType.UnlockFrozenScreen;
 
     private void DefendClockBeforeAction(PolicyEngine engine, DateTimeOffset nowUtc)
     {
@@ -516,55 +518,86 @@ public sealed class NamedPipeIpcServer(
                     var remoteSnap = remoteSyncManager.CurrentSnapshot;
                     var appLockerSupported = appLockerManager.IsEditionSupported();
                     var updateStatus = verifiedUpdateManager.CurrentStatus;
-                    var status = await stateStore.ReadAsync(engine => new ServiceStatusSnapshot(
-                        Version: typeof(NamedPipeIpcServer).Assembly.GetName().Version?.ToString(3) ?? "0.1.0",
-                        ServiceHealthy: true,
-                        WfpActive: stateStore.WfpActive,
-                        LocalDnsActive: stateStore.LocalDnsActive,
-                        AgentConnected: stateStore.IsAgentConnected(now),
-                        PendingChangeCount: engine.PendingChanges.Count,
-                        LockedUntil: engine.Configuration.AppBlocker.LockedUntil,
-                        TimestampUtc: now,
-                        LastDnsLatencyMs: concreteDns?.LastUpstreamLatencyMs ?? 0,
-                        DnsUpstreamHealthy: concreteDns?.IsUpstreamHealthy ?? true,
-                        RemoteDomainCount: remoteSnap.RuleBundle.Domains.Count,
-                        LastRemoteSyncUtc: remoteSnap.LastSyncedUtc,
-                        EtwProcessMonitorActive: etwProcessMonitor.IsActive,
-                        AppLockerSupported: appLockerSupported,
-                        AppLockerActive: appLockerSupported && engine.Configuration.Shields.AppLocker.IsEnabled && appLockerManager.LastEnforceSucceeded,
-                        HostsFileLockedImmutable: hostsFileManager.IsHostsLockedImmutable,
-                        WindowsEdition: appLockerManager.EditionId,
-                        CustomDnsOverrideCount: engine.Configuration.Dns.CustomOverrides.Count,
-                        NetworkBlockedAppCount: engine.Configuration.Dns.NetworkBlockedAppPaths.Count,
-                        RemoteKeywordCount: engine.Configuration.RemoteLists.Enabled ? remoteSnap.RuleBundle.Keywords.Count : 0,
-                        UpdateAvailable: updateStatus.UpdateAvailable,
-                        AvailableUpdateVersion: updateStatus.LatestVersion,
-                        LastUpdateCheckUtc: updateStatus.LastCheckedUtc,
-                        UpdateState: updateStatus.State,
-                        UpdateStatusMessage: updateStatus.StatusMessage,
-                        UpdateIsBusy: updateStatus.IsBusy,
-                        UpdateProgressPercent: updateStatus.ProgressPercent,
-                        UpdateDownloadedBytes: updateStatus.DownloadedBytes,
-                        UpdateTotalBytes: updateStatus.TotalBytes,
-                        RemoteKeywordsVersion: remoteSnap.KeywordsVersion,
-                        BootCircuitBreakerTripped: engine.BootCircuitBreaker.IsTripped || bootCircuitBreaker.IsTripped,
-                        BootCircuitBreakerReason: engine.BootCircuitBreaker.TripReason ?? bootCircuitBreaker.TripReason,
-                        BootGraceWindowActive: bootCircuitBreaker.IsBootOrLogonGraceActive(now),
-                        InboxAppCount: engine.Configuration.AppBlocker.BlockedAndQuarantinedApps.Count,
-                        EffectiveAppProtectionMode: engine.Configuration.AppBlocker.EffectiveProtectionMode,
-                        InstallWindowActiveUntilUtc: engine.Configuration.AppBlocker.ActiveInstallWindow.IsActive(now)
-                            ? engine.Configuration.AppBlocker.ActiveInstallWindow.ActiveUntilUtc
-                            : null,
-                        StrictAutoLearnActive: engine.Configuration.AppBlocker.StrictAutoLearn.IsActive,
-                        StrictAutoLearnPromoted: engine.Configuration.AppBlocker.StrictAutoLearn.IsPromotedToFullStrict,
-                        StrictAutoLearnActiveSeconds: engine.Configuration.AppBlocker.StrictAutoLearn.ActiveInteractiveSeconds,
-                        StrictAutoLearnStartedAtUtc: engine.Configuration.AppBlocker.StrictAutoLearn.StartedAtUtc,
-                        ActiveScopedInstallerCount: scopedInstallerTracker.ActiveLeaseCount,
-                        PreBaselineIndexedFileCount: usnOriginTracker.IndexedFileCount,
-                        EffectiveUnknownSignedAppBehavior: engine.Configuration.AppBlocker.EffectiveUnknownSignedAppBehavior,
-                        OfflineSandboxedAppCount: wfpOfflineSandboxManager.SandboxedAppCount,
-                        WfpNetEventMonitorActive: wfpOfflineSandboxManager.IsNetEventMonitorActive,
-                        PreEmptiveUsnWatcherActive: preEmptiveUsnWatcher.IsActive), cancellationToken);
+                    var graceRemaining = bootCircuitBreaker.GetBootGraceRemainingSeconds(now);
+                    var status = await stateStore.ReadAsync(engine =>
+                    {
+                        var breakerTripped = engine.BootCircuitBreaker.IsTripped || bootCircuitBreaker.IsTripped;
+                        FrozenScreenSnapshot frozenSnapshot;
+                        if (breakerTripped || stateStore.FrozenScreenCrashLoopPausedForBoot)
+                        {
+                            frozenSnapshot = FrozenScreenSnapshot.Inactive;
+                        }
+                        else if (graceRemaining > 0)
+                        {
+                            frozenSnapshot = new FrozenScreenSnapshot(
+                                IsActive: false,
+                                BootGraceRemainingSeconds: graceRemaining);
+                        }
+                        else
+                        {
+                            var demand = engine.RawFrozenScreenDemand(DateTimeOffset.Now);
+                            frozenSnapshot = new FrozenScreenSnapshot(
+                                IsActive: demand.IsActive,
+                                ReasonText: demand.Reason,
+                                LockedUntilUtc: demand.LockedUntilUtc,
+                                CanEmergencyUnlockWithPasscode: engine.PasscodeDigest is not null);
+                        }
+
+                        stateStore.LastKnownFrozenScreenActive = frozenSnapshot.IsActive;
+
+                        return new ServiceStatusSnapshot(
+                            Version: typeof(NamedPipeIpcServer).Assembly.GetName().Version?.ToString(3) ?? "0.1.0",
+                            ServiceHealthy: true,
+                            WfpActive: stateStore.WfpActive,
+                            LocalDnsActive: stateStore.LocalDnsActive,
+                            AgentConnected: stateStore.IsAgentConnected(now),
+                            PendingChangeCount: engine.PendingChanges.Count,
+                            LockedUntil: engine.Configuration.AppBlocker.LockedUntil,
+                            TimestampUtc: now,
+                            LastDnsLatencyMs: concreteDns?.LastUpstreamLatencyMs ?? 0,
+                            DnsUpstreamHealthy: concreteDns?.IsUpstreamHealthy ?? true,
+                            RemoteDomainCount: remoteSnap.RuleBundle.Domains.Count,
+                            LastRemoteSyncUtc: remoteSnap.LastSyncedUtc,
+                            EtwProcessMonitorActive: etwProcessMonitor.IsActive,
+                            AppLockerSupported: appLockerSupported,
+                            AppLockerActive: appLockerSupported && engine.Configuration.Shields.AppLocker.IsEnabled && appLockerManager.LastEnforceSucceeded,
+                            HostsFileLockedImmutable: hostsFileManager.IsHostsLockedImmutable,
+                            WindowsEdition: appLockerManager.EditionId,
+                            CustomDnsOverrideCount: engine.Configuration.Dns.CustomOverrides.Count,
+                            NetworkBlockedAppCount: engine.Configuration.Dns.NetworkBlockedAppPaths.Count,
+                            RemoteKeywordCount: engine.Configuration.RemoteLists.Enabled ? remoteSnap.RuleBundle.Keywords.Count : 0,
+                            UpdateAvailable: updateStatus.UpdateAvailable,
+                            AvailableUpdateVersion: updateStatus.LatestVersion,
+                            LastUpdateCheckUtc: updateStatus.LastCheckedUtc,
+                            UpdateState: updateStatus.State,
+                            UpdateStatusMessage: updateStatus.StatusMessage,
+                            UpdateIsBusy: updateStatus.IsBusy,
+                            UpdateProgressPercent: updateStatus.ProgressPercent,
+                            UpdateDownloadedBytes: updateStatus.DownloadedBytes,
+                            UpdateTotalBytes: updateStatus.TotalBytes,
+                            RemoteKeywordsVersion: remoteSnap.KeywordsVersion,
+                            BootCircuitBreakerTripped: breakerTripped,
+                            BootCircuitBreakerReason: engine.BootCircuitBreaker.TripReason ?? bootCircuitBreaker.TripReason,
+                            BootGraceWindowActive: graceRemaining > 0,
+                            InboxAppCount: engine.Configuration.AppBlocker.BlockedAndQuarantinedApps.Count,
+                            EffectiveAppProtectionMode: engine.Configuration.AppBlocker.EffectiveProtectionMode,
+                            InstallWindowActiveUntilUtc: engine.Configuration.AppBlocker.ActiveInstallWindow.IsActive(now)
+                                ? engine.Configuration.AppBlocker.ActiveInstallWindow.ActiveUntilUtc
+                                : null,
+                            StrictAutoLearnActive: engine.Configuration.AppBlocker.StrictAutoLearn.IsActive,
+                            StrictAutoLearnPromoted: engine.Configuration.AppBlocker.StrictAutoLearn.IsPromotedToFullStrict,
+                            StrictAutoLearnActiveSeconds: engine.Configuration.AppBlocker.StrictAutoLearn.ActiveInteractiveSeconds,
+                            StrictAutoLearnStartedAtUtc: engine.Configuration.AppBlocker.StrictAutoLearn.StartedAtUtc,
+                            ActiveScopedInstallerCount: scopedInstallerTracker.ActiveLeaseCount,
+                            PreBaselineIndexedFileCount: usnOriginTracker.IndexedFileCount,
+                            EffectiveUnknownSignedAppBehavior: engine.Configuration.AppBlocker.EffectiveUnknownSignedAppBehavior,
+                            OfflineSandboxedAppCount: wfpOfflineSandboxManager.SandboxedAppCount,
+                            WfpNetEventMonitorActive: wfpOfflineSandboxManager.IsNetEventMonitorActive,
+                            PreEmptiveUsnWatcherActive: preEmptiveUsnWatcher.IsActive,
+                            ActiveExtensionTamperAlerts: stateStore.ActiveExtensionTamperAlerts,
+                            BlockSetStatuses: stateStore.BlockSetStatuses,
+                            FrozenScreen: frozenSnapshot);
+                    }, cancellationToken);
 
                     return new IpcResponse(
                         request.RequestId,
@@ -1588,6 +1621,83 @@ public sealed class NamedPipeIpcServer(
                         dto.ZipPackagePath,
                         cancellationToken);
                     return new IpcResponse(request.RequestId, Ok: ok, Message: message);
+                }
+
+                case IpcCommandType.SetRemoteCommunityFeeds:
+                {
+                    var dto = DeserializePayload<SetRemoteCommunityFeedsDto>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e =>
+                    {
+                        DefendClockBeforeAction(e, now);
+                        return e.SetRemoteCommunityFeeds(dto, now);
+                    }, cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC SetRemoteCommunityFeeds");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.UpsertIndependentBlockSet:
+                {
+                    var dto = DeserializePayload<UpsertIndependentBlockSetDto>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e =>
+                    {
+                        DefendClockBeforeAction(e, now);
+                        return e.UpsertIndependentBlockSet(dto.BlockSet, now);
+                    }, cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC UpsertIndependentBlockSet");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.RemoveIndependentBlockSet:
+                {
+                    var dto = DeserializePayload<RemoveIndependentBlockSetDto>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e =>
+                    {
+                        DefendClockBeforeAction(e, now);
+                        return e.RemoveIndependentBlockSet(dto.BlockSetId, now);
+                    }, cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC RemoveIndependentBlockSet");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.ReportForegroundActivity:
+                {
+                    var report = DeserializePayload<ForegroundActivityReport>(request.PayloadJson);
+                    stateStore.LatestForegroundActivity = report with { ObservedAtUtc = now };
+                    return new IpcResponse(request.RequestId, Ok: true);
+                }
+
+                case IpcCommandType.LockFrozenScreen:
+                {
+                    var dto = DeserializePayload<LockFrozenScreenDto>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e =>
+                    {
+                        DefendClockBeforeAction(e, now);
+                        return e.LockFrozenScreen(dto.UntilUtc, now);
+                    }, cancellationToken);
+                    if (res.AppliedImmediately) tamperWatcher.RequestImmediateReconcile("IPC LockFrozenScreen");
+                    return BuildChangeResponse(request.RequestId, res);
+                }
+
+                case IpcCommandType.UnlockFrozenScreen:
+                {
+                    var dto = DeserializePayload<UnlockFrozenScreenDto>(request.PayloadJson);
+                    var res = await stateStore.MutateAsync(e =>
+                    {
+                        DefendClockBeforeAction(e, now);
+                        return e.UnlockFrozenScreen(dto.Passcode, DateTimeOffset.Now);
+                    }, cancellationToken);
+                    if (res.Succeeded)
+                    {
+                        stateStore.LastKnownFrozenScreenActive = false;
+                        tamperWatcher.RequestImmediateReconcile("IPC UnlockFrozenScreen");
+                        var acct = stateStore.CurrentSnapshot.Configuration.Accountability;
+                        if (acct is { HasWitnessWebhook: true, WitnessNotifyOnOverride: true })
+                        {
+                            _ = witnessNotifier.SendEventAsync(acct, "Frozen Screen Unlocked", "Emergency passcode used to unlock Frozen Screen.", "high", CancellationToken.None);
+                        }
+                    }
+
+                    return new IpcResponse(request.RequestId, Ok: res.Succeeded, Message: res.Message);
                 }
 
                 default:

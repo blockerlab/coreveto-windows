@@ -86,6 +86,33 @@ public sealed class AgentIpcClient
         }
     }
 
+    public async Task ReportForegroundActivityAsync(ForegroundActivityReport report, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var payload = JsonSerializer.Serialize(report, PolicyEngineJson.Options);
+            await SendAsync(new IpcRequest(Guid.NewGuid(), IpcCommandType.ReportForegroundActivity, payload), cancellationToken);
+        }
+        catch (Exception)
+        {
+            // Best-effort telemetry for rolling Block Set budgets.
+        }
+    }
+
+    public async Task<(bool Ok, string? Message)> UnlockFrozenScreenAsync(string passcode, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var payload = JsonSerializer.Serialize(new UnlockFrozenScreenDto(passcode), PolicyEngineJson.Options);
+            var resp = await SendAsync(new IpcRequest(Guid.NewGuid(), IpcCommandType.UnlockFrozenScreen, payload), cancellationToken);
+            return (resp.Ok, resp.Message);
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
     private static readonly TimeSpan IoTimeout = TimeSpan.FromSeconds(8);
 
     private static async Task<IpcResponse> SendAsync(IpcRequest request, CancellationToken cancellationToken)

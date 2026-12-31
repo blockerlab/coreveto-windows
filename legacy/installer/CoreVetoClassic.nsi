@@ -3,7 +3,7 @@
 ;   makensis -DVERSION=1.7.0 -DRID=win-x86 -DEXEDIR=../build/win-x86 legacy/installer/CoreVetoClassic.nsi
 
 !ifndef VERSION
-  !define VERSION "1.8.0"
+  !define VERSION "1.9.0"
 !endif
 !ifndef RID
   !define RID "win-x86"

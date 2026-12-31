@@ -43,6 +43,7 @@ builder.Services.AddSingleton<WindowsInterfaceDnsManager>();
 builder.Services.AddSingleton<IWfpFirewallManager, WfpFirewallManager>();
 builder.Services.AddSingleton<CaptivePortalDetector>();
 builder.Services.AddSingleton<IBrowserPolicyWriter, WindowsBrowserPolicyWriter>();
+builder.Services.AddSingleton<BrowserExtensionWatchdogService>();
 builder.Services.AddSingleton<WindowsHostsFileManager>();
 builder.Services.AddSingleton<RemoteBlocklistSyncManager>();
 builder.Services.AddSingleton<AuthenticodeVerifier>();

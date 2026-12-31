@@ -12,6 +12,7 @@ public enum DnsRecordType : ushort
     PTR = 12,
     TXT = 16,
     AAAA = 28,
+    OPT = 41,
     SVCB = 64,
     HTTPS = 65,
     ANY = 255
@@ -258,6 +259,182 @@ public static class DnsWireCodec
         }
 
         return copy;
+    }
+
+    public static uint ExtractMinAnswerTtlSeconds(
+        byte[] responsePacket,
+        uint minClamp = 15,
+        uint maxClamp = 1800,
+        uint noAnswerDefault = 30,
+        uint fallbackDefault = 60)
+    {
+        if (responsePacket.Length < 12)
+        {
+            return fallbackDefault;
+        }
+
+        var qdCount = BinaryPrimitives.ReadUInt16BigEndian(responsePacket.AsSpan(4, 2));
+        var anCount = BinaryPrimitives.ReadUInt16BigEndian(responsePacket.AsSpan(6, 2));
+        if (anCount == 0)
+        {
+            return noAnswerDefault;
+        }
+
+        var offset = 12;
+        for (var q = 0; q < qdCount; q++)
+        {
+            offset = SkipDomainName(responsePacket, offset);
+            if (offset < 0 || offset + 4 > responsePacket.Length)
+            {
+                return fallbackDefault;
+            }
+
+            offset += 4;
+        }
+
+        var minTtl = uint.MaxValue;
+        for (var a = 0; a < anCount; a++)
+        {
+            offset = SkipDomainName(responsePacket, offset);
+            if (offset < 0 || offset + 10 > responsePacket.Length)
+            {
+                break;
+            }
+
+            var rtype = BinaryPrimitives.ReadUInt16BigEndian(responsePacket.AsSpan(offset, 2));
+            var ttl = BinaryPrimitives.ReadUInt32BigEndian(responsePacket.AsSpan(offset + 4, 4));
+            var rdLen = BinaryPrimitives.ReadUInt16BigEndian(responsePacket.AsSpan(offset + 8, 2));
+            if (rtype != (ushort)DnsRecordType.OPT && ttl < minTtl)
+            {
+                minTtl = ttl;
+            }
+
+            offset += 10 + rdLen;
+            if (offset > responsePacket.Length)
+            {
+                break;
+            }
+        }
+
+        if (minTtl == uint.MaxValue)
+        {
+            return fallbackDefault;
+        }
+
+        return Math.Clamp(minTtl, minClamp, maxClamp);
+    }
+
+    /// <summary>
+    /// Rewrites DNS header transaction ID and resource-record TTLs while leaving EDNS0 OPT (type 41)
+    /// pseudo-records untouched because their 32-bit TTL slot carries extended RCODE, version, and flags.
+    /// </summary>
+    public static byte[] RewriteTransactionIdAndTtls(
+        byte[] responsePacket,
+        ushort transactionId,
+        uint? ttlDecrementSeconds = null,
+        uint? fixedTtlSeconds = null)
+    {
+        var copy = new byte[responsePacket.Length];
+        Buffer.BlockCopy(responsePacket, 0, copy, 0, responsePacket.Length);
+        if (copy.Length < 12)
+        {
+            if (copy.Length >= 2)
+            {
+                BinaryPrimitives.WriteUInt16BigEndian(copy.AsSpan(0, 2), transactionId);
+            }
+
+            return copy;
+        }
+
+        BinaryPrimitives.WriteUInt16BigEndian(copy.AsSpan(0, 2), transactionId);
+        if (!ttlDecrementSeconds.HasValue && !fixedTtlSeconds.HasValue)
+        {
+            return copy;
+        }
+
+        var qdCount = BinaryPrimitives.ReadUInt16BigEndian(copy.AsSpan(4, 2));
+        var anCount = BinaryPrimitives.ReadUInt16BigEndian(copy.AsSpan(6, 2));
+        var nsCount = BinaryPrimitives.ReadUInt16BigEndian(copy.AsSpan(8, 2));
+        var arCount = BinaryPrimitives.ReadUInt16BigEndian(copy.AsSpan(10, 2));
+
+        var offset = 12;
+        for (var q = 0; q < qdCount; q++)
+        {
+            offset = SkipDomainName(copy, offset);
+            if (offset < 0 || offset + 4 > copy.Length)
+            {
+                return copy;
+            }
+
+            offset += 4;
+        }
+
+        var totalRrs = anCount + nsCount + arCount;
+        for (var i = 0; i < totalRrs; i++)
+        {
+            offset = SkipDomainName(copy, offset);
+            if (offset < 0 || offset + 10 > copy.Length)
+            {
+                return copy;
+            }
+
+            var rtype = BinaryPrimitives.ReadUInt16BigEndian(copy.AsSpan(offset, 2));
+            var existingTtl = BinaryPrimitives.ReadUInt32BigEndian(copy.AsSpan(offset + 4, 4));
+            var rdLen = BinaryPrimitives.ReadUInt16BigEndian(copy.AsSpan(offset + 8, 2));
+            if (offset + 10 + rdLen > copy.Length)
+            {
+                return copy;
+            }
+
+            // Never modify EDNS0 OPT (type 41) pseudo-RR TTL field.
+            if (rtype != (ushort)DnsRecordType.OPT)
+            {
+                uint newTtl;
+                if (fixedTtlSeconds.HasValue)
+                {
+                    var clamped = Math.Max(1u, fixedTtlSeconds.Value);
+                    newTtl = existingTtl == 0 ? clamped : Math.Min(existingTtl, clamped);
+                }
+                else
+                {
+                    var dec = ttlDecrementSeconds!.Value;
+                    newTtl = existingTtl > dec ? Math.Max(1u, existingTtl - dec) : 1u;
+                }
+
+                BinaryPrimitives.WriteUInt32BigEndian(copy.AsSpan(offset + 4, 4), newTtl);
+            }
+
+            offset += 10 + rdLen;
+        }
+
+        return copy;
+    }
+
+    private static int SkipDomainName(byte[] packet, int offset)
+    {
+        var guard = 0;
+        while (offset < packet.Length && guard++ < 128)
+        {
+            var len = packet[offset];
+            if (len == 0)
+            {
+                return offset + 1;
+            }
+
+            if ((len & 0xC0) == 0xC0)
+            {
+                return offset + 2 <= packet.Length ? offset + 2 : -1;
+            }
+
+            if ((len & 0xC0) != 0)
+            {
+                return -1;
+            }
+
+            offset += 1 + len;
+        }
+
+        return -1;
     }
 
     public static int GetEdnsMaxUdpPayload(byte[] queryPacket)

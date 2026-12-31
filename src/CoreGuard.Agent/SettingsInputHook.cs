@@ -34,6 +34,18 @@ public sealed class SettingsInputHook : IDisposable
     private const uint VkDown = 0x28;
     private const uint VkDelete = 0x2E;
     private const uint VkPacket = 0xE7;
+    private const uint VkTab = 0x09;
+    private const uint VkEscape = 0x1B;
+    private const uint VkLWin = 0x5B;
+    private const uint VkRWin = 0x5C;
+    private const uint VkF4 = 0x73;
+    private const uint VkControl = 0x11;
+    private const uint LlkhfAltDown = 0x20;
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int vKey);
+
+    public volatile bool IsFrozenScreenActive;
 
     private readonly ComUiAutomationScanner _scanner;
     private readonly Func<PolicyConfiguration?> _policyProvider;
@@ -172,6 +184,20 @@ public sealed class SettingsInputHook : IDisposable
             if (code >= 0 && (wParam.Value == WmKeyDown || wParam.Value == WmSysKeyDown))
             {
                 var kbStruct = *(KBDLLHOOKSTRUCT*)lParam.Value;
+                if (IsFrozenScreenActive)
+                {
+                    var altDown = ((uint)kbStruct.flags & LlkhfAltDown) != 0;
+                    var ctrlDown = (GetAsyncKeyState((int)VkControl) & 0x8000) != 0;
+                    var isSystemEscape =
+                        kbStruct.vkCode is VkLWin or VkRWin ||
+                        (altDown && kbStruct.vkCode is VkTab or VkF4 or VkEscape or VkSpace) ||
+                        (ctrlDown && kbStruct.vkCode == VkEscape);
+                    if (isSystemEscape)
+                    {
+                        return new LRESULT(1);
+                    }
+                }
+
                 var isProtectedKey = kbStruct.vkCode is VkSpace or VkReturn or VkLeft or VkRight or VkUp or VkDown or VkBack or VkDelete or VkPacket ||
                                      (kbStruct.vkCode is >= 0x30 and <= 0x5A) ||
                                      (kbStruct.vkCode is >= 0x60 and <= 0x6F) ||

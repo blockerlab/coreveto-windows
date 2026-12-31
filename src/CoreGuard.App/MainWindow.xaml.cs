@@ -346,7 +346,6 @@ public partial class MainWindow : Window
 
             NewPasscodeBox.Password = string.Empty;
             OverridePasscodeBox.Password = string.Empty;
-            DashboardOverridePasscodeBox.Password = string.Empty;
             RecoveryPassphraseBox.Password = string.Empty;
             CloudBackupPassphraseBox.Password = string.Empty;
             _viewModel.RecoveryCardPayloadText = string.Empty;
@@ -579,25 +578,9 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void OnOverrideDashboardPendingClick(object sender, RoutedEventArgs e)
+    private void OnGoToCooldownTabClick(object sender, RoutedEventArgs e)
     {
-        if (!_viewModel.CanSubmitActions)
-        {
-            return;
-        }
-
-        try
-        {
-            var pass = DashboardOverridePasscodeBox.Password;
-            if (await _viewModel.OverrideSelectedPendingAsync(pass, CancellationToken.None))
-            {
-                DashboardOverridePasscodeBox.Password = string.Empty;
-            }
-        }
-        catch (Exception ex)
-        {
-            _viewModel.ReportUiError(ex);
-        }
+        _viewModel.SelectedTabIndex = 7;
     }
 
     private async void OnGenerateCustodianHtmlClick(object sender, RoutedEventArgs e)
@@ -651,16 +634,31 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnSelectAllDashboardPendingClick(object sender, RoutedEventArgs e)
-    {
-        DashboardPendingListBox.SelectAll();
-        _viewModel.UpdateSelectedPendingChanges(DashboardPendingListBox.SelectedItems.OfType<PendingChangeDisplayItem>());
-    }
-
     private void OnSelectAllCooldownPendingClick(object sender, RoutedEventArgs e)
     {
         CooldownPendingListBox.SelectAll();
         _viewModel.UpdateSelectedPendingChanges(CooldownPendingListBox.SelectedItems.OfType<PendingChangeDisplayItem>());
+    }
+
+    private async void OnUnlockFrozenScreenClick(object sender, RoutedEventArgs e)
+    {
+        if (!_viewModel.CanSubmitActions)
+        {
+            return;
+        }
+
+        try
+        {
+            var ok = await _viewModel.UnlockFrozenScreenWithPasscodeAsync(FrozenUnlockPasscodeBox.Password, CancellationToken.None);
+            if (ok)
+            {
+                FrozenUnlockPasscodeBox.Password = string.Empty;
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.ReportUiError(ex);
+        }
     }
 
     private async void OnOpenStarterSetupWizardClick(object sender, RoutedEventArgs e)
@@ -672,10 +670,19 @@ public partial class MainWindow : Window
 
         try
         {
-            var dlg = new StarterSetupDialog { Owner = this };
+            var dlg = new StarterSetupDialog(
+                _viewModel.PreviewStarterProfile,
+                _viewModel.ExportStarterProfileJson) { Owner = this };
             if (dlg.ShowDialog() == true)
             {
-                await _viewModel.ApplyStarterSetupSelectionAsync(dlg.Selection, CancellationToken.None);
+                if (dlg.SelectedProfilePreset is { } preset)
+                {
+                    await _viewModel.ApplyStarterProfilePresetAsync(preset, CancellationToken.None);
+                }
+                else
+                {
+                    await _viewModel.ApplyStarterSetupSelectionAsync(dlg.Selection, CancellationToken.None);
+                }
             }
         }
         catch (Exception ex)

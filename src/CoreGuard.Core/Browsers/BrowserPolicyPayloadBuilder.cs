@@ -1,4 +1,5 @@
 using System.Text.Json;
+using CoreGuard.Core.Engine;
 using CoreGuard.Core.Models;
 
 namespace CoreGuard.Core.Browsers;
@@ -259,6 +260,15 @@ public static class BrowserPolicyPayloadBuilder
         if (bh.BlockInstallerDownloads)
         {
             foreach (var pattern in InstallerBlockPatterns)
+            {
+                AddBlock(pattern);
+            }
+        }
+
+        // Zero-extension distraction removal URL rules (Shorts / Reels / Watch) prioritized within the 1,000-entry cap.
+        foreach (var preset in bh.DistractionRemovalPresets.OrderBy(p => p))
+        {
+            foreach (var pattern in preset.ZeroExtensionUrlBlockPatterns())
             {
                 AddBlock(pattern);
             }
@@ -559,12 +569,23 @@ public static class BrowserPolicyPayloadBuilder
                 }
             }
 
+            foreach (var preset in bh.DistractionRemovalPresets.OrderBy(p => p))
+            {
+                foreach (var rawPattern in preset.ZeroExtensionUrlBlockPatterns())
+                {
+                    blockPatterns.Add(ToFirefoxPattern(rawPattern));
+                }
+            }
+
             if (wf.BlockedKeywords.Count > 0)
             {
+                var ignoredSet = new HashSet<string>(
+                    wf.IgnoredKeywords.Select(k => k.Trim().ToLowerInvariant()).Where(k => k.Length > 0),
+                    StringComparer.OrdinalIgnoreCase);
                 foreach (var rawKw in wf.BlockedKeywords.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
                 {
                     var trimmed = rawKw.Trim().ToLowerInvariant();
-                    if (trimmed.Length < 3 || trimmed.Any(ch => !char.IsLetterOrDigit(ch) && ch is not ('-' or '_')))
+                    if (trimmed.Length < 6 || ignoredSet.Contains(trimmed) || trimmed.Any(ch => !char.IsLetterOrDigit(ch) && ch is not ('-' or '_')))
                     {
                         continue;
                     }
@@ -726,7 +747,150 @@ public static class BrowserPolicyPayloadBuilder
             policies["Preferences"] = lockedPrefs;
         }
 
+        if (ShouldProvisionBuiltInCoreVetoPolicy(config))
+        {
+            var payload = BuildCompanionManagedPolicyPayload(config, DateTimeOffset.UtcNow);
+            policies["3rdparty"] = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["Extensions"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    [BrowserExtensionParser.CoreVetoFirefoxExtensionId] = payload
+                }
+            };
+        }
+
         var root = new Dictionary<string, object> { ["policies"] = policies };
         return JsonSerializer.Serialize(root, new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    private static string ToFirefoxPattern(string raw) =>
+        raw.Contains('/', StringComparison.Ordinal) ? $"*://{raw}*" : $"*://{raw}/*";
+
+    /// <summary>
+    /// Returns true when CoreVeto MV3 companion managed storage (3rdparty) should be provisioned
+    /// for Chrome/Edge/Brave/Firefox.
+    /// </summary>
+    public static bool ShouldProvisionBuiltInCoreVetoPolicy(PolicyConfiguration config)
+    {
+        var bh = config.BrowserHardening;
+        var note = config.Accountability?.Normalized().CommitmentNote ?? string.Empty;
+        if (bh.DistractionRemovalPresets.Count > 0 ||
+            bh.MediaRules.Count > 0 ||
+            !string.IsNullOrWhiteSpace(note) ||
+            !string.IsNullOrWhiteSpace(bh.CompanionExtensionId))
+        {
+            return true;
+        }
+
+        foreach (var raw in bh.ForcedExtensions)
+        {
+            var trimmed = raw.Trim();
+            if (trimmed.Equals("coreveto", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.Equals("coreveto companion", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.Contains(BrowserExtensionParser.CoreVetoChromeExtensionId, StringComparison.OrdinalIgnoreCase) ||
+                trimmed.Contains(BrowserExtensionParser.CoreVetoEdgeExtensionId, StringComparison.OrdinalIgnoreCase) ||
+                trimmed.Contains(BrowserExtensionParser.CoreVetoFirefoxExtensionId, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Builds the exact MV3 CoreVeto managed_schema.json payload shared with macOS BrowserPolicyWriter.
+    /// </summary>
+    public static Dictionary<string, object> BuildCompanionManagedPolicyPayload(
+        PolicyConfiguration config,
+        DateTimeOffset now)
+    {
+        var bh = config.BrowserHardening;
+        var wf = config.WebFilter;
+        var presets = bh.DistractionRemovalPresets
+            .Select(p => p.ToWireId())
+            .OrderBy(x => x, StringComparer.Ordinal)
+            .ToArray();
+
+        var mediaRules = bh.MediaRules
+            .Select(r => r.Normalized())
+            .Where(r => r.IsActive(now))
+            .Select(r =>
+            {
+                var entry = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["id"] = r.Id.ToString(),
+                    ["hostPattern"] = r.HostPattern,
+                    ["action"] = r.Action.ToWireId(),
+                    ["cssSelectors"] = r.CssSelectors.ToArray()
+                };
+                if (r.ExpiresAtUtc is { } exp)
+                {
+                    entry["expiresAtEpochMs"] = exp.ToUnixTimeMilliseconds();
+                }
+
+                return entry;
+            })
+            .ToArray();
+
+        var fleeKeywords = wf.BlockedKeywords
+            .Select(k => k.Trim())
+            .Where(k => k.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(k => k, StringComparer.OrdinalIgnoreCase)
+            .Take(250)
+            .ToArray();
+
+        var ignoredKeywords = wf.IgnoredKeywords
+            .Select(k => k.Trim())
+            .Where(k => k.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(k => k, StringComparer.OrdinalIgnoreCase)
+            .Take(250)
+            .ToArray();
+
+        var allowedDomains = config.Dns.AllowedDomains
+            .Concat(wf.AllowedWebPatterns.Select(WebFilterPolicy.ExtractHost).Where(h => !string.IsNullOrEmpty(h)).Select(h => h!))
+            .Select(d => d.Trim().TrimEnd('.').ToLowerInvariant())
+            .Where(d => d.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(d => d, StringComparer.OrdinalIgnoreCase)
+            .Take(250)
+            .ToArray();
+
+        var commitmentNote = config.Accountability?.Normalized().CommitmentNote ?? string.Empty;
+
+        var payload = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            ["schemaVersion"] = 1,
+            ["blockPageStyle"] = bh.BlockPageStyle.ToWireId(),
+            ["distractionPresets"] = presets,
+            ["mediaRules"] = mediaRules,
+            ["fleeKeywords"] = fleeKeywords,
+            ["ignoredKeywords"] = ignoredKeywords,
+            ["allowedDomains"] = allowedDomains,
+            ["mixedSiteNsfw"] = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["enabled"] = true,
+                ["contextBrainEnabled"] = wf.ContextBrainEnabled,
+                ["strictTopics"] = ContextBrain.NormalizeBrainSet(wf.BrainStrictTopics, 80, 30)
+                    .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
+                    .ToArray(),
+                ["allowedContextNotes"] = ContextBrain.NormalizeBrainSet(wf.BrainAllowedContextNotes, 100, 20)
+                    .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
+                    .ToArray()
+            },
+            ["requireIncognitoNotice"] = !bh.DisableIncognito,
+            ["commitmentNote"] = commitmentNote
+        };
+        if (wf.MixedServiceBlocks.Any(b => b.Service == MixedService.Telegram && b.Scope == MixedServiceScope.AppOnly))
+        {
+            payload["telegramGuard"] = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["enabled"] = true,
+                ["blockUnofficialViewers"] = true
+            };
+        }
+        return payload;
     }
 }

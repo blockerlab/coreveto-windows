@@ -76,7 +76,37 @@ public enum IpcCommandType
     SetAccountabilitySettings,
     OverridePendingChangeWithCustodian,
     RecordLocalReflectionNote,
-    SendWitnessTestPing
+    SendWitnessTestPing,
+    SetRemoteCommunityFeeds,
+    UpsertIndependentBlockSet,
+    RemoveIndependentBlockSet,
+    ReportForegroundActivity,
+    LockFrozenScreen,
+    UnlockFrozenScreen
+}
+
+public sealed record SetRemoteCommunityFeedsDto(
+    bool SyncHageziMultiPro,
+    bool SyncHageziGambling,
+    bool SyncHageziThreatIntel,
+    bool SyncOisdBig);
+
+public sealed record UpsertIndependentBlockSetDto(IndependentBlockSet BlockSet);
+
+public sealed record RemoveIndependentBlockSetDto(Guid BlockSetId);
+
+public sealed record LockFrozenScreenDto(DateTimeOffset UntilUtc);
+
+public sealed record UnlockFrozenScreenDto(string Passcode);
+
+public sealed record FrozenScreenSnapshot(
+    bool IsActive,
+    string? ReasonText = null,
+    DateTimeOffset? LockedUntilUtc = null,
+    bool CanEmergencyUnlockWithPasscode = false,
+    double? BootGraceRemainingSeconds = null)
+{
+    public static FrozenScreenSnapshot Inactive { get; } = new(false);
 }
 
 public sealed record SubmitGenericChangeDto(
@@ -282,4 +312,7 @@ public sealed record ServiceStatusSnapshot(
     bool UpdateIsBusy = false,
     int? UpdateProgressPercent = null,
     long? UpdateDownloadedBytes = null,
-    long? UpdateTotalBytes = null);
+    long? UpdateTotalBytes = null,
+    IReadOnlyList<BrowserExtensionTamperAlert>? ActiveExtensionTamperAlerts = null,
+    IReadOnlyList<BlockSetRuntimeStatus>? BlockSetStatuses = null,
+    FrozenScreenSnapshot? FrozenScreen = null);

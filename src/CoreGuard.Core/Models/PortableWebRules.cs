@@ -32,6 +32,9 @@ public sealed record PortableWebRulesPayload
     public IReadOnlyList<string> AllowedSites { get; init; } = [];
     public IReadOnlyList<string> BlockedKeywords { get; init; } = [];
     public IReadOnlyList<string> IgnoredKeywords { get; init; } = [];
+    public bool ContextBrainEnabled { get; init; } = true;
+    public IReadOnlyList<string> BrainStrictTopics { get; init; } = [];
+    public IReadOnlyList<string> BrainAllowedContextNotes { get; init; } = [];
     public bool AllowlistExemptsKeywords { get; init; } = true;
     public bool SafeSearch { get; init; }
     public string YoutubeMode { get; init; } = "unrestricted";
@@ -167,6 +170,9 @@ public sealed record PortableWebRulesPayload
             AllowedSites = CanonicalList(config.WebFilter.AllowedWebPatterns),
             BlockedKeywords = CanonicalList(config.WebFilter.BlockedKeywords),
             IgnoredKeywords = CanonicalList(config.WebFilter.IgnoredKeywords),
+            ContextBrainEnabled = config.WebFilter.ContextBrainEnabled,
+            BrainStrictTopics = CanonicalList(config.WebFilter.BrainStrictTopics),
+            BrainAllowedContextNotes = CanonicalList(config.WebFilter.BrainAllowedContextNotes),
             AllowlistExemptsKeywords = config.WebFilter.AllowlistExemptsKeywords,
             SafeSearch = config.WebFilter.SafeSearchEnforced,
             YoutubeMode = ytMode,
@@ -258,6 +264,9 @@ public sealed record PortableWebRulesPayload
             AllowedWebPatterns = new HashSet<string>(CanonicalList(AllowedSites), StringComparer.OrdinalIgnoreCase),
             BlockedKeywords = new HashSet<string>(CanonicalList(BlockedKeywords), StringComparer.OrdinalIgnoreCase),
             IgnoredKeywords = new HashSet<string>(CanonicalList(IgnoredKeywords), StringComparer.OrdinalIgnoreCase),
+            ContextBrainEnabled = ContextBrainEnabled,
+            BrainStrictTopics = new HashSet<string>(CanonicalList(BrainStrictTopics), StringComparer.OrdinalIgnoreCase),
+            BrainAllowedContextNotes = new HashSet<string>(CanonicalList(BrainAllowedContextNotes), StringComparer.OrdinalIgnoreCase),
             AllowlistExemptsKeywords = AllowlistExemptsKeywords,
             SafeSearchEnforced = SafeSearch,
             EnabledCategoryPacks = nextPacks

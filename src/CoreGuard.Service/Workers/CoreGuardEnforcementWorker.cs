@@ -41,6 +41,7 @@ public sealed class CoreGuardEnforcementWorker(
     ProcessOriginInspector originInspector,
     CaptivePortalDetector captivePortalDetector,
     IBrowserPolicyWriter browserPolicyWriter,
+    BrowserExtensionWatchdogService browserExtensionWatchdog,
     WindowsHostsFileManager hostsFileManager,
     RemoteBlocklistSyncManager remoteSyncManager,
     WindowsProcessEnforcer processEnforcer,
@@ -75,6 +76,10 @@ public sealed class CoreGuardEnforcementWorker(
     private readonly ConcurrentDictionary<string, DateTimeOffset> _recentDnsBlockLogUtc = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _recentSandboxInboxDropUtc = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _recentSandboxToastUtc = new(StringComparer.OrdinalIgnoreCase);
+    private long _lastExtensionWatchdogTickMs;
+    private long _lastBlockSetTickMs = Environment.TickCount64;
+    private long _lastBlockSetPersistTickMs = Environment.TickCount64;
+    private bool _blockSetUsageDirty;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -149,6 +154,15 @@ public sealed class CoreGuardEnforcementWorker(
             NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
             RunIsolated("WfpOfflineSandboxManager(StopNetEvents)", wfpOfflineSandboxManager.StopNetEventMonitor);
             RunIsolated("NtfsUsnOriginTracker(FlushOnShutdown)", usnOriginTracker.FlushPersistedIndex);
+        }
+
+        if (_blockSetUsageDirty)
+        {
+            await RunIsolatedAsync("BlockSetUsage(FlushOnShutdown)", async () =>
+            {
+                _blockSetUsageDirty = false;
+                await stateStore.MutateAsync(_ => true, _ => true, CancellationToken.None);
+            }, CancellationToken.None);
         }
 
         await RunIsolatedAsync("StrictAutoLearn(FlushOnShutdown)", async () =>
@@ -459,7 +473,9 @@ public sealed class CoreGuardEnforcementWorker(
                         snap.Configuration,
                         localNow,
                         remoteSyncManager.CurrentSnapshot.UnmanagedBrowserTokens,
-                        snap.BootCircuitBreakerTripped);
+                        snap.BootCircuitBreakerTripped,
+                        isRetryAttempt: false,
+                        dynamicBlockedApps: stateStore.ActiveDynamicBlockedApps);
 
                     await PersistProcessEnforcementResultsAsync(batch, localNow, stoppingToken);
                     ScheduleIoErrorRetries(batch.IoErrorRetryPids, stoppingToken);
@@ -481,14 +497,164 @@ public sealed class CoreGuardEnforcementWorker(
         try
         {
             var snap = stateStore.CurrentSnapshot;
+            var nowUtc = DateTimeOffset.UtcNow;
+            var tickNowMs = Environment.TickCount64;
+            var deltaSeconds = (int)Math.Clamp((tickNowMs - _lastBlockSetTickMs) / 1000L, 0L, 5L);
+            if (deltaSeconds > 0)
+            {
+                _lastBlockSetTickMs = tickNowMs;
+            }
+
+            Dictionary<string, string>? dynamicBlockedApps = null;
+            if (snap.Configuration.AppBlocker.IndependentBlockSets.Count > 0)
+            {
+                var monoSeconds = tickNowMs / 1000.0;
+                var fgReport = stateStore.LatestForegroundActivity;
+                var runningTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                // Only fall back to running process scan when Agent is disconnected (never double-scan or charge idle users).
+                if ((fgReport is null || (nowUtc - fgReport.ObservedAtUtc).TotalSeconds > 4.0) &&
+                    !stateStore.IsAgentConnected(nowUtc))
+                {
+                    try
+                    {
+                        foreach (var p in Process.GetProcesses())
+                        {
+                            using (p)
+                            {
+                                var tok = PolicyConfiguration.CanonicalAppToken(p.ProcessName);
+                                if (!string.IsNullOrEmpty(tok))
+                                {
+                                    runningTokens.Add(tok);
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // Best-effort fallback when Agent is offline.
+                    }
+                }
+
+                var prevStatuses = stateStore.BlockSetStatuses;
+                var prevExhaustedIds = prevStatuses.Where(s => s.IsBudgetExhausted).Select(s => s.BlockSetId).ToHashSet();
+                if (deltaSeconds > 0)
+                {
+                    _blockSetUsageDirty = true;
+                }
+
+                var forcePersist = false;
+                var (statuses, enforcingDomains, enforcingApps) = await stateStore.MutateVolatileAsync(engine =>
+                {
+                    if (deltaSeconds > 0)
+                    {
+                        engine.RecordBlockSetForegroundActivity(fgReport, runningTokens, deltaSeconds, monoSeconds, localNow, stateStore.BootSessionId);
+                    }
+
+                    var curStatuses = engine.ComputeBlockSetStatuses(monoSeconds, localNow, stateStore.BootSessionId);
+                    forcePersist = curStatuses.Any(s => s.IsBudgetExhausted && !prevExhaustedIds.Contains(s.BlockSetId));
+                    return (
+                        curStatuses,
+                        engine.ActiveEnforcingBlockSetDomains(monoSeconds, localNow, stateStore.BootSessionId),
+                        engine.ActiveEnforcingBlockSetApps(monoSeconds, localNow, stateStore.BootSessionId));
+                }, _ =>
+                {
+                    var shouldPersist = forcePersist || (_blockSetUsageDirty && (tickNowMs - _lastBlockSetPersistTickMs) >= 60_000);
+                    if (shouldPersist)
+                    {
+                        _blockSetUsageDirty = false;
+                        _lastBlockSetPersistTickMs = tickNowMs;
+                    }
+
+                    return shouldPersist;
+                }, cancellationToken);
+
+                stateStore.BlockSetStatuses = statuses;
+                stateStore.ActiveDynamicBlockedApps = enforcingApps;
+                localDnsServer.UpdateDynamicBlockedDomains(enforcingDomains);
+                if (enforcingApps.Count > 0)
+                {
+                    dynamicBlockedApps = enforcingApps;
+                }
+            }
+            else if (stateStore.BlockSetStatuses.Count > 0 || stateStore.ActiveDynamicBlockedApps.Count > 0)
+            {
+                stateStore.BlockSetStatuses = [];
+                stateStore.ActiveDynamicBlockedApps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                localDnsServer.UpdateDynamicBlockedDomains([]);
+            }
+
+            // Keep Frozen Screen crash-loop watchdog updated even if CoreGuard.App never polls GetStatus.
+            var breakerTripped = snap.BootCircuitBreakerTripped || bootCircuitBreaker.IsTripped;
+            var frozenActive = !breakerTripped &&
+                               !stateStore.FrozenScreenCrashLoopPausedForBoot &&
+                               bootCircuitBreaker.GetBootGraceRemainingSeconds(nowUtc) <= 0 &&
+                               await stateStore.ReadAsync(e => e.RawFrozenScreenDemand(localNow).IsActive, cancellationToken);
+            stateStore.LastKnownFrozenScreenActive = frozenActive;
+
             var batch = processEnforcer.EnforceOnce(
                 snap.Configuration,
                 localNow,
                 remoteSyncManager.CurrentSnapshot.UnmanagedBrowserTokens,
-                snap.BootCircuitBreakerTripped);
+                snap.BootCircuitBreakerTripped,
+                dynamicBlockedApps);
 
             await PersistProcessEnforcementResultsAsync(batch, localNow, cancellationToken);
             ScheduleIoErrorRetries(batch.IoErrorRetryPids, cancellationToken);
+
+            if (tickNowMs - _lastExtensionWatchdogTickMs >= 3000)
+            {
+                _lastExtensionWatchdogTickMs = tickNowMs;
+                var bh = snap.Configuration.BrowserHardening;
+                if (bh.ManagedBrowsersEnabled && bh.ProtectForcedExtensionSettingsOnDisk && bh.ForcedExtensions.Count > 0)
+                {
+                    var wdResult = browserExtensionWatchdog.Sweep(snap.Configuration, nowUtc);
+                    stateStore.ActiveExtensionTamperAlerts = wdResult.ActiveAlerts;
+                    if (wdResult.BrowserKindsToTerminate.Count > 0)
+                    {
+                        browserExtensionWatchdog.TerminateBrowsers(wdResult.BrowserKindsToTerminate);
+                    }
+
+                    if (wdResult.NewlyExpiredAlerts.Count > 0)
+                    {
+                        await stateStore.MutateAsync(engine =>
+                        {
+                            foreach (var alert in wdResult.NewlyExpiredAlerts)
+                            {
+                                engine.Stats.Record(new BlockedEventRecord(
+                                    Guid.NewGuid(),
+                                    localNow,
+                                    BlockedEventKind.TamperAttempt,
+                                    alert.BrowserDisplayName,
+                                    alert.Detail));
+                                engine.AuditLog.Add(new AuditEntry(
+                                    Guid.NewGuid(),
+                                    nowUtc,
+                                    AuditActionKind.TamperAttempt,
+                                    $"Closed {alert.BrowserDisplayName}: forced extension tampered",
+                                    alert.Detail));
+                            }
+
+                            if (engine.AuditLog.Count > CoreGuard.Core.Engine.PolicyEngine.MaxAuditEntries)
+                            {
+                                engine.AuditLog.RemoveRange(0, engine.AuditLog.Count - CoreGuard.Core.Engine.PolicyEngine.MaxAuditEntries);
+                            }
+
+                            return true;
+                        }, cancellationToken);
+
+                        var acct = snap.Configuration.Accountability;
+                        if (acct is { HasWitnessWebhook: true, WitnessNotifyOnTamper: true })
+                        {
+                            var summary = string.Join("; ", wdResult.NewlyExpiredAlerts.Select(a => $"{a.BrowserDisplayName}: {a.ExtensionDisplayName}"));
+                            _ = witnessNotifier.SendEventAsync(acct, "Extension Tamper", summary, "high", CancellationToken.None);
+                        }
+                    }
+                }
+                else if (stateStore.ActiveExtensionTamperAlerts.Count > 0)
+                {
+                    stateStore.ActiveExtensionTamperAlerts = [];
+                }
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -1006,12 +1172,15 @@ public sealed class CoreGuardEnforcementWorker(
                 var snap = remoteSyncManager.CurrentSnapshot;
                 if (config.Dns.Enabled)
                 {
+                    // Pass the exact same domain set as the main reconcile pass so LocalDnsServer.ApplyPolicy's
+                    // fingerprint guard doesn't oscillate A->B->A and wipe the DNS cache twice every 15s.
+                    var dnsBlockedDomains = snap.GetDnsBlockedDomains(config.Dns.BlockQuicAndDohBypassIps);
                     if (!localDnsServer.IsRunning)
                     {
-                        await localDnsServer.StartAsync(config, snap.RuleBundle.Domains, cancellationToken);
+                        await localDnsServer.StartAsync(config, dnsBlockedDomains, cancellationToken);
                     }
 
-                    localDnsServer.ApplyPolicy(config, snap.RuleBundle.Domains, captivePortalGraceActive: false, snap.LastSyncedUtc);
+                    localDnsServer.ApplyPolicy(config, dnsBlockedDomains, captivePortalGraceActive: false, snap.LastSyncedUtc);
                     stateStore.LocalDnsActive = localDnsServer.IsRunning;
                 }
             }, cancellationToken);
@@ -1318,18 +1487,19 @@ public sealed class CoreGuardEnforcementWorker(
         // so a port-53 bind failure can never blackhole the host's DNS.
         await RunIsolatedAsync("LocalDnsServer", async () =>
         {
+            var dnsBlockedDomains = remoteSnapshot.GetDnsBlockedDomains(config.Dns.BlockQuicAndDohBypassIps);
             if (config.Dns.Enabled)
             {
                 if (!localDnsServer.IsRunning)
                 {
-                    await localDnsServer.StartAsync(config, remoteSnapshot.RuleBundle.Domains, cancellationToken);
+                    await localDnsServer.StartAsync(config, dnsBlockedDomains, cancellationToken);
                 }
                 else
                 {
                     await localDnsServer.EnsureAllSocketsBoundAsync(cancellationToken);
                 }
 
-                localDnsServer.ApplyPolicy(config, remoteSnapshot.RuleBundle.Domains, captiveGraceActive, remoteSnapshot.LastSyncedUtc);
+                localDnsServer.ApplyPolicy(config, dnsBlockedDomains, captiveGraceActive, remoteSnapshot.LastSyncedUtc);
                 stateStore.LocalDnsActive = localDnsServer.IsRunning;
             }
             else
@@ -1408,7 +1578,10 @@ public sealed class CoreGuardEnforcementWorker(
         {
             var agentRequired = config.Shields.ProtectSensitiveSettingsPanesWhenLocked ||
                                 config.WebFilter.BlockedKeywords.Count > 0 ||
-                                (config.RemoteLists.Enabled && remoteSnapshot.RuleBundle.Keywords.Count > 0);
+                                (config.RemoteLists.Enabled && remoteSnapshot.RuleBundle.Keywords.Count > 0) ||
+                                config.AppBlocker.IndependentBlockSets.Any(bs => bs.Enabled) ||
+                                config.AppBlocker.DailySchedule.EnforcesScreenLock ||
+                                config.AppBlocker.FrozenScreenLockedUntilUtc is not null;
             agentWatchdog.EnsureAgentRunningIfNeeded(now, agentRequired);
         });
 

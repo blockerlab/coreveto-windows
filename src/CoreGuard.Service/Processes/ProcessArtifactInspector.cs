@@ -407,7 +407,7 @@ public sealed class ProcessArtifactInspector(
                         cached.Artifacts.HasWebView2Engine ||
                         !string.IsNullOrWhiteSpace(cached.Artifacts.SuspiciousSideloadDllPath)
                 ? 120_000
-                : 1_500;
+                : 30_000;
             if (nowMs - cached.CapturedTickMs < ttlMs)
             {
                 return cached.Artifacts;

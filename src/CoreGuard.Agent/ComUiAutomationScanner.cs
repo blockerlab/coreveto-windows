@@ -393,6 +393,7 @@ public sealed class ComUiAutomationScanner
             }
 
             IUIAutomationElement? focusedDoc = null;
+            var hasSubstantialFocusedDoc = false;
             if (focused is not null)
             {
                 IUIAutomationElement? cur = focused;
@@ -416,6 +417,10 @@ public sealed class ComUiAutomationScanner
                             {
                                 // focused itself is the Document; let caller retain ownership by referencing it without transferring
                                 focusedDoc = cur;
+                            }
+                            if (w >= 300 && h >= 200)
+                            {
+                                hasSubstantialFocusedDoc = true;
                             }
                             candidates.Add((focusedDoc, (long)w * h, rect));
                             break;
@@ -448,7 +453,7 @@ public sealed class ComUiAutomationScanner
             IUIAutomationElementArray? foundDocs = null;
             try
             {
-                findRoot = uia.ElementFromHandle(hwnd);
+                findRoot = hasSubstantialFocusedDoc ? null : uia.ElementFromHandle(hwnd);
                 if (findRoot is not null)
                 {
                     var variant = new VARIANT

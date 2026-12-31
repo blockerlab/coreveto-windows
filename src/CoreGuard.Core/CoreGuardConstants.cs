@@ -35,6 +35,13 @@ public static class CoreGuardConstants
     /// HaGeZi DoH bypass IP feed used in strict anti-bypass WFP mode.
     /// </summary>
     public const string HageziDohBypassIpsUrl = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/ips/doh.txt";
+    public const string HageziDohBypassIpsFallbackUrl = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/ips/doh.txt";
+
+    /// <summary>
+    /// HaGeZi DoH / VPN / proxy bypass domain feed enforced inside the local DNS engine.
+    /// </summary>
+    public const string HageziDohVpnBypassDomainsUrl = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/doh-vpn-proxy-bypass-onlydomains.txt";
+    public const string HageziDohVpnBypassDomainsFallbackUrl = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/doh-vpn-proxy-bypass-onlydomains.txt";
 
     /// <summary>
     /// Windows NCSI endpoint used to detect hotel/campus captive portals.
@@ -58,6 +65,7 @@ public static class CoreGuardConstants
         public const string StateFile = @"C:\ProgramData\CoreGuard\state.json";
         public const string RecoveryLockboxFile = @"C:\ProgramData\CoreGuard\recovery-lockbox.json";
         public const string RemoteListsDirectory = @"C:\ProgramData\CoreGuard\remote-lists";
+        public const string DohVpnBypassDomainsCachePath = @"C:\ProgramData\CoreGuard\remote-lists\doh_vpn_bypass_domains.txt";
         public const string LogsDirectory = @"C:\ProgramData\CoreGuard\logs";
         public static string HostsFile { get; } = ResolveHostsFilePath();
 

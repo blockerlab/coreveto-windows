@@ -45,6 +45,12 @@ public sealed class NamedPipeIpcClient
         return SendAsync(new IpcRequest(Guid.NewGuid(), IpcCommandType.InstallOfflineVerifiedUpdate, payload), cancellationToken);
     }
 
+    public Task<IpcResponse> UnlockFrozenScreenAsync(string passcode, CancellationToken cancellationToken = default)
+    {
+        var payload = JsonSerializer.Serialize(new UnlockFrozenScreenDto(passcode), PolicyEngineJson.Options);
+        return SendAsync(new IpcRequest(Guid.NewGuid(), IpcCommandType.UnlockFrozenScreen, payload), cancellationToken);
+    }
+
     public async Task<ServiceStatusSnapshot?> GetStatusAsync(CancellationToken cancellationToken = default)
     {
         var resp = await SendAsync(new IpcRequest(Guid.NewGuid(), IpcCommandType.GetStatus), cancellationToken);

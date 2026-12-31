@@ -83,7 +83,8 @@ public sealed class DnsFilterEngine
     public void UpdateSnapshot(
         PolicyConfiguration config,
         IReadOnlySet<string>? remoteDomains = null,
-        bool captivePortalGraceActive = false)
+        bool captivePortalGraceActive = false,
+        IReadOnlyCollection<string>? extraBlockedDomains = null)
     {
         var blocked = config.WebFilter.EffectiveHostBlockedDomains();
         var exceptionHosts = config.WebFilter.AllowedWebPatterns
@@ -95,6 +96,18 @@ public sealed class DnsFilterEngine
         if (remoteDomains is not null)
         {
             foreach (var raw in remoteDomains)
+            {
+                var d = raw.Trim().TrimEnd('.').ToLowerInvariant();
+                if (!string.IsNullOrEmpty(d) && !WebFilterPolicy.IsHostSparedByExceptions(d, exceptionHosts))
+                {
+                    blocked.Add(d);
+                }
+            }
+        }
+
+        if (extraBlockedDomains is not null)
+        {
+            foreach (var raw in extraBlockedDomains)
             {
                 var d = raw.Trim().TrimEnd('.').ToLowerInvariant();
                 if (!string.IsNullOrEmpty(d) && !WebFilterPolicy.IsHostSparedByExceptions(d, exceptionHosts))

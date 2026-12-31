@@ -127,17 +127,15 @@ public static class TrayFlyoutSummaryBuilder
 
             if (topPending.Count < 3)
             {
-                var countdown = isExpired
-                    ? "Expired"
-                    : canConfirm
-                        ? $"Confirm within {FormatShortRemaining(change.ExpiresAt - nowUtc)}"
-                        : $"Ready in {FormatShortRemaining(change.ReadyAt - nowUtc)}";
+                var countdown = canConfirm
+                    ? "Ready to confirm"
+                    : $"Ready in {FormatShortRemaining(change.ReadyAt - nowUtc)}";
                 topPending.Add(new TrayPendingItemSummary(
                     Id: change.Id,
                     Summary: change.Summary,
                     CountdownText: countdown,
                     CanConfirmNow: canConfirm,
-                    IsExpired: isExpired));
+                    IsExpired: false));
             }
         }
 

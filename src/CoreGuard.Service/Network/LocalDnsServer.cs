@@ -22,11 +22,21 @@ namespace CoreGuard.Service.Network;
 public sealed class LocalDnsServer : ILocalDnsServer
 {
     private sealed record CachedTargetIps(IReadOnlyList<IPAddress> Addresses, DateTimeOffset ExpiresUtc);
-    private sealed record CachedDnsResponse(byte[] WireBytes, DateTimeOffset ExpiresUtc);
+    private sealed record CachedDnsResponse(
+        byte[] WireBytes,
+        DateTimeOffset StoredAtUtc,
+        DateTimeOffset ExpiresUtc,
+        DateTimeOffset StaleUntilUtc,
+        uint OriginalTtlSeconds,
+        long LastAccessSeq);
     private sealed record CachedReverseHostname(string Hostname, DateTimeOffset ExpiresUtc);
 
     private const int MaxResponseCacheEntries = 4096;
     private const int MaxReverseHostnameEntries = 4096;
+    private static readonly TimeSpan StaleGrace = TimeSpan.FromHours(24);
+    private const uint StaleResponseTtlSeconds = 30;
+    private static readonly TimeSpan StaleUpstreamTimeout = TimeSpan.FromMilliseconds(1500);
+    private const double OptimisticRefreshFraction = 0.15;
     private static readonly TimeSpan ReverseHostnameTtl = TimeSpan.FromMinutes(30);
     private const int MaxConcurrentUdpQueries = 64;
     private const int MaxConcurrentTcpClients = 64;
@@ -39,12 +49,14 @@ public sealed class LocalDnsServer : ILocalDnsServer
     private readonly DnsFilterEngine _filterEngine = new();
     private readonly ConcurrentDictionary<string, CachedTargetIps> _safeSearchTargetCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CachedDnsResponse> _responseCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> _inFlightRefreshes = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<IPAddress, CachedReverseHostname> _reverseHostnameCache = new();
     private readonly ConcurrentDictionary<IPAddress, DateTimeOffset> _allowlistResolvedIps = new();
     private readonly SemaphoreSlim _udpConcurrency = new(MaxConcurrentUdpQueries, MaxConcurrentUdpQueries);
     private readonly SemaphoreSlim _tcpConcurrency = new(MaxConcurrentTcpClients, MaxConcurrentTcpClients);
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private readonly List<Task> _listenerTasks = [];
+    private long _cacheAccessSeq;
 
     private CancellationTokenSource? _runCts;
     private UdpClient? _udpV4;
@@ -52,10 +64,17 @@ public sealed class LocalDnsServer : ILocalDnsServer
     private TcpListener? _tcpV4;
     private TcpListener? _tcpV6;
 
+    private readonly object _policyLock = new();
+    private long _policyGeneration;
     private volatile string _upstreamDohUrl = DnsProvider.CleanBrowsingFamily.ServerUrl;
     private volatile string? _youTubeUnrestrictedDohUrl;
     private volatile string? _lastPolicyFingerprint;
     private volatile bool _allowlistOnlyActive;
+    private volatile PolicyConfiguration? _lastConfig;
+    private volatile IReadOnlySet<string>? _lastRemoteDomains;
+    private volatile bool _lastCaptivePortalGraceActive;
+    private volatile HashSet<string> _dynamicBlockedDomains = new(StringComparer.OrdinalIgnoreCase);
+    private volatile string _dynamicDomainsFingerprint = string.Empty;
     private long _lastUpstreamLatencyMs;
     private int _upstreamHealthy = 1;
 
@@ -348,20 +367,56 @@ public sealed class LocalDnsServer : ILocalDnsServer
 
         var nextAllowlistOnly = config.Dns.FirewallMode == FirewallMode.AllowlistOnly && !captivePortalGraceActive;
         var fingerprint = BuildPolicyFingerprint(config, remoteDomains, captivePortalGraceActive, remoteLastSyncedUtc);
-        if (string.Equals(fingerprint, _lastPolicyFingerprint, StringComparison.Ordinal))
+        lock (_policyLock)
         {
-            return;
-        }
+            if (string.Equals(fingerprint, _lastPolicyFingerprint, StringComparison.Ordinal))
+            {
+                return;
+            }
 
-        _allowlistOnlyActive = nextAllowlistOnly;
-        if (!nextAllowlistOnly)
+            _allowlistOnlyActive = nextAllowlistOnly;
+            if (!nextAllowlistOnly)
+            {
+                _allowlistResolvedIps.Clear();
+            }
+
+            _lastConfig = config;
+            _lastRemoteDomains = remoteDomains;
+            _lastCaptivePortalGraceActive = captivePortalGraceActive;
+            _filterEngine.UpdateSnapshot(config, remoteDomains, captivePortalGraceActive, _dynamicBlockedDomains);
+            Interlocked.Increment(ref _policyGeneration);
+            _responseCache.Clear();
+            _inFlightRefreshes.Clear();
+            _lastPolicyFingerprint = fingerprint;
+        }
+    }
+
+    public void UpdateDynamicBlockedDomains(IReadOnlyCollection<string> domains)
+    {
+        var normalized = domains
+            .Select(d => d.Trim().TrimEnd('.').ToLowerInvariant())
+            .Where(d => d.Length > 0)
+            .OrderBy(d => d, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        var nextFingerprint = string.Join('|', normalized);
+        lock (_policyLock)
         {
-            _allowlistResolvedIps.Clear();
-        }
+            if (string.Equals(nextFingerprint, _dynamicDomainsFingerprint, StringComparison.Ordinal))
+            {
+                return;
+            }
 
-        _filterEngine.UpdateSnapshot(config, remoteDomains, captivePortalGraceActive);
-        _responseCache.Clear();
-        _lastPolicyFingerprint = fingerprint;
+            _dynamicDomainsFingerprint = nextFingerprint;
+            _dynamicBlockedDomains = new HashSet<string>(normalized, StringComparer.OrdinalIgnoreCase);
+
+            if (_lastConfig is { } cfg)
+            {
+                _filterEngine.UpdateSnapshot(cfg, _lastRemoteDomains, _lastCaptivePortalGraceActive, _dynamicBlockedDomains);
+                Interlocked.Increment(ref _policyGeneration);
+                _responseCache.Clear();
+                _inFlightRefreshes.Clear();
+            }
+        }
     }
 
     private static string BuildPolicyFingerprint(
@@ -681,7 +736,10 @@ public sealed class LocalDnsServer : ILocalDnsServer
                         if (cnameDecision.Kind == DnsDecisionKind.BlockSinkhole)
                         {
                             OnQueryBlocked?.Invoke(cname, $"CNAME target blocked ({cnameDecision.Reason})");
-                            return DnsWireCodec.BuildBlockedResponse(query, useNxDomain: true);
+                            var blockedResp = DnsWireCodec.BuildBlockedResponse(query, useNxDomain: true);
+                            var cacheKey = $"{query.Question.Name.ToLowerInvariant()}:{(ushort)query.Question.Type}:{(ushort)query.Question.Class}:{_upstreamDohUrl}:{_youTubeUnrestrictedDohUrl ?? string.Empty}";
+                            StoreCachedResponse(cacheKey, blockedResp, DateTimeOffset.UtcNow, fixedTtlOverride: 60);
+                            return blockedResp;
                         }
                     }
 
@@ -750,101 +808,184 @@ public sealed class LocalDnsServer : ILocalDnsServer
 
     private async Task<byte[]> ForwardWithCacheAsync(DnsQueryPacket query, CancellationToken ct)
     {
-        var cacheKey = $"{query.Question.Name.ToLowerInvariant()}:{(ushort)query.Question.Type}:{(ushort)query.Question.Class}";
+        var expectedGen = Volatile.Read(ref _policyGeneration);
+        var cacheKey = $"{query.Question.Name.ToLowerInvariant()}:{(ushort)query.Question.Type}:{(ushort)query.Question.Class}:{_upstreamDohUrl}:{_youTubeUnrestrictedDohUrl ?? string.Empty}";
         var now = DateTimeOffset.UtcNow;
 
-        if (_responseCache.TryGetValue(cacheKey, out var cached) && cached.ExpiresUtc > now)
+        if (_responseCache.TryGetValue(cacheKey, out var cached))
         {
-            return DnsWireCodec.RewriteTransactionId(cached.WireBytes, query.TransactionId);
+            if (now < cached.ExpiresUtc)
+            {
+                var seq = Interlocked.Increment(ref _cacheAccessSeq);
+                _responseCache[cacheKey] = cached with { LastAccessSeq = seq };
+
+                var remainingSeconds = (cached.ExpiresUtc - now).TotalSeconds;
+                var refreshThreshold = Math.Max(5.0, cached.OriginalTtlSeconds * OptimisticRefreshFraction);
+                if (remainingSeconds <= refreshThreshold)
+                {
+                    ScheduleBackgroundRefresh(cacheKey, query, expectedGen);
+                }
+
+                var elapsedSeconds = (uint)Math.Max(0, Math.Floor((now - cached.StoredAtUtc).TotalSeconds));
+                return DnsWireCodec.RewriteTransactionIdAndTtls(
+                    cached.WireBytes,
+                    query.TransactionId,
+                    ttlDecrementSeconds: elapsedSeconds);
+            }
+
+            if (now < cached.StaleUntilUtc)
+            {
+                var seq = Interlocked.Increment(ref _cacheAccessSeq);
+                _responseCache[cacheKey] = cached with { LastAccessSeq = seq };
+
+                using var staleCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                staleCts.CancelAfter(StaleUpstreamTimeout);
+                try
+                {
+                    var fresh = await TryForwardViaDohAsync(query, staleCts.Token);
+                    if (fresh is { Length: >= 12 })
+                    {
+                        var rcode = fresh[3] & 0x0F;
+                        if (IsCacheableNoErrorResponse(fresh))
+                        {
+                            if (Volatile.Read(ref _policyGeneration) == expectedGen)
+                            {
+                                StoreCachedResponse(cacheKey, fresh, DateTimeOffset.UtcNow);
+                            }
+
+                            return fresh;
+                        }
+
+                        if (rcode is (byte)DnsResponseCode.NxDomain or (byte)DnsResponseCode.Refused)
+                        {
+                            // Authoritative negative answer supersedes stale cached record.
+                            _responseCache.TryRemove(cacheKey, out _);
+                            return fresh;
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    // Upstream exceeded RFC 8767 serve-stale probe timeout; fall through to stale answer.
+                }
+
+                ScheduleBackgroundRefresh(cacheKey, query, expectedGen);
+                return DnsWireCodec.RewriteTransactionIdAndTtls(
+                    cached.WireBytes,
+                    query.TransactionId,
+                    fixedTtlSeconds: StaleResponseTtlSeconds);
+            }
         }
 
         var raw = await ForwardViaDohAsync(query, ct);
-        // Only cache non-truncated (TC=0) clean NOERROR responses (never cache SERVFAIL or TC=1 truncated packets).
-        if (raw.Length >= 12 &&
-            (raw[2] & 0x02) == 0 &&
-            (raw[3] & 0x0F) == (byte)DnsResponseCode.NoError)
+        if (IsCacheableNoErrorResponse(raw) && Volatile.Read(ref _policyGeneration) == expectedGen)
         {
-            if (_responseCache.Count >= MaxResponseCacheEntries)
-            {
-                EvictExpiredCacheEntries(now);
-            }
-
-            var ttlSeconds = ExtractMinAnswerTtlSeconds(raw, defaultSeconds: 60);
-            _responseCache[cacheKey] = new CachedDnsResponse(raw, now.AddSeconds(ttlSeconds));
+            StoreCachedResponse(cacheKey, raw, DateTimeOffset.UtcNow);
         }
 
         return raw;
     }
 
-    private void EvictExpiredCacheEntries(DateTimeOffset now)
+    private static bool IsCacheableNoErrorResponse(byte[]? raw) =>
+        raw is { Length: >= 12 } &&
+        (raw[2] & 0x02) == 0 &&
+        (raw[3] & 0x0F) == (byte)DnsResponseCode.NoError;
+
+    private void StoreCachedResponse(string cacheKey, byte[] raw, DateTimeOffset now, uint? fixedTtlOverride = null)
     {
-        var removed = 0;
-        foreach (var kv in _responseCache)
+        if (_responseCache.Count >= MaxResponseCacheEntries)
         {
-            if (kv.Value.ExpiresUtc <= now)
+            EvictCacheEntries(now);
+        }
+
+        var ttlSeconds = fixedTtlOverride ?? DnsWireCodec.ExtractMinAnswerTtlSeconds(
+            raw,
+            minClamp: 15,
+            maxClamp: 1800,
+            noAnswerDefault: 30,
+            fallbackDefault: 60);
+        var seq = Interlocked.Increment(ref _cacheAccessSeq);
+        _responseCache[cacheKey] = new CachedDnsResponse(
+            raw,
+            now,
+            now.AddSeconds(ttlSeconds),
+            now + StaleGrace,
+            ttlSeconds,
+            seq);
+    }
+
+    private void ScheduleBackgroundRefresh(string cacheKey, DnsQueryPacket query, long expectedGen)
+    {
+        var runToken = _runCts?.Token ?? CancellationToken.None;
+        if (runToken.IsCancellationRequested || !_inFlightRefreshes.TryAdd(cacheKey, 0))
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
             {
-                if (_responseCache.TryRemove(kv.Key, out _))
+                using var bgCts = CancellationTokenSource.CreateLinkedTokenSource(runToken);
+                bgCts.CancelAfter(TimeSpan.FromSeconds(5));
+                var fresh = await TryForwardViaDohAsync(query, bgCts.Token);
+                if (IsCacheableNoErrorResponse(fresh) && Volatile.Read(ref _policyGeneration) == expectedGen)
                 {
-                    removed++;
+                    StoreCachedResponse(cacheKey, fresh!, DateTimeOffset.UtcNow);
                 }
             }
+            catch
+            {
+                // Background refresh is best-effort.
+            }
+            finally
+            {
+                _inFlightRefreshes.TryRemove(cacheKey, out _);
+            }
+        });
+    }
+
+    private void EvictCacheEntries(DateTimeOffset now)
+    {
+        foreach (var kv in _responseCache)
+        {
+            if (now >= kv.Value.StaleUntilUtc)
+            {
+                _responseCache.TryRemove(kv.Key, out _);
+            }
         }
 
-        if (removed < MaxResponseCacheEntries / 4)
+        if (_responseCache.Count < MaxResponseCacheEntries)
         {
-            _responseCache.Clear();
+            return;
+        }
+
+        var toDrop = Math.Max(1, _responseCache.Count / 10);
+        var oldest = _responseCache
+            .OrderBy(kv => kv.Value.LastAccessSeq)
+            .Take(toDrop)
+            .Select(kv => kv.Key)
+            .ToArray();
+        foreach (var key in oldest)
+        {
+            _responseCache.TryRemove(key, out _);
         }
     }
 
-    private static int ExtractMinAnswerTtlSeconds(byte[] packet, int defaultSeconds)
+    private async Task<byte[]?> TryForwardViaDohAsync(DnsQueryPacket query, CancellationToken ct)
     {
-        try
+        var ytOverrideUrl = _youTubeUnrestrictedDohUrl;
+        if (!string.IsNullOrEmpty(ytOverrideUrl) &&
+            CoreGuard.Core.Dns.SafeSearchDnsCatalog.IsYouTubeDomain(query.Question.Name))
         {
-            if (packet.Length < 12) return defaultSeconds;
-            var qdCount = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(4, 2));
-            var anCount = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(6, 2));
-            if (anCount == 0) return 30;
-
-            var offset = 12;
-            for (var q = 0; q < qdCount; q++)
+            var overrideBytes = await SendDohQueryAsync(ytOverrideUrl, query, updateTelemetry: false, ct);
+            if (overrideBytes is not null)
             {
-                offset = SkipDnsName(packet, offset);
-                if (offset < 0 || offset + 4 > packet.Length) return defaultSeconds;
-                offset += 4; // QTYPE + QCLASS
+                return overrideBytes;
             }
-
-            var minTtl = int.MaxValue;
-            for (var a = 0; a < anCount; a++)
-            {
-                offset = SkipDnsName(packet, offset);
-                if (offset < 0 || offset + 10 > packet.Length) break;
-                var ttl = (int)Math.Min(int.MaxValue, BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(offset + 4, 4)));
-                var rdLen = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(offset + 8, 2));
-                if (ttl < minTtl) minTtl = ttl;
-                offset += 10 + rdLen;
-            }
-
-            if (minTtl == int.MaxValue) return defaultSeconds;
-            return Math.Clamp(minTtl, 15, 1800);
-        }
-        catch
-        {
-            return defaultSeconds;
-        }
-    }
-
-    private static int SkipDnsName(byte[] packet, int offset)
-    {
-        var guard = 0;
-        while (offset < packet.Length && guard++ < 128)
-        {
-            var len = packet[offset];
-            if (len == 0) return offset + 1;
-            if ((len & 0xC0) == 0xC0) return offset + 2;
-            offset += 1 + len;
         }
 
-        return -1;
+        return await SendDohQueryAsync(_upstreamDohUrl, query, updateTelemetry: true, ct);
     }
 
     private async Task<IReadOnlyList<IPAddress>> ResolveSafeSearchTargetAsync(

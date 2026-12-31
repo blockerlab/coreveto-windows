@@ -43,6 +43,7 @@ public sealed class PolicyEngine
     public int FailedPasscodeAttempts { get; set; }
     public DateTimeOffset? PasscodeLockoutUntil { get; set; }
     public BootCircuitBreakerState BootCircuitBreaker { get; set; } = new();
+    public Dictionary<Guid, BlockSetRollingUsageState> BlockSetUsageStates { get; set; } = new();
 
     public bool IsUninstallAuthorized => UninstallAuthorizedAt is not null;
 
@@ -411,7 +412,7 @@ public sealed class PolicyEngine
     public ChangeSubmissionResult LockFocusSession(DateTimeOffset until, DateTimeOffset now)
     {
         PruneExpiredPendingChanges(now);
-        var maxUntil = DateTimeOffset.MaxValue - CooldownSettings.ConfirmationWindow - TimeSpan.FromDays(1);
+        var maxUntil = DateTimeOffset.MaxValue - TimeSpan.FromDays(1);
         if (until > maxUntil)
         {
             until = maxUntil;
@@ -445,7 +446,7 @@ public sealed class PolicyEngine
                 PendingChanges[i] = PendingChanges[i] with
                 {
                     ReadyAt = until,
-                    ExpiresAt = until + CooldownSettings.ConfirmationWindow
+                    ExpiresAt = DateTimeOffset.MaxValue
                 };
             }
         }
@@ -628,13 +629,51 @@ public sealed class PolicyEngine
 
         PruneExpiredPendingChanges(now);
         var current = Configuration.BrowserHardening;
+        var cleanedForced = CleanStringSet(next.ForcedExtensions);
+        var nextAddedAt = new Dictionary<string, DateTimeOffset>(
+            current.ForcedExtensionAddedAtUtc ?? new Dictionary<string, DateTimeOffset>(StringComparer.OrdinalIgnoreCase),
+            StringComparer.OrdinalIgnoreCase);
+        foreach (var token in cleanedForced)
+        {
+            if (!nextAddedAt.ContainsKey(token))
+            {
+                nextAddedAt[token] = now;
+            }
+        }
+        foreach (var existingKey in nextAddedAt.Keys.Where(k => !cleanedForced.Contains(k)).ToArray())
+        {
+            nextAddedAt.Remove(existingKey);
+        }
+
+        var normalizedPresets = (next.DistractionRemovalPresets ?? [])
+            .Where(Enum.IsDefined)
+            .ToHashSet();
+        var normalizedMediaRules = (next.MediaRules ?? [])
+            .Where(r => r is not null)
+            .Select(r => r.Normalized())
+            .ToList();
+        var normalizedCompanionId = string.IsNullOrWhiteSpace(next.CompanionExtensionId)
+            ? null
+            : next.CompanionExtensionId.Trim().ToLowerInvariant();
+        var normalizedBlockPageStyle = Enum.IsDefined(next.BlockPageStyle)
+            ? next.BlockPageStyle
+            : BrowserBlockPageStyle.Standard;
+
         var normalized = next with
         {
-            ManagedBrowsersEnabled = next.ManagedBrowsersEnabled || (next.LockBrowserProxyDirect && !current.LockBrowserProxyDirect),
-            ForcedExtensions = CleanStringSet(next.ForcedExtensions),
+            ManagedBrowsersEnabled = next.ManagedBrowsersEnabled ||
+                                     (next.LockBrowserProxyDirect && !current.LockBrowserProxyDirect) ||
+                                     (normalizedPresets.Count > 0 && current.DistractionRemovalPresets.Count == 0) ||
+                                     (normalizedMediaRules.Count > 0 && current.MediaRules.Count == 0),
+            ForcedExtensions = cleanedForced,
             AllowedExtensions = CleanStringSet(next.AllowedExtensions),
             BlockedBrowserNames = CleanStringSet(next.BlockedBrowserNames),
-            AllowedManagedBrowsers = new HashSet<ManagedBrowserKind>(next.AllowedManagedBrowsers)
+            AllowedManagedBrowsers = new HashSet<ManagedBrowserKind>(next.AllowedManagedBrowsers),
+            DistractionRemovalPresets = normalizedPresets,
+            MediaRules = normalizedMediaRules,
+            BlockPageStyle = normalizedBlockPageStyle,
+            CompanionExtensionId = normalizedCompanionId,
+            ForcedExtensionAddedAtUtc = nextAddedAt
         };
 
         var browserRestrictionsActive =
@@ -642,6 +681,79 @@ public sealed class PolicyEngine
             current.BlockUnmanagedBrowsers ||
             current.BlockEmbeddedWebViewApps ||
             Configuration.AppBlocker.NewAppGuard != NewAppGuardMode.Off;
+
+        var currentActiveBlockingMediaIds = current.MediaRules
+            .Where(r => r.Action.IsBlocking() && r.IsActive(now))
+            .Select(r => r.Id)
+            .ToHashSet();
+        var nextActiveBlockingMediaById = normalized.MediaRules
+            .Where(r => r.Action.IsBlocking() && r.IsActive(now))
+            .ToDictionary(r => r.Id);
+        var currentAllowMediaById = current.MediaRules
+            .Where(r => !r.Action.IsBlocking() && r.IsActive(now))
+            .ToDictionary(r => r.Id);
+        var mediaRulesLoosened =
+            currentActiveBlockingMediaIds.Any(id =>
+            {
+                if (!nextActiveBlockingMediaById.TryGetValue(id, out var updatedRule))
+                {
+                    return true;
+                }
+
+                var oldRule = current.MediaRules.First(r => r.Id == id);
+                if (!string.Equals(oldRule.HostPattern, updatedRule.HostPattern, StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(updatedRule.HostPattern, "*", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+
+                if (!IsMediaActionTighterOrEqual(oldRule.Action, updatedRule.Action, oldRule.CssSelectors, updatedRule.CssSelectors))
+                {
+                    return true;
+                }
+
+                if (oldRule.ExpiresAtUtc is null && updatedRule.ExpiresAtUtc is not null)
+                {
+                    return true;
+                }
+
+                if (oldRule.ExpiresAtUtc is { } oe && updatedRule.ExpiresAtUtc is { } ne && ne < oe)
+                {
+                    return true;
+                }
+
+                return false;
+            }) ||
+            (currentActiveBlockingMediaIds.Count > 0 &&
+             normalized.MediaRules.Any(r =>
+             {
+                 if (r.Action.IsBlocking() || !r.IsActive(now))
+                 {
+                     return false;
+                 }
+
+                 if (!currentAllowMediaById.TryGetValue(r.Id, out var prevAllow))
+                 {
+                     return true;
+                 }
+
+                 if (!string.Equals(prevAllow.HostPattern, r.HostPattern, StringComparison.OrdinalIgnoreCase))
+                 {
+                     return true;
+                 }
+
+                 if (prevAllow.ExpiresAtUtc is { } prevExp && (r.ExpiresAtUtc is null || r.ExpiresAtUtc > prevExp))
+                 {
+                     return true;
+                 }
+
+                 return false;
+             }));
+
+        var companionIdLoosened =
+            current.ManagedBrowsersEnabled &&
+            !string.IsNullOrWhiteSpace(current.CompanionExtensionId) &&
+            !string.Equals(current.CompanionExtensionId, normalized.CompanionExtensionId, StringComparison.OrdinalIgnoreCase);
 
         var isLoosening =
             (current.ManagedBrowsersEnabled && !normalized.ManagedBrowsersEnabled) ||
@@ -662,6 +774,9 @@ public sealed class PolicyEngine
             (current.LockBrowserProxyDirect && !normalized.LockBrowserProxyDirect) ||
             normalized.YouTubeMode < current.YouTubeMode ||
             current.ForcedExtensions.Any(e => !normalized.ForcedExtensions.Contains(e)) ||
+            current.DistractionRemovalPresets.Any(p => !normalized.DistractionRemovalPresets.Contains(p)) ||
+            mediaRulesLoosened ||
+            companionIdLoosened ||
             ((current.BlockUnapprovedExtensions || current.ManagedBrowsersEnabled) &&
              normalized.AllowedExtensions.Any(e => !current.AllowedExtensions.Contains(e))) ||
             (browserRestrictionsActive && normalized.AllowedManagedBrowsers.Any(b => !current.AllowedManagedBrowsers.Contains(b))) ||
@@ -718,6 +833,8 @@ public sealed class PolicyEngine
             AllowedWebPatterns = CleanStringSet(next.AllowedWebPatterns),
             BlockedKeywords = CleanStringSet(next.BlockedKeywords),
             IgnoredKeywords = CleanStringSet(next.IgnoredKeywords),
+            BrainStrictTopics = ContextBrain.NormalizeBrainSet(next.BrainStrictTopics, 80, 30),
+            BrainAllowedContextNotes = ContextBrain.NormalizeBrainSet(next.BrainAllowedContextNotes, 100, 20),
             TrustedScannerAppIdentifiers = CleanStringSet(next.TrustedScannerAppIdentifiers),
             ApprovedSearchEngineIds = CleanStringSet(next.ApprovedSearchEngineIds),
             EnabledCategoryPacks = new HashSet<BlocklistCategoryPack>(next.EnabledCategoryPacks),
@@ -745,6 +862,7 @@ public sealed class PolicyEngine
             (!current.AllowlistExemptsKeywords && normalized.AllowlistExemptsKeywords) ||
             (!current.AutoTrustSafeWindowsApps && normalized.AutoTrustSafeWindowsApps) ||
             (current.ScanTypedTextFields && !normalized.ScanTypedTextFields) ||
+            (current.ContextBrainEnabled && !normalized.ContextBrainEnabled) ||
             normalized.KeywordScope < current.KeywordScope ||
             normalized.SearchEngineMode < current.SearchEngineMode ||
             (current.SearchEngineMode != SearchEngineEnforcementMode.Unrestricted &&
@@ -752,6 +870,8 @@ public sealed class PolicyEngine
             current.BlockedDomains.Any(d => !normalized.BlockedDomains.Contains(d)) ||
             current.BlockedKeywords.Any(k => !normalized.BlockedKeywords.Contains(k)) ||
             normalized.IgnoredKeywords.Any(k => !current.IgnoredKeywords.Contains(k)) ||
+            current.BrainStrictTopics.Any(t => !normalized.BrainStrictTopics.Contains(t)) ||
+            normalized.BrainAllowedContextNotes.Any(n => !current.BrainAllowedContextNotes.Contains(n)) ||
             normalized.AllowedWebPatterns.Any(a => !current.AllowedWebPatterns.Contains(a)) ||
             normalized.TrustedScannerAppIdentifiers.Any(t => !current.TrustedScannerAppIdentifiers.Contains(t)) ||
             current.EnabledCategoryPacks.Any(p => !normalized.EnabledCategoryPacks.Contains(p)) ||
@@ -776,6 +896,9 @@ public sealed class PolicyEngine
             current.BlockedDomains.Any(d => !mergedWeb.BlockedDomains.Contains(d)) ||
             current.BlockedKeywords.Any(k => !mergedWeb.BlockedKeywords.Contains(k)) ||
             mergedWeb.IgnoredKeywords.Any(k => !current.IgnoredKeywords.Contains(k)) ||
+            (current.ContextBrainEnabled && !mergedWeb.ContextBrainEnabled) ||
+            current.BrainStrictTopics.Any(t => !mergedWeb.BrainStrictTopics.Contains(t)) ||
+            mergedWeb.BrainAllowedContextNotes.Any(n => !current.BrainAllowedContextNotes.Contains(n)) ||
             mergedWeb.AllowedWebPatterns.Any(a => !current.AllowedWebPatterns.Contains(a)) ||
             current.EnabledCategoryPacks.Any(p => !mergedWeb.EnabledCategoryPacks.Contains(p)) ||
             mixedLoosened;
@@ -2943,8 +3066,35 @@ public sealed class PolicyEngine
     /// If CoreGuard.Service crashes/restarts &gt;= 3 times within 120s of OS boot, trips Softened Safe Mode
     /// (demoting ONLY Tier 6 guards to AuditLearning while keeping DNS/WFP/Hosts/Browser/Anti-Tamper 100% enforced).
     /// </summary>
+    public void MarkIntentionalRestart(DateTimeOffset nowUtc)
+    {
+        var current = BootCircuitBreaker ?? new BootCircuitBreakerState();
+        BootCircuitBreaker = current with { LastIntentionalRestartUtc = nowUtc };
+    }
+
+    public bool ConsumeIntentionalRestartIfRecent(DateTimeOffset nowUtc, TimeSpan? window = null)
+    {
+        var current = BootCircuitBreaker;
+        if (current?.LastIntentionalRestartUtc is not { } markedAt)
+        {
+            return false;
+        }
+        var maxWindow = window ?? TimeSpan.FromSeconds(90);
+        var elapsed = nowUtc - markedAt;
+        if (elapsed >= TimeSpan.Zero && elapsed <= maxWindow)
+        {
+            BootCircuitBreaker = current with { LastIntentionalRestartUtc = null };
+            return true;
+        }
+        return false;
+    }
+
     public bool RecordServiceBootStart(string bootSessionId, DateTimeOffset nowUtc, long uptimeMs)
     {
+        if (ConsumeIntentionalRestartIfRecent(nowUtc))
+        {
+            return false;
+        }
         var current = BootCircuitBreaker ?? new BootCircuitBreakerState();
         if (!string.Equals(current.BootSessionId, bootSessionId, StringComparison.Ordinal))
         {
@@ -3377,7 +3527,7 @@ public sealed class PolicyEngine
         var index = PendingChanges.FindIndex(c => c.Id == changeId);
         if (index < 0)
         {
-            return new ConfirmationResult(false, null, "Pending change not found or already expired.");
+            return new ConfirmationResult(false, null, "Pending change not found.");
         }
 
         var pending = PendingChanges[index];
@@ -3435,7 +3585,7 @@ public sealed class PolicyEngine
         var index = PendingChanges.FindIndex(c => c.Id == changeId);
         if (index < 0)
         {
-            return new ConfirmationResult(false, null, "Pending change not found or already expired.");
+            return new ConfirmationResult(false, null, "Pending change not found.");
         }
 
         var pending = PendingChanges[index];
@@ -3532,7 +3682,7 @@ public sealed class PolicyEngine
         var index = PendingChanges.FindIndex(c => c.Id == changeId);
         if (index < 0)
         {
-            return new ConfirmationResult(false, null, "Pending change not found or already expired.");
+            return new ConfirmationResult(false, null, "Pending change not found.");
         }
 
         var pending = PendingChanges[index];
@@ -3752,7 +3902,11 @@ public sealed class PolicyEngine
             (!curRemote.SyncAnonViewerFeeds && incRemote.SyncAnonViewerFeeds) ||
             incRemote.SearchEngineFeedMode > curRemote.SearchEngineFeedMode ||
             (!curRemote.SyncUnmanagedProxyBrowsers && incRemote.SyncUnmanagedProxyBrowsers) ||
-            (!curRemote.SyncHageziDohBypassIps && incRemote.SyncHageziDohBypassIps);
+            (!curRemote.SyncHageziDohBypassIps && incRemote.SyncHageziDohBypassIps) ||
+            (!curRemote.SyncHageziMultiPro && incRemote.SyncHageziMultiPro) ||
+            (!curRemote.SyncHageziGambling && incRemote.SyncHageziGambling) ||
+            (!curRemote.SyncHageziThreatIntel && incRemote.SyncHageziThreatIntel) ||
+            (!curRemote.SyncOisdBig && incRemote.SyncOisdBig);
         var remoteLoosened =
             (curRemote.AutoSyncEnabled && !incRemote.AutoSyncEnabled) ||
             incRemote.AutoSyncIntervalHours > curRemote.AutoSyncIntervalHours ||
@@ -3762,7 +3916,11 @@ public sealed class PolicyEngine
             (curRemote.SyncAnonViewerFeeds && !incRemote.SyncAnonViewerFeeds) ||
             incRemote.SearchEngineFeedMode < curRemote.SearchEngineFeedMode ||
             (curRemote.SyncUnmanagedProxyBrowsers && !incRemote.SyncUnmanagedProxyBrowsers) ||
-            (curRemote.SyncHageziDohBypassIps && !incRemote.SyncHageziDohBypassIps);
+            (curRemote.SyncHageziDohBypassIps && !incRemote.SyncHageziDohBypassIps) ||
+            (curRemote.SyncHageziMultiPro && !incRemote.SyncHageziMultiPro) ||
+            (curRemote.SyncHageziGambling && !incRemote.SyncHageziGambling) ||
+            (curRemote.SyncHageziThreatIntel && !incRemote.SyncHageziThreatIntel) ||
+            (curRemote.SyncOisdBig && !incRemote.SyncOisdBig);
 
         if (remoteTightened || (!remoteLoosened && incRemote != curRemote))
         {
@@ -3776,7 +3934,11 @@ public sealed class PolicyEngine
                 SyncAnonViewerFeeds = curRemote.SyncAnonViewerFeeds || incRemote.SyncAnonViewerFeeds,
                 SearchEngineFeedMode = incRemote.SearchEngineFeedMode > curRemote.SearchEngineFeedMode ? incRemote.SearchEngineFeedMode : curRemote.SearchEngineFeedMode,
                 SyncUnmanagedProxyBrowsers = curRemote.SyncUnmanagedProxyBrowsers || incRemote.SyncUnmanagedProxyBrowsers,
-                SyncHageziDohBypassIps = curRemote.SyncHageziDohBypassIps || incRemote.SyncHageziDohBypassIps
+                SyncHageziDohBypassIps = curRemote.SyncHageziDohBypassIps || incRemote.SyncHageziDohBypassIps,
+                SyncHageziMultiPro = curRemote.SyncHageziMultiPro || incRemote.SyncHageziMultiPro,
+                SyncHageziGambling = curRemote.SyncHageziGambling || incRemote.SyncHageziGambling,
+                SyncHageziThreatIntel = curRemote.SyncHageziThreatIntel || incRemote.SyncHageziThreatIntel,
+                SyncOisdBig = curRemote.SyncOisdBig || incRemote.SyncOisdBig
             };
             if (tightenedRemote != curRemote)
             {
@@ -3809,7 +3971,11 @@ public sealed class PolicyEngine
                 SyncAnonViewerFeeds = incRemote.SyncAnonViewerFeeds,
                 SearchEngineFeedMode = incRemote.SearchEngineFeedMode,
                 SyncUnmanagedProxyBrowsers = incRemote.SyncUnmanagedProxyBrowsers,
-                SyncHageziDohBypassIps = incRemote.SyncHageziDohBypassIps
+                SyncHageziDohBypassIps = incRemote.SyncHageziDohBypassIps,
+                SyncHageziMultiPro = incRemote.SyncHageziMultiPro,
+                SyncHageziGambling = incRemote.SyncHageziGambling,
+                SyncHageziThreatIntel = incRemote.SyncHageziThreatIntel,
+                SyncOisdBig = incRemote.SyncOisdBig
             };
             if (!Configuration.HasActiveRestrictions)
             {
@@ -3830,6 +3996,29 @@ public sealed class PolicyEngine
         if (incomingCfg.Shields.DemoteAdminWhileLocked != Configuration.Shields.DemoteAdminWhileLocked)
         {
             Track(SetDemoteAdminWhileLocked(incomingCfg.Shields.DemoteAdminWhileLocked, now));
+        }
+
+        // Sync Independent Block Sets through SEC-07 cooldown checks.
+        var incomingBlockSets = (incomingCfg.AppBlocker.IndependentBlockSets ?? [])
+            .Where(bs => bs is not null)
+            .Select(bs => bs.Normalized())
+            .ToList();
+        var incomingBlockSetIds = incomingBlockSets.Select(bs => bs.Id).ToHashSet();
+        foreach (var bs in incomingBlockSets)
+        {
+            var existing = Configuration.AppBlocker.IndependentBlockSets.FirstOrDefault(e => e.Id == bs.Id);
+            if (existing is null || !existing.Equals(bs))
+            {
+                Track(UpsertIndependentBlockSet(bs, now));
+            }
+        }
+
+        foreach (var curBs in Configuration.AppBlocker.IndependentBlockSets.ToList())
+        {
+            if (!incomingBlockSetIds.Contains(curBs.Id))
+            {
+                Track(RemoveIndependentBlockSet(curBs.Id, now));
+            }
         }
 
         // Preserve existing per-domain import behavior for WebFilter.BlockedDomains while also
@@ -3919,6 +4108,17 @@ public sealed class PolicyEngine
             {
                 Track(AddDeveloperWorkspace(incomingWs.FolderPath, incomingWs.DisplayName, now));
             }
+        }
+
+        // When promoting from Off -> SmartProtection, promote BEFORE SetAppBlocker so KeepOffline applies cleanly
+        // without EffectiveProtectionMode forcing a false BlockCompletely -> KeepOffline Critical cooldown.
+        if (curAb.EffectiveProtectionMode == AppProtectionMode.Off &&
+            incomingAb.ProtectionMode is AppProtectionMode.SmartProtection &&
+            incomingAb.BlockUnsignedOrTamperedApps &&
+            incomingAb.UnsignedGuardMode == GuardEnforcementMode.Enforce)
+        {
+            Track(SetAppProtectionMode(AppProtectionMode.SmartProtection, now));
+            curAb = Configuration.AppBlocker;
         }
 
         if (incomingAb.NewAppGuard != curAb.NewAppGuard ||
@@ -4670,22 +4870,8 @@ public sealed class PolicyEngine
     private static DateTimeOffset SafeShiftDateTimeOffset(DateTimeOffset dt, TimeSpan skew) =>
         PendingChange.SafeShift(dt, skew);
 
-    public int PruneExpiredPendingChanges(DateTimeOffset now)
-    {
-        var expired = PendingChanges.Where(c => c.IsExpired(now)).ToList();
-        if (expired.Count == 0)
-        {
-            return 0;
-        }
-
-        foreach (var item in expired)
-        {
-            PendingChanges.Remove(item);
-            AppendAudit(now, AuditActionKind.ExpiredPending, item.Summary);
-        }
-
-        return expired.Count;
-    }
+    /// Pending changes never expire automatically; retained as a no-op for API compatibility.
+    public int PruneExpiredPendingChanges(DateTimeOffset now) => 0;
 
     private ChangeSubmissionResult QueuePending(
         string deduplicationKey,
@@ -4729,7 +4915,7 @@ public sealed class PolicyEngine
                 Severity = severity,
                 RequestedAt = now,
                 ReadyAt = nextReadyAt,
-                ExpiresAt = nextReadyAt + CooldownSettings.ConfirmationWindow,
+                ExpiresAt = DateTimeOffset.MaxValue,
                 PayloadJson = payloadJson,
                 AutoApplyWhenReady = existing.AutoApplyWhenReady || autoApplyWhenReady
             };
@@ -4747,7 +4933,7 @@ public sealed class PolicyEngine
                 Severity = severity,
                 RequestedAt = now,
                 ReadyAt = now,
-                ExpiresAt = now + CooldownSettings.ConfirmationWindow,
+                ExpiresAt = DateTimeOffset.MaxValue,
                 PayloadJson = payloadJson,
                 AutoApplyWhenReady = autoApplyWhenReady
             };
@@ -4764,7 +4950,7 @@ public sealed class PolicyEngine
             Severity = severity,
             RequestedAt = now,
             ReadyAt = readyAt,
-            ExpiresAt = readyAt + CooldownSettings.ConfirmationWindow,
+            ExpiresAt = DateTimeOffset.MaxValue,
             PayloadJson = payloadJson,
             AutoApplyWhenReady = autoApplyWhenReady
         };
@@ -4929,6 +5115,8 @@ public sealed class PolicyEngine
                             AllowedWebPatterns = CleanStringSet(webFilter.AllowedWebPatterns),
                             BlockedKeywords = CleanStringSet(webFilter.BlockedKeywords),
                             IgnoredKeywords = CleanStringSet(webFilter.IgnoredKeywords),
+                            BrainStrictTopics = ContextBrain.NormalizeBrainSet(webFilter.BrainStrictTopics, 80, 30),
+                            BrainAllowedContextNotes = ContextBrain.NormalizeBrainSet(webFilter.BrainAllowedContextNotes, 100, 20),
                             TrustedScannerAppIdentifiers = CleanStringSet(webFilter.TrustedScannerAppIdentifiers),
                             ApprovedSearchEngineIds = CleanStringSet(webFilter.ApprovedSearchEngineIds),
                             EnabledCategoryPacks = new HashSet<BlocklistCategoryPack>(webFilter.EnabledCategoryPacks),
@@ -4991,6 +5179,43 @@ public sealed class PolicyEngine
                             AppBlocker = Configuration.AppBlocker with { DeveloperWorkspaces = nextWs }
                         };
                     }
+                }
+                break;
+
+            case "remote.communityFeeds":
+                if (JsonSerializer.Deserialize<Ipc.SetRemoteCommunityFeedsDto>(pending.PayloadJson, PolicyEngineJson.Options) is { } commDto)
+                {
+                    Configuration = Configuration with
+                    {
+                        RemoteLists = Configuration.RemoteLists with
+                        {
+                            SyncHageziMultiPro = commDto.SyncHageziMultiPro,
+                            SyncHageziGambling = commDto.SyncHageziGambling,
+                            SyncHageziThreatIntel = commDto.SyncHageziThreatIntel,
+                            SyncOisdBig = commDto.SyncOisdBig
+                        }
+                    };
+                }
+                break;
+
+            case var bsRemoveKey when bsRemoveKey.StartsWith("app.blockSet.remove:", StringComparison.Ordinal):
+                if (Guid.TryParse(bsRemoveKey["app.blockSet.remove:".Length..], out var removeBsId))
+                {
+                    var remaining = Configuration.AppBlocker.IndependentBlockSets
+                        .Where(b => b.Id != removeBsId)
+                        .ToList();
+                    Configuration = Configuration with
+                    {
+                        AppBlocker = Configuration.AppBlocker with { IndependentBlockSets = remaining }
+                    };
+                    BlockSetUsageStates.Remove(removeBsId);
+                }
+                break;
+
+            case var bsUpsertKey when bsUpsertKey.StartsWith("app.blockSet:", StringComparison.Ordinal):
+                if (JsonSerializer.Deserialize<IndependentBlockSet>(pending.PayloadJson, PolicyEngineJson.Options) is { } incomingBs)
+                {
+                    ApplyIndependentBlockSetDirect(incomingBs.Normalized());
                 }
                 break;
 
@@ -5474,8 +5699,75 @@ public sealed class PolicyEngine
             AllowedManagedBrowsers = MergeSetDelta(prev.AllowedManagedBrowsers, next.AllowedManagedBrowsers, pending.AllowedManagedBrowsers),
             BlockUnapprovedExtensions = PickDelta(prev.BlockUnapprovedExtensions, next.BlockUnapprovedExtensions, pending.BlockUnapprovedExtensions),
             ProtectForcedExtensionSettingsOnDisk = PickDelta(prev.ProtectForcedExtensionSettingsOnDisk, next.ProtectForcedExtensionSettingsOnDisk, pending.ProtectForcedExtensionSettingsOnDisk),
-            LockBrowserProxyDirect = PickDelta(prev.LockBrowserProxyDirect, next.LockBrowserProxyDirect, pending.LockBrowserProxyDirect)
+            LockBrowserProxyDirect = PickDelta(prev.LockBrowserProxyDirect, next.LockBrowserProxyDirect, pending.LockBrowserProxyDirect),
+            DistractionRemovalPresets = MergeSetDelta(prev.DistractionRemovalPresets, next.DistractionRemovalPresets, pending.DistractionRemovalPresets),
+            MediaRules = MergeMediaRulesDelta(prev.MediaRules, next.MediaRules, pending.MediaRules),
+            BlockPageStyle = PickDelta(prev.BlockPageStyle, next.BlockPageStyle, pending.BlockPageStyle),
+            CompanionExtensionId = PickDelta(prev.CompanionExtensionId, next.CompanionExtensionId, pending.CompanionExtensionId),
+            ForcedExtensionAddedAtUtc = next.ForcedExtensionAddedAtUtc
         };
+
+    private static bool IsMediaActionTighterOrEqual(
+        BrowserMediaRuleAction oldAction,
+        BrowserMediaRuleAction newAction,
+        IReadOnlyList<string> oldSelectors,
+        IReadOnlyList<string> newSelectors)
+    {
+        if (oldAction == BrowserMediaRuleAction.BlotSelectors)
+        {
+            if (newAction == BrowserMediaRuleAction.BlockMedia) return true;
+            if (newAction != BrowserMediaRuleAction.BlotSelectors) return false;
+            var newSet = new HashSet<string>(newSelectors ?? [], StringComparer.Ordinal);
+            return (oldSelectors ?? []).All(newSet.Contains);
+        }
+
+        return newAction switch
+        {
+            BrowserMediaRuleAction.BlockMedia => true,
+            BrowserMediaRuleAction.BlockImagesOnly => oldAction == BrowserMediaRuleAction.BlockImagesOnly,
+            BrowserMediaRuleAction.BlockVideoAndAudio => oldAction == BrowserMediaRuleAction.BlockVideoAndAudio,
+            _ => false
+        };
+    }
+
+    private static List<BrowserMediaRule> MergeMediaRulesDelta(
+        List<BrowserMediaRule> prev,
+        List<BrowserMediaRule> next,
+        List<BrowserMediaRule> pending)
+    {
+        var prevById = prev.ToDictionary(r => r.Id);
+        var nextById = next.ToDictionary(r => r.Id);
+        var merged = new List<BrowserMediaRule>();
+        var seen = new HashSet<Guid>();
+
+        foreach (var p in pending)
+        {
+            seen.Add(p.Id);
+            if (!prevById.TryGetValue(p.Id, out var oldRule))
+            {
+                // Added in pending; keep unless next explicitly modified it.
+                merged.Add(nextById.TryGetValue(p.Id, out var n) ? n : p);
+            }
+            else if (nextById.TryGetValue(p.Id, out var n) && !oldRule.Equals(n))
+            {
+                merged.Add(n);
+            }
+            else
+            {
+                merged.Add(p);
+            }
+        }
+
+        foreach (var n in next)
+        {
+            if (!seen.Contains(n.Id) && !prevById.ContainsKey(n.Id))
+            {
+                merged.Add(n);
+            }
+        }
+
+        return merged;
+    }
 
     private static WebFilterPolicy MergeWebFilterDelta(WebFilterPolicy prev, WebFilterPolicy next, WebFilterPolicy pending)
     {
@@ -5499,6 +5791,9 @@ public sealed class PolicyEngine
             AllowedWebPatterns = MergeSetDelta(prev.AllowedWebPatterns, next.AllowedWebPatterns, pending.AllowedWebPatterns, StringComparer.OrdinalIgnoreCase),
             BlockedKeywords = MergeSetDelta(prev.BlockedKeywords, next.BlockedKeywords, pending.BlockedKeywords, StringComparer.OrdinalIgnoreCase),
             IgnoredKeywords = MergeSetDelta(prev.IgnoredKeywords, next.IgnoredKeywords, pending.IgnoredKeywords, StringComparer.OrdinalIgnoreCase),
+            ContextBrainEnabled = PickDelta(prev.ContextBrainEnabled, next.ContextBrainEnabled, pending.ContextBrainEnabled),
+            BrainStrictTopics = MergeSetDelta(prev.BrainStrictTopics, next.BrainStrictTopics, pending.BrainStrictTopics, StringComparer.OrdinalIgnoreCase),
+            BrainAllowedContextNotes = MergeSetDelta(prev.BrainAllowedContextNotes, next.BrainAllowedContextNotes, pending.BrainAllowedContextNotes, StringComparer.OrdinalIgnoreCase),
             AllowlistExemptsKeywords = PickDelta(prev.AllowlistExemptsKeywords, next.AllowlistExemptsKeywords, pending.AllowlistExemptsKeywords),
             AutoTrustSafeWindowsApps = PickDelta(prev.AutoTrustSafeWindowsApps, next.AutoTrustSafeWindowsApps, pending.AutoTrustSafeWindowsApps),
             ScanTypedTextFields = PickDelta(prev.ScanTypedTextFields, next.ScanTypedTextFields, pending.ScanTypedTextFields),
@@ -5698,6 +5993,8 @@ public sealed class PolicyEngine
             AllowedWebPatterns = ToIgnoreCaseSet(wf.AllowedWebPatterns),
             BlockedKeywords = ToIgnoreCaseSet(wf.BlockedKeywords),
             IgnoredKeywords = ToIgnoreCaseSet(wf.IgnoredKeywords),
+            BrainStrictTopics = ContextBrain.NormalizeBrainSet(wf.BrainStrictTopics, 80, 30),
+            BrainAllowedContextNotes = ContextBrain.NormalizeBrainSet(wf.BrainAllowedContextNotes, 100, 20),
             TrustedScannerAppIdentifiers = ToIgnoreCaseSet(wf.TrustedScannerAppIdentifiers),
             EnabledCategoryPacks = wf.EnabledCategoryPacks?.ToHashSet() ?? [],
             ApprovedSearchEngineIds = wf.ApprovedSearchEngineIds is null
@@ -5707,9 +6004,26 @@ public sealed class PolicyEngine
         };
 
         var bh = cfg.BrowserHardening ?? new BrowserHardeningPolicy();
+        var forcedSet = ToIgnoreCaseSet(bh.ForcedExtensions);
+        var seededAddedAt = bh.ForcedExtensionAddedAtUtc is null
+            ? new Dictionary<string, DateTimeOffset>(StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, DateTimeOffset>(bh.ForcedExtensionAddedAtUtc, StringComparer.OrdinalIgnoreCase);
+        var seedNow = DateTimeOffset.UtcNow;
+        foreach (var tok in forcedSet)
+        {
+            if (!seededAddedAt.ContainsKey(tok))
+            {
+                // Grant 300s install grace when upgrading from pre-v1.9.0 states lacking per-extension timestamps.
+                seededAddedAt[tok] = seedNow;
+            }
+        }
+
         bh = bh with
         {
-            ForcedExtensions = ToIgnoreCaseSet(bh.ForcedExtensions),
+            ForcedExtensions = forcedSet,
+            ForcedExtensionAddedAtUtc = seededAddedAt,
+            DistractionRemovalPresets = bh.DistractionRemovalPresets?.Where(Enum.IsDefined).ToHashSet() ?? [],
+            MediaRules = (bh.MediaRules ?? []).Where(r => r is not null).Select(r => r.Normalized()).ToList(),
             BlockedBrowserNames = bh.BlockedBrowserNames is null
                 ? new HashSet<string>(BrowserHardeningPolicy.DefaultUnmanagedBrowsers, StringComparer.OrdinalIgnoreCase)
                 : ToIgnoreCaseSet(bh.BlockedBrowserNames),
@@ -5806,8 +6120,14 @@ public sealed class PolicyEngine
                 .ToList(),
             DailySchedule = sched,
             DailyAllowance = allow,
-            ActiveAllowanceLease = ab.ActiveAllowanceLease ?? new TemporaryAllowanceLease()
+            ActiveAllowanceLease = ab.ActiveAllowanceLease ?? new TemporaryAllowanceLease(),
+            IndependentBlockSets = (ab.IndependentBlockSets ?? [])
+                .Where(bs => bs is not null)
+                .Select(bs => bs.Normalized())
+                .ToList()
         };
+
+        BlockSetUsageStates ??= new Dictionary<Guid, BlockSetRollingUsageState>();
 
         BootCircuitBreaker = (BootCircuitBreaker ?? new BootCircuitBreakerState()) with
         {
@@ -5886,5 +6206,479 @@ public sealed class PolicyEngine
         {
             AuditLog.RemoveRange(0, AuditLog.Count - MaxAuditEntries);
         }
+    }
+
+    public ChangeSubmissionResult SetRemoteCommunityFeeds(Ipc.SetRemoteCommunityFeedsDto dto, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var cur = Configuration.RemoteLists;
+        var next = cur with
+        {
+            SyncHageziMultiPro = dto.SyncHageziMultiPro,
+            SyncHageziGambling = dto.SyncHageziGambling,
+            SyncHageziThreatIntel = dto.SyncHageziThreatIntel,
+            SyncOisdBig = dto.SyncOisdBig
+        };
+        var isLoosening =
+            (cur.SyncHageziMultiPro && !dto.SyncHageziMultiPro) ||
+            (cur.SyncHageziGambling && !dto.SyncHageziGambling) ||
+            (cur.SyncHageziThreatIntel && !dto.SyncHageziThreatIntel) ||
+            (cur.SyncOisdBig && !dto.SyncOisdBig);
+
+        if ((!isLoosening && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
+        {
+            Configuration = Configuration with { RemoteLists = next };
+            CancelPendingByKey("remote.communityFeeds", now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, "Updated community DNS blocklists");
+            return new ChangeSubmissionResult(true, null, "Community DNS blocklists updated.");
+        }
+
+        return QueuePending(
+            "remote.communityFeeds",
+            "Disable community DNS blocklist feed(s)",
+            PolicyChangeSeverity.Standard,
+            JsonSerializer.Serialize(dto, PolicyEngineJson.Options),
+            now);
+    }
+
+    public ChangeSubmissionResult UpsertIndependentBlockSet(IndependentBlockSet incoming, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var normalized = incoming.Normalized();
+        var existing = Configuration.AppBlocker.IndependentBlockSets.FirstOrDefault(b => b.Id == normalized.Id);
+        var dedupKey = $"app.blockSet:{normalized.Id}";
+
+        if (existing is null)
+        {
+            ApplyIndependentBlockSetDirect(normalized);
+            CancelPendingByKey(dedupKey, now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Added Block Set '{normalized.Name}'");
+            return new ChangeSubmissionResult(true, null, $"Block Set '{normalized.Name}' added.");
+        }
+
+        if ((normalized.HasTighterOrEqualRules(existing) && Cooldown.PermitDirectTightening) || !Configuration.HasActiveRestrictions)
+        {
+            ApplyIndependentBlockSetDirect(normalized);
+            CancelPendingByKey(dedupKey, now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Updated Block Set '{normalized.Name}'");
+            return new ChangeSubmissionResult(true, null, $"Block Set '{normalized.Name}' updated.");
+        }
+
+        var severity = existing.CooldownTier == DelayTier.Critical || normalized.CooldownTier == DelayTier.Critical
+            ? PolicyChangeSeverity.Critical
+            : PolicyChangeSeverity.Standard;
+        return QueuePending(
+            dedupKey,
+            $"Relax Block Set '{existing.Name}'",
+            severity,
+            JsonSerializer.Serialize(normalized, PolicyEngineJson.Options),
+            now);
+    }
+
+    public ChangeSubmissionResult RemoveIndependentBlockSet(Guid blockSetId, DateTimeOffset now)
+    {
+        PruneExpiredPendingChanges(now);
+        var existing = Configuration.AppBlocker.IndependentBlockSets.FirstOrDefault(b => b.Id == blockSetId);
+        if (existing is null)
+        {
+            return new ChangeSubmissionResult(true, null, "Block Set not found.");
+        }
+
+        var dedupKey = $"app.blockSet.remove:{blockSetId}";
+        if (!existing.Enabled || !Configuration.HasActiveRestrictions)
+        {
+            var remaining = Configuration.AppBlocker.IndependentBlockSets.Where(b => b.Id != blockSetId).ToList();
+            Configuration = Configuration with
+            {
+                AppBlocker = Configuration.AppBlocker with { IndependentBlockSets = remaining }
+            };
+            BlockSetUsageStates.Remove(blockSetId);
+            CancelPendingByKey(dedupKey, now);
+            AppendAudit(now, AuditActionKind.AppliedImmediately, $"Removed Block Set '{existing.Name}'");
+            return new ChangeSubmissionResult(true, null, $"Block Set '{existing.Name}' removed.");
+        }
+
+        var severity = existing.CooldownTier == DelayTier.Critical
+            ? PolicyChangeSeverity.Critical
+            : PolicyChangeSeverity.Standard;
+        return QueuePending(
+            dedupKey,
+            $"Remove active Block Set '{existing.Name}'",
+            severity,
+            JsonSerializer.Serialize(blockSetId, PolicyEngineJson.Options),
+            now);
+    }
+
+    private void ApplyIndependentBlockSetDirect(IndependentBlockSet normalized)
+    {
+        var list = Configuration.AppBlocker.IndependentBlockSets.ToList();
+        var idx = list.FindIndex(b => b.Id == normalized.Id);
+        if (idx >= 0)
+        {
+            list[idx] = normalized;
+        }
+        else
+        {
+            list.Add(normalized);
+        }
+
+        Configuration = Configuration with
+        {
+            AppBlocker = Configuration.AppBlocker with { IndependentBlockSets = list }
+        };
+    }
+
+    public void RecordBlockSetForegroundActivity(
+        ForegroundActivityReport? report,
+        IReadOnlyCollection<string> runningAppTokens,
+        int deltaSeconds,
+        double monotonicCursorSeconds,
+        DateTimeOffset localNow,
+        string bootSessionId = "")
+    {
+        var clampedDelta = Math.Clamp(deltaSeconds, 0, 5);
+        if (clampedDelta <= 0 || Configuration.AppBlocker.IndependentBlockSets.Count == 0)
+        {
+            return;
+        }
+
+        var fgFresh = report is not null && (localNow.ToUniversalTime() - report.ObservedAtUtc).TotalSeconds <= 4.0
+            ? report
+            : null;
+        var activeHost = fgFresh?.ActiveBrowserUrl is { Length: > 0 } url
+            ? WebFilterPolicy.ExtractHost(url)
+            : null;
+
+        foreach (var rawBs in Configuration.AppBlocker.IndependentBlockSets)
+        {
+            var bs = rawBs.Normalized();
+            if (!bs.IsScheduleActive(localNow) || bs.Budget.Kind == BlockSetBudgetKind.AlwaysBlock)
+            {
+                continue;
+            }
+
+            var matched = false;
+            if (fgFresh is not null)
+            {
+                if (fgFresh.IsUserActive)
+                {
+                    if (!string.IsNullOrWhiteSpace(fgFresh.ProcessName) &&
+                        MatchesBlockSetApp(fgFresh.ProcessName, bs.EffectiveApps))
+                    {
+                        matched = true;
+                    }
+                    else if (!string.IsNullOrWhiteSpace(activeHost) &&
+                             MatchesBlockSetDomain(activeHost!, bs.EffectiveDomains))
+                    {
+                        matched = true;
+                    }
+                }
+            }
+            else if (runningAppTokens.Count > 0)
+            {
+                foreach (var token in runningAppTokens)
+                {
+                    if (MatchesBlockSetApp(token, bs.EffectiveApps))
+                    {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!matched)
+            {
+                continue;
+            }
+
+            if (!BlockSetUsageStates.TryGetValue(bs.Id, out var state))
+            {
+                state = new BlockSetRollingUsageState();
+                BlockSetUsageStates[bs.Id] = state;
+            }
+
+            state.RecordSeconds(clampedDelta, monotonicCursorSeconds, localNow, bootSessionId);
+        }
+    }
+
+    public List<BlockSetRuntimeStatus> ComputeBlockSetStatuses(double monotonicCursorSeconds, DateTimeOffset localNow, string bootSessionId = "")
+    {
+        var result = new List<BlockSetRuntimeStatus>();
+        var utcNow = localNow.ToUniversalTime();
+        foreach (var rawBs in Configuration.AppBlocker.IndependentBlockSets)
+        {
+            var bs = rawBs.Normalized();
+            var scheduleActive = bs.IsScheduleActive(localNow);
+            if (BlockSetUsageStates.TryGetValue(bs.Id, out var state) && !string.IsNullOrEmpty(bootSessionId))
+            {
+                state.ReconcileBootSession(bootSessionId, monotonicCursorSeconds, utcNow);
+            }
+
+            if (bs.Budget.Kind == BlockSetBudgetKind.AlwaysBlock)
+            {
+                result.Add(new BlockSetRuntimeStatus(bs.Id, scheduleActive, scheduleActive, false, 0, null, null));
+                continue;
+            }
+
+            if (bs.Budget.Kind == BlockSetBudgetKind.Daily)
+            {
+                var budgetSeconds = bs.Budget.AllowedMinutes * 60;
+                var used = state?.DailyUsedSecondsFor(localNow) ?? 0;
+                var exhausted = used >= budgetSeconds;
+                var nextDayUtc = SafeLocalToUtc(localNow.ToLocalTime().Date.AddDays(1));
+                int? retryIn = exhausted ? Math.Max(1, (int)Math.Ceiling((nextDayUtc - utcNow).TotalSeconds)) : 0;
+                result.Add(new BlockSetRuntimeStatus(bs.Id, scheduleActive, scheduleActive && exhausted, exhausted, used, budgetSeconds, retryIn));
+                continue;
+            }
+
+            var rollBudgetSeconds = bs.Budget.AllowedMinutes * 60;
+            var rollUsed = state?.RollingUsedSeconds(bs.Budget.WindowMinutes, monotonicCursorSeconds) ?? 0;
+            var rollExhausted = rollUsed >= rollBudgetSeconds;
+            var rollRetry = state?.NextAllowanceAvailableInSeconds(bs.Budget.AllowedMinutes, bs.Budget.WindowMinutes, monotonicCursorSeconds) ?? 0;
+            result.Add(new BlockSetRuntimeStatus(bs.Id, scheduleActive, scheduleActive && rollExhausted, rollExhausted, rollUsed, rollBudgetSeconds, rollRetry));
+        }
+
+        return result;
+    }
+
+    public HashSet<string> ActiveEnforcingBlockSetDomains(double monotonicCursorSeconds, DateTimeOffset localNow, string bootSessionId = "")
+    {
+        var domains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var statuses = ComputeBlockSetStatuses(monotonicCursorSeconds, localNow, bootSessionId);
+        for (var i = 0; i < statuses.Count && i < Configuration.AppBlocker.IndependentBlockSets.Count; i++)
+        {
+            if (statuses[i].IsCurrentlyEnforcing)
+            {
+                foreach (var d in Configuration.AppBlocker.IndependentBlockSets[i].EffectiveDomains)
+                {
+                    domains.Add(d);
+                }
+            }
+        }
+
+        return domains;
+    }
+
+    public Dictionary<string, string> ActiveEnforcingBlockSetApps(double monotonicCursorSeconds, DateTimeOffset localNow, string bootSessionId = "")
+    {
+        var apps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var statuses = ComputeBlockSetStatuses(monotonicCursorSeconds, localNow, bootSessionId);
+        for (var i = 0; i < statuses.Count && i < Configuration.AppBlocker.IndependentBlockSets.Count; i++)
+        {
+            var status = statuses[i];
+            if (!status.IsCurrentlyEnforcing)
+            {
+                continue;
+            }
+
+            var bs = Configuration.AppBlocker.IndependentBlockSets[i].Normalized();
+            var reason = bs.Budget.Kind == BlockSetBudgetKind.AlwaysBlock
+                ? $"Block Set '{bs.Name}'"
+                : $"Budget Exhausted ({bs.Budget.DisplaySummary()}): '{bs.Name}'";
+            foreach (var app in bs.EffectiveApps)
+            {
+                var token = PolicyConfiguration.CanonicalAppToken(app);
+                if (!string.IsNullOrEmpty(token))
+                {
+                    apps.TryAdd(token, reason);
+                }
+            }
+        }
+
+        return apps;
+    }
+
+    private static bool MatchesBlockSetApp(string candidate, HashSet<string> apps)
+    {
+        var candToken = PolicyConfiguration.CanonicalAppToken(candidate);
+        if (string.IsNullOrEmpty(candToken))
+        {
+            return false;
+        }
+
+        foreach (var app in apps)
+        {
+            if (string.Equals(PolicyConfiguration.CanonicalAppToken(app), candToken, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool MatchesBlockSetDomain(string host, HashSet<string> domains)
+    {
+        var norm = host.Trim().TrimEnd('.').ToLowerInvariant();
+        if (norm.Length == 0 || domains.Count == 0)
+        {
+            return false;
+        }
+
+        if (domains.Contains(norm))
+        {
+            return true;
+        }
+
+        var dot = norm.IndexOf('.');
+        while (dot >= 0 && dot + 1 < norm.Length)
+        {
+            if (domains.Contains(norm[(dot + 1)..]))
+            {
+                return true;
+            }
+
+            dot = norm.IndexOf('.', dot + 1);
+        }
+
+        return false;
+    }
+
+    public ChangeSubmissionResult LockFrozenScreen(DateTimeOffset untilUtc, DateTimeOffset now)
+    {
+        var maxUntil = now.AddHours(24);
+        var clamped = untilUtc > maxUntil ? maxUntil : untilUtc;
+        if (clamped <= now)
+        {
+            return new ChangeSubmissionResult(false, null, "Frozen Screen duration must be in the future.");
+        }
+
+        var current = Configuration.AppBlocker.FrozenScreenLockedUntilUtc;
+        var finalUntil = current is { } c && c > clamped ? c : clamped;
+        Configuration = Configuration with
+        {
+            AppBlocker = Configuration.AppBlocker with
+            {
+                FrozenScreenLockedUntilUtc = finalUntil,
+                FrozenScreenScheduleOverrideUntilUtc = null
+            }
+        };
+        AppendAudit(now, AuditActionKind.AppliedImmediately, $"Frozen Screen locked until {finalUntil:O}");
+        return new ChangeSubmissionResult(true, null, $"Frozen Screen active until {finalUntil.ToLocalTime():t}.");
+    }
+
+    public (bool IsActive, string? Reason, DateTimeOffset? LockedUntilUtc) RawFrozenScreenDemand(DateTimeOffset localNow)
+    {
+        var ab = Configuration.AppBlocker;
+        if (ab.FrozenScreenLockedUntilUtc is { } lockedUntil && lockedUntil > localNow.ToUniversalTime())
+        {
+            return (true, "Frozen Screen Focus Lock", lockedUntil);
+        }
+
+        var overrideActive = ab.FrozenScreenScheduleOverrideUntilUtc is { } ov && ov > localNow.ToUniversalTime();
+        if (!overrideActive)
+        {
+            if (ab.DailySchedule.Enabled && ab.DailySchedule.EnforcesScreenLock && ab.DailySchedule.IsActive(localNow))
+            {
+                return (true, "Scheduled Frozen Screen Lock", ComputeScheduleWindowEndUtc(ab.DailySchedule, localNow));
+            }
+
+            foreach (var bs in ab.IndependentBlockSets)
+            {
+                if (bs.Enabled && bs.Schedule is { Enabled: true, EnforcesScreenLock: true } bsSched && bsSched.IsActive(localNow))
+                {
+                    return (true, $"Frozen Screen: {bs.Name}", ComputeScheduleWindowEndUtc(bsSched, localNow));
+                }
+            }
+        }
+
+        return (false, null, null);
+    }
+
+    public ConfirmationResult UnlockFrozenScreen(string passcode, DateTimeOffset now)
+    {
+        if (PasscodeDigest is null)
+        {
+            return new ConfirmationResult(false, null, "No emergency passcode is configured.");
+        }
+
+        if (PasscodeLockoutUntil is { } lockUntil && now < lockUntil)
+        {
+            var remainingMins = Math.Max(1, (int)Math.Ceiling((lockUntil - now).TotalMinutes));
+            return new ConfirmationResult(false, null, $"Too many failed passcode attempts. Try again in {remainingMins} min.");
+        }
+
+        if (!PasscodeDigest.Verify(passcode))
+        {
+            FailedPasscodeAttempts++;
+            if (FailedPasscodeAttempts >= 5)
+            {
+                PasscodeLockoutUntil = now.AddMinutes(15);
+                FailedPasscodeAttempts = 0;
+                AppendAudit(now, AuditActionKind.OverrideFailedInvalidPasscode, "Locked emergency passcode overrides for 15 minutes after 5 failed attempts");
+                return new ConfirmationResult(false, null, "Invalid emergency passcode. Override locked for 15 minutes.");
+            }
+
+            AppendAudit(now, AuditActionKind.OverrideFailedInvalidPasscode, "Failed Frozen Screen emergency unlock attempt");
+            return new ConfirmationResult(false, null, "Invalid emergency passcode.");
+        }
+
+        FailedPasscodeAttempts = 0;
+        PasscodeLockoutUntil = null;
+        if (PasscodeDigest.Version < PasscodeDigest.CurrentVersion)
+        {
+            PasscodeDigest = PasscodeDigest.Create(passcode);
+        }
+
+        DateTimeOffset? overrideUntil = null;
+        var ab = Configuration.AppBlocker;
+        if (ab.DailySchedule.Enabled && ab.DailySchedule.EnforcesScreenLock && ab.DailySchedule.IsActive(now))
+        {
+            overrideUntil = ComputeScheduleWindowEndUtc(ab.DailySchedule, now);
+        }
+
+        foreach (var bs in ab.IndependentBlockSets)
+        {
+            if (bs.Enabled && bs.Schedule is { Enabled: true, EnforcesScreenLock: true } bsSched && bsSched.IsActive(now))
+            {
+                var bsEnd = ComputeScheduleWindowEndUtc(bsSched, now);
+                if (overrideUntil is null || bsEnd > overrideUntil)
+                {
+                    overrideUntil = bsEnd;
+                }
+            }
+        }
+
+        Configuration = Configuration with
+        {
+            AppBlocker = ab with
+            {
+                FrozenScreenLockedUntilUtc = null,
+                FrozenScreenScheduleOverrideUntilUtc = overrideUntil
+            }
+        };
+        AppendAudit(now, AuditActionKind.OverriddenWithPasscode, "Unlocked Frozen Screen with emergency passcode");
+        return new ConfirmationResult(true, null, "Frozen Screen unlocked.");
+    }
+
+    public static DateTimeOffset SafeLocalToUtc(DateTime localDateTime)
+    {
+        var unspecified = DateTime.SpecifyKind(localDateTime, DateTimeKind.Unspecified);
+        var tz = TimeZoneInfo.Local;
+        var guard = 0;
+        while (tz.IsInvalidTime(unspecified) && guard++ < 4)
+        {
+            unspecified = unspecified.AddHours(1);
+        }
+
+        return new DateTimeOffset(unspecified, tz.GetUtcOffset(unspecified)).ToUniversalTime();
+    }
+
+    private static DateTimeOffset ComputeScheduleWindowEndUtc(DailyScheduleWindow schedule, DateTimeOffset localNow)
+    {
+        var s = schedule.Normalized();
+        var local = localNow.ToLocalTime();
+        var startTotal = (s.StartHour * 60) + s.StartMinute;
+        var endTotal = (s.EndHour * 60) + s.EndMinute;
+        if (startTotal == endTotal)
+        {
+            // 24-hour active schedule window ends at local midnight.
+            return SafeLocalToUtc(local.Date.AddDays(1));
+        }
+
+        var endToday = new DateTime(local.Year, local.Month, local.Day, s.EndHour, s.EndMinute, 0, DateTimeKind.Unspecified);
+        var curTotal = (local.Hour * 60) + local.Minute;
+        var target = endTotal <= curTotal ? endToday.AddDays(1) : endToday;
+        return SafeLocalToUtc(target);
     }
 }

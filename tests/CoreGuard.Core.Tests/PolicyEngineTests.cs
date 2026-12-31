@@ -43,13 +43,16 @@ public sealed class PolicyEngineTests
         Assert.False(result.AppliedImmediately);
         Assert.NotNull(result.QueuedChange);
         Assert.Equal(BaseTime.AddHours(4), result.QueuedChange!.ReadyAt);
-        Assert.Equal(BaseTime.AddHours(4).AddHours(24), result.QueuedChange.ExpiresAt);
+        Assert.Equal(DateTimeOffset.MaxValue, result.QueuedChange.ExpiresAt);
 
-        // Confirming after the 24-hour confirmation window expires fails and prunes.
-        var late = engine.ConfirmPendingChange(result.QueuedChange.Id, BaseTime.AddHours(4).AddHours(24).AddMinutes(1));
-        Assert.False(late.Succeeded);
+        // Pending changes never auto-expire or auto-apply: confirming 48h later still succeeds cleanly.
+        Assert.Equal(0, engine.PruneExpiredPendingChanges(BaseTime.AddHours(48)));
+        Assert.Single(engine.PendingChanges);
+        Assert.True(engine.Configuration.Dns.Enabled);
+        var late = engine.ConfirmPendingChange(result.QueuedChange.Id, BaseTime.AddHours(48));
+        Assert.True(late.Succeeded);
         Assert.Empty(engine.PendingChanges);
-        Assert.Contains(engine.AuditLog, e => e.Kind == AuditActionKind.ExpiredPending);
+        Assert.False(engine.Configuration.Dns.Enabled);
     }
 
     [Fact]
@@ -82,7 +85,7 @@ public sealed class PolicyEngineTests
 
         Assert.True(engine.Configuration.AppBlocker.FocusModeEnabled);
         Assert.Equal(lockUntil, engine.PendingChanges[0].ReadyAt);
-        Assert.Equal(lockUntil.AddHours(24), engine.PendingChanges[0].ExpiresAt);
+        Assert.Equal(DateTimeOffset.MaxValue, engine.PendingChanges[0].ExpiresAt);
 
         var premature = engine.ConfirmPendingChange(queued.QueuedChange.Id, BaseTime.AddHours(2));
         Assert.False(premature.Succeeded);

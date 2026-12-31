@@ -617,7 +617,67 @@ public sealed class CompiledKeywordMatcher
             lastWasSpace = false;
         }
 
-        return sb.ToString().TrimEnd().Normalize(NormalizationForm.FormC);
+        return FoldLeetspeak(sb.ToString().TrimEnd().Normalize(NormalizationForm.FormC));
+    }
+
+    /// <summary>
+    /// Conservative leetspeak folding (parity with macOS KeywordMatcher.swift):
+    /// folds 0->o, 1->i, 3->e, 4->a, 5->s, 7->t, $->s ONLY inside tokens containing at least one ASCII letter,
+    /// leaving pure numbers, `@handles`, and `%XX` percent-escapes untouched.
+    /// </summary>
+    internal static string FoldLeetspeak(string input)
+    {
+        if (string.IsNullOrEmpty(input)) return input;
+        var hasDigitOrSymbol = false;
+        foreach (var ch in input)
+        {
+            if (ch is '0' or '1' or '3' or '4' or '5' or '7' or '$')
+            {
+                hasDigitOrSymbol = true;
+                break;
+            }
+        }
+        if (!hasDigitOrSymbol) return input;
+
+        var chars = input.ToCharArray();
+        var i = 0;
+        while (i < chars.Length)
+        {
+            if (!char.IsLetterOrDigit(chars[i]) && chars[i] != '$')
+            {
+                i++;
+                continue;
+            }
+            var start = i;
+            var precededByEscapeOrHandle = start > 0 && chars[start - 1] is '@' or '%';
+            var hasLetter = false;
+            var hasLeet = false;
+            while (i < chars.Length && (char.IsLetterOrDigit(chars[i]) || chars[i] == '$'))
+            {
+                var c = chars[i];
+                if (c is >= 'a' and <= 'z' or >= 'A' and <= 'Z') hasLetter = true;
+                if (c is '0' or '1' or '3' or '4' or '5' or '7' or '$') hasLeet = true;
+                i++;
+            }
+            if (!precededByEscapeOrHandle && hasLetter && hasLeet)
+            {
+                for (var j = start; j < i; j++)
+                {
+                    chars[j] = chars[j] switch
+                    {
+                        '0' => 'o',
+                        '1' => 'i',
+                        '3' => 'e',
+                        '4' => 'a',
+                        '5' => 's',
+                        '7' => 't',
+                        '$' => 's',
+                        _ => chars[j]
+                    };
+                }
+            }
+        }
+        return new string(chars);
     }
 
     private static char MapConfusable(char ch) => ch switch

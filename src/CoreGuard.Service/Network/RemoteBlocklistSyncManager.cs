@@ -15,18 +15,70 @@ public sealed record RemoteSyncSnapshot(
     IReadOnlySet<string> DohBypassIps,
     IReadOnlySet<string> UnmanagedBrowserTokens,
     DateTimeOffset? LastSyncedUtc,
-    long KeywordsVersion = 0);
+    long KeywordsVersion = 0,
+    IReadOnlySet<string>? DohVpnBypassDomains = null,
+    IReadOnlySet<string>? CommunityDnsDomains = null)
+{
+    public IReadOnlySet<string> EffectiveDohVpnBypassDomains { get; } =
+        DohVpnBypassDomains ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    public IReadOnlySet<string> EffectiveCommunityDnsDomains { get; } =
+        CommunityDnsDomains ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    private IReadOnlySet<string>? _cachedWithoutDohBypass;
+    private IReadOnlySet<string>? _cachedWithDohBypass;
+
+    public IReadOnlySet<string> GetDnsBlockedDomains(bool includeDohBypassDomains)
+    {
+        if (includeDohBypassDomains)
+        {
+            if (_cachedWithDohBypass is not null)
+            {
+                return _cachedWithDohBypass;
+            }
+
+            if (EffectiveCommunityDnsDomains.Count == 0 && EffectiveDohVpnBypassDomains.Count == 0)
+            {
+                return _cachedWithDohBypass = RuleBundle.Domains;
+            }
+
+            var combined = new HashSet<string>(RuleBundle.Domains, StringComparer.OrdinalIgnoreCase);
+            combined.UnionWith(EffectiveCommunityDnsDomains);
+            combined.UnionWith(EffectiveDohVpnBypassDomains);
+            return _cachedWithDohBypass = combined;
+        }
+
+        if (_cachedWithoutDohBypass is not null)
+        {
+            return _cachedWithoutDohBypass;
+        }
+
+        if (EffectiveCommunityDnsDomains.Count == 0)
+        {
+            return _cachedWithoutDohBypass = RuleBundle.Domains;
+        }
+
+        var combinedNoDoh = new HashSet<string>(RuleBundle.Domains, StringComparer.OrdinalIgnoreCase);
+        combinedNoDoh.UnionWith(EffectiveCommunityDnsDomains);
+        return _cachedWithoutDohBypass = combinedNoDoh;
+    }
+
+    public IReadOnlySet<string> CombinedBlockedDomains() => GetDnsBlockedDomains(includeDohBypassDomains: true);
+}
 
 /// <summary>
-/// Downloads, caches, and compiles the shared 14-feed community blocklist catalog plus DoH bypass IPs.
-/// Retries quickly (2m) when offline at boot instead of waiting 6h, and safely parses hosts,
-/// Adblock (skipping @@ exceptions &amp; ! comments), and wildcard formats.
+/// Downloads, caches, and compiles the shared 14-feed community blocklist catalog,
+/// optional community DNS feeds (HaGeZi Multi PRO/Gambling/TIF, OISD Big — kept out of hosts),
+/// plus HaGeZi DoH bypass IPs &amp; DoH/VPN/proxy bypass domains.
 /// </summary>
 public sealed class RemoteBlocklistSyncManager(
     HttpClient httpClient,
     ILogger<RemoteBlocklistSyncManager> logger)
 {
     private const int MaxFeedBytes = 15 * 1024 * 1024;
+    private const int MaxCommunityFeedBytes = 25 * 1024 * 1024;
+    private const int MaxDohBypassDomainsBytes = 8 * 1024 * 1024;
+    private const int MaxDohBypassDomainEntries = 200_000;
     private static readonly TimeSpan FailedRetryBackoff = TimeSpan.FromMinutes(2);
 
     private readonly SemaphoreSlim _syncGate = new(1, 1);
@@ -36,6 +88,10 @@ public sealed class RemoteBlocklistSyncManager(
     private bool _hasCompiledOnce;
     private long _keywordsVersion;
     private SyncManifestState _manifestState = new();
+    private (DateTime WriteUtc, long Length) _cachedDohIpStamp;
+    private HashSet<string> _cachedDohIps = new(StringComparer.OrdinalIgnoreCase);
+    private (DateTime WriteUtc, long Length) _cachedDohDomainStamp;
+    private HashSet<string> _cachedDohDomains = new(StringComparer.OrdinalIgnoreCase);
 
     public string CacheDirectory { get; init; } = CoreGuardConstants.Paths.RemoteListsDirectory;
 
@@ -44,6 +100,19 @@ public sealed class RemoteBlocklistSyncManager(
         new HashSet<string>(StringComparer.OrdinalIgnoreCase),
         new HashSet<string>(StringComparer.OrdinalIgnoreCase),
         LastSyncedUtc: null);
+
+    private static (DateTime WriteUtc, long Length) GetFileStamp(string path)
+    {
+        try
+        {
+            var fi = new FileInfo(path);
+            return fi.Exists ? (fi.LastWriteTimeUtc, fi.Length) : default;
+        }
+        catch
+        {
+            return default;
+        }
+    }
 
     public async Task<RemoteSyncSnapshot> SyncIfDueAsync(
         RemoteBlocklistsPolicy policy,
@@ -78,26 +147,41 @@ public sealed class RemoteBlocklistSyncManager(
             }
         }
 
-        if (!policy.Enabled)
+        if (!policy.Enabled && !policy.HasActiveCommunityDnsFeeds)
         {
             _lastCompiledPolicyJson = null;
             _hasCompiledOnce = false;
             var dohOnlyIps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var dohOnlyDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (policy.SyncHageziDohBypassIps)
             {
                 var dohPath = Path.Combine(CacheDirectory, "doh_bypass_ips.txt");
+                var dohDomainsPath = Path.Combine(CacheDirectory, "doh_vpn_bypass_domains.txt");
                 var nowDisabled = DateTimeOffset.UtcNow;
                 var dohInterval = TimeSpan.FromHours(Math.Clamp(policy.AutoSyncIntervalHours, 1, 168));
                 var lastDohSync = _manifestState.DohBypassLastSyncedUtc
                     ?? (File.Exists(dohPath) ? File.GetLastWriteTimeUtc(dohPath) : (DateTimeOffset?)null);
-                var dohDue = forceRefresh || !File.Exists(dohPath) ||
+                var dohDue = forceRefresh || !File.Exists(dohPath) || !File.Exists(dohDomainsPath) ||
                              lastDohSync is null || (nowDisabled - lastDohSync.Value) >= dohInterval;
                 if (dohDue &&
                     !HttpRateLimitBackoff.IsRateLimited(_manifestState.RateLimitedUntilUtc, nowDisabled, out _) &&
                     (nowDisabled - _lastAttemptUtc >= FailedRetryBackoff || forceRefresh))
                 {
                     _lastAttemptUtc = nowDisabled;
-                    if (await TryDownloadFeedAsync(new Uri(CoreGuardConstants.HageziDohBypassIpsUrl), dohPath, cancellationToken))
+                    var ipOk = await TryDownloadWithFallbackAsync(
+                        new Uri(CoreGuardConstants.HageziDohBypassIpsUrl),
+                        new Uri(CoreGuardConstants.HageziDohBypassIpsFallbackUrl),
+                        dohPath,
+                        MaxFeedBytes,
+                        cancellationToken);
+                    var domOk = !HttpRateLimitBackoff.IsRateLimited(_manifestState.RateLimitedUntilUtc, DateTimeOffset.UtcNow, out _) &&
+                                await TryDownloadWithFallbackAsync(
+                                    new Uri(CoreGuardConstants.HageziDohVpnBypassDomainsUrl),
+                                    new Uri(CoreGuardConstants.HageziDohVpnBypassDomainsFallbackUrl),
+                                    dohDomainsPath,
+                                    MaxDohBypassDomainsBytes,
+                                    cancellationToken);
+                    if (ipOk || domOk)
                     {
                         _manifestState = _manifestState with
                         {
@@ -109,7 +193,21 @@ public sealed class RemoteBlocklistSyncManager(
                     }
                 }
 
-                dohOnlyIps = await ReadDohBypassIpsAsync(dohPath, cancellationToken);
+                var ipStamp = GetFileStamp(dohPath);
+                if (ipStamp != _cachedDohIpStamp || _cachedDohIps.Count == 0 && ipStamp.Length > 0)
+                {
+                    _cachedDohIps = await ReadDohBypassIpsAsync(dohPath, cancellationToken);
+                    _cachedDohIpStamp = ipStamp;
+                }
+                dohOnlyIps = _cachedDohIps;
+
+                var domStamp = GetFileStamp(dohDomainsPath);
+                if (domStamp != _cachedDohDomainStamp || _cachedDohDomains.Count == 0 && domStamp.Length > 0)
+                {
+                    _cachedDohDomains = await ReadDohBypassDomainsAsync(dohDomainsPath, cancellationToken);
+                    _cachedDohDomainStamp = domStamp;
+                }
+                dohOnlyDomains = _cachedDohDomains;
             }
 
             var nextVersion = CurrentSnapshot.RuleBundle.Keywords.Count > 0
@@ -120,7 +218,9 @@ public sealed class RemoteBlocklistSyncManager(
                 dohOnlyIps,
                 new HashSet<string>(StringComparer.OrdinalIgnoreCase),
                 CurrentSnapshot.LastSyncedUtc,
-                nextVersion);
+                nextVersion,
+                dohOnlyDomains,
+                new HashSet<string>(StringComparer.OrdinalIgnoreCase));
             return CurrentSnapshot;
         }
 
@@ -199,22 +299,8 @@ public sealed class RemoteBlocklistSyncManager(
             var uri = feed.ResolveUri(policy.BaseUrl);
             var fallbackUri = feed.ResolveFallbackUri(policy.BaseUrl);
             var targetPath = Path.Combine(CacheDirectory, feed.FileName);
-            var fetchedOk = await TryDownloadFeedAsync(
-                uri,
-                targetPath,
-                cancellationToken,
-                useConditionalHeaders: true,
-                recordRateLimitBackoff: fallbackUri is null);
-            if (!fetchedOk && fallbackUri is not null)
-            {
-                logger.LogWarning("Primary feed {Feed} failed on GitLab; trying GitHub mirror.", feed.FileName);
-                fetchedOk = await TryDownloadFeedAsync(
-                    fallbackUri,
-                    targetPath,
-                    cancellationToken,
-                    useConditionalHeaders: false,
-                    recordRateLimitBackoff: true);
-            }
+            var maxBytes = feed.EntryKind == RemoteFeedEntryKind.CommunityDnsDomain ? MaxCommunityFeedBytes : MaxFeedBytes;
+            var fetchedOk = await TryDownloadWithFallbackAsync(uri, fallbackUri, targetPath, maxBytes, cancellationToken);
             if (fetchedOk)
             {
                 succeeded++;
@@ -235,7 +321,13 @@ public sealed class RemoteBlocklistSyncManager(
             }
 
             var dohPath = Path.Combine(CacheDirectory, "doh_bypass_ips.txt");
-            if (await TryDownloadFeedAsync(new Uri(CoreGuardConstants.HageziDohBypassIpsUrl), dohPath, cancellationToken))
+            var ipOk = await TryDownloadWithFallbackAsync(
+                new Uri(CoreGuardConstants.HageziDohBypassIpsUrl),
+                new Uri(CoreGuardConstants.HageziDohBypassIpsFallbackUrl),
+                dohPath,
+                MaxFeedBytes,
+                cancellationToken);
+            if (ipOk)
             {
                 succeeded++;
                 dohSynced = true;
@@ -243,6 +335,27 @@ public sealed class RemoteBlocklistSyncManager(
             else if (HttpRateLimitBackoff.IsRateLimited(_manifestState.RateLimitedUntilUtc, DateTimeOffset.UtcNow, out _))
             {
                 hitRateLimit = true;
+            }
+
+            if (!hitRateLimit)
+            {
+                await Task.Delay(150, cancellationToken);
+                var dohDomainsPath = Path.Combine(CacheDirectory, "doh_vpn_bypass_domains.txt");
+                var domOk = await TryDownloadWithFallbackAsync(
+                    new Uri(CoreGuardConstants.HageziDohVpnBypassDomainsUrl),
+                    new Uri(CoreGuardConstants.HageziDohVpnBypassDomainsFallbackUrl),
+                    dohDomainsPath,
+                    MaxDohBypassDomainsBytes,
+                    cancellationToken);
+                if (domOk)
+                {
+                    succeeded++;
+                    dohSynced = true;
+                }
+                else if (HttpRateLimitBackoff.IsRateLimited(_manifestState.RateLimitedUntilUtc, DateTimeOffset.UtcNow, out _))
+                {
+                    hitRateLimit = true;
+                }
             }
         }
 
@@ -265,12 +378,42 @@ public sealed class RemoteBlocklistSyncManager(
 
     private sealed record FeedCacheMeta(string? ETag, DateTimeOffset? LastModified);
 
+    private async Task<bool> TryDownloadWithFallbackAsync(
+        Uri primaryUri,
+        Uri? fallbackUri,
+        string destinationPath,
+        int maxBytes,
+        CancellationToken cancellationToken)
+    {
+        var fetchedOk = await TryDownloadFeedAsync(
+            primaryUri,
+            destinationPath,
+            cancellationToken,
+            useConditionalHeaders: true,
+            recordRateLimitBackoff: fallbackUri is null,
+            maxBytes: maxBytes);
+        if (!fetchedOk && fallbackUri is not null)
+        {
+            logger.LogWarning("Primary feed {Uri} failed; trying fallback mirror {Fallback}.", primaryUri, fallbackUri);
+            fetchedOk = await TryDownloadFeedAsync(
+                fallbackUri,
+                destinationPath,
+                cancellationToken,
+                useConditionalHeaders: false,
+                recordRateLimitBackoff: true,
+                maxBytes: maxBytes);
+        }
+
+        return fetchedOk;
+    }
+
     private async Task<bool> TryDownloadFeedAsync(
         Uri uri,
         string destinationPath,
         CancellationToken cancellationToken,
         bool useConditionalHeaders = true,
-        bool recordRateLimitBackoff = true)
+        bool recordRateLimitBackoff = true,
+        int maxBytes = MaxFeedBytes)
     {
         var tmp = destinationPath + ".tmp";
         var metaPath = destinationPath + ".meta.json";
@@ -371,7 +514,7 @@ public sealed class RemoteBlocklistSyncManager(
                 return false;
             }
 
-            if (resp.Content.Headers.ContentLength is > MaxFeedBytes)
+            if (resp.Content.Headers.ContentLength > maxBytes)
             {
                 logger.LogWarning("Skipping oversized feed {Uri} ({Bytes} bytes).", uri, resp.Content.Headers.ContentLength);
                 return false;
@@ -409,9 +552,9 @@ public sealed class RemoteBlocklistSyncManager(
                     }
 
                     totalRead += read;
-                    if (totalRead > MaxFeedBytes)
+                    if (totalRead > maxBytes)
                     {
-                        logger.LogWarning("Aborting oversized streamed feed {Uri} (exceeded {Limit} bytes).", uri, MaxFeedBytes);
+                        logger.LogWarning("Aborting oversized streamed feed {Uri} (exceeded {Limit} bytes).", uri, maxBytes);
                         outStream.Close();
                         try { File.Delete(tmp); } catch { /* ignore */ }
                         return false;
@@ -425,8 +568,16 @@ public sealed class RemoteBlocklistSyncManager(
 
             try
             {
-                var meta = new FeedCacheMeta(resp.Headers.ETag?.ToString(), resp.Content.Headers.LastModified);
-                await File.WriteAllTextAsync(metaPath, JsonSerializer.Serialize(meta), cancellationToken);
+                if (useConditionalHeaders)
+                {
+                    var meta = new FeedCacheMeta(resp.Headers.ETag?.ToString(), resp.Content.Headers.LastModified);
+                    await File.WriteAllTextAsync(metaPath, JsonSerializer.Serialize(meta), cancellationToken);
+                }
+                else if (File.Exists(metaPath))
+                {
+                    // Never send a fallback mirror's ETag to the primary origin on the next sync.
+                    File.Delete(metaPath);
+                }
             }
             catch
             {
@@ -449,6 +600,7 @@ public sealed class RemoteBlocklistSyncManager(
         CancellationToken cancellationToken)
     {
         var domains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var communityDnsDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var highPriority = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var urlSubstrings = new List<string>();
         var keywords = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -516,10 +668,17 @@ public sealed class RemoteBlocklistSyncManager(
                         continue;
                     }
 
-                    domains.Add(normalizedDomain);
-                    if (feed.Id.Contains("high_priority", StringComparison.Ordinal))
+                    if (feed.EntryKind == RemoteFeedEntryKind.CommunityDnsDomain)
                     {
-                        highPriority.Add(normalizedDomain);
+                        communityDnsDomains.Add(normalizedDomain);
+                    }
+                    else
+                    {
+                        domains.Add(normalizedDomain);
+                        if (feed.Id.Contains("high_priority", StringComparison.Ordinal))
+                        {
+                            highPriority.Add(normalizedDomain);
+                        }
                     }
                 }
             }
@@ -528,6 +687,11 @@ public sealed class RemoteBlocklistSyncManager(
         var dohPath = Path.Combine(CacheDirectory, "doh_bypass_ips.txt");
         var dohIps = policy.SyncHageziDohBypassIps
             ? await ReadDohBypassIpsAsync(dohPath, cancellationToken)
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        var dohDomainsPath = Path.Combine(CacheDirectory, "doh_vpn_bypass_domains.txt");
+        var dohDomains = policy.SyncHageziDohBypassIps
+            ? await ReadDohBypassDomainsAsync(dohDomainsPath, cancellationToken)
             : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         return new RemoteSyncSnapshot(
@@ -541,7 +705,41 @@ public sealed class RemoteBlocklistSyncManager(
             dohIps,
             browserTokens,
             lastSyncedUtc,
-            Interlocked.Increment(ref _keywordsVersion));
+            Interlocked.Increment(ref _keywordsVersion),
+            dohDomains,
+            communityDnsDomains);
+    }
+
+    private async Task<HashSet<string>> ReadDohBypassDomainsAsync(string dohDomainsPath, CancellationToken cancellationToken)
+    {
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!File.Exists(dohDomainsPath))
+        {
+            return result;
+        }
+
+        try
+        {
+            foreach (var raw in await File.ReadAllLinesAsync(dohDomainsPath, cancellationToken))
+            {
+                if (result.Count >= MaxDohBypassDomainEntries)
+                {
+                    break;
+                }
+
+                var domain = ParseDomainLine(raw);
+                if (domain is not null)
+                {
+                    result.Add(domain);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "Could not parse cached doh_vpn_bypass_domains.txt.");
+        }
+
+        return result;
     }
 
     private async Task<HashSet<string>> ReadDohBypassIpsAsync(string dohPath, CancellationToken cancellationToken)
@@ -573,17 +771,21 @@ public sealed class RemoteBlocklistSyncManager(
 
     private static IEnumerable<RemoteBlocklistFeed> SelectEnabledFeeds(RemoteBlocklistsPolicy policy)
     {
-        foreach (var feed in RemoteBlocklistCatalog.AllFeeds)
+        foreach (var feed in RemoteBlocklistCatalog.AllFeedsWithCommunity)
         {
             var include = feed.Id switch
             {
-                "adult_domains" or "adult_high_priority_domains" or "adult_keywords" or "adult_url_substrings" => policy.SyncAdultFeeds,
-                "proxy_domains" or "proxy_high_priority_domains" or "proxy_keywords" or "proxy_url_substrings" => policy.SyncProxyFeeds,
-                "ai_nsfw_domains" or "ai_nsfw_high_priority_domains" or "ai_nsfw_keywords" or "ai_nsfw_url_substrings" => policy.SyncAiNsfwFeeds,
-                "anon_viewer_domains" or "anon_viewer_url_substrings" => policy.SyncAnonViewerFeeds,
-                "search_engines_high_priority_domains" => policy.SearchEngineFeedMode != RemoteSearchEngineFeedMode.Off,
-                "search_engines_domains" => policy.SearchEngineFeedMode == RemoteSearchEngineFeedMode.AllDomains,
-                "unmanaged_proxy_browsers" => policy.SyncUnmanagedProxyBrowsers,
+                "adult_domains" or "adult_high_priority_domains" or "adult_keywords" or "adult_url_substrings" => policy.Enabled && policy.SyncAdultFeeds,
+                "proxy_domains" or "proxy_high_priority_domains" or "proxy_keywords" or "proxy_url_substrings" => policy.Enabled && policy.SyncProxyFeeds,
+                "ai_nsfw_domains" or "ai_nsfw_high_priority_domains" or "ai_nsfw_keywords" or "ai_nsfw_url_substrings" => policy.Enabled && policy.SyncAiNsfwFeeds,
+                "anon_viewer_domains" or "anon_viewer_url_substrings" => policy.Enabled && policy.SyncAnonViewerFeeds,
+                "search_engines_high_priority_domains" => policy.Enabled && policy.SearchEngineFeedMode != RemoteSearchEngineFeedMode.Off,
+                "search_engines_domains" => policy.Enabled && policy.SearchEngineFeedMode == RemoteSearchEngineFeedMode.AllDomains,
+                "unmanaged_proxy_browsers" => policy.Enabled && policy.SyncUnmanagedProxyBrowsers,
+                "community_hagezi_multi_pro" => policy.SyncHageziMultiPro,
+                "community_hagezi_gambling" => policy.SyncHageziGambling,
+                "community_hagezi_threat_intel" => policy.SyncHageziThreatIntel,
+                "community_oisd_big" => policy.SyncOisdBig,
                 _ => false
             };
 
@@ -600,6 +802,7 @@ public sealed class RemoteBlocklistSyncManager(
         if (string.IsNullOrEmpty(trimmed) ||
             trimmed.StartsWith('#') ||
             trimmed.StartsWith('!') ||
+            trimmed.StartsWith("//", StringComparison.Ordinal) ||
             trimmed.StartsWith("@@", StringComparison.Ordinal))
         {
             return null;

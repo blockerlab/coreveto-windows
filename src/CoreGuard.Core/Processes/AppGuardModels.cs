@@ -390,6 +390,7 @@ public sealed record BootCircuitBreakerState
     public bool IsTripped { get; init; }
     public DateTimeOffset? TrippedAtUtc { get; init; }
     public string? TripReason { get; init; }
+    public DateTimeOffset? LastIntentionalRestartUtc { get; init; }
     public List<string> OffendingProcesses { get; init; } = [];
 
     public bool Equals(BootCircuitBreakerState? other)
@@ -401,6 +402,7 @@ public sealed record BootCircuitBreakerState
                LastServiceStartUtc == other.LastServiceStartUtc &&
                IsTripped == other.IsTripped &&
                TrippedAtUtc == other.TrippedAtUtc &&
+               LastIntentionalRestartUtc == other.LastIntentionalRestartUtc &&
                string.Equals(TripReason, other.TripReason, StringComparison.Ordinal) &&
                OffendingProcesses.SequenceEqual(other.OffendingProcesses, StringComparer.OrdinalIgnoreCase);
     }

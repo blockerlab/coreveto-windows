@@ -93,6 +93,7 @@ public sealed class WindowsProcessEnforcer(
     private readonly ConcurrentDictionary<int, long> _liveCreateTimeTicksByPid = new();
     private readonly ConcurrentDictionary<int, (long CreateTimeTicks, long ExitedFileTimeUtc, long ExitedTickMs)> _recentExitedCreateTimeByPid = new();
     private readonly ConcurrentDictionary<(int Pid, long CreateTimeTicks), CachedPidIdentity> _pidIdentityCache = new();
+    private readonly ConcurrentDictionary<(int Pid, long StartTicks, string ExePath), byte> _staticPreResumeChecked = new();
     private readonly ConcurrentDictionary<int, long> _ioErrorRetriedPids = new();
     private readonly ConcurrentDictionary<(int Pid, string GroupKey), long> _recentDryRunAuditTick = new();
     private readonly ConcurrentDictionary<string, byte> _autoLearnedRuleKeys = new(StringComparer.OrdinalIgnoreCase);
@@ -132,7 +133,8 @@ public sealed class WindowsProcessEnforcer(
         PolicyConfiguration config,
         DateTimeOffset localNow,
         IReadOnlySet<string>? remoteUnmanagedBrowserTokens,
-        bool isCircuitBreakerTrippedPersisted)
+        bool isCircuitBreakerTrippedPersisted,
+        IReadOnlyDictionary<string, string>? dynamicBlockedApps = null)
     {
         var events = new List<BlockedEventRecord>();
         var pendingNewApps = new List<PendingNewAppCandidate>();
@@ -177,6 +179,31 @@ public sealed class WindowsProcessEnforcer(
                     continue;
                 }
 
+                if (dynamicBlockedApps is { Count: > 0 })
+                {
+                    var procToken = PolicyConfiguration.CanonicalAppToken(proc.ProcessName);
+                    if (!string.IsNullOrEmpty(procToken) &&
+                        !PolicyConfiguration.IsProtectedFromBlocking(proc.ProcessName) &&
+                        dynamicBlockedApps.TryGetValue(procToken, out var blockSetReason))
+                    {
+                        try
+                        {
+                            proc.Kill(entireProcessTree: true);
+                            events.Add(new BlockedEventRecord(
+                                Guid.NewGuid(),
+                                localNow,
+                                BlockedEventKind.ProcessTerminated,
+                                proc.ProcessName,
+                                blockSetReason));
+                            continue;
+                        }
+                        catch (Exception ex)
+                        {
+                            logger.LogDebug(ex, "Could not terminate Block Set app {Proc} PID={Pid}.", proc.ProcessName, proc.Id);
+                        }
+                    }
+                }
+
                 EvaluateAndEnforceProcess(
                     proc,
                     config,
@@ -206,7 +233,8 @@ public sealed class WindowsProcessEnforcer(
         DateTimeOffset localNow,
         IReadOnlySet<string>? remoteUnmanagedBrowserTokens,
         bool isCircuitBreakerTrippedPersisted,
-        bool isRetryAttempt = false)
+        bool isRetryAttempt = false,
+        IReadOnlyDictionary<string, string>? dynamicBlockedApps = null)
     {
         var events = new List<BlockedEventRecord>();
         var pendingNewApps = new List<PendingNewAppCandidate>();
@@ -232,6 +260,24 @@ public sealed class WindowsProcessEnforcer(
         try
         {
             using var proc = Process.GetProcessById(pid);
+            if (dynamicBlockedApps is { Count: > 0 })
+            {
+                var procToken = PolicyConfiguration.CanonicalAppToken(proc.ProcessName);
+                if (!string.IsNullOrEmpty(procToken) &&
+                    !PolicyConfiguration.IsProtectedFromBlocking(proc.ProcessName) &&
+                    dynamicBlockedApps.TryGetValue(procToken, out var blockSetReason))
+                {
+                    proc.Kill(entireProcessTree: true);
+                    events.Add(new BlockedEventRecord(
+                        Guid.NewGuid(),
+                        localNow,
+                        BlockedEventKind.ProcessTerminated,
+                        proc.ProcessName,
+                        blockSetReason));
+                    return new ProcessEnforcementBatchResult(events, pendingNewApps, inboxEntries, ioErrorRetryPids, tripNotice, autoDiscoveredRules, strictAutoLearnRules);
+                }
+            }
+
             EvaluateAndEnforceProcess(
                 proc,
                 config,
@@ -1191,9 +1237,14 @@ public sealed class WindowsProcessEnforcer(
             }
 
             // Hybrid Pre-Resume Static DLL Sideload & Static Browser/WebView2 Gate (Decision Q2):
-            // Runs BEFORE NtResumeProcess while suspended, inspecting PE imports + exeDir hijack/drop-zone DLLs.
-            if (!isSystemWindowsBinary && (checkDllSideloads || webViewOrHeuristicActive))
+            // Runs once per (pid, startTicks, exePath) instead of re-enumerating up to 80 side-by-side DLLs every 1s.
+            var staticKey = (proc.Id, createTimeTicks, exePath.ToLowerInvariant());
+            if (!isSystemWindowsBinary && (checkDllSideloads || webViewOrHeuristicActive) && _staticPreResumeChecked.TryAdd(staticKey, 1))
             {
+                if (_staticPreResumeChecked.Count > 2048)
+                {
+                    _staticPreResumeChecked.Clear();
+                }
                 try
                 {
                     var staticArtifacts = artifactInspector.InspectStaticPreResumeArtifacts(

@@ -8,19 +8,19 @@ public sealed record PendingChange
     public required PolicyChangeSeverity Severity { get; init; }
     public required DateTimeOffset RequestedAt { get; init; }
     public required DateTimeOffset ReadyAt { get; init; }
-    public required DateTimeOffset ExpiresAt { get; init; }
+    public DateTimeOffset ExpiresAt { get; init; } = DateTimeOffset.MaxValue;
     public required string PayloadJson { get; init; }
     public TimeSpan TentativeForwardShift { get; init; } = TimeSpan.Zero;
     public bool AutoApplyWhenReady { get; init; }
 
-    public bool IsReady(DateTimeOffset now) => now >= ReadyAt && now <= ExpiresAt;
-    public bool IsExpired(DateTimeOffset now) => now > ExpiresAt;
+    public bool IsReady(DateTimeOffset now) => now >= ReadyAt;
+    public bool IsExpired(DateTimeOffset now) => false;
 
     public PendingChange ShiftBy(TimeSpan skew) => this with
     {
         RequestedAt = SafeShift(RequestedAt, skew),
         ReadyAt = SafeShift(ReadyAt, skew),
-        ExpiresAt = SafeShift(ExpiresAt, skew)
+        ExpiresAt = ExpiresAt == DateTimeOffset.MaxValue ? DateTimeOffset.MaxValue : SafeShift(ExpiresAt, skew)
     };
 
     public PendingChange ShiftTentatively(TimeSpan forwardSkew)
@@ -34,7 +34,7 @@ public sealed record PendingChange
         {
             RequestedAt = SafeShift(RequestedAt, forwardSkew),
             ReadyAt = SafeShift(ReadyAt, forwardSkew),
-            ExpiresAt = SafeShift(ExpiresAt, forwardSkew),
+            ExpiresAt = ExpiresAt == DateTimeOffset.MaxValue ? DateTimeOffset.MaxValue : SafeShift(ExpiresAt, forwardSkew),
             TentativeForwardShift = TentativeForwardShift + forwardSkew
         };
     }
@@ -51,7 +51,7 @@ public sealed record PendingChange
         {
             RequestedAt = SafeShift(RequestedAt, back),
             ReadyAt = SafeShift(ReadyAt, back),
-            ExpiresAt = SafeShift(ExpiresAt, back),
+            ExpiresAt = ExpiresAt == DateTimeOffset.MaxValue ? DateTimeOffset.MaxValue : SafeShift(ExpiresAt, back),
             TentativeForwardShift = TimeSpan.Zero
         };
     }

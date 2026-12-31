@@ -263,6 +263,9 @@ public sealed record WebFilterPolicy
     public HashSet<string> AllowedWebPatterns { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public HashSet<string> BlockedKeywords { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public HashSet<string> IgnoredKeywords { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public bool ContextBrainEnabled { get; init; } = true;
+    public HashSet<string> BrainStrictTopics { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> BrainAllowedContextNotes { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public bool AllowlistExemptsKeywords { get; init; } = true;
     public bool AutoTrustSafeWindowsApps { get; init; } = true;
     public bool ScanTypedTextFields { get; init; } = true;
@@ -542,6 +545,9 @@ public sealed record WebFilterPolicy
                AllowedWebPatterns.SetEquals(other.AllowedWebPatterns) &&
                BlockedKeywords.SetEquals(other.BlockedKeywords) &&
                IgnoredKeywords.SetEquals(other.IgnoredKeywords) &&
+               ContextBrainEnabled == other.ContextBrainEnabled &&
+               BrainStrictTopics.SetEquals(other.BrainStrictTopics) &&
+               BrainAllowedContextNotes.SetEquals(other.BrainAllowedContextNotes) &&
                AllowlistExemptsKeywords == other.AllowlistExemptsKeywords &&
                AutoTrustSafeWindowsApps == other.AutoTrustSafeWindowsApps &&
                ScanTypedTextFields == other.ScanTypedTextFields &&
@@ -556,7 +562,7 @@ public sealed record WebFilterPolicy
     }
 
     public override int GetHashCode() => HashCode.Combine(
-        SafeSearchEnforced, HostsProtectionEnabled, KeywordScope, SearchEngineMode, AllowlistExemptsKeywords, AutoTrustSafeWindowsApps, ScanTypedTextFields);
+        SafeSearchEnforced, HostsProtectionEnabled, KeywordScope, SearchEngineMode, AllowlistExemptsKeywords, AutoTrustSafeWindowsApps, ScanTypedTextFields, ContextBrainEnabled);
 }
 
 public sealed record RemoteBlocklistsPolicy
@@ -572,10 +578,24 @@ public sealed record RemoteBlocklistsPolicy
     public RemoteSearchEngineFeedMode SearchEngineFeedMode { get; init; } = RemoteSearchEngineFeedMode.HighPriorityOnly;
     public bool SyncUnmanagedProxyBrowsers { get; init; } = true;
     public bool SyncHageziDohBypassIps { get; init; } = true;
+    public bool SyncHageziMultiPro { get; init; }
+    public bool SyncHageziGambling { get; init; }
+    public bool SyncHageziThreatIntel { get; init; }
+    public bool SyncOisdBig { get; init; }
+
+    public bool HasActiveCommunityDnsFeeds =>
+        SyncHageziMultiPro || SyncHageziGambling || SyncHageziThreatIntel || SyncOisdBig;
 
     public bool HasActiveRestrictions =>
-        Enabled && (SyncAdultFeeds || SyncProxyFeeds || SyncAiNsfwFeeds || SyncAnonViewerFeeds ||
-                    SearchEngineFeedMode != RemoteSearchEngineFeedMode.Off || SyncUnmanagedProxyBrowsers);
+        HasActiveCommunityDnsFeeds ||
+        (Enabled && (SyncAdultFeeds || SyncProxyFeeds || SyncAiNsfwFeeds || SyncAnonViewerFeeds ||
+                     SearchEngineFeedMode != RemoteSearchEngineFeedMode.Off || SyncUnmanagedProxyBrowsers));
+
+    public RemoteBlocklistsPolicy Normalized() => this with
+    {
+        BaseUrl = string.IsNullOrWhiteSpace(BaseUrl) ? CoreGuardConstants.DefaultRemoteListsBaseUrl : BaseUrl.Trim().TrimEnd('/'),
+        AutoSyncIntervalHours = Math.Clamp(AutoSyncIntervalHours, 1, 168)
+    };
 }
 
 public sealed record BrowserHardeningPolicy
@@ -621,6 +641,12 @@ public sealed record BrowserHardeningPolicy
     public bool BlockUnapprovedExtensions { get; init; }
     public bool ProtectForcedExtensionSettingsOnDisk { get; init; }
     public bool LockBrowserProxyDirect { get; init; }
+    public HashSet<DistractionRemovalPreset> DistractionRemovalPresets { get; init; } = [];
+    public List<BrowserMediaRule> MediaRules { get; init; } = [];
+    public BrowserBlockPageStyle BlockPageStyle { get; init; } = BrowserBlockPageStyle.Standard;
+    public string? CompanionExtensionId { get; init; }
+    public Dictionary<string, DateTimeOffset> ForcedExtensionAddedAtUtc { get; init; } =
+        new(StringComparer.OrdinalIgnoreCase);
 
     public bool HasActiveRestrictions =>
         ManagedBrowsersEnabled || DisableIncognito || DisableHistoryDeletion ||
@@ -629,6 +655,8 @@ public sealed record BrowserHardeningPolicy
         AutoDetectHeuristicBrowsers || BlockEmbeddedWebViewApps || BlockInternalBrowserEscapeRoutes ||
         BlockInstallerDownloads || YouTubeMode != YouTubeRestrictionMode.Unrestricted ||
         LockSafeSearchUrlParameters || BlockUnapprovedExtensions || LockBrowserProxyDirect ||
+        DistractionRemovalPresets.Count > 0 ||
+        MediaRules.Any(r => r.Action.IsBlocking()) ||
         AllowedManagedBrowsers.Count < 4;
 
     public bool Equals(BrowserHardeningPolicy? other)
@@ -655,7 +683,11 @@ public sealed record BrowserHardeningPolicy
                AllowedManagedBrowsers.SetEquals(other.AllowedManagedBrowsers) &&
                BlockUnapprovedExtensions == other.BlockUnapprovedExtensions &&
                ProtectForcedExtensionSettingsOnDisk == other.ProtectForcedExtensionSettingsOnDisk &&
-               LockBrowserProxyDirect == other.LockBrowserProxyDirect;
+               LockBrowserProxyDirect == other.LockBrowserProxyDirect &&
+               DistractionRemovalPresets.SetEquals(other.DistractionRemovalPresets) &&
+               MediaRules.SequenceEqual(other.MediaRules) &&
+               BlockPageStyle == other.BlockPageStyle &&
+               string.Equals(CompanionExtensionId, other.CompanionExtensionId, StringComparison.OrdinalIgnoreCase);
     }
 
     public override int GetHashCode() => HashCode.Combine(
@@ -690,6 +722,9 @@ public sealed record AppBlockerPolicy
     public DailyAllowanceConfig DailyAllowance { get; init; } = new();
     public TemporaryAllowanceLease ActiveAllowanceLease { get; init; } = new();
     public SmartQuarantineScope SmartQuarantineScope { get; init; } = SmartQuarantineScope.AllNewApps;
+    public List<IndependentBlockSet> IndependentBlockSets { get; init; } = [];
+    public DateTimeOffset? FrozenScreenLockedUntilUtc { get; init; }
+    public DateTimeOffset? FrozenScreenScheduleOverrideUntilUtc { get; init; }
 
     /// <summary>
     /// Unified v1.2.0 App Protection Mode (Off / SmartProtection / StrictLockdown).
@@ -776,7 +811,8 @@ public sealed record AppBlockerPolicy
     public bool HasActiveRestrictions =>
         FocusModeEnabled || AlwaysBlockedAppIdentifiers.Count > 0 || BlockedAppIdentifiers.Count > 0 ||
         LockedUntil is not null || DailySchedule.Enabled || EffectiveNewAppGuardEnforcementMode != GuardEnforcementMode.Off ||
-        EffectiveUnsignedGuardMode != GuardEnforcementMode.Off || EffectiveProtectionMode != AppProtectionMode.Off;
+        EffectiveUnsignedGuardMode != GuardEnforcementMode.Off || EffectiveProtectionMode != AppProtectionMode.Off ||
+        IndependentBlockSets.Any(bs => bs.Enabled) || FrozenScreenLockedUntilUtc is not null;
 
     public bool Equals(AppBlockerPolicy? other)
     {
@@ -806,7 +842,10 @@ public sealed record AppBlockerPolicy
                PendingNewAppApprovals.SequenceEqual(other.PendingNewAppApprovals) &&
                BlockedAndQuarantinedApps.SequenceEqual(other.BlockedAndQuarantinedApps) &&
                Equals(DailyAllowance, other.DailyAllowance) &&
-               Equals(ActiveAllowanceLease, other.ActiveAllowanceLease);
+               Equals(ActiveAllowanceLease, other.ActiveAllowanceLease) &&
+               IndependentBlockSets.SequenceEqual(other.IndependentBlockSets) &&
+               FrozenScreenLockedUntilUtc == other.FrozenScreenLockedUntilUtc &&
+               FrozenScreenScheduleOverrideUntilUtc == other.FrozenScreenScheduleOverrideUntilUtc;
     }
 
     public override int GetHashCode() => HashCode.Combine(

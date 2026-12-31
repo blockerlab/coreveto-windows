@@ -219,15 +219,7 @@ public sealed partial class InboxAppDisplayItem : ObservableObject
         }
     }
 
-    public string SignatureAndMotwPill => SignatureAndOriginPill;
 
-    public string BadgeColorHex => IsTampered
-        ? "#E74C3C"
-        : (IsOfflineSandboxed
-            ? "#2DD4BF"
-            : (WasDryRunAudit
-                ? "#4F8CFF"
-                : (!IsReversibleViaAllow ? "#F5A623" : "#F5A623")));
 
     [ObservableProperty]
     private string _countdownText = string.Empty;
@@ -404,7 +396,6 @@ public sealed class AppTrustRuleDisplayItem
             return string.Join(" · ", parts);
         }
     }
-    public string ApprovedAtLocal => Rule.ApprovedAtUtc.ToLocalTime().ToString("g", CultureInfo.CurrentCulture);
 
     public AppTrustRuleDisplayItem(AppTrustRule rule)
     {
@@ -605,7 +596,6 @@ public sealed partial class MainViewModel : ObservableObject
     public ObservableCollection<PendingChangeDisplayItem> PendingWebFilterChanges { get; } = [];
 
     public IReadOnlyList<DnsProvider> DnsPresets => DnsProvider.BuiltInPresets;
-    public IReadOnlyList<FirewallMode> FirewallModes { get; } = Enum.GetValues<FirewallMode>();
     public IReadOnlyList<DnsOverrideKind> DnsOverrideKinds { get; } = Enum.GetValues<DnsOverrideKind>();
     public IReadOnlyList<CliSelfProtectionLevel> CliSelfProtectionLevels { get; } = Enum.GetValues<CliSelfProtectionLevel>();
     public IReadOnlyList<string> AuditEventFilterOptions { get; } =
@@ -616,11 +606,6 @@ public sealed partial class MainViewModel : ObservableObject
         "TamperAttempt",
         "DnsBlocked"
     ];
-    public IReadOnlyList<YouTubeRestrictionMode> YouTubeModes { get; } = Enum.GetValues<YouTubeRestrictionMode>();
-    public IReadOnlyList<NewAppGuardMode> NewAppGuardModes { get; } = Enum.GetValues<NewAppGuardMode>();
-    public IReadOnlyList<GuardEnforcementMode> GuardEnforcementModes { get; } = Enum.GetValues<GuardEnforcementMode>();
-    public IReadOnlyList<UnsignedEnforcementScope> UnsignedEnforcementScopes { get; } = Enum.GetValues<UnsignedEnforcementScope>();
-    public IReadOnlyList<AuditLearningWindowPreset> LearningWindowPresets { get; } = Enum.GetValues<AuditLearningWindowPreset>();
     public IReadOnlyList<int> AdminWindowDurationOptions { get; } = [5, 15, 30, 60];
     public IReadOnlyList<CommandPromptLockMode> CommandPromptLockModes { get; } = Enum.GetValues<CommandPromptLockMode>();
     public IReadOnlyList<AppLockerEnforcementMode> AppLockerModes { get; } = Enum.GetValues<AppLockerEnforcementMode>();
@@ -933,7 +918,6 @@ public sealed partial class MainViewModel : ObservableObject
 
     // Cooldown & Anti-Tampering (Tab 1)
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(StandardDelayPreviewText))]
     [NotifyPropertyChangedFor(nameof(CriticalDelayPreviewText))]
     private string _standardDelayMinutesText = "15";
 
@@ -941,10 +925,6 @@ public sealed partial class MainViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(CriticalDelayPreviewText))]
     private string _criticalDelayMinutesText = "15";
 
-    public string StandardDelayPreviewText =>
-        double.TryParse(StandardDelayMinutesText, NumberStyles.Float, CultureInfo.InvariantCulture, out var mins) && mins is >= 0 and <= 2880
-            ? $"= {FormatMinutesPreview(mins)}"
-            : "Enter 0–2880 minutes (up to 48 hours)";
 
     public string CriticalDelayPreviewText
     {
@@ -1253,17 +1233,8 @@ public sealed partial class MainViewModel : ObservableObject
     private string _dnsProbeResultText = "Click 'Test Selected DNS Provider' to verify ISP reachability before locking DNS.";
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(FirewallModeDescription))]
     private FirewallMode _selectedFirewallMode = FirewallMode.Standard;
 
-    public string FirewallModeDescription => SelectedFirewallMode switch
-    {
-        FirewallMode.Standard => "Recommended: Filters all website & app DNS lookups through CoreVeto while allowing normal internet access.",
-        FirewallMode.StrictAntiBypass => "Strict: Blocks third-party DNS, encrypted DoT, QUIC/HTTP3, and bypass tunnels so apps cannot sneak around DNS filtering.",
-        FirewallMode.AllowlistOnly => "Advanced: Blocks ALL internet traffic except domains in your Allowed Domains list and your local network.",
-        FirewallMode.InternetBlackout => "Caution: Immediately cuts all non-LAN internet access at the Windows system firewall.",
-        _ => string.Empty
-    };
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsBrowserDohFallbackEditable))]
@@ -1443,7 +1414,6 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty]
     private bool _hasRecentAuditEntries;
 
-    public IReadOnlyList<int> ReflectionSecondsOptions { get; } = [0, 30, 60];
 
     [ObservableProperty]
     private TamperProtectionTier? _effectiveTamperProtectionTier = TamperProtectionTier.Off;
@@ -1523,6 +1493,15 @@ public sealed partial class MainViewModel : ObservableObject
 
     [ObservableProperty]
     private string _ignoredKeywordsInput = string.Empty;
+
+    [ObservableProperty]
+    private bool _contextBrainEnabled = true;
+
+    [ObservableProperty]
+    private string _brainStrictTopicsInput = string.Empty;
+
+    [ObservableProperty]
+    private string _brainAllowedContextNotesInput = string.Empty;
 
     [ObservableProperty]
     private bool _safeSearchEnforced;
@@ -1638,7 +1617,6 @@ public sealed partial class MainViewModel : ObservableObject
     private string? _pendingInboxHighlightTarget;
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(NewAppGuardDescription))]
     private NewAppGuardMode _selectedNewAppGuard = NewAppGuardMode.Off;
 
     partial void OnSelectedNewAppGuardChanged(NewAppGuardMode value)
@@ -1666,13 +1644,6 @@ public sealed partial class MainViewModel : ObservableObject
         }
     }
 
-    public string NewAppGuardDescription => SelectedNewAppGuard switch
-    {
-        NewAppGuardMode.Off => "Recommended for beginners: Newly installed programs run normally unless explicitly blocked.",
-        NewAppGuardMode.DelayBeforeLaunch => "Recommended strict guard (Quarantine & Approve): Blocks unknown new apps immediately and places them in the Quarantined queue below until you approve or cooldown expires.",
-        NewAppGuardMode.LockCompletely => "Strictest: Permanently blocks any unknown newly installed app until its signer, hash, or path is added to Approved Apps.",
-        _ => string.Empty
-    };
 
     [ObservableProperty]
     private string _appPickerSearchText = string.Empty;
@@ -1704,18 +1675,8 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(AppIdentityModeDescription))]
     private AppIdentityRuleMode _selectedAppIdentityMode = AppIdentityRuleMode.AutoSmartIdentity;
 
-    public string AppIdentityModeDescription => SelectedAppIdentityMode switch
-    {
-        AppIdentityRuleMode.AutoSmartIdentity => "Recommended: Checks Publisher signature, SHA-256 hash, install path, and original PE metadata together so renames and bypass copies stay locked while updates match smoothly.",
-        AppIdentityRuleMode.PublisherSignature => "Matches the Authenticode publisher certificate (survives app version updates and executable renames).",
-        AppIdentityRuleMode.ExactSha256Hash => "Pins the exact binary SHA-256 hash (survives renames and moves, requires updating if the app updates).",
-        AppIdentityRuleMode.InstallFolderPath => "Matches any executable launched inside that program's install folder.",
-        AppIdentityRuleMode.AppNameAndMetadata => "Matches original PE Product/Filename metadata and process name.",
-        _ => string.Empty
-    };
 
     partial void OnSelectedAppIdentityModeChanged(AppIdentityRuleMode value)
     {
@@ -1739,7 +1700,6 @@ public sealed partial class MainViewModel : ObservableObject
     private bool _blockUnsignedOrTamperedApps;
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(UnsignedGuardModeDescription))]
     private GuardEnforcementMode _selectedUnsignedGuardMode = GuardEnforcementMode.Off;
 
     partial void OnSelectedUnsignedGuardModeChanged(GuardEnforcementMode value)
@@ -1750,26 +1710,10 @@ public sealed partial class MainViewModel : ObservableObject
         }
     }
 
-    public string UnsignedGuardModeDescription => SelectedUnsignedGuardMode switch
-    {
-        GuardEnforcementMode.Off => "Off: Unsigned executables are not blocked. Tampered signatures are only checked when an app guard is active.",
-        GuardEnforcementMode.AuditLearning => "Recommended first step (Learning Mode): Logs unsigned apps that would be blocked into the Inbox below with ZERO kills so you can review and allow safe tools before enforcing.",
-        GuardEnforcementMode.Enforce => "Enforce: Blocks unsigned executables within the selected risk scope below, and ALWAYS blocks tampered/revoked signatures everywhere.",
-        _ => string.Empty
-    };
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(UnsignedScopeDescription))]
-    [NotifyPropertyChangedFor(nameof(IsLegacyAllPathsScopeWarningVisible))]
     private UnsignedEnforcementScope _selectedUnsignedScope = UnsignedEnforcementScope.HighRiskAndMotwOnly;
 
-    public string UnsignedScopeDescription => SelectedUnsignedScope switch
-    {
-        UnsignedEnforcementScope.HighRiskAndMotwOnly => "Recommended (Tier 1): Enforces on internet downloads, Downloads, Desktop, Temp, %PUBLIC%, USB drives, and network shares. Fixed OS-volume Program Files, WindowsApps & DriverStore stay exempt from Unsigned (Tampered is always blocked everywhere).",
-        UnsignedEnforcementScope.HighRiskMotwAndUserAppData => "Tier 2: Covers Tier 1 plus unsigned binaries inside user-writable %LOCALAPPDATA%, %APPDATA%, and user profile directories. Fixed OS-volume Program Files stays exempt.",
-        UnsignedEnforcementScope.AllNonSystemPaths => "Legacy Strict (Tier 3): Blocks unsigned executables in ALL non-system folders (including unsigned indie/developer tools in Program Files) unless explicitly trusted.",
-        _ => string.Empty
-    };
 
     // =========================================================================
     // v1.2.0 Unified 3-Mode App Protection, Install New App Window,
@@ -1862,10 +1806,8 @@ public sealed partial class MainViewModel : ObservableObject
 
     public ObservableCollection<DeveloperWorkspaceEntry> DeveloperWorkspaces { get; } = [];
 
-    public bool IsLegacyAllPathsScopeWarningVisible => SelectedUnsignedScope == UnsignedEnforcementScope.AllNonSystemPaths;
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(NewAppEnforcementModeDescription))]
     private GuardEnforcementMode _selectedNewAppEnforcementMode = GuardEnforcementMode.Off;
 
     partial void OnSelectedNewAppEnforcementModeChanged(GuardEnforcementMode value)
@@ -1893,13 +1835,6 @@ public sealed partial class MainViewModel : ObservableObject
         }
     }
 
-    public string NewAppEnforcementModeDescription => SelectedNewAppEnforcementMode switch
-    {
-        GuardEnforcementMode.Off => "Off: Smart Quarantine is disabled.",
-        GuardEnforcementMode.AuditLearning => "Recommended first step (Learning Mode): Discovers unapproved apps in the Inbox below with ZERO kills while you review your SYSTEM Machine Baseline.",
-        GuardEnforcementMode.Enforce => "Enforce: Blocks unknown apps outside your trusted baseline and routes them to the unified Inbox.",
-        _ => string.Empty
-    };
 
     [ObservableProperty]
     private AuditLearningWindowPreset _selectedLearningWindowPreset = AuditLearningWindowPreset.Hours24;
@@ -2197,6 +2132,7 @@ public sealed partial class MainViewModel : ObservableObject
                 : "1s Polling Fallback";
             IsBootGraceWindowActive = status.BootGraceWindowActive;
             IsBootCircuitBreakerTripped = status.BootCircuitBreakerTripped;
+            ApplyParityStatusSnapshot(status);
             if (status.BootCircuitBreakerTripped)
             {
                 BootCircuitBreakerBannerDetail =
@@ -3945,6 +3881,9 @@ public sealed partial class MainViewModel : ObservableObject
                 AllowedWebPatterns = SplitTokens(AllowedWebPatternsInput),
                 BlockedKeywords = SplitTokens(BlockedKeywordsInput),
                 IgnoredKeywords = SplitTokens(IgnoredKeywordsInput),
+                ContextBrainEnabled = ContextBrainEnabled,
+                BrainStrictTopics = SplitTokens(BrainStrictTopicsInput),
+                BrainAllowedContextNotes = SplitTokens(BrainAllowedContextNotesInput),
                 SafeSearchEnforced = SafeSearchEnforced,
                 HostsProtectionEnabled = HostsProtectionEnabled,
                 AutoTrustSafeWindowsApps = AutoTrustSafeWindowsApps,
@@ -4234,7 +4173,15 @@ public sealed partial class MainViewModel : ObservableObject
             LockSafeSearchUrlParameters = LockSafeSearchUrlParameters,
             YouTubeMode = _localPolicy.Configuration.BrowserHardening.YouTubeMode,
             AllowedManagedBrowsers = allowed,
-            ForcedExtensions = forced
+            ForcedExtensions = forced,
+            DistractionRemovalPresets = DistractionPresetItems
+                .Where(p => p.IsEnabled)
+                .Select(p => p.Preset)
+                .ToHashSet(),
+            MediaRules = BrowserMediaRules.Select(r => r.Normalized()).ToList(),
+            BlockPageStyle = SelectedBlockPageStyle,
+            CompanionExtensionId = _localPolicy.Configuration.BrowserHardening.CompanionExtensionId,
+            ForcedExtensionAddedAtUtc = _localPolicy.Configuration.BrowserHardening.ForcedExtensionAddedAtUtc
         };
         return SendMutationAsync(IpcCommandType.SetBrowserHardening, next, cancellationToken);
     }
@@ -4780,7 +4727,8 @@ public sealed partial class MainViewModel : ObservableObject
             EndHour = eh,
             EndMinute = em,
             EnforcesInternetBlackout = ScheduleInternetBlackout,
-            EnforcesFocusAppsAndWeb = ScheduleFocusAppsAndWeb
+            EnforcesFocusAppsAndWeb = ScheduleFocusAppsAndWeb,
+            EnforcesScreenLock = ScheduleScreenLock
         };
         return SendMutationAsync(IpcCommandType.SetDailySchedule, next, cancellationToken);
     }
@@ -6104,6 +6052,7 @@ public sealed partial class MainViewModel : ObservableObject
         ShowDashboardUpdateBanner = IsUpdateAvailable || IsUpdateBusy;
         SyncCollection(RecentBlockedEvents, snapshot.Stats.RecentBlockedEvents.AsEnumerable().Reverse().ToList(), e => e.Id);
         RefreshAuditFilters();
+        HydrateParitySections(snapshot, overwriteUserEdits);
         ConfirmSelectedPendingCommand.NotifyCanExecuteChanged();
         ApprovePendingNewAppCommand.NotifyCanExecuteChanged();
 
@@ -6256,6 +6205,9 @@ public sealed partial class MainViewModel : ObservableObject
             AllowedWebPatternsInput = string.Join(", ", wf.AllowedWebPatterns.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
             BlockedKeywordsInput = string.Join(", ", wf.BlockedKeywords.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
             IgnoredKeywordsInput = string.Join(", ", wf.IgnoredKeywords.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+            ContextBrainEnabled = wf.ContextBrainEnabled;
+            BrainStrictTopicsInput = string.Join(", ", wf.BrainStrictTopics.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+            BrainAllowedContextNotesInput = string.Join(", ", wf.BrainAllowedContextNotes.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
             SafeSearchEnforced = wf.SafeSearchEnforced;
             HostsProtectionEnabled = wf.HostsProtectionEnabled;
             AutoTrustSafeWindowsApps = wf.AutoTrustSafeWindowsApps;
@@ -6331,6 +6283,7 @@ public sealed partial class MainViewModel : ObservableObject
             ScheduleEndMinuteText = ab.DailySchedule.EndMinute.ToString(CultureInfo.InvariantCulture);
             ScheduleInternetBlackout = ab.DailySchedule.EnforcesInternetBlackout;
             ScheduleFocusAppsAndWeb = ab.DailySchedule.EnforcesFocusAppsAndWeb;
+            ScheduleScreenLock = ab.DailySchedule.EnforcesScreenLock;
         }
 
         if (ShouldHydrateSection("DailyAllowance"))
@@ -6387,9 +6340,11 @@ public sealed partial class MainViewModel : ObservableObject
         nameof(SelectedFirewallMode) or nameof(AutoBindInterfaceDns) or nameof(EnforceSafeSearchAtDns) or
         nameof(BlockQuicAndDohBypassIps) or nameof(AllowQuicCompatibilityOptOut) or nameof(BlockVpnTunnelPorts) or nameof(DisableSmhnr) or
         nameof(CaptivePortalBypassAllowed) or nameof(RemoteListsEnabled) or nameof(DnsAllowedDomainsInput) => "Dns",
-        nameof(SafeSearchEnforced) or nameof(HostsProtectionEnabled) or nameof(AutoTrustSafeWindowsApps) or nameof(ScanTypedTextFields) or
+        nameof(SyncHageziMultiPro) or nameof(SyncHageziGambling) or nameof(SyncHageziThreatIntel) or nameof(SyncOisdBig) => "CommunityDns",
+        nameof(SafeSearchEnforced) or nameof(HostsProtectionEnabled) or nameof(AutoTrustSafeWindowsApps) or nameof(ScanTypedTextFields) or nameof(ContextBrainEnabled) or
         nameof(SelectedSearchEngineMode) or nameof(SelectedKeywordScope) or nameof(BlockedDomainsInput) or
         nameof(AllowedWebPatternsInput) or nameof(BlockedKeywordsInput) or nameof(IgnoredKeywordsInput) or
+        nameof(BrainStrictTopicsInput) or nameof(BrainAllowedContextNotesInput) or
         nameof(TrustedScannerAppsInput) => "WebFilter",
         nameof(ManagedBrowsersEnabled) or nameof(DisableIncognito) or nameof(DisableHistoryDeletion) or
         nameof(DisableGuestAndProfileCreation) or nameof(DisableDeveloperTools) or nameof(BlockInternalEscapeRoutes) or
@@ -6398,7 +6353,7 @@ public sealed partial class MainViewModel : ObservableObject
         nameof(BlockInstallerDownloads) or nameof(LockSafeSearchUrlParameters) or nameof(ForceBrowserDoH) or
         nameof(TextOnlyNoImagesMode) or nameof(ForcedExtensionsInput) or
         nameof(AllowChromeBrowser) or nameof(AllowEdgeBrowser) or nameof(AllowBraveBrowser) or
-        nameof(AllowFirefoxBrowser) => "BrowserHardening",
+        nameof(AllowFirefoxBrowser) or nameof(SelectedBlockPageStyle) => "BrowserHardening",
         nameof(SelectedYouTubeMode) => "YouTubeMode",
         nameof(SelectedBlockNotificationMode) => "BlockNotifications",
         nameof(FocusModeEnabled) or nameof(BlockUnsignedOrTamperedApps) or nameof(SelectedNewAppGuard) or
@@ -6407,7 +6362,7 @@ public sealed partial class MainViewModel : ObservableObject
         nameof(AlwaysBlockedAppsInput) or nameof(FocusBlockedAppsInput) or nameof(ApprovedAppsInput) => "AppBlocker",
         nameof(ScheduleEnabled) or nameof(ScheduleStartHourText) or nameof(ScheduleStartMinuteText) or
         nameof(ScheduleEndHourText) or nameof(ScheduleEndMinuteText) or nameof(ScheduleInternetBlackout) or
-        nameof(ScheduleFocusAppsAndWeb) => "DailySchedule",
+        nameof(ScheduleFocusAppsAndWeb) or nameof(ScheduleScreenLock) => "DailySchedule",
         nameof(DailyAllowanceEnabled) or nameof(DailyAllowanceBudgetMinutesText) or nameof(DailyAllowanceEligibleAppsInput) => "DailyAllowance",
         _ => null
     };
@@ -6460,6 +6415,7 @@ public sealed partial class MainViewModel : ObservableObject
                     "AppLocker" => await ApplyAppLockerOptionsCoreAsync(cancellationToken),
                     "Shields" => await ApplyShieldsCoreCoreAsync(cancellationToken),
                     "Dns" => await ApplyDnsAndFirewallCoreAsync(cancellationToken),
+                    "CommunityDns" => await SaveCommunityDnsFeedsCoreAsync(cancellationToken),
                     "WebFilter" => await ApplyWebFilterCoreAsync(cancellationToken),
                     "BrowserHardening" => await ApplyBrowserHardeningCoreAsync(cancellationToken),
                     "YouTubeMode" => await ApplyYouTubeModeCoreAsync(cancellationToken),

@@ -84,7 +84,7 @@ public sealed class WitnessNotifier(ILogger<WitnessNotifier> logger) : IDisposab
         var isNtfy = uri.Host.Contains("ntfy", StringComparison.OrdinalIgnoreCase);
 
         using var req = new HttpRequestMessage(HttpMethod.Post, uri);
-        req.Headers.UserAgent.ParseAdd("CoreVeto-Windows-Witness/1.8.0");
+        req.Headers.UserAgent.ParseAdd("CoreVeto-Windows-Witness/1.9.0");
 
         if (isNtfy)
         {

@@ -24,7 +24,9 @@ public sealed class SessionAgentWatchdog(
 {
     private const uint NoActiveSession = 0xFFFFFFFF;
     private static readonly TimeSpan RestartThrottle = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan FrozenScreenCrashLoopWindow = TimeSpan.FromSeconds(120);
     private readonly ConcurrentDictionary<uint, DateTimeOffset> _lastLaunchAttemptBySession = new();
+    private readonly List<DateTimeOffset> _recentFrozenScreenLaunchesUtc = [];
     private readonly object _launchGate = new();
 
     private enum WtsConnectStateClass
@@ -95,6 +97,31 @@ public sealed class SessionAgentWatchdog(
                         nowUtc - lastAttempt < RestartThrottle)
                     {
                         continue;
+                    }
+
+                    if (stateStore.LastKnownFrozenScreenActive && !stateStore.FrozenScreenCrashLoopPausedForBoot)
+                    {
+                        _recentFrozenScreenLaunchesUtc.RemoveAll(t => nowUtc - t > FrozenScreenCrashLoopWindow);
+                        _recentFrozenScreenLaunchesUtc.Add(nowUtc);
+                        if (_recentFrozenScreenLaunchesUtc.Count >= 3)
+                        {
+                            stateStore.FrozenScreenCrashLoopPausedForBoot = true;
+                            stateStore.LastKnownFrozenScreenActive = false;
+                            logger.LogError("Frozen Screen paused for this boot after 3 agent restarts within 120 seconds.");
+                            _ = stateStore.MutateAsync(engine =>
+                            {
+                                engine.AuditLog.Add(new CoreGuard.Core.Models.AuditEntry(
+                                    Guid.NewGuid(),
+                                    nowUtc,
+                                    CoreGuard.Core.Models.AuditActionKind.TamperDefended,
+                                    "Frozen Screen paused for this boot after repeated agent restarts."));
+                                if (engine.AuditLog.Count > CoreGuard.Core.Engine.PolicyEngine.MaxAuditEntries)
+                                {
+                                    engine.AuditLog.RemoveRange(0, engine.AuditLog.Count - CoreGuard.Core.Engine.PolicyEngine.MaxAuditEntries);
+                                }
+                                return true;
+                            }, CancellationToken.None);
+                        }
                     }
 
                     _lastLaunchAttemptBySession[sessionId] = nowUtc;

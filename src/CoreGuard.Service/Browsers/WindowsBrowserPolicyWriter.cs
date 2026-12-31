@@ -70,11 +70,16 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
 
         ApplyDnsClientHardening(config.Dns, lockRegistryAcls);
 
-        var commitmentNote = config.Accountability?.Normalized().CommitmentNote ?? string.Empty;
-        ApplyChromiumPolicy(ChromePolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Chrome), lockRegistryAcls, commitmentNote, BrowserExtensionParser.CoreVetoChromeExtensionId);
-        ApplyChromiumPolicy(ChromiumPolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Chrome), lockRegistryAcls, commitmentNote, BrowserExtensionParser.CoreVetoChromeExtensionId);
-        ApplyChromiumPolicy(EdgePolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Edge), lockRegistryAcls, commitmentNote, BrowserExtensionParser.CoreVetoEdgeExtensionId);
-        ApplyChromiumPolicy(BravePolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Brave), lockRegistryAcls, commitmentNote, BrowserExtensionParser.CoreVetoChromeExtensionId);
+        var provisionCompanion = BrowserPolicyPayloadBuilder.ShouldProvisionBuiltInCoreVetoPolicy(config);
+        var companionPayload = provisionCompanion
+            ? BrowserPolicyPayloadBuilder.BuildCompanionManagedPolicyPayload(config, DateTimeOffset.UtcNow)
+            : null;
+        var customCompanionId = config.BrowserHardening.CompanionExtensionId?.Trim();
+
+        ApplyChromiumPolicy(ChromePolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Chrome), lockRegistryAcls, companionPayload, BrowserExtensionParser.CoreVetoChromeExtensionId, customCompanionId);
+        ApplyChromiumPolicy(ChromiumPolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Chrome), lockRegistryAcls, companionPayload, BrowserExtensionParser.CoreVetoChromeExtensionId, customCompanionId);
+        ApplyChromiumPolicy(EdgePolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Edge), lockRegistryAcls, companionPayload, BrowserExtensionParser.CoreVetoEdgeExtensionId, customCompanionId);
+        ApplyChromiumPolicy(BravePolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Brave), lockRegistryAcls, companionPayload, BrowserExtensionParser.CoreVetoChromeExtensionId, customCompanionId);
 
         await ApplyFirefoxPoliciesAsync(config, lockRegistryAcls, cancellationToken);
     }
@@ -141,7 +146,13 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
         }
     }
 
-    private void ApplyChromiumPolicy(string registrySubKeyPath, ChromiumPolicyPlan plan, bool lockRegistryAcl, string commitmentNote = "", string? companionExtensionId = null)
+    private void ApplyChromiumPolicy(
+        string registrySubKeyPath,
+        ChromiumPolicyPlan plan,
+        bool lockRegistryAcl,
+        Dictionary<string, object>? companionPayload = null,
+        string? builtInCompanionExtensionId = null,
+        string? customCompanionExtensionId = null)
     {
         try
         {
@@ -196,22 +207,37 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
             WriteIndexedListIfChanged(baseKey, "ExtensionInstallAllowlist", plan.ExtensionInstallAllowlist ?? []);
             WriteIndexedListIfChanged(baseKey, "ExtensionInstallBlocklist", plan.ExtensionInstallBlocklist);
 
-            if (!string.IsNullOrWhiteSpace(companionExtensionId))
+            var targetExtIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrWhiteSpace(builtInCompanionExtensionId))
             {
-                var extPolicySubPath = $@"3rdparty\extensions\{companionExtensionId}\policy";
-                if (!string.IsNullOrWhiteSpace(commitmentNote))
+                targetExtIds.Add(builtInCompanionExtensionId.Trim());
+            }
+
+            if (!string.IsNullOrWhiteSpace(customCompanionExtensionId) &&
+                BrowserExtensionParser.IsValidChromiumExtensionId(customCompanionExtensionId.Trim()))
+            {
+                targetExtIds.Add(customCompanionExtensionId.Trim());
+            }
+
+            foreach (var extId in targetExtIds)
+            {
+                var extPolicySubPath = $@"3rdparty\extensions\{extId}\policy";
+                if (companionPayload is not null)
                 {
                     using var extKey = baseKey.CreateSubKey(extPolicySubPath, writable: true);
-                    var currentNote = extKey.GetValue("commitmentNote") as string;
-                    if (!string.Equals(currentNote, commitmentNote, StringComparison.Ordinal))
-                    {
-                        extKey.SetValue("commitmentNote", commitmentNote, RegistryValueKind.String);
-                    }
+                    WriteCompanionPolicyValues(extKey, companionPayload);
                 }
                 else if (baseKey.OpenSubKey(extPolicySubPath, writable: false) is not null)
                 {
-                    using var extKey = baseKey.OpenSubKey(extPolicySubPath, writable: true);
-                    extKey?.DeleteValue("commitmentNote", throwOnMissingValue: false);
+                    try
+                    {
+                        baseKey.DeleteSubKeyTree($@"3rdparty\extensions\{extId}", throwOnMissingSubKey: false);
+                    }
+                    catch
+                    {
+                        using var extKey = baseKey.OpenSubKey(extPolicySubPath, writable: true);
+                        extKey?.DeleteValue("commitmentNote", throwOnMissingValue: false);
+                    }
                 }
             }
 
@@ -223,12 +249,57 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
                                plan.ImagesAllowedForUrls.Count > 0 ||
                                plan.ExtensionInstallForcelist.Count > 0 ||
                                (plan.ExtensionInstallAllowlist?.Count ?? 0) > 0 ||
-                               plan.ExtensionInstallBlocklist.Count > 0;
+                               plan.ExtensionInstallBlocklist.Count > 0 ||
+                               (companionPayload is not null && targetExtIds.Count > 0);
             ReconcileRegistryKeyAcl(registrySubKeyPath, lockReadOnlyForNonSystem: lockRegistryAcl && hasAnyPolicy);
         }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Failed to apply Chromium HKLM policies at {Path}.", registrySubKeyPath);
+        }
+    }
+
+    private static void WriteCompanionPolicyValues(RegistryKey extKey, Dictionary<string, object> payload)
+    {
+        foreach (var existingName in extKey.GetValueNames())
+        {
+            if (!payload.ContainsKey(existingName))
+            {
+                extKey.DeleteValue(existingName, throwOnMissingValue: false);
+            }
+        }
+
+        foreach (var kv in payload)
+        {
+            switch (kv.Value)
+            {
+                case int intVal:
+                    if (extKey.GetValue(kv.Key) is not int existingInt || existingInt != intVal)
+                    {
+                        extKey.SetValue(kv.Key, intVal, RegistryValueKind.DWord);
+                    }
+                    break;
+                case bool boolVal:
+                    var dwordVal = boolVal ? 1 : 0;
+                    if (extKey.GetValue(kv.Key) is not int existingBool || existingBool != dwordVal)
+                    {
+                        extKey.SetValue(kv.Key, dwordVal, RegistryValueKind.DWord);
+                    }
+                    break;
+                case string strVal:
+                    if (!string.Equals(extKey.GetValue(kv.Key) as string, strVal, StringComparison.Ordinal))
+                    {
+                        extKey.SetValue(kv.Key, strVal, RegistryValueKind.String);
+                    }
+                    break;
+                default:
+                    var jsonVal = JsonSerializer.Serialize(kv.Value);
+                    if (!string.Equals(extKey.GetValue(kv.Key) as string, jsonVal, StringComparison.Ordinal))
+                    {
+                        extKey.SetValue(kv.Key, jsonVal, RegistryValueKind.String);
+                    }
+                    break;
+            }
         }
     }
 

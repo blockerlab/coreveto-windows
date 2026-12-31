@@ -858,8 +858,9 @@ public sealed class SecurityAndDnsUpgradesTests
         Assert.Equal(TimeSpan.Zero, vmEngine.PendingChanges[0].TentativeForwardShift);
         Assert.Equal(0, vmEngine.PruneExpiredPendingChanges(resumedAt));
         Assert.Single(vmEngine.PendingChanges);
-        Assert.Equal(1, vmEngine.PruneExpiredPendingChanges(t0.AddHours(25)));
-        Assert.Empty(vmEngine.PendingChanges);
+        // Pending changes never auto-expire even past 24 hours.
+        Assert.Equal(0, vmEngine.PruneExpiredPendingChanges(t0.AddHours(25)));
+        Assert.Single(vmEngine.PendingChanges);
 
         // 2. Real offline forward tamper (+2h ahead of real UTC) -> confirmed & retained until ReconcileAuthorizedClockSync fixes OS clock.
         var cheatEngine = new PolicyEngine

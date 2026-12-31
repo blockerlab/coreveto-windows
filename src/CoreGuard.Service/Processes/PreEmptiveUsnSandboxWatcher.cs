@@ -152,6 +152,10 @@ public sealed class PreEmptiveUsnSandboxWatcher(
                                     !snap.BootCircuitBreakerTripped &&
                                     !unlockedInstallWindowActive;
                 var shouldDeleteGc = sandboxManager.SandboxedAppCount > 0;
+                if (!sandboxEnabled && !shouldDeleteGc)
+                {
+                    continue;
+                }
 
                 foreach (var cursor in _cursors.Values)
                 {

@@ -53,11 +53,53 @@ public sealed class StateStore(ILogger<StateStore> logger)
     private volatile bool _wfpActive;
     private volatile bool _localDnsActive;
     private volatile bool _pendingOnlineClockVerification;
+    private volatile ForegroundActivityReport? _latestForegroundActivity;
+    private volatile IReadOnlyList<BrowserExtensionTamperAlert> _activeExtensionTamperAlerts = [];
+    private volatile IReadOnlyList<BlockSetRuntimeStatus> _blockSetStatuses = [];
+    private volatile bool _frozenScreenCrashLoopPausedForBoot;
+    private volatile bool _lastKnownFrozenScreenActive;
+    private volatile IReadOnlyDictionary<string, string> _activeDynamicBlockedApps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+    public IReadOnlyDictionary<string, string> ActiveDynamicBlockedApps
+    {
+        get => _activeDynamicBlockedApps;
+        set => _activeDynamicBlockedApps = value;
+    }
 
     public bool PendingOnlineClockVerification
     {
         get => _pendingOnlineClockVerification;
         set => _pendingOnlineClockVerification = value;
+    }
+
+    public ForegroundActivityReport? LatestForegroundActivity
+    {
+        get => _latestForegroundActivity;
+        set => _latestForegroundActivity = value;
+    }
+
+    public IReadOnlyList<BrowserExtensionTamperAlert> ActiveExtensionTamperAlerts
+    {
+        get => _activeExtensionTamperAlerts;
+        set => _activeExtensionTamperAlerts = value;
+    }
+
+    public IReadOnlyList<BlockSetRuntimeStatus> BlockSetStatuses
+    {
+        get => _blockSetStatuses;
+        set => _blockSetStatuses = value;
+    }
+
+    public bool FrozenScreenCrashLoopPausedForBoot
+    {
+        get => _frozenScreenCrashLoopPausedForBoot;
+        set => _frozenScreenCrashLoopPausedForBoot = value;
+    }
+
+    public bool LastKnownFrozenScreenActive
+    {
+        get => _lastKnownFrozenScreenActive;
+        set => _lastKnownFrozenScreenActive = value;
     }
 
     // Kernel-volatile Registry boot session ID (survives clock syncs, VM suspend/resume,
@@ -332,6 +374,34 @@ public sealed class StateStore(ILogger<StateStore> logger)
                 throw;
             }
 
+            return result;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Fast path for high-frequency volatile counters (e.g. 1 Hz Block Set usage ticks) that do not
+    /// modify PolicyConfiguration. Skips rollback JSON serialization and full-engine deep-cloning
+    /// when `shouldPersist` returns `false`, while still persisting normally when `true`.
+    /// </summary>
+    public async Task<T> MutateVolatileAsync<T>(
+        Func<PolicyEngine, T> mutator,
+        Func<T, bool> shouldPersist,
+        CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            var result = mutator(_engine);
+            if (shouldPersist(result))
+            {
+                await PersistLockedAsync(CancellationToken.None);
+                Volatile.Write(ref _statsDirty, 0);
+                Interlocked.Exchange(ref _lastStatsFlushTicks, DateTimeOffset.UtcNow.UtcTicks);
+            }
             return result;
         }
         finally
