@@ -68,10 +68,8 @@ fi
 FILES=(
   "CoreGuard-Windows-win-x64-Setup-${VERSION}.exe"
   "CoreGuard-Windows-win-arm64-Setup-${VERSION}.exe"
-  "CoreGuard-Windows-win-x86-Setup-${VERSION}.exe"
   "CoreGuard-Windows-win-x64-${VERSION}.zip"
   "CoreGuard-Windows-win-arm64-${VERSION}.zip"
-  "CoreGuard-Windows-win-x86-${VERSION}.zip"
   "CoreVeto-Classic-win-x86-Setup-${VERSION}.exe"
   "CoreVeto-Classic-win-x64-Setup-${VERSION}.exe"
   "CoreVeto-Classic-win-x86-${VERSION}.zip"
@@ -162,8 +160,8 @@ with open("dist/SHA256SUMS.txt", "r", encoding="utf-8") as fh:
     sums = fh.read().strip()
 body = (
     f"CoreVeto for Windows {tag} (official mirror of https://gitlab.com/blockerlab/coreguard-windows/-/releases/{tag})\n\n"
-    "- **Windows 10 / 11 (`x64`, `arm64`, `x86`):** `CoreGuard-Windows-win-*-Setup-*.exe` / `.zip`\n"
-    "- **Older Windows (XP – 8.1, `x86`/`x64`):** `CoreVeto-Classic-win-*-Setup-*.exe` / `.zip`\n\n"
+    "- **Windows 10 / 11 (`x64`, `arm64`):** `CoreGuard-Windows-win-*-Setup-*.exe` / `.zip`\n"
+    "- **Older Windows (XP – 8.1) & 32-bit Windows 10 (`x86`/`x64`):** `CoreVeto-Classic-win-*-Setup-*.exe` / `.zip`\n\n"
     "All release binaries are built, signed, and verified locally with offline Ed25519 signatures (`ReleaseSignature.json`).\n\n"
     f"### SHA-256 Checksums\n```text\n{sums}\n```"
 )
@@ -252,6 +250,59 @@ PYEOF
 fi
 
 TOTAL="${#FILES[@]}"
+MAX_PARALLEL=3
+UPLOAD_LOG_DIR="$(mktemp -d)"
+UPLOAD_FAILED=0
+
+upload_one_github_asset() {
+  local fname="$1"
+  local content_type="$2"
+  local log_file="$3"
+  local up_body up_status
+  up_body="$(mktemp)"
+  up_status="$(curl --retry 3 --retry-delay 2 -sS -o "$up_body" -w "%{http_code}" \
+    -X POST \
+    -H "Authorization: Bearer ${TOKEN}" \
+    -H "Accept: application/vnd.github+json" \
+    -H "X-GitHub-Api-Version: 2022-11-28" \
+    -H "Content-Type: ${content_type}" \
+    --data-binary "@dist/${fname}" \
+    "${GITHUB_UPLOADS_API}/releases/${RELEASE_ID}/assets?name=${fname}" 2>"$log_file")" || {
+      cat "$up_body" >>"$log_file" 2>/dev/null || true
+      rm -f "$up_body"
+      return 1
+    }
+  if [[ "$up_status" != "201" ]]; then
+    {
+      echo "ERROR: Failed to upload dist/${fname} (HTTP ${up_status}):"
+      cat "$up_body"
+      echo ""
+    } >>"$log_file"
+    rm -f "$up_body"
+    return 1
+  fi
+  rm -f "$up_body"
+}
+
+wait_github_batch() {
+  local i
+  for i in "${!BATCH_PIDS[@]}"; do
+    if wait "${BATCH_PIDS[$i]}"; then
+      echo "  [OK] Uploaded dist/${BATCH_NAMES[$i]} to GitHub Release ${TAG}"
+    else
+      echo "  [FAIL] Upload failed for dist/${BATCH_NAMES[$i]}:" >&2
+      cat "${BATCH_LOGS[$i]}" >&2 || true
+      UPLOAD_FAILED=1
+    fi
+  done
+  BATCH_PIDS=()
+  BATCH_NAMES=()
+  BATCH_LOGS=()
+}
+
+BATCH_PIDS=()
+BATCH_NAMES=()
+BATCH_LOGS=()
 INDEX=0
 for f in "${FILES[@]}"; do
   INDEX=$((INDEX + 1))
@@ -263,21 +314,23 @@ for f in "${FILES[@]}"; do
     *) CONTENT_TYPE="application/octet-stream" ;;
   esac
   echo "[${INDEX}/${TOTAL}] Uploading dist/${f} to GitHub Release ${TAG}..."
-  UP_STATUS="$(curl -sS -o "$RESPONSE_BODY" -w "%{http_code}" \
-    -X POST \
-    -H "Authorization: Bearer ${TOKEN}" \
-    -H "Accept: application/vnd.github+json" \
-    -H "X-GitHub-Api-Version: 2022-11-28" \
-    -H "Content-Type: ${CONTENT_TYPE}" \
-    --data-binary "@dist/${f}" \
-    "${GITHUB_UPLOADS_API}/releases/${RELEASE_ID}/assets?name=${f}")"
-  if [[ "$UP_STATUS" != "201" ]]; then
-    echo "ERROR: Failed to upload dist/${f} (HTTP ${UP_STATUS}):" >&2
-    cat "$RESPONSE_BODY" >&2
-    echo "" >&2
-    exit 1
+  LOG_FILE="${UPLOAD_LOG_DIR}/${INDEX}.log"
+  upload_one_github_asset "$f" "$CONTENT_TYPE" "$LOG_FILE" &
+  BATCH_PIDS+=("$!")
+  BATCH_NAMES+=("$f")
+  BATCH_LOGS+=("$LOG_FILE")
+  if [[ "${#BATCH_PIDS[@]}" -ge "$MAX_PARALLEL" ]]; then
+    wait_github_batch
   fi
 done
+if [[ "${#BATCH_PIDS[@]}" -gt 0 ]]; then
+  wait_github_batch
+fi
+rm -rf "$UPLOAD_LOG_DIR"
+if [[ "$UPLOAD_FAILED" -ne 0 ]]; then
+  echo "ERROR: One or more GitHub Release asset uploads failed." >&2
+  exit 1
+fi
 
 unset TOKEN
 echo "Published GitHub Release mirror ${TAG}."

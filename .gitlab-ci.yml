@@ -253,7 +253,6 @@ publish_windows_release:
         CoreGuard-Windows-*-Setup-"${VERSION}".exe \
         CoreGuard-Windows-win-x64-"${VERSION}".zip \
         CoreGuard-Windows-win-arm64-"${VERSION}".zip \
-        CoreGuard-Windows-win-x86-"${VERSION}".zip \
         CoreVeto-Classic-*-Setup-"${VERSION}".exe \
         CoreVeto-Classic-win-x86-"${VERSION}".zip \
         CoreVeto-Classic-win-x64-"${VERSION}".zip \
@@ -264,10 +263,8 @@ publish_windows_release:
       FILES=(
         "CoreGuard-Windows-win-x64-Setup-${VERSION}.exe"
         "CoreGuard-Windows-win-arm64-Setup-${VERSION}.exe"
-        "CoreGuard-Windows-win-x86-Setup-${VERSION}.exe"
         "CoreGuard-Windows-win-x64-${VERSION}.zip"
         "CoreGuard-Windows-win-arm64-${VERSION}.zip"
-        "CoreGuard-Windows-win-x86-${VERSION}.zip"
         "CoreVeto-Classic-win-x86-Setup-${VERSION}.exe"
         "CoreVeto-Classic-win-x64-Setup-${VERSION}.exe"
         "CoreVeto-Classic-win-x86-${VERSION}.zip"
@@ -292,9 +289,9 @@ publish_windows_release:
       desc = (
           f"CoreVeto for Windows {tag} (formerly CoreGuard for Windows)\n\n"
           "### Windows 10 & 11: GUI Installer (.exe)\n"
-          "1. Download `CoreGuard-Windows-win-x64-Setup-" + version + ".exe` (standard 64-bit PCs) or `win-arm64` (Snapdragon/ARM64 PCs; `win-x86` is for 32-bit Windows 10).\n"
+          "1. Download `CoreGuard-Windows-win-x64-Setup-" + version + ".exe` (standard 64-bit PCs) or `win-arm64` (Snapdragon/ARM64 PCs).\n"
           "2. Run the setup `.exe` as Administrator to install `CoreGuardService`, the watchdog task, and Start Menu shortcuts.\n\n"
-          "### Older Windows (XP SP3, Vista, 7, 8 & 8.1): CoreVeto Classic\n"
+          "### Older Windows (XP SP3 – 8.1) & 32-bit Windows 10: CoreVeto Classic\n"
           "1. Download `CoreVeto-Classic-win-x86-Setup-" + version + ".exe` (32-bit) or `CoreVeto-Classic-win-x64-Setup-" + version + ".exe` (64-bit).\n"
           "2. Zero external prerequisites required — bundles mbedTLS 3.6 (TLS 1.2/1.3) and 149 Mozilla Root CAs offline, plus enables Win 7/8 TLS 1.2 registry keys.\n\n"
           "### Alternative: Portable ZIP Archives\n"
@@ -304,10 +301,8 @@ publish_windows_release:
       links = [
           {"name": f"CoreGuard-Windows-win-x64-Setup-{version}.exe", "url": f"{base}/CoreGuard-Windows-win-x64-Setup-{version}.exe", "direct_asset_path": f"/CoreGuard-Windows-win-x64-Setup-{version}.exe", "link_type": "package"},
           {"name": f"CoreGuard-Windows-win-arm64-Setup-{version}.exe", "url": f"{base}/CoreGuard-Windows-win-arm64-Setup-{version}.exe", "direct_asset_path": f"/CoreGuard-Windows-win-arm64-Setup-{version}.exe", "link_type": "package"},
-          {"name": f"CoreGuard-Windows-win-x86-Setup-{version}.exe", "url": f"{base}/CoreGuard-Windows-win-x86-Setup-{version}.exe", "direct_asset_path": f"/CoreGuard-Windows-win-x86-Setup-{version}.exe", "link_type": "package"},
           {"name": f"CoreGuard-Windows-win-x64-{version}.zip", "url": f"{base}/CoreGuard-Windows-win-x64-{version}.zip", "direct_asset_path": f"/CoreGuard-Windows-win-x64-{version}.zip", "link_type": "package"},
           {"name": f"CoreGuard-Windows-win-arm64-{version}.zip", "url": f"{base}/CoreGuard-Windows-win-arm64-{version}.zip", "direct_asset_path": f"/CoreGuard-Windows-win-arm64-{version}.zip", "link_type": "package"},
-          {"name": f"CoreGuard-Windows-win-x86-{version}.zip", "url": f"{base}/CoreGuard-Windows-win-x86-{version}.zip", "direct_asset_path": f"/CoreGuard-Windows-win-x86-{version}.zip", "link_type": "package"},
           {"name": f"CoreVeto-Classic-win-x86-Setup-{version}.exe", "url": f"{base}/CoreVeto-Classic-win-x86-Setup-{version}.exe", "direct_asset_path": f"/CoreVeto-Classic-win-x86-Setup-{version}.exe", "link_type": "package"},
           {"name": f"CoreVeto-Classic-win-x64-Setup-{version}.exe", "url": f"{base}/CoreVeto-Classic-win-x64-Setup-{version}.exe", "direct_asset_path": f"/CoreVeto-Classic-win-x64-Setup-{version}.exe", "link_type": "package"},
           {"name": f"CoreVeto-Classic-win-x86-{version}.zip", "url": f"{base}/CoreVeto-Classic-win-x86-{version}.zip", "direct_asset_path": f"/CoreVeto-Classic-win-x86-{version}.zip", "link_type": "package"},

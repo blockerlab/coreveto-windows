@@ -7,7 +7,7 @@ param(
     [string]$Version = "1.4.2",
     [int]$BuildNumber = 1,
     [ValidateSet("win-x64", "win-arm64", "win-x86")]
-    [string[]]$Runtime = @("win-x64", "win-arm64", "win-x86"),
+    [string[]]$Runtime = @("win-x64", "win-arm64"),
     [string]$SigningPrivateKeyBase64 = $env:COREGUARD_RELEASE_ED25519_KEY,
     [string]$KeyFile = "",
     [string]$SigningKeyId = "blockerguy-release-2026-v1",

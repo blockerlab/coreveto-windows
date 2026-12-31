@@ -98,7 +98,7 @@ if [[ "$SKIP_INSTALLERS" -eq 0 || "$SKIP_CLASSIC" -eq 0 ]]; then
   fi
 fi
 
-RIDS=("win-x64" "win-arm64" "win-x86")
+RIDS=("win-x64" "win-arm64")
 
 echo "1. Running source transparency & architecture audit..."
 bash ./scripts/audit-source.sh
@@ -128,20 +128,8 @@ for RID in "${RIDS[@]}"; do
   (cd "$OUT_DIR" && zip -qr "../../CoreGuard-Windows-${RID}-${VERSION}.zip" .)
 done
 
-if [[ "$SKIP_INSTALLERS" -eq 0 ]]; then
-  for RID in "${RIDS[@]}"; do
-    echo "4. Building Inno Setup 6 installer for ${RID} (v${VERSION})..."
-    rm -f "installer/Output/CoreGuard-Windows-${RID}-Setup-${VERSION}.exe" "dist/CoreGuard-Windows-${RID}-Setup-${VERSION}.exe"
-    docker run --rm --platform linux/amd64 \
-      -v "$REPO_ROOT:/work" -w /work \
-      --entrypoint "" \
-      amake/innosetup:innosetup6-bookworm \
-      iscc "/DMyAppVersion=${VERSION}" "/DMyAppRid=${RID}" installer/CoreGuard.iss
-    mv "installer/Output/CoreGuard-Windows-${RID}-Setup-${VERSION}.exe" "dist/CoreGuard-Windows-${RID}-Setup-${VERSION}.exe"
-  done
-else
-  echo "4. Skipping Inno Setup installers (--skip-installers)."
-fi
+BUILD_LOG_DIR="$(mktemp -d)"
+trap 'rm -rf "$BUILD_LOG_DIR"' EXIT
 
 if [[ "$SKIP_CLASSIC" -eq 0 ]]; then
   CLASSIC_BUILDER_IMAGE="coreveto-classic-builder:bookworm-arm64-v1"
@@ -157,13 +145,67 @@ RUN apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=5 -o Acquire::http::T
  && rm -rf /var/lib/apt/lists/*
 DOCKERFILE
   fi
-  echo "5. Building CoreVeto Classic (XP SP3 – 8.1) for v${VERSION} via cached ${CLASSIC_BUILDER_IMAGE}..."
+fi
+
+PARALLEL_PIDS=()
+PARALLEL_LABELS=()
+PARALLEL_LOGS=()
+
+if [[ "$SKIP_INSTALLERS" -eq 0 ]]; then
+  for RID in "${RIDS[@]}"; do
+    echo "4. Starting Inno Setup 6 installer for ${RID} (v${VERSION})..."
+    rm -f "installer/Output/CoreGuard-Windows-${RID}-Setup-${VERSION}.exe" "dist/CoreGuard-Windows-${RID}-Setup-${VERSION}.exe"
+    LOG_FILE="${BUILD_LOG_DIR}/iscc-${RID}.log"
+    docker run --rm --platform linux/amd64 \
+      -v "$REPO_ROOT:/work" -w /work \
+      --entrypoint "" \
+      amake/innosetup:innosetup6-bookworm \
+      iscc "/DMyAppVersion=${VERSION}" "/DMyAppRid=${RID}" installer/CoreGuard.iss \
+      >"$LOG_FILE" 2>&1 &
+    PARALLEL_PIDS+=("$!")
+    PARALLEL_LABELS+=("Inno Setup ${RID}")
+    PARALLEL_LOGS+=("$LOG_FILE")
+  done
+else
+  echo "4. Skipping Inno Setup installers (--skip-installers)."
+fi
+
+if [[ "$SKIP_CLASSIC" -eq 0 ]]; then
+  echo "5. Starting CoreVeto Classic (XP SP3 – 8.1) build for v${VERSION} via cached ${CLASSIC_BUILDER_IMAGE}..."
+  CLASSIC_LOG="${BUILD_LOG_DIR}/classic.log"
   docker run --rm --platform linux/arm64 \
     -v "$REPO_ROOT:/work" -w /work \
     "$CLASSIC_BUILDER_IMAGE" \
-    bash -lc 'set -euo pipefail; bash ./legacy/scripts/build-classic.sh "'"${VERSION}"'"'
+    bash -lc 'set -euo pipefail; bash ./legacy/scripts/build-classic.sh "'"${VERSION}"'"' \
+    >"$CLASSIC_LOG" 2>&1 &
+  PARALLEL_PIDS+=("$!")
+  PARALLEL_LABELS+=("CoreVeto Classic")
+  PARALLEL_LOGS+=("$CLASSIC_LOG")
 else
   echo "5. Skipping CoreVeto Classic build (--skip-classic)."
+fi
+
+BUILD_FAILED=0
+for i in "${!PARALLEL_PIDS[@]}"; do
+  PID="${PARALLEL_PIDS[$i]}"
+  LABEL="${PARALLEL_LABELS[$i]}"
+  LOG_FILE="${PARALLEL_LOGS[$i]}"
+  if wait "$PID"; then
+    echo "  [OK] ${LABEL} finished."
+  else
+    echo "  [FAIL] ${LABEL} failed — log output:" >&2
+    cat "$LOG_FILE" >&2 || true
+    BUILD_FAILED=1
+  fi
+done
+if [[ "$BUILD_FAILED" -ne 0 ]]; then
+  exit 1
+fi
+
+if [[ "$SKIP_INSTALLERS" -eq 0 ]]; then
+  for RID in "${RIDS[@]}"; do
+    mv "installer/Output/CoreGuard-Windows-${RID}-Setup-${VERSION}.exe" "dist/CoreGuard-Windows-${RID}-Setup-${VERSION}.exe"
+  done
 fi
 
 echo "6. Generating dist/ReleaseManifest.json..."
@@ -181,7 +223,7 @@ def sha256_file(path):
             h.update(chunk)
     return h.hexdigest().lower()
 
-rids = ["win-x64", "win-arm64", "win-x86"]
+rids = ["win-x64", "win-arm64"]
 zip_hashes = {rid: sha256_file(f"dist/CoreGuard-Windows-{rid}-{version}.zip") for rid in rids}
 installer_hashes = {}
 for rid in rids:

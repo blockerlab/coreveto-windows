@@ -23,8 +23,8 @@ CoreVeto for Windows runs locally as a hardened `LocalSystem` service (`CoreGuar
 - Automatic GitLab-to-GitHub mirror fallback for updates and blocklist feeds with Ed25519 + SHA-256 verification
 
 ## Supported Systems
-- Windows 10 (1607+), Windows 11, Windows Server 2016–2025 (`win-x64`, `win-arm64`, native `win-x86`)
-- Windows XP SP3, Vista, 7, 8 & 8.1 — `CoreVeto Classic` (`legacy/`)
+- Windows 10 (1607+), Windows 11, Windows Server 2016–2025 (`win-x64`, `win-arm64`)
+- Windows XP SP3, Vista, 7, 8, 8.1 & 32-bit Windows 10 — `CoreVeto Classic` (`win-x86` / `win-x64`, `legacy/`)
 
 ## Verification & Local Commands
 - Source & architecture audit: `bash ./scripts/audit-source.sh`

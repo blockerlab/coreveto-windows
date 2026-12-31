@@ -56,14 +56,12 @@ if [[ ! -x "$PYTHON_BIN" ]]; then
   PYTHON_BIN="python3"
 fi
 
-# 1. Pre-flight checks (all 13 files matching origin/main .gitlab-ci.yml)
+# 1. Pre-flight checks (all 11 files matching origin/main .gitlab-ci.yml)
 FILES=(
   "CoreGuard-Windows-win-x64-Setup-${VERSION}.exe"
   "CoreGuard-Windows-win-arm64-Setup-${VERSION}.exe"
-  "CoreGuard-Windows-win-x86-Setup-${VERSION}.exe"
   "CoreGuard-Windows-win-x64-${VERSION}.zip"
   "CoreGuard-Windows-win-arm64-${VERSION}.zip"
-  "CoreGuard-Windows-win-x86-${VERSION}.zip"
   "CoreVeto-Classic-win-x86-Setup-${VERSION}.exe"
   "CoreVeto-Classic-win-x64-Setup-${VERSION}.exe"
   "CoreVeto-Classic-win-x86-${VERSION}.zip"
@@ -87,7 +85,7 @@ if [[ "$MANIFEST_VERSION" != "$VERSION" ]]; then
 fi
 
 if ! git rev-parse --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
-  echo "ERROR: Local git tag ${TAG} does not exist. Create and push it first (with -o ci.skip)." >&2
+  echo "ERROR: Local git tag ${TAG} does not exist. Create and push it first (git push origin main && git push origin ${TAG})." >&2
   exit 1
 fi
 
@@ -120,18 +118,56 @@ if [[ -z "$TOKEN" ]]; then
   echo "Saved token to macOS Keychain (${KEYCHAIN_SERVICE})."
 fi
 
-# 3. Upload all 13 release artifacts to GitLab Generic Package Registry
+# 3. Upload all 11 release artifacts to GitLab Generic Package Registry (3-way parallel)
 PKG_BASE="${API}/packages/generic/coreguard-windows/${VERSION}"
 TOTAL="${#FILES[@]}"
+MAX_PARALLEL=3
+UPLOAD_LOG_DIR="$(mktemp -d)"
+UPLOAD_FAILED=0
+
+wait_upload_batch() {
+  local i
+  for i in "${!BATCH_PIDS[@]}"; do
+    if wait "${BATCH_PIDS[$i]}"; then
+      echo "  [OK] Uploaded dist/${BATCH_NAMES[$i]}"
+    else
+      echo "  [FAIL] Upload failed for dist/${BATCH_NAMES[$i]}:" >&2
+      cat "${BATCH_LOGS[$i]}" >&2 || true
+      UPLOAD_FAILED=1
+    fi
+  done
+  BATCH_PIDS=()
+  BATCH_NAMES=()
+  BATCH_LOGS=()
+}
+
+BATCH_PIDS=()
+BATCH_NAMES=()
+BATCH_LOGS=()
 INDEX=0
 for f in "${FILES[@]}"; do
   INDEX=$((INDEX + 1))
   echo "[${INDEX}/${TOTAL}] Uploading dist/${f}..."
-  curl --fail-with-body -sS \
+  LOG_FILE="${UPLOAD_LOG_DIR}/${INDEX}.log"
+  curl --fail-with-body --retry 3 --retry-delay 2 -sS \
     --header "PRIVATE-TOKEN: ${TOKEN}" \
     --upload-file "dist/${f}" \
-    "${PKG_BASE}/${f}" >/dev/null
+    "${PKG_BASE}/${f}" >/dev/null 2>"$LOG_FILE" &
+  BATCH_PIDS+=("$!")
+  BATCH_NAMES+=("$f")
+  BATCH_LOGS+=("$LOG_FILE")
+  if [[ "${#BATCH_PIDS[@]}" -ge "$MAX_PARALLEL" ]]; then
+    wait_upload_batch
+  fi
 done
+if [[ "${#BATCH_PIDS[@]}" -gt 0 ]]; then
+  wait_upload_batch
+fi
+rm -rf "$UPLOAD_LOG_DIR"
+if [[ "$UPLOAD_FAILED" -ne 0 ]]; then
+  echo "ERROR: One or more GitLab package uploads failed." >&2
+  exit 1
+fi
 
 # 4. Create (or update) GitLab Release with direct asset download links
 PAYLOAD_JSON="$(mktemp)"
@@ -148,9 +184,9 @@ with open("dist/SHA256SUMS.txt", "r", encoding="utf-8") as fh:
 desc = (
     f"CoreVeto for Windows {tag} (formerly CoreGuard for Windows)\n\n"
     "### Windows 10 & 11: GUI Installer (.exe)\n"
-    f"1. Download `CoreGuard-Windows-win-x64-Setup-{version}.exe` (standard 64-bit PCs) or `win-arm64` (Snapdragon/ARM64 PCs; `win-x86` is for 32-bit Windows 10).\n"
+    f"1. Download `CoreGuard-Windows-win-x64-Setup-{version}.exe` (standard 64-bit PCs) or `win-arm64` (Snapdragon/ARM64 PCs).\n"
     "2. Run the setup `.exe` as Administrator to install `CoreGuardService`, the watchdog task, and Start Menu shortcuts.\n\n"
-    "### Older Windows (XP SP3, Vista, 7, 8 & 8.1): CoreVeto Classic\n"
+    "### Older Windows (XP SP3 – 8.1) & 32-bit Windows 10: CoreVeto Classic\n"
     f"1. Download `CoreVeto-Classic-win-x86-Setup-{version}.exe` (32-bit) or `CoreVeto-Classic-win-x64-Setup-{version}.exe` (64-bit).\n"
     "2. Zero external prerequisites required — bundles mbedTLS 3.6 (TLS 1.2/1.3) and 149 Mozilla Root CAs offline, plus enables Win 7/8 TLS 1.2 registry keys.\n\n"
     "### Alternative: Portable ZIP Archives\n"
@@ -161,10 +197,8 @@ desc = (
 links = [
     {"name": f"CoreGuard-Windows-win-x64-Setup-{version}.exe", "url": f"{base}/CoreGuard-Windows-win-x64-Setup-{version}.exe", "direct_asset_path": f"/CoreGuard-Windows-win-x64-Setup-{version}.exe", "link_type": "package"},
     {"name": f"CoreGuard-Windows-win-arm64-Setup-{version}.exe", "url": f"{base}/CoreGuard-Windows-win-arm64-Setup-{version}.exe", "direct_asset_path": f"/CoreGuard-Windows-win-arm64-Setup-{version}.exe", "link_type": "package"},
-    {"name": f"CoreGuard-Windows-win-x86-Setup-{version}.exe", "url": f"{base}/CoreGuard-Windows-win-x86-Setup-{version}.exe", "direct_asset_path": f"/CoreGuard-Windows-win-x86-Setup-{version}.exe", "link_type": "package"},
     {"name": f"CoreGuard-Windows-win-x64-{version}.zip", "url": f"{base}/CoreGuard-Windows-win-x64-{version}.zip", "direct_asset_path": f"/CoreGuard-Windows-win-x64-{version}.zip", "link_type": "package"},
     {"name": f"CoreGuard-Windows-win-arm64-{version}.zip", "url": f"{base}/CoreGuard-Windows-win-arm64-{version}.zip", "direct_asset_path": f"/CoreGuard-Windows-win-arm64-{version}.zip", "link_type": "package"},
-    {"name": f"CoreGuard-Windows-win-x86-{version}.zip", "url": f"{base}/CoreGuard-Windows-win-x86-{version}.zip", "direct_asset_path": f"/CoreGuard-Windows-win-x86-{version}.zip", "link_type": "package"},
     {"name": f"CoreVeto-Classic-win-x86-Setup-{version}.exe", "url": f"{base}/CoreVeto-Classic-win-x86-Setup-{version}.exe", "direct_asset_path": f"/CoreVeto-Classic-win-x86-Setup-{version}.exe", "link_type": "package"},
     {"name": f"CoreVeto-Classic-win-x64-Setup-{version}.exe", "url": f"{base}/CoreVeto-Classic-win-x64-Setup-{version}.exe", "direct_asset_path": f"/CoreVeto-Classic-win-x64-Setup-{version}.exe", "link_type": "package"},
     {"name": f"CoreVeto-Classic-win-x86-{version}.zip", "url": f"{base}/CoreVeto-Classic-win-x86-{version}.zip", "direct_asset_path": f"/CoreVeto-Classic-win-x86-{version}.zip", "link_type": "package"},

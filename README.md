@@ -23,7 +23,7 @@ No cloud accounts. No subscriptions. No analytics. Every DNS filter, process gua
 
 ## Download & Install
 
-- **Windows 10 (1607+) & Windows 11 (`win-x64`, `win-arm64`, `win-x86`):** Download the `.exe` installer or self-contained `.zip` from [GitLab Releases](https://gitlab.com/blockerlab/coreguard-windows/-/releases) or [GitHub Mirror](https://github.com/blockerlab/coreveto-windows/releases). Run as Administrator — no separate `.NET` installation required.
+- **Windows 10 (1607+) & Windows 11 (`win-x64`, `win-arm64`):** Download the `.exe` installer or self-contained `.zip` from [GitLab Releases](https://gitlab.com/blockerlab/coreguard-windows/-/releases) or [GitHub Mirror](https://github.com/blockerlab/coreveto-windows/releases). Run as Administrator — no separate `.NET` installation required. (32-bit Windows 10 is supported by **CoreVeto Classic** `win-x86`.)
 - **Upgrading from CoreGuard?** Service name `CoreGuardService`, `C:\Program Files\CoreGuard`, `C:\ProgramData\CoreGuard`, and installer `AppId` are preserved so all rules, locks, and cooldown timers carry over automatically.
 - **Older Windows (XP SP3, Vista, 7, 8 & 8.1) — `CoreVeto Classic`:** Native Win32 C11 build under `legacy/` with bundled Apache-2.0 **mbedTLS 3.6 (TLS 1.2/1.3)**, offline Mozilla Root CAs, WFP (Vista–8.1) or IPSec Static Policy (XP SP3), and zero external prerequisites.
 
@@ -92,8 +92,8 @@ CoreVeto contains **zero** telemetry, analytics, or crash uploaders. Verify loca
 
 ## Supported Operating Systems
 
-- **Windows 10 (1607 / Build 14393+)**, **Windows 11**, and **Windows Server 2016–2025** (`win-x64`, `win-arm64`, native 32-bit `win-x86`).
-- **Windows XP SP3, Vista, 7, 8 & 8.1** — **`CoreVeto Classic`** under `legacy/`.
+- **Windows 10 (1607 / Build 14393+)**, **Windows 11**, and **Windows Server 2016–2025** (`win-x64`, `win-arm64`).
+- **Windows XP SP3, Vista, 7, 8, 8.1 & 32-bit Windows 10** — **`CoreVeto Classic`** (`win-x86` / `win-x64`) under `legacy/`.
 
 ---
 
