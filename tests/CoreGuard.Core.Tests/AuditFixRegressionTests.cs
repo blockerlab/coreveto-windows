@@ -1034,6 +1034,19 @@ public sealed class AuditFixRegressionTests
             Assert.Throws<CoreGuard.Core.Security.ReleaseVerificationException>(() =>
                 CoreGuard.Core.Security.UpdatePackageValidator.ExtractVerifiedZipSafely(extraRootPath, Path.Combine(tempRoot, "out-extra"), extraManifest, "win-arm64"));
 
+            // Allow optional forward-compatible dotnet-runtime/ root
+            var sharedRtPath = Path.Combine(tempRoot, "shared-rt.zip");
+            var rtBytes = "fake-rt"u8.ToArray();
+            var sharedRtHash = WriteZip(sharedRtPath,
+                ("Service/CoreGuard.Service.exe", svcBytes),
+                ("Agent/CoreGuard.Agent.exe", agtBytes),
+                ("App/CoreGuard.App.exe", appBytes),
+                ("dotnet-runtime/hostfxr.dll", rtBytes));
+            var sharedRtManifest = validManifest with { ZipSha256ByRuntime = new Dictionary<string, string> { ["win-arm64"] = sharedRtHash } };
+            var sharedRtOut = Path.Combine(tempRoot, "out-shared-rt");
+            CoreGuard.Core.Security.UpdatePackageValidator.ExtractVerifiedZipSafely(sharedRtPath, sharedRtOut, sharedRtManifest, "win-arm64");
+            Assert.True(File.Exists(Path.Combine(sharedRtOut, "dotnet-runtime", "hostfxr.dll")));
+
             // Reject mismatched per-runtime binary digest inside valid ZIP
             var badBinManifest = validManifest with
             {

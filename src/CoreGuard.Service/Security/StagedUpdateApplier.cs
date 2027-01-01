@@ -6,6 +6,10 @@ using System.ServiceProcess;
 using CoreGuard.Core;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
+using Windows.Win32;
+using Windows.Win32.Foundation;
+using Windows.Win32.Security;
+using Windows.Win32.System.Threading;
 
 namespace CoreGuard.Service.Security;
 
@@ -219,8 +223,13 @@ public static class StagedUpdateApplier
 
             // 1. Pre-copy verified components into staging folders inside targetFull BEFORE stopping the service
             //    so directory ACLs inherit targetFull (SYSTEM:F, Admins:RX, Users:RX) and final swap takes milliseconds.
+            var componentDirs = new List<string> { "Service", "Agent", "App" };
+            if (Directory.Exists(Path.Combine(sourceFull, "dotnet-runtime")))
+            {
+                componentDirs.Add("dotnet-runtime");
+            }
             var stagedPairs = new List<(string Name, string NewTempDir, string LiveDir, string BackupDir)>();
-            foreach (var dirName in new[] { "Service", "Agent", "App" })
+            foreach (var dirName in componentDirs)
             {
                 var srcSub = Path.Combine(sourceFull, dirName);
                 var liveSub = Path.Combine(targetFull, dirName);
@@ -257,6 +266,7 @@ public static class StagedUpdateApplier
             WaitForProcessExit("CoreGuard.Service", excludePid: Environment.ProcessId, TimeSpan.FromSeconds(25), Log);
 
             // Ensure Session 1 UI / Agent release all DLL locks inside App\ and Agent\.
+            var activeUiSessions = CaptureInteractiveSessionIds("CoreGuard.App", Log);
             KillOtherProcesses("CoreGuard.Agent", Log);
             KillOtherProcesses("CoreGuard.App", Log);
             WaitForProcessExit("CoreGuard.Agent", excludePid: Environment.ProcessId, TimeSpan.FromSeconds(8), Log);
@@ -297,6 +307,22 @@ public static class StagedUpdateApplier
                 }
 
                 Log($"Update to v{versionArg} succeeded and CoreGuardService is Running.");
+                var updatedAppExe = Path.Combine(targetFull, "App", "CoreGuard.App.exe");
+                if (activeUiSessions.Count > 0 && File.Exists(updatedAppExe))
+                {
+                    try
+                    {
+                        EnsureNoReparsePoint(updatedAppExe);
+                        foreach (var sessionId in activeUiSessions)
+                        {
+                            TryLaunchInteractiveAppInSession(sessionId, updatedAppExe, Log);
+                        }
+                    }
+                    catch (Exception relaunchEx)
+                    {
+                        Log($"Non-fatal UI relaunch warning: {relaunchEx.Message}");
+                    }
+                }
                 try { Directory.Delete(backupRoot, recursive: true); } catch { /* Best effort cleanup */ }
                 return 0;
             }
@@ -867,6 +893,120 @@ public static class StagedUpdateApplier
             log($"ServiceController start failed for '{serviceName}': {lastEx.Message}");
         }
         return false;
+    }
+
+    private static List<uint> CaptureInteractiveSessionIds(string processName, Action<string> log)
+    {
+        var sessions = new HashSet<uint>();
+        foreach (var proc in Process.GetProcessesByName(processName))
+        {
+            try
+            {
+                if (proc.Id != Environment.ProcessId && proc.SessionId > 0)
+                {
+                    sessions.Add((uint)proc.SessionId);
+                }
+            }
+            catch (Exception ex)
+            {
+                log($"Capture session for {processName} (PID={proc.Id}): {ex.Message}");
+            }
+            finally
+            {
+                proc.Dispose();
+            }
+        }
+
+        return sessions.ToList();
+    }
+
+    private static unsafe void TryLaunchInteractiveAppInSession(uint sessionId, string appExePath, Action<string> log)
+    {
+        if (sessionId == 0 || sessionId == uint.MaxValue)
+        {
+            return;
+        }
+
+        HANDLE userToken = default;
+        HANDLE primaryToken = default;
+        void* envBlock = null;
+
+        try
+        {
+            if (!PInvoke.WTSQueryUserToken(sessionId, &userToken))
+            {
+                log($"UI relaunch skipped: WTSQueryUserToken failed for session {sessionId} (Win32={Marshal.GetLastWin32Error()}).");
+                return;
+            }
+
+            if (!PInvoke.DuplicateTokenEx(
+                    userToken,
+                    TOKEN_ACCESS_MASK.TOKEN_ALL_ACCESS,
+                    null,
+                    SECURITY_IMPERSONATION_LEVEL.SecurityImpersonation,
+                    TOKEN_TYPE.TokenPrimary,
+                    &primaryToken))
+            {
+                log($"UI relaunch skipped: DuplicateTokenEx failed for session {sessionId} (Win32={Marshal.GetLastWin32Error()}).");
+                return;
+            }
+
+            PInvoke.CreateEnvironmentBlock(&envBlock, primaryToken, false);
+
+            var workingDir = Path.GetDirectoryName(appExePath) ?? AppContext.BaseDirectory;
+            fixed (char* pDesktop = @"winsta0\default")
+            fixed (char* pApp = appExePath)
+            fixed (char* pWorkDir = workingDir)
+            {
+                var startup = new STARTUPINFOW
+                {
+                    cb = (uint)sizeof(STARTUPINFOW),
+                    lpDesktop = new PWSTR(pDesktop)
+                };
+
+                PROCESS_INFORMATION procInfo = default;
+                var flags = PROCESS_CREATION_FLAGS.CREATE_UNICODE_ENVIRONMENT;
+
+                if (PInvoke.CreateProcessAsUser(
+                        primaryToken,
+                        new PCWSTR(pApp),
+                        default(PWSTR),
+                        null,
+                        null,
+                        false,
+                        flags,
+                        envBlock,
+                        new PCWSTR(pWorkDir),
+                        &startup,
+                        &procInfo))
+                {
+                    PInvoke.CloseHandle(procInfo.hThread);
+                    PInvoke.CloseHandle(procInfo.hProcess);
+                    log($"Relaunched CoreGuard.App (PID={procInfo.dwProcessId}) in interactive Session {sessionId}.");
+                }
+                else
+                {
+                    log($"UI relaunch failed: CreateProcessAsUser failed for session {sessionId} (Win32={Marshal.GetLastWin32Error()}).");
+                }
+            }
+        }
+        finally
+        {
+            if (envBlock is not null)
+            {
+                PInvoke.DestroyEnvironmentBlock(envBlock);
+            }
+
+            if (!primaryToken.IsNull)
+            {
+                PInvoke.CloseHandle(primaryToken);
+            }
+
+            if (!userToken.IsNull)
+            {
+                PInvoke.CloseHandle(userToken);
+            }
+        }
     }
 
     private static void KillOtherProcesses(string processName, Action<string> log)

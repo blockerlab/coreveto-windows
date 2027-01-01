@@ -30,6 +30,7 @@ add_library(coreveto_classic_core STATIC
   src/dns_wire.c
   src/blocklist.c
   src/keyword_match.c
+  src/context_brain.c
   src/policy.c
 )
 target_include_directories(coreveto_classic_core PUBLIC
@@ -37,7 +38,7 @@ target_include_directories(coreveto_classic_core PUBLIC
   ${GENERATED_DIR}
   ${MBEDTLS_SRC_DIR}/include
 )
-target_link_libraries(coreveto_classic_core PUBLIC mbedcrypto)
+target_link_libraries(coreveto_classic_core PUBLIC mbedcrypto m)
 if(WIN32)
   target_compile_options(coreveto_classic_core PRIVATE -Wall -Wextra -Wno-unused-parameter -O2)
 else()

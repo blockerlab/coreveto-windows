@@ -547,4 +547,82 @@ public sealed class V190WindowsParityTests
         var insights = HabitInsightsEngine.Analyze(evs, [], cfg);
         Assert.DoesNotContain(insights.CoachingSuggestions, s => s.ActionKind == HabitCoachingActionKind.AddAlwaysBlockedApp);
     }
+
+    [Fact]
+    public void CompanionSyncParity_ProvisionsForKeywordsAndTopics_AndMergesRemoteListsUpTo4000()
+    {
+        Assert.False(BrowserPolicyPayloadBuilder.ShouldProvisionBuiltInCoreVetoPolicy(new PolicyConfiguration()));
+
+        var kwConfig = new PolicyConfiguration
+        {
+            WebFilter = new WebFilterPolicy { BlockedKeywords = ["local-kw"] }
+        };
+        Assert.True(BrowserPolicyPayloadBuilder.ShouldProvisionBuiltInCoreVetoPolicy(kwConfig));
+
+        var topicConfig = new PolicyConfiguration
+        {
+            WebFilter = new WebFilterPolicy { BrainStrictTopics = ["gambling"] }
+        };
+        Assert.True(BrowserPolicyPayloadBuilder.ShouldProvisionBuiltInCoreVetoPolicy(topicConfig));
+
+        var remoteKeywords = Enumerable.Range(1, 4100).Select(i => $"rkw-{i:D4}").ToArray();
+        var remoteDomains = Enumerable.Range(1, 4100).Select(i => $"bad{i:D4}.example").ToArray();
+        var mergedConfig = new PolicyConfiguration
+        {
+            WebFilter = new WebFilterPolicy
+            {
+                BlockedKeywords = ["local-kw"],
+                BlockedDomains = ["local-bad.example"]
+            },
+            RemoteLists = new RemoteBlocklistsPolicy { Enabled = true }
+        };
+        Assert.True(BrowserPolicyPayloadBuilder.ShouldProvisionBuiltInCoreVetoPolicy(mergedConfig));
+
+        var payload = BrowserPolicyPayloadBuilder.BuildCompanionManagedPolicyPayload(
+            mergedConfig,
+            DateTimeOffset.UtcNow,
+            remoteKeywords,
+            remoteDomains);
+
+        var fleeKeywords = Assert.IsType<string[]>(payload["fleeKeywords"]);
+        Assert.Equal(4000, fleeKeywords.Length);
+        Assert.Contains("local-kw", fleeKeywords);
+        Assert.Contains("rkw-0001", fleeKeywords);
+
+        var blockedDomains = Assert.IsType<string[]>(payload["blockedDomains"]);
+        Assert.Equal(4000, blockedDomains.Length);
+        Assert.Contains("local-bad.example", blockedDomains);
+        Assert.Contains("bad0001.example", blockedDomains);
+    }
+
+    [Fact]
+    public void BrowserPolicy_PrioritizesUserDomainsOverPacks_AndForwardsRemoteListsToFirefox()
+    {
+        var config = new PolicyConfiguration
+        {
+            Dns = new DnsPolicy { Enabled = true, Provider = DnsProvider.CleanBrowsingFamily, BlockQuicAndDohBypassIps = true },
+            BrowserHardening = new BrowserHardeningPolicy { ManagedBrowsersEnabled = true },
+            WebFilter = new WebFilterPolicy
+            {
+                EnabledCategoryPacks = [BlocklistCategoryPack.AdultAndMixed],
+                BlockedDomains = ["zzz-user-explicit.example"],
+                BlockedKeywords = ["local-kw"]
+            },
+            RemoteLists = new RemoteBlocklistsPolicy { Enabled = true }
+        };
+
+        var chromium = BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Edge);
+        Assert.Contains("zzz-user-explicit.example", chromium.UrlBlocklist);
+        Assert.Contains("dns.google", chromium.UrlBlocklist);
+        Assert.DoesNotContain("doh.cleanbrowsing.org", chromium.UrlBlocklist);
+
+        var firefoxJson = BrowserPolicyPayloadBuilder.BuildFirefoxPoliciesJson(
+            config,
+            remoteKeywords: ["remote-kw-1"],
+            remoteDomains: ["remote-bad.example"]);
+        Assert.Contains("zzz-user-explicit.example", firefoxJson);
+        Assert.Contains("dns.google", firefoxJson);
+        Assert.Contains("remote-kw-1", firefoxJson);
+        Assert.Contains("remote-bad.example", firefoxJson);
+    }
 }

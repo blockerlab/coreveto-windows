@@ -7,6 +7,7 @@
 #undef NDEBUG
 #endif
 #include "blocklist.h"
+#include "context_brain.h"
 #include "dns_wire.h"
 #include "ed25519_verify.h"
 #include "keyword_match.h"
@@ -331,6 +332,23 @@ static void test_habits_tamper_and_manifest_sha256(void) {
     printf("PASS: test_habits_tamper_and_manifest_sha256\n");
 }
 
+static void test_context_brain_ml(void) {
+    /* Safe dev app / medical context suppresses false positives on ambiguous keywords */
+    assert(cv_context_brain_should_allow("Code", "ContextBrain.swift", "", "breast") == 1);
+    assert(cv_context_brain_should_allow("Safari", "Breast cancer screening",
+           "https://www.mayoclinic.org/diseases-conditions/breast-cancer", "breast") == 1);
+    /* Explicit adult context stays blocked */
+    assert(cv_context_brain_should_allow("Safari", "Watch free porn nudes 18+ xxx",
+           "https://example.xyz/nsfw", "nudes") == 0);
+    /* Proactive CVML v1: clean homepages & work stay allowed; explicit adult blocks */
+    assert(cv_context_brain_evaluate_proactive("Safari", "Zoho", "https://www.zoho.com/") == 0);
+    assert(cv_context_brain_evaluate_proactive("Safari", "Facebook", "https://www.facebook.com/") == 0);
+    assert(cv_context_brain_evaluate_proactive("Code", "test fixtures", "") == 0);
+    assert(cv_context_brain_evaluate_proactive("Safari", "Free hardcore porn videos xxx 18+ nudes",
+           "https://free-porn-videos-xxx.xyz/watch") == 1);
+    printf("PASS: test_context_brain_ml\n");
+}
+
 int main(void) {
     test_ed25519_rfc8032();
     test_dns_wire();
@@ -340,6 +358,7 @@ int main(void) {
     test_companion_and_starter_profiles();
     test_blocksets_budgets_and_freeze();
     test_habits_tamper_and_manifest_sha256();
+    test_context_brain_ml();
     printf("ALL CLASSIC HOST TESTS PASSED.\n");
     return 0;
 }

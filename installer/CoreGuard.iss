@@ -1,11 +1,10 @@
 ; CoreGuard for Windows — Production Inno Setup 6 Installer Script
 ; Compiles on Windows with Inno Setup 6:
-;   ISCC.exe /DMyAppVersion=1.4.2 /DMyAppRid=win-x64 installer\CoreGuard.iss
-;   ISCC.exe /DMyAppVersion=1.4.2 /DMyAppRid=win-arm64 installer\CoreGuard.iss
-;   ISCC.exe /DMyAppVersion=1.4.2 /DMyAppRid=win-x86 installer\CoreGuard.iss
+;   ISCC.exe /DMyAppVersion=1.10.0 /DMyAppRid=win-x64 installer\CoreGuard.iss
+;   ISCC.exe /DMyAppVersion=1.10.0 /DMyAppRid=win-arm64 installer\CoreGuard.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.9.0"
+  #define MyAppVersion "1.10.0"
 #endif
 
 #ifndef MyAppRid
@@ -15,8 +14,6 @@
 #ifndef MyAppArch
   #if MyAppRid == "win-arm64"
     #define MyAppArch "arm64"
-  #elif MyAppRid == "win-x86"
-    #define MyAppArch "x86compatible"
   #else
     #define MyAppArch "x64compatible"
   #endif
@@ -41,9 +38,7 @@ PrivilegesRequired=admin
 ; Minimum OS: Windows 10 1607 / LTSC 2016 / Server 2016 (build 14393, .NET 10 floor)
 MinVersion=10.0.14393
 ArchitecturesAllowed={#MyAppArch}
-#if MyAppRid != "win-x86"
 ArchitecturesInstallIn64BitMode={#MyAppArch}
-#endif
 OutputDir=Output
 OutputBaseFilename=CoreGuard-Windows-{#MyAppRid}-Setup-{#MyAppVersion}
 SetupIconFile=..\src\CoreGuard.App\Assets\CoreGuard.ico
@@ -156,15 +151,6 @@ end;
 function InitializeSetup(): Boolean;
 begin
   Result := True;
-#if MyAppRid == "win-x86"
-  // Prevent running 32-bit CoreGuardService under WoW64 on 64-bit Windows (where HKLM/System32 redirection breaks enforcement).
-  if IsWin64 then
-  begin
-    MsgBox('This 32-bit (win-x86) installer is for native 32-bit Windows 10 only. Please install the native 64-bit (win-x64 or win-arm64) CoreVeto setup on 64-bit Windows.', mbCriticalError, MB_OK);
-    Result := False;
-    exit;
-  end;
-#endif
 end;
 
 function InitializeUninstall(): Boolean;
@@ -177,7 +163,7 @@ begin
     if not IsUninstallAuthorized() then
     begin
       MsgBox('CoreVeto Anti-Tamper Protection is currently locked.' + #13#10 + #13#10 +
-        'To uninstall cleanly, open CoreVeto -> Cooldown & Anti-Tampering -> Request Uninstall (or authorize via your Emergency Override Passcode) and wait for authorization before running Uninstall.',
+        'To uninstall cleanly, open CoreVeto -> Protection & Cooldown -> Request Uninstall (or authorize via your Emergency Override Passcode) and wait for authorization before running Uninstall.',
         mbCriticalError, MB_OK);
       Result := False;
     end;
@@ -231,7 +217,7 @@ begin
   begin
     Exec(ExpandConstant('{sys}\sc.exe'), 'failure {#MyServiceName} reset= 86400 actions= restart/1000/restart/1000/restart/5000', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec(ExpandConstant('{sys}\schtasks.exe'), '/Change /TN "{#MyWatchdogTaskName}" /ENABLE', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Result := 'CoreGuardService is protected by anti-tamper lock. To upgrade cleanly without disabling protection, open CoreVeto -> Recovery & Backups (or Dashboard) -> Check for Updates -> Install Verified Update. (Or unlock "Protect CoreVeto Service Permissions" under Settings & System Locks before running Setup.)';
+    Result := 'CoreVeto Service is protected by anti-tamper lock. To upgrade cleanly without disabling protection, open CoreVeto -> Recovery & Backups (or Dashboard) -> Check for Updates -> Install Verified Update. (Or unlock "Protect CoreVeto Service Permissions" under Protection & Cooldown before running Setup.)';
     exit;
   end;
 end;

@@ -35,7 +35,7 @@ public static class UpdatePackageValidator
     public const long MaxExtractedBytes = 600L * 1024 * 1024;
     public const int MaxExtractedEntries = 3000;
 
-    private static readonly string[] AllowedRoots = ["Service/", "Agent/", "App/"];
+    private static readonly string[] AllowedRoots = ["Service/", "Agent/", "App/", "dotnet-runtime/"];
 
     private static readonly HashSet<string> SkippedPortableHelperFiles = new(StringComparer.OrdinalIgnoreCase)
     {

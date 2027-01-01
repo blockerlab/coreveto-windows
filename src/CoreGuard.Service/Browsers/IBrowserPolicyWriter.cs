@@ -12,5 +12,9 @@ namespace CoreGuard.Service.Browsers;
 /// </summary>
 public interface IBrowserPolicyWriter
 {
-    Task ApplyAsync(PolicyConfiguration config, CancellationToken cancellationToken);
+    Task ApplyAsync(
+        PolicyConfiguration config,
+        CancellationToken cancellationToken,
+        IReadOnlyCollection<string>? remoteKeywords = null,
+        IReadOnlyCollection<string>? remoteDomains = null);
 }

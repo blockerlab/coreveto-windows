@@ -182,4 +182,42 @@ public static partial class SafeSearchDnsCatalog
             _ => null
         };
     }
+
+    /// <summary>
+    /// CleanBrowsing Family blocks Reddit and mixed sites server-side; when Reddit is allowed by
+    /// CoreVeto policy, route Reddit domains (NEVER <c>redgifs.com</c>) through CleanBrowsing Adult.
+    /// </summary>
+    public static bool ForcesUpstreamMixedSiteBlocking(DnsProvider? provider) =>
+        provider?.Kind == DnsProviderKind.CleanBrowsingFamily;
+
+    public static (string ServerUrl, IReadOnlyList<string> ServerAddresses)? GetAllowedMixedSiteUpstreamOverride(
+        DnsProvider? provider)
+    {
+        if (!ForcesUpstreamMixedSiteBlocking(provider))
+        {
+            return null;
+        }
+
+        return (DnsProvider.CleanBrowsingAdult.ServerUrl, DnsProvider.CleanBrowsingAdult.ServerAddresses);
+    }
+
+    public static bool IsRedditDomain(string? rawHost)
+    {
+        if (string.IsNullOrWhiteSpace(rawHost))
+        {
+            return false;
+        }
+
+        var host = rawHost.Trim().TrimEnd('.').ToLowerInvariant();
+        if (host == "redgifs.com" || host.EndsWith(".redgifs.com", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return host is "reddit.com" or "redd.it" or "redditstatic.com" or "redditmedia.com" ||
+               host.EndsWith(".reddit.com", StringComparison.Ordinal) ||
+               host.EndsWith(".redd.it", StringComparison.Ordinal) ||
+               host.EndsWith(".redditstatic.com", StringComparison.Ordinal) ||
+               host.EndsWith(".redditmedia.com", StringComparison.Ordinal);
+    }
 }

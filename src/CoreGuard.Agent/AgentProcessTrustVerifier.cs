@@ -222,6 +222,13 @@ internal sealed class AgentProcessTrustVerifier
                ProcessPolicyEvaluator.IsWindowsSystemExecutablePath(trust.CanonicalExecutablePath);
     }
 
+    private static readonly HashSet<string> DefaultDeveloperToolProcessNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "antigravity", "code", "code - insiders", "cursor", "devenv",
+        "rider64", "idea64", "pycharm64", "webstorm64", "clion64", "goland64",
+        "windsurf", "zed", "windowsterminal", "wt", "powershell", "pwsh"
+    };
+
     public bool IsScannerExemptProcess(int pid, string processName, string? executablePath, WebFilterPolicy webFilter)
     {
         var trust = VerifyProcess(pid, processName, executablePath);
@@ -232,8 +239,20 @@ internal sealed class AgentProcessTrustVerifier
             return true;
         }
 
+        var normalizedName = (processName ?? string.Empty).Trim();
+        if (normalizedName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            normalizedName = normalizedName[..^4];
+        }
+        if (DefaultDeveloperToolProcessNames.Contains(normalizedName) &&
+            trust.HasValidSignature &&
+            trust.IsCanonicalNonReparsePath)
+        {
+            return true;
+        }
+
         return WebFilterPolicy.IsTrustedScannerProcess(
-            processName,
+            normalizedName,
             effectivePath,
             webFilter,
             hasValidSignature: trust.HasValidSignature,

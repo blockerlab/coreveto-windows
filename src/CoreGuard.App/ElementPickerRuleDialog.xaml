@@ -56,6 +56,7 @@
             <TextBlock Text="Protection Behavior" FontWeight="SemiBold" Margin="0,4,0,4" />
             <ComboBox ItemsSource="{Binding ControlLockModes}"
                       SelectedItem="{Binding SelectedControlLockMode}"
+                      ItemTemplate="{StaticResource EnumComboItemTemplate}"
                       Margin="0,0,0,4" />
             <TextBlock Text="{Binding ControlLockModeDescription}"
                        Style="{StaticResource CoreGuardFieldHintStyle}"

@@ -68,6 +68,7 @@ public sealed class LocalDnsServer : ILocalDnsServer
     private long _policyGeneration;
     private volatile string _upstreamDohUrl = DnsProvider.CleanBrowsingFamily.ServerUrl;
     private volatile string? _youTubeUnrestrictedDohUrl;
+    private volatile string? _redditSplitDohUrl;
     private volatile string? _lastPolicyFingerprint;
     private volatile bool _allowlistOnlyActive;
     private volatile PolicyConfiguration? _lastConfig;
@@ -362,6 +363,9 @@ public sealed class LocalDnsServer : ILocalDnsServer
         }
 
         _youTubeUnrestrictedDohUrl = ytOverrideUrl;
+        _redditSplitDohUrl = config.Dns.Enabled
+            ? SafeSearchDnsCatalog.GetAllowedMixedSiteUpstreamOverride(config.Dns.Provider)?.ServerUrl
+            : null;
 
         _bootstrapResolver?.SetActiveProvider(config.Dns.Provider);
 
@@ -984,6 +988,16 @@ public sealed class LocalDnsServer : ILocalDnsServer
                 return overrideBytes;
             }
         }
+        var mixedOverrideUrl = _redditSplitDohUrl;
+        if (!string.IsNullOrEmpty(mixedOverrideUrl) &&
+            CoreGuard.Core.Dns.SafeSearchDnsCatalog.IsRedditDomain(query.Question.Name))
+        {
+            var overrideBytes = await SendDohQueryAsync(mixedOverrideUrl, query, updateTelemetry: false, ct);
+            if (overrideBytes is not null)
+            {
+                return overrideBytes;
+            }
+        }
 
         return await SendDohQueryAsync(_upstreamDohUrl, query, updateTelemetry: true, ct);
     }
@@ -1023,6 +1037,16 @@ public sealed class LocalDnsServer : ILocalDnsServer
             CoreGuard.Core.Dns.SafeSearchDnsCatalog.IsYouTubeDomain(query.Question.Name))
         {
             var overrideBytes = await SendDohQueryAsync(ytOverrideUrl, query, updateTelemetry: false, ct);
+            if (overrideBytes is not null)
+            {
+                return overrideBytes;
+            }
+        }
+        var mixedOverrideUrl = _redditSplitDohUrl;
+        if (!string.IsNullOrEmpty(mixedOverrideUrl) &&
+            CoreGuard.Core.Dns.SafeSearchDnsCatalog.IsRedditDomain(query.Question.Name))
+        {
+            var overrideBytes = await SendDohQueryAsync(mixedOverrideUrl, query, updateTelemetry: false, ct);
             if (overrideBytes is not null)
             {
                 return overrideBytes;

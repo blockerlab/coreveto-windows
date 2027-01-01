@@ -1560,7 +1560,14 @@ public sealed class CoreGuardEnforcementWorker(
             wfpOfflineSandboxManager.EnsureNetEventMonitorRunning(sandboxActive);
         }, cancellationToken);
 
-        await RunIsolatedAsync("WindowsBrowserPolicyWriter", () => browserPolicyWriter.ApplyAsync(config, cancellationToken), cancellationToken);
+        await RunIsolatedAsync(
+            "WindowsBrowserPolicyWriter",
+            () => browserPolicyWriter.ApplyAsync(
+                config,
+                cancellationToken,
+                remoteSnapshot.RuleBundle.Keywords,
+                remoteSnapshot.RuleBundle.Domains),
+            cancellationToken);
         await RunIsolatedAsync("WindowsHostsFileManager", () =>
             hostsFileManager.ReconcileAsync(
                 config.WebFilter,
@@ -1578,6 +1585,7 @@ public sealed class CoreGuardEnforcementWorker(
         {
             var agentRequired = config.Shields.ProtectSensitiveSettingsPanesWhenLocked ||
                                 config.WebFilter.BlockedKeywords.Count > 0 ||
+                                config.WebFilter.ContextBrainEnabled ||
                                 (config.RemoteLists.Enabled && remoteSnapshot.RuleBundle.Keywords.Count > 0) ||
                                 config.AppBlocker.IndependentBlockSets.Any(bs => bs.Enabled) ||
                                 config.AppBlocker.DailySchedule.EnforcesScreenLock ||

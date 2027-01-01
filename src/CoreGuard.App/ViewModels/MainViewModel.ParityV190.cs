@@ -93,7 +93,9 @@ public sealed partial class MainViewModel
 
     // --- SEC-14: Extension Tamper Watchdog Alerts ---
     public ObservableCollection<BrowserExtensionTamperAlert> ActiveExtensionTamperAlerts { get; } = [];
-    [ObservableProperty] private bool _hasExtensionTamperAlerts;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(NeedsAttentionCount), nameof(HasNeedsAttention))]
+    private bool _hasExtensionTamperAlerts;
     [ObservableProperty] private string _extensionTamperSummaryText = string.Empty;
 
     // --- UX-06: Independent Block Sets & Rolling Budgets ---
@@ -214,6 +216,7 @@ public sealed partial class MainViewModel
                 }
 
                 SelectedBlockPageStyle = bh.BlockPageStyle;
+                CompanionExtensionIdInput = bh.CompanionExtensionId ?? string.Empty;
                 SyncCollection(BrowserMediaRules, bh.MediaRules, r => r.Id);
             }
         }

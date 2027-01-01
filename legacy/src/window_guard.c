@@ -2,10 +2,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "window_guard.h"
+#include "context_brain.h"
 #include "platform_compat.h"
 #include <objbase.h>
 #include <stdio.h>
 #include <string.h>
+#include <wchar.h>
 
 typedef struct scan_ctx {
     const cv_keyword_matcher_t *kw;
@@ -115,6 +117,26 @@ int cv_window_guard_check(cv_policy_t *policy, const cv_keyword_matcher_t *kw) {
         if (!ctx.matched && uia_check_focused_element(kw, ctx.term, sizeof(ctx.term))) {
             ctx.matched = 1;
         }
+    }
+    char owner_utf8[512] = {0};
+    if (pid != 0) {
+        wchar_t proc_w[MAX_PATH] = {0};
+        if (cv_get_process_path_w(pid, proc_w, sizeof(proc_w) / sizeof(proc_w[0]))) {
+            const wchar_t *slash = wcsrchr(proc_w, L'\\');
+            const wchar_t *fslash = wcsrchr(proc_w, L'/');
+            const wchar_t *base = proc_w;
+            if (slash && slash + 1 > base) base = slash + 1;
+            if (fslash && fslash + 1 > base) base = fslash + 1;
+            cv_wide_to_utf8(base, owner_utf8, sizeof(owner_utf8));
+        }
+    }
+
+    if (ctx.matched && cv_context_brain_should_allow(owner_utf8, title, "", ctx.term)) {
+        ctx.matched = 0;
+    }
+    if (!ctx.matched && title[0] && cv_context_brain_evaluate_proactive(owner_utf8, title, "")) {
+        ctx.matched = 1;
+        snprintf(ctx.term, sizeof(ctx.term), "Smart Shield: explicit content detected");
     }
 
     if (ctx.matched) {

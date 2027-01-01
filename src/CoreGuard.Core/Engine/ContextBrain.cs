@@ -31,18 +31,53 @@ public static class ContextBrain
     /// </summary>
     public static readonly HashSet<string> AmbiguousKeywords = new(StringComparer.OrdinalIgnoreCase)
     {
-        "adult", "adults", "anatomy", "arousal", "ass", "bare", "bed", "breast",
-        "breasts", "breastfeed", "breastfeeding", "butt", "cervix", "chest", "choke",
-        "climax", "condom", "contraceptive", "desire", "erotic", "escort", "expose",
+        "adult", "adults", "anatomy", "arousal", "ass", "bare", "bed", "bikini",
+        "boob", "boobs", "booty", "boudoir", "breast", "breasts", "breastfeed",
+        "breastfeeding", "butt", "cervix", "chest", "choke", "cleavage", "climax",
+        "condom", "contraceptive", "desire", "ecchi", "erotic", "escort", "expose",
         "exposed", "fetish", "genital", "genitals", "groin", "hardcore", "hiv",
-        "intimate", "intimacy", "kink", "latex", "libido", "lingerie", "master",
-        "massage", "mature", "naked", "nipple", "nipples", "nude", "nudity", "oral",
-        "orgasm", "penis", "pregnant", "pregnancy", "prostate", "puberty",
-        "reproductive", "seduce", "seductive", "sensual", "sex", "sexual",
-        "sexuality", "sexy", "skin", "slave", "spank", "std", "sti", "strip",
-        "stripped", "testicle", "testicles", "thigh", "thighs", "topless", "undress",
-        "uterus", "vagina", "vaginal", "vulva"
+        "intimate", "intimacy", "kink", "latex", "lewd", "libido", "lingerie",
+        "master", "massage", "mature", "naked", "nipple", "nipples", "nsfw", "nude",
+        "nudes", "nudity", "oral", "orgasm", "panties", "penis", "pregnant",
+        "pregnancy", "prostate", "puberty", "r18", "reproductive", "seduce",
+        "seductive", "sensual", "sex", "sexual", "sexuality", "sexy", "skin",
+        "slave", "spank", "std", "sti", "strip", "stripped", "stripper", "testicle",
+        "testicles", "thigh", "thighs", "thong", "tits", "titty", "topless", "twerk",
+        "underwear", "undress", "uterus", "vagina", "vaginal", "vulva"
     };
+
+    public static readonly HashSet<string> ProactiveSuspiciousTerms = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "boob", "boobs", "tits", "titty", "cleavage", "bikini", "panties", "underwear",
+        "camgirl", "onlyfans", "fansly", "nsfw", "r18", "lewd", "ecchi", "ahegao",
+        "milf", "hentai", "boudoir", "thong", "booty", "twerk", "stripper", "lap dance",
+        "nudes", "sexy", "topless", "naked", "nude", "lingerie"
+    };
+
+    public static readonly HashSet<string> ProactiveHighRiskTerms = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "camgirl", "onlyfans", "fansly", "hentai", "ahegao", "milf"
+    };
+
+    public static readonly string[] DeveloperAndWorkAppTokens =
+    [
+        "antigravity", "code", "vscode", "cursor", "devenv", "visual studio",
+        "windowsterminal", "powershell", "pwsh", "wt.exe", "obsidian", "notion",
+        "windsurf", "zed", "rider", "pycharm", "intellij", "webstorm", "goland", "clion"
+    ];
+
+    public static bool IsDeveloperOrWorkApp(string? processName, string? windowTitle = null)
+    {
+        var p = (processName ?? string.Empty).Trim().ToLowerInvariant();
+        if (p.EndsWith(".exe", StringComparison.Ordinal)) p = p[..^4];
+        if (p.Length > 0 && DeveloperAndWorkAppTokens.Any(t => p == t || p.Contains(t, StringComparison.Ordinal)))
+        {
+            return true;
+        }
+        var wt = (windowTitle ?? string.Empty).ToLowerInvariant();
+        return wt.Contains("antigravity", StringComparison.Ordinal) ||
+               wt.Contains("visual studio code", StringComparison.Ordinal);
+    }
 
     /// <summary>Bare safe reference hostnames (no schemes/URLs).</summary>
     public static readonly string[] SafeDomains =
@@ -83,6 +118,7 @@ public static class ContextBrain
         new(@"\b(anatomy|physiology|biology|medical|medicine|healthcare|nursing|physician|doctor|hospital)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled),
         new(@"\b(prevention|contraception|education|curriculum|university|journal|study|peer[- ]reviewed|abstract)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled),
         new(@"\b(algorithm|compiler|documentation|repository|pull request|commit|javascript|python|swift|typescript|database|csharp|dotnet)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled),
+        new(@"\b(func\s+\w+|class\s+\w+|struct\s+\w+|import\s+\w+|def\s+\w+|const\s+\w+|let\s+\w+|git\s+commit|regex|unit\s+test|blocklist|safesearch|content\s+filter|keyword\s+matcher|contextbrain)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled),
         new(@"\b(master\s+branch|master\s+key|slave\s+node|strip\s+whitespace|string\s+strip|bare\s+repo)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled),
         new(@"\b(art history|museum|sculpture|renaissance|painting|gallery|statue|exhibition|classical art)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled),
         new(@"\b(legislation|statute|court ruling|supreme court|research paper|counseling|support group|recovery|survivor)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled)
@@ -124,6 +160,101 @@ public static class ContextBrain
         new(@"\b(family|work|team|project|notes|bookmarks|recipes|fitness|quran|bible|books|pdf\s+library|scholarship)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled),
         new(@"\b(weather|transit|finance|economics|engineering|science|research|news\s+digest|local\s+updates)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled)
     ];
+
+    private static readonly string[] OutboundFunnelAdultDomains =
+    [
+        "onlyfans.com", "fansly.com", "chaturbate.com", "stripchat.com", "bongacams.com",
+        "cam4.com", "livejasmin.com", "myfreecams.com", "pornhub.com", "xvideos.com",
+        "xhamster.com", "xnxx.com", "redgifs.com", "erome.com", "bunkr.", "mega.nz"
+    ];
+
+    private static readonly string[] OutboundLinkAggregators =
+    [
+        "linktr.ee", "beacons.ai", "allmylinks.com", "linkin.bio", "bio.site", "campsite.bio"
+    ];
+
+    private static readonly Regex OutboundPromoCueRegex =
+        new(@"\b(18\+|nsfw|spicy|exclusive\s+content|vip|uncensored|leaks?|nudes?|xxx|adult|subscribe)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly TimeSpan SessionRiskWindow = TimeSpan.FromMinutes(5);
+    private const int SessionRiskEscalateBlocks = 2;
+    private static readonly TimeSpan SessionRiskHold = TimeSpan.FromMinutes(10);
+    private static readonly object SessionRiskLock = new();
+    private static readonly List<DateTimeOffset> SessionBlockTimestamps = [];
+    private static DateTimeOffset? SessionEscalatedUntil;
+
+    public static void ResetSessionRiskForTests()
+    {
+        lock (SessionRiskLock)
+        {
+            SessionBlockTimestamps.Clear();
+            SessionEscalatedUntil = null;
+        }
+    }
+
+    public static void RecordSessionBlock(DateTimeOffset? now = null)
+    {
+        var ts = now ?? DateTimeOffset.UtcNow;
+        lock (SessionRiskLock)
+        {
+            var cutoff = ts - SessionRiskWindow;
+            SessionBlockTimestamps.RemoveAll(t => t < cutoff);
+            SessionBlockTimestamps.Add(ts);
+            if (SessionBlockTimestamps.Count >= SessionRiskEscalateBlocks)
+            {
+                var target = ts + SessionRiskHold;
+                SessionEscalatedUntil = SessionEscalatedUntil is { } cur && cur > target ? cur : target;
+            }
+        }
+    }
+
+    public static bool IsSessionRiskEscalated(DateTimeOffset? now = null)
+    {
+        var ts = now ?? DateTimeOffset.UtcNow;
+        lock (SessionRiskLock)
+        {
+            if (SessionEscalatedUntil is not { } until) return false;
+            if (ts > until)
+            {
+                SessionEscalatedUntil = null;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    public static string? DetectOutboundLinkFunnel(string combined)
+    {
+        if (string.IsNullOrEmpty(combined)) return null;
+        var lower = combined.ToLowerInvariant();
+        foreach (var domain in OutboundFunnelAdultDomains)
+        {
+            if (lower.Contains(domain, StringComparison.Ordinal))
+            {
+                return $"funnel_domain:{domain}";
+            }
+        }
+        foreach (var agg in OutboundLinkAggregators)
+        {
+            if (lower.Contains(agg, StringComparison.Ordinal) && OutboundPromoCueRegex.IsMatch(lower))
+            {
+                return $"funnel_aggregator:{agg}";
+            }
+        }
+        return null;
+    }
+
+    private static bool IsBareHomepageUrl(string? rawUrl)
+    {
+        if (string.IsNullOrWhiteSpace(rawUrl) || !Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out var uri))
+        {
+            return false;
+        }
+        if (string.IsNullOrEmpty(uri.Host)) return false;
+        if (!string.IsNullOrEmpty(uri.Query)) return false;
+        var path = uri.AbsolutePath;
+        return string.IsNullOrEmpty(path) || path == "/";
+    }
 
     public static HashSet<string> NormalizeBrainSet(IEnumerable<string>? raw, int maxLen = 100, int maxCount = 30)
     {
@@ -438,13 +569,20 @@ public static class ContextBrain
             signals.Add($"unsafe_patterns:{unsafeHits}");
         }
 
+        var funnelSignal = IsSafeHost(host) ? null : DetectOutboundLinkFunnel($"{effectiveUrl ?? string.Empty}\n{combined}");
+        if (funnelSignal is not null)
+        {
+            score += 8.0;
+            signals.Add(funnelSignal);
+        }
+
         if (strictHits.Count > 0)
         {
             score += Math.Min(8, strictHits.Count * 4);
             signals.AddRange(strictHits.Take(4).Select(t => $"user_strict:{t}"));
         }
 
-        if (unsafeHits == 0 && !hasUnsafePath && strictHits.Count == 0)
+        if (unsafeHits == 0 && funnelSignal is null && !hasUnsafePath && strictHits.Count == 0)
         {
             var noteHits = MatchContextNotes(combined, allowedContextNotes);
             if (noteHits.Count > 0)
@@ -458,6 +596,38 @@ public static class ContextBrain
         {
             score += 2;
             signals.Add($"dense_ambiguous:{keywords.Count}");
+        }
+
+        var mlText = trimmedText.Length > 1500 ? trimmedText[..1500] : trimmedText;
+        var ml = ContextBrainML.Score(effectiveUrl ?? string.Empty, title, mlText);
+        if (ml.FeatureCount >= 6)
+        {
+            var pStr = ml.Probability.ToString("F2", System.Globalization.CultureInfo.InvariantCulture);
+            if (ml.Probability >= ContextBrainML.ThresholdBlock && !IsSafeHost(host))
+            {
+                score += 3.0;
+                signals.Add($"ml_high:{pStr}");
+            }
+            else if (ml.Probability >= ContextBrainML.ThresholdBorderline && !IsSafeHost(host))
+            {
+                score += 1.5;
+                signals.Add($"ml_mid:{pStr}");
+            }
+            else if (ml.Probability <= 0.12 && ml.FeatureCount >= 12 && unsafeHits == 0 && funnelSignal is null && !hasUnsafePath && strictHits.Count == 0)
+            {
+                score -= 1.0;
+                signals.Add($"ml_safe:{pStr}");
+            }
+        }
+
+        if (funnelSignal is not null)
+        {
+            return new ContextBrainEvaluation(
+                ContextBrainVerdict.Block,
+                Math.Max(score, 8.0),
+                0.94,
+                "smart_shield_outbound_funnel",
+                signals);
         }
 
         if (score <= -2)
@@ -538,6 +708,29 @@ public static class ContextBrain
             }
         }
 
+        var mlBody = $"{captionStr}\n{recentText}";
+        if (mlBody.Length > 1500) mlBody = mlBody[..1500];
+        var ml = ContextBrainML.Score(string.Empty, $"{title} {bio}", mlBody);
+        if (ml.FeatureCount >= 6)
+        {
+            var pStr = ml.Probability.ToString("F2", System.Globalization.CultureInfo.InvariantCulture);
+            if (ml.Probability >= ContextBrainML.ThresholdBlock)
+            {
+                score += 3.0;
+                signals.Add($"ml_high:{pStr}");
+            }
+            else if (ml.Probability >= ContextBrainML.ThresholdBorderline)
+            {
+                score += 1.5;
+                signals.Add($"ml_mid:{pStr}");
+            }
+            else if (ml.Probability <= 0.12 && ml.FeatureCount >= 12 && unsafeHits == 0 && strictHits.Count == 0)
+            {
+                score -= 1.5;
+                signals.Add($"ml_safe:{pStr}");
+            }
+        }
+
         if (score >= 3)
         {
             return new ContextBrainEvaluation(
@@ -608,7 +801,186 @@ public static class ContextBrain
             return new ContextBrainEvaluation(ContextBrainVerdict.Borderline, (tg.Score + page.Score) / 2.0, 0.45, "telegram_borderline", mergedSignals);
         }
 
-        return EvaluatePageContext(url, windowTitle, text, keywords, false, false, strictTopics, allowedContextNotes);
+        var baseEval = EvaluatePageContext(url, windowTitle, text, keywords, false, false, strictTopics, allowedContextNotes);
+        if (baseEval.Reason is "unambiguous_keyword" or "user_strict_topic" or "search_query_strict")
+        {
+            return baseEval;
+        }
+
+        var effUrl = UnwrapProxyUrl(url) ?? url ?? string.Empty;
+        var hasUnsafeUrl = effUrl.Length > 0 && UnsafeUrlPathRegex.IsMatch(effUrl);
+        var hasUnsafeSignals = hasUnsafeUrl || baseEval.Signals.Any(s => s.StartsWith("unsafe_patterns:", StringComparison.Ordinal));
+        var isDevWorkApp = IsDeveloperOrWorkApp(processName, windowTitle);
+
+        var adjustedScore = baseEval.Score;
+        var adjustedSignals = new List<string>(baseEval.Signals);
+
+        if (isDevWorkApp && !hasUnsafeSignals)
+        {
+            adjustedScore -= 3.0;
+            adjustedSignals.Add($"safe_dev_app:{(processName ?? "").ToLowerInvariant()}");
+        }
+
+        if (!hasUnsafeSignals && allowedContextNotes is not null)
+        {
+            var nativeHeader = $"{processName ?? ""} {windowTitle}\n{text}";
+            var noteHits = MatchContextNotes(nativeHeader, allowedContextNotes);
+            if (noteHits.Count > 0 && !adjustedSignals.Any(s => s.StartsWith("user_context:", StringComparison.Ordinal)))
+            {
+                adjustedScore -= 2.5;
+                adjustedSignals.AddRange(noteHits.Take(2).Select(n => $"user_context:{n}"));
+            }
+        }
+
+        if (Math.Abs(adjustedScore - baseEval.Score) < 0.0001) return baseEval;
+        if (adjustedScore <= -2.0)
+        {
+            return new ContextBrainEvaluation(ContextBrainVerdict.Allow, adjustedScore, Math.Min(0.95, 0.65 + Math.Abs(adjustedScore) * 0.05), isDevWorkApp ? "safe_dev_app" : "user_context_note", adjustedSignals);
+        }
+        if (adjustedScore >= 3.0)
+        {
+            return new ContextBrainEvaluation(ContextBrainVerdict.Block, adjustedScore, Math.Min(0.96, 0.65 + adjustedScore * 0.05), "unsafe_context", adjustedSignals);
+        }
+        return new ContextBrainEvaluation(ContextBrainVerdict.Borderline, adjustedScore, 0.45, "ambiguous_context", adjustedSignals);
+    }
+
+    public static ContextBrainEvaluation EvaluateProactiveContext(
+        string? processName,
+        string? url,
+        string windowTitle,
+        string text,
+        bool isSearchPage = false,
+        bool isTypedInput = false,
+        IEnumerable<string>? strictTopics = null,
+        IEnumerable<string>? allowedContextNotes = null,
+        DateTimeOffset? now = null)
+    {
+        var ts = now ?? DateTimeOffset.UtcNow;
+        var raw = EvaluateProactiveContextCore(processName, url, windowTitle, text, isSearchPage, isTypedInput, strictTopics, allowedContextNotes);
+        if (raw.Verdict == ContextBrainVerdict.Block)
+        {
+            RecordSessionBlock(ts);
+            return raw;
+        }
+        if (raw.Verdict == ContextBrainVerdict.Borderline
+            && raw.Reason is not ("bare_homepage_skip" or "safe_domain" or "safe_dev_app")
+            && IsSessionRiskEscalated(ts))
+        {
+            return new ContextBrainEvaluation(
+                ContextBrainVerdict.Block,
+                Math.Max(raw.Score, 5.0),
+                Math.Max(raw.Confidence, 0.82),
+                "smart_shield_session_risk_escalated",
+                [.. raw.Signals, "session_risk_escalated"]);
+        }
+        return raw;
+    }
+
+    private static ContextBrainEvaluation EvaluateProactiveContextCore(
+        string? processName,
+        string? url,
+        string windowTitle,
+        string text,
+        bool isSearchPage,
+        bool isTypedInput,
+        IEnumerable<string>? strictTopics,
+        IEnumerable<string>? allowedContextNotes)
+    {
+        var effUrl = UnwrapProxyUrl(url) ?? url;
+        var snippet = text.Length > 4000 ? text[..4000] : text;
+        var fullText = $"{effUrl ?? ""}\n{windowTitle}\n{snippet}";
+
+        var strictHits = MatchStrictTopics(fullText, strictTopics);
+        if (strictHits.Count > 0)
+        {
+            return new ContextBrainEvaluation(ContextBrainVerdict.Block, Math.Min(8, strictHits.Count * 4), 0.92, "user_strict_topic", strictHits.Take(5).Select(t => $"user_strict:{t}").ToList());
+        }
+
+        var isDevWorkApp = IsDeveloperOrWorkApp(processName, windowTitle);
+        string? host = null;
+        if (!string.IsNullOrWhiteSpace(effUrl) && Uri.TryCreate(effUrl, UriKind.Absolute, out var uri))
+        {
+            host = uri.Host;
+        }
+        var safeHost = IsSafeHost(host);
+        var hasUnsafePath = !string.IsNullOrWhiteSpace(effUrl) && UnsafeUrlPathRegex.IsMatch(effUrl);
+
+        if (safeHost && !hasUnsafePath && strictHits.Count == 0)
+        {
+            return new ContextBrainEvaluation(ContextBrainVerdict.Allow, -3, 0.92, "safe_domain", [$"safe_domain:{host}"]);
+        }
+
+        if (isDevWorkApp && !hasUnsafePath)
+        {
+            return new ContextBrainEvaluation(ContextBrainVerdict.Allow, -3, 0.92, "safe_dev_app", [$"safe_dev_app:{(processName ?? "").ToLowerInvariant()}"]);
+        }
+
+        var funnelSignal = DetectOutboundLinkFunnel(fullText);
+        if (funnelSignal is not null)
+        {
+            return new ContextBrainEvaluation(ContextBrainVerdict.Block, 8.5, 0.94, "smart_shield_outbound_funnel", [funnelSignal]);
+        }
+
+        var matched = ProactiveSuspiciousTerms.Where(t => MatchesWordBounded(t, fullText)).ToList();
+        if (string.IsNullOrWhiteSpace(text)
+            && !isSearchPage
+            && !isTypedInput
+            && !hasUnsafePath
+            && matched.Count == 0
+            && IsBareHomepageUrl(effUrl))
+        {
+            return new ContextBrainEvaluation(ContextBrainVerdict.Allow, -2.5, 0.92, "bare_homepage_skip", [$"bare_homepage:{host}"]);
+        }
+        var mlSnippet = snippet.Length > 1500 ? snippet[..1500] : snippet;
+        var ml = ContextBrainML.Score(effUrl ?? string.Empty, windowTitle, mlSnippet);
+        var mlSignal = $"ml_p={ml.Probability.ToString("F3", System.Globalization.CultureInfo.InvariantCulture)}";
+
+        if (matched.Count == 0)
+        {
+            if (ml.FeatureCount >= 6 && ml.Probability >= ContextBrainML.ThresholdBlock)
+            {
+                return new ContextBrainEvaluation(ContextBrainVerdict.Block, 8.5, Math.Min(0.97, ml.Probability), "ml_proactive_high_risk", [mlSignal]);
+            }
+            if (ml.FeatureCount >= 8 && ml.Probability >= ContextBrainML.ThresholdBorderline)
+            {
+                return new ContextBrainEvaluation(ContextBrainVerdict.Borderline, 1.5, ml.Probability, "ml_proactive_borderline", [mlSignal]);
+            }
+            return new ContextBrainEvaluation(ContextBrainVerdict.Allow, -2, 0.9, "proactive_clean", []);
+        }
+
+        var highRisk = matched.Where(t => ProactiveHighRiskTerms.Contains(t)).ToList();
+        if (highRisk.Count > 0 && !isDevWorkApp && !safeHost)
+        {
+            var sigs = highRisk.Take(5).Select(t => $"proactive_hr:{t}").Append(mlSignal).ToList();
+            return new ContextBrainEvaluation(ContextBrainVerdict.Block, 9, 0.95, "proactive_high_risk", sigs);
+        }
+
+        if (isSearchPage || isTypedInput || IsSearchQueryUrl(effUrl))
+        {
+            var sigs = matched.Take(5).Select(t => $"proactive_kw:{t}").Append(mlSignal).ToList();
+            return new ContextBrainEvaluation(ContextBrainVerdict.Block, 8, 0.9, "proactive_search_intent", sigs);
+        }
+
+        var eval = EvaluateNativeAppContext(processName ?? string.Empty, windowTitle, effUrl, snippet, matched, false, strictTopics, allowedContextNotes);
+        if (eval.Verdict == ContextBrainVerdict.Block) return eval;
+        if (ml.FeatureCount >= 6 && ml.Probability >= ContextBrainML.ThresholdBlock)
+        {
+            return new ContextBrainEvaluation(ContextBrainVerdict.Block, Math.Max(eval.Score, 8.5), Math.Min(0.97, ml.Probability), "ml_proactive_high_risk", [.. eval.Signals, mlSignal]);
+        }
+        if (ml.FeatureCount >= 8 && ml.Probability >= ContextBrainML.ThresholdBorderline)
+        {
+            return new ContextBrainEvaluation(ContextBrainVerdict.Borderline, Math.Max(eval.Score, 1.5), ml.Probability, "ml_proactive_borderline", [.. eval.Signals, mlSignal]);
+        }
+        if (ml.FeatureCount >= 12 && ml.Probability <= 0.12 && !hasUnsafePath && highRisk.Count == 0)
+        {
+            return new ContextBrainEvaluation(ContextBrainVerdict.Allow, Math.Min(eval.Score, -2.5), Math.Max(eval.Confidence, 0.85), "ml_safe_context", [.. eval.Signals, mlSignal]);
+        }
+        return new ContextBrainEvaluation(
+            eval.Verdict == ContextBrainVerdict.Borderline ? ContextBrainVerdict.Borderline : ContextBrainVerdict.Allow,
+            eval.Score,
+            eval.Confidence,
+            eval.Verdict == ContextBrainVerdict.Borderline ? "proactive_borderline" : eval.Reason,
+            [.. eval.Signals, mlSignal]);
     }
 
     public static bool TryParseAiVerdictJson(

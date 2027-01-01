@@ -471,7 +471,7 @@ public sealed partial class MainViewModel : ObservableObject
     private static readonly IReadOnlyList<SettingsSearchResult> SearchCatalog =
     [
         new("Quick-Start Wizard, Software Updates & Status", 0, "Dashboard", "wizard setup guide starter recommended status health check for updates install update progress"),
-        new("Block Notification Toasts", 0, "Dashboard", "toast popup notification alert compact detailed off audit"),
+        new("Block Notification Toasts", 7, "Protection & Cooldown", "toast popup notification alert compact detailed off audit"),
         new("Pending Cooldown Changes", 7, "Protection & Cooldown", "cooldown queue pending override passcode confirm cancel auto apply"),
         new("Cooldown Delay & Optional Critical Floor", 7, "Protection & Cooldown", "cooldown delay timer minutes hours tightening"),
         new("Smart Admin Privilege Guard (Standard-User Demotion)", 7, "Protection & Cooldown", "admin demotion uac temporary admin window elevate"),
@@ -480,22 +480,22 @@ public sealed partial class MainViewModel : ObservableObject
         new("Enterprise Pre-Launch AppLocker", 7, "Protection & Cooldown", "applocker kernel pre-launch pro enterprise education paths"),
         new("Protect CoreVeto Service Permissions", 7, "Protection & Cooldown", "service permissions lock tamper protect coreguardservice"),
         new("Safe Mode Protection", 7, "Protection & Cooldown", "safeboot safe mode restart reboot"),
-        new("System Clock, Auto Time Zone & Defender Tamper Protection", 6, "Settings & Element Picker", "clock time zone timezone auto tz tzutil sync w32tm ntp defender tamper"),
+        new("System Clock, Auto Time Zone & Defender Tamper Protection", 7, "Protection & Cooldown", "clock time zone timezone auto tz tzutil sync w32tm ntp defender tamper"),
         new("Block Shells & Admin Tools + Allowed Developer Tools", 7, "Protection & Cooldown", "powershell cmd terminal wt shells admin tools developer tools allowed exe signer"),
-        new("Block VPN & Proxy Apps", 1, "DNS & Firewall", "vpn proxy yogadns wireguard nordvpn protonvpn"),
+        new("Block VPN & Proxy Apps", 7, "Protection & Cooldown", "vpn proxy yogadns wireguard nordvpn protonvpn"),
         new("Block Virtualization, WSL & Emulators", 7, "Protection & Cooldown", "vm wsl hyper-v virtualbox vmware docker qemu emulator"),
         new("Block USB Boot Creators & Removable Storage", 7, "Protection & Cooldown", "usb rufus ventoy etcher diskpart flash drive partition"),
         new("Safe Recovery & Boot-Entry Protection", 7, "Protection & Cooldown", "recovery winre bcdedit reagentc boot"),
         new("Lock Hosts & Browser Policy Files", 7, "Protection & Cooldown", "hosts file immutable policies.json"),
         new("Command-Line Self-Protection Strictness", 7, "Protection & Cooldown", "cli powershell strict balanced"),
-        new("Hide Windows Settings Pages", 6, "Settings & Element Picker", "hide settings date time proxy vpn other users recovery defender"),
-        new("Hardware & Firmware Security Audit", 6, "Settings & Element Picker", "uefi bios secure boot tpm bitlocker hvci"),
-        new("Live Screen Picker (F8 / Capture Popup)", 6, "Settings & Element Picker", "element picker screen f8 hotkey lockon lockoff block trapclose toggle"),
+        new("Hide Windows Settings Pages", 6, "Settings Locks", "hide settings date time proxy vpn other users recovery defender"),
+        new("Hardware & Firmware Security Audit", 7, "Protection & Cooldown", "uefi bios secure boot tpm bitlocker hvci"),
+        new("Live Screen Picker (F8 / Capture Popup)", 6, "Settings Locks", "element picker screen f8 hotkey lockon lockoff block trapclose toggle"),
         new("Encrypted Filtering DNS (CleanBrowsing, Cloudflare, NextDNS)", 1, "DNS & Firewall", "dns doh cleanbrowsing nextdns cloudflare loopback 127.0.0.1"),
         new("YouTube Filtering (Split-DNS) & Anti-Bypass Options", 1, "DNS & Firewall", "youtube split dns quic smhnr vpn ports captive portal"),
         new("Custom Locked DNS & Hosts Overrides", 1, "DNS & Firewall", "override cname hosts redirect"),
         new("Block Internet for Specific Apps", 1, "DNS & Firewall", "network blocker offline app firewall"),
-        new("Remote Blocklist Feeds (14 Live Lists)", 1, "DNS & Firewall", "remote lists feeds sync blocklists"),
+        new("Remote Blocklist Feeds (14 Live Lists)", 2, "Web & Keywords", "remote lists feeds sync blocklists"),
         new("Web Domains, Category Packs & Mixed Services", 2, "Web & Keywords", "domains url category packs adult social ai mixed services telegram"),
         new("Keyword Filtering & Trusted Scanner Apps", 2, "Web & Keywords", "keyword words scanning scope ignored trusted apps"),
         new("SafeSearch & Search Engine Lock (Google/Bing/DDG/Yandex)", 2, "Web & Keywords", "safesearch search engine yandex google bing duckduckgo"),
@@ -506,6 +506,11 @@ public sealed partial class MainViewModel : ObservableObject
         new("Focus Mode, Focus-Session Blocked Apps, Commitment Lock & Schedules", 5, "Focus & Schedules", "focus mode focus session blocked apps commitment lock daily schedule bedtime allowance break"),
         new("App & Folder Protector & 15m Update Window", 9, "App & Folder Protector", "folder vault protect app file lock signature update window auto apply"),
         new("Cloud-Synced & Offline Backups, Recovery Card & Release Verification", 10, "Recovery & Backups", "cloud backup onedrive google drive dropbox icloud json import export recovery card verify signature ed25519"),
+        new("Smart Content Shield", 2, "Web & Keywords", "smart content shield explicit detection blocked topics safe context exceptions"),
+        new("Visual Shield", 3, "Browsers", "visual shield on-device image reel scanner strict mode"),
+        new("Telegram Safe Chats", 3, "Browsers", "telegram safe chats allowlist global search mini apps"),
+        new("Independent Block Sets", 5, "Focus & Schedules", "independent block sets named app site lock schedules rolling budgets"),
+        new("Frozen Screen", 5, "Focus & Schedules", "frozen screen emergency full screen break lock"),
         new("Activity Log & Blocked Events", 8, "Activity Log", "audit log activity events csv json export search")
     ];
 
@@ -565,7 +570,7 @@ public sealed partial class MainViewModel : ObservableObject
         "Browsers",
         "Apps",
         "Focus & Schedules",
-        "Settings & Element Picker",
+        "Settings Locks",
         "Protection & Cooldown",
         "Activity Log",
         "App & Folder Protector",
@@ -580,7 +585,7 @@ public sealed partial class MainViewModel : ObservableObject
         "Browsers",
         "Apps",
         "Focus & Schedules",
-        "Settings & Element Picker",
+        "Settings Locks",
         "Protection & Cooldown",
         "Activity Log"
     ];
@@ -636,6 +641,7 @@ public sealed partial class MainViewModel : ObservableObject
     public ObservableCollection<CustomDnsOverrideRule> CustomDnsOverrides { get; } = [];
     public ObservableCollection<string> NetworkBlockedApps { get; } = [];
     public ObservableCollection<PendingAppApprovalDisplayItem> PendingNewAppApprovals { get; } = [];
+    public bool HasPendingNewAppApprovals => PendingNewAppApprovals.Count > 0;
     public ObservableCollection<InboxAppDisplayItem> BlockedAndQuarantinedApps { get; } = [];
     public ObservableCollection<AppTrustRuleDisplayItem> ActiveAppTrustRules { get; } = [];
     public ObservableCollection<BaselineCandidateDisplayItem> BaselineCandidates { get; } = [];
@@ -668,6 +674,76 @@ public sealed partial class MainViewModel : ObservableObject
             }
         }
 
+        var wf = _localPolicy.Configuration.WebFilter;
+        foreach (var d in wf.BlockedDomains.OrderBy(s => s, StringComparer.OrdinalIgnoreCase))
+        {
+            if (tokens.All(t => d.Contains(t, StringComparison.OrdinalIgnoreCase)))
+                SettingsSearchResults.Add(new SettingsSearchResult(d, 2, "Blocked domain", d));
+        }
+        foreach (var p in wf.AllowedWebPatterns.OrderBy(s => s, StringComparer.OrdinalIgnoreCase))
+        {
+            if (tokens.All(t => p.Contains(t, StringComparison.OrdinalIgnoreCase)))
+                SettingsSearchResults.Add(new SettingsSearchResult(p, 2, "Allowed web pattern", p));
+        }
+        foreach (var kw in wf.BlockedKeywords.OrderBy(s => s, StringComparer.OrdinalIgnoreCase))
+        {
+            if (tokens.All(t => kw.Contains(t, StringComparison.OrdinalIgnoreCase)))
+                SettingsSearchResults.Add(new SettingsSearchResult(kw, 2, "Blocked keyword", kw));
+        }
+        foreach (var ig in wf.IgnoredKeywords.OrderBy(s => s, StringComparer.OrdinalIgnoreCase))
+        {
+            if (tokens.All(t => ig.Contains(t, StringComparison.OrdinalIgnoreCase)))
+                SettingsSearchResults.Add(new SettingsSearchResult(ig, 2, "Ignored keyword", ig));
+        }
+        foreach (var st in wf.BrainStrictTopics.OrderBy(s => s, StringComparer.OrdinalIgnoreCase))
+        {
+            if (tokens.All(t => st.Contains(t, StringComparison.OrdinalIgnoreCase)))
+                SettingsSearchResults.Add(new SettingsSearchResult(st, 2, "Smart Shield blocked topic", st));
+        }
+        foreach (var app in NetworkBlockedApps)
+        {
+            if (tokens.All(t => app.Contains(t, StringComparison.OrdinalIgnoreCase)))
+                SettingsSearchResults.Add(new SettingsSearchResult(app, 4, "Blocked app", app));
+        }
+        var ab = _localPolicy.Configuration.AppBlocker;
+        foreach (var app in ab.AlwaysBlockedAppIdentifiers.Union(ab.BlockedAppIdentifiers).OrderBy(s => s, StringComparer.OrdinalIgnoreCase))
+        {
+            if (tokens.All(t => app.Contains(t, StringComparison.OrdinalIgnoreCase)))
+                SettingsSearchResults.Add(new SettingsSearchResult(app, 4, "Blocked app", app));
+        }
+        foreach (var app in ab.ApprovedAppIdentifiers.OrderBy(s => s, StringComparer.OrdinalIgnoreCase))
+        {
+            if (tokens.All(t => app.Contains(t, StringComparison.OrdinalIgnoreCase)))
+                SettingsSearchResults.Add(new SettingsSearchResult(app, 4, "Approved app", app));
+        }
+        foreach (var bs in IndependentBlockSetItems)
+        {
+            if (tokens.All(t => bs.BlockSet.Name.Contains(t, StringComparison.OrdinalIgnoreCase)))
+                SettingsSearchResults.Add(new SettingsSearchResult(bs.BlockSet.Name, 5, "Independent Block Set", bs.BlockSet.Name));
+        }
+        foreach (var pApp in ProtectedApps)
+        {
+            var searchable = $"{pApp.DisplayName} {pApp.ExecutablePath} {pApp.Id}";
+            if (tokens.All(t => searchable.Contains(t, StringComparison.OrdinalIgnoreCase)))
+                SettingsSearchResults.Add(new SettingsSearchResult(pApp.DisplayName, 9, "Protected app", searchable));
+        }
+        foreach (var pDir in ProtectedFolders)
+        {
+            var searchable = $"{pDir.DisplayName} {pDir.Path}";
+            if (tokens.All(t => searchable.Contains(t, StringComparison.OrdinalIgnoreCase)))
+                SettingsSearchResults.Add(new SettingsSearchResult(pDir.DisplayName, 9, "Protected folder", searchable));
+        }
+        foreach (var ov in CustomDnsOverrides)
+        {
+            if (tokens.All(t => ov.DomainPattern.Contains(t, StringComparison.OrdinalIgnoreCase)))
+                SettingsSearchResults.Add(new SettingsSearchResult(ov.DomainPattern, 1, "DNS override", ov.DomainPattern));
+        }
+
+        while (SettingsSearchResults.Count > 24)
+        {
+            SettingsSearchResults.RemoveAt(SettingsSearchResults.Count - 1);
+        }
+
         HasSettingsSearchResults = SettingsSearchResults.Count > 0;
     }
 
@@ -696,7 +772,18 @@ public sealed partial class MainViewModel : ObservableObject
 
     private bool _syncingSidebarSelection;
 
+    public int NeedsAttentionCount =>
+        (ShowDashboardUpdateBanner ? 1 : 0)
+        + (HasExtensionTamperAlerts ? 1 : 0)
+        + (IsBootCircuitBreakerTripped ? 1 : 0)
+        + (IsBootGraceWindowActive ? 1 : 0)
+        + (HasInboxApps ? 1 : 0)
+        + (HasPendingChanges ? 1 : 0);
+
+    public bool HasNeedsAttention => NeedsAttentionCount > 0;
+
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(NeedsAttentionCount), nameof(HasNeedsAttention))]
     private bool _hasPendingChanges;
 
     [ObservableProperty]
@@ -735,22 +822,21 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsSettingsElementPickerSubTab))]
     [NotifyPropertyChangedFor(nameof(IsSettingsPresetsSubTab))]
-    private int _settingsLockerSubTabIndex;
+    private int _settingsLockerSubTabIndex = 1;
 
     public bool IsSettingsElementPickerSubTab => SettingsLockerSubTabIndex == 0;
     public bool IsSettingsPresetsSubTab => SettingsLockerSubTabIndex == 1;
 
     [ObservableProperty]
+    private string _companionExtensionIdInput = string.Empty;
+
+    [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsWebFilterSubTab0))]
     [NotifyPropertyChangedFor(nameof(IsWebFilterSubTab1))]
-    [NotifyPropertyChangedFor(nameof(IsWebFilterSubTab2))]
-    [NotifyPropertyChangedFor(nameof(IsWebFilterSubTab3))]
     private int _webFilterSubTabIndex;
 
     public bool IsWebFilterSubTab0 => WebFilterSubTabIndex == 0;
     public bool IsWebFilterSubTab1 => WebFilterSubTabIndex == 1;
-    public bool IsWebFilterSubTab2 => WebFilterSubTabIndex == 2;
-    public bool IsWebFilterSubTab3 => WebFilterSubTabIndex == 3;
 
     [RelayCommand]
     private void SetSettingsLockerSubTab(object? parameter)
@@ -762,8 +848,10 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private void SetWebFilterSubTab(object? parameter)
     {
-        if (parameter is int i) WebFilterSubTabIndex = i;
-        else if (parameter is string s && int.TryParse(s, out var parsed)) WebFilterSubTabIndex = parsed;
+        var next = 0;
+        if (parameter is int i) next = i;
+        else if (parameter is string s && int.TryParse(s, out var parsed)) next = parsed;
+        WebFilterSubTabIndex = Math.Clamp(next, 0, 1);
     }
 
     partial void OnSelectedPrimaryTabIndexChanged(int value)
@@ -1409,6 +1497,7 @@ public sealed partial class MainViewModel : ObservableObject
     private string _custodianOverrideTokenInput = string.Empty;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(NeedsAttentionCount), nameof(HasNeedsAttention))]
     private bool _showDashboardUpdateBanner;
 
     [ObservableProperty]
@@ -1849,6 +1938,7 @@ public sealed partial class MainViewModel : ObservableObject
     private InboxAppDisplayItem? _selectedInboxApp;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(NeedsAttentionCount), nameof(HasNeedsAttention))]
     private bool _hasInboxApps;
 
     [ObservableProperty]
@@ -1858,6 +1948,7 @@ public sealed partial class MainViewModel : ObservableObject
     private string _inboxBadgeHeadline = string.Empty;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(NeedsAttentionCount), nameof(HasNeedsAttention))]
     private bool _isBootCircuitBreakerTripped;
 
     [ObservableProperty]
@@ -1870,6 +1961,7 @@ public sealed partial class MainViewModel : ObservableObject
     private string _bootCircuitBreakerOffendersText = string.Empty;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(NeedsAttentionCount), nameof(HasNeedsAttention))]
     private bool _isBootGraceWindowActive;
 
     [ObservableProperty]
@@ -3834,23 +3926,24 @@ public sealed partial class MainViewModel : ObservableObject
         var anyQueued = false;
         try
         {
-            if (RemoteListsEnabled != _localPolicy.Configuration.RemoteLists.Enabled)
+            var curDns = _localPolicy.Configuration.Dns;
+            if (RemoteListsEnabled != _localPolicy.Configuration.RemoteLists.Enabled ||
+                SafeSearchEnforced != curDns.EnforceSafeSearchAtDns)
             {
-                var curDns = _localPolicy.Configuration.Dns;
                 var dnsResp = await SendSingleAsync(
                     IpcCommandType.SetDnsOptions,
                     new DnsOptionsDto(
                         DisableSmartMultiHomedNameResolution: curDns.DisableSmartMultiHomedNameResolution,
                         CaptivePortalBypassAllowed: curDns.CaptivePortalBypassAllowed,
                         AutoBindInterfaceDns: curDns.AutoBindInterfaceDns,
-                        EnforceSafeSearchAtDns: curDns.EnforceSafeSearchAtDns,
+                        EnforceSafeSearchAtDns: SafeSearchEnforced,
                         RemoteListsEnabled: RemoteListsEnabled,
                         BlockQuicAndDohBypassIps: curDns.BlockQuicAndDohBypassIps,
                         BlockVpnTunnelPorts: curDns.BlockVpnTunnelPorts),
                     cancellationToken);
                 if (!dnsResp.Ok)
                 {
-                    SetFeedback(dnsResp.Message ?? "Failed to update Remote Lists toggle.", "Error");
+                    SetFeedback(dnsResp.Message ?? "Failed to update DNS SafeSearch / Remote Lists options.", "Error");
                     return false;
                 }
 
@@ -4180,7 +4273,7 @@ public sealed partial class MainViewModel : ObservableObject
                 .ToHashSet(),
             MediaRules = BrowserMediaRules.Select(r => r.Normalized()).ToList(),
             BlockPageStyle = SelectedBlockPageStyle,
-            CompanionExtensionId = _localPolicy.Configuration.BrowserHardening.CompanionExtensionId,
+            CompanionExtensionId = string.IsNullOrWhiteSpace(CompanionExtensionIdInput) ? null : CompanionExtensionIdInput.Trim(),
             ForcedExtensionAddedAtUtc = _localPolicy.Configuration.BrowserHardening.ForcedExtensionAddedAtUtc
         };
         return SendMutationAsync(IpcCommandType.SetBrowserHardening, next, cancellationToken);
@@ -5877,6 +5970,7 @@ public sealed partial class MainViewModel : ObservableObject
         var selectedPendingAppToken = SelectedPendingNewApp?.Token;
         var pendingAppsDisplay = ab.PendingNewAppApprovals.Select(p => new PendingAppApprovalDisplayItem(p, nowUtc)).ToList();
         SyncCollection(PendingNewAppApprovals, pendingAppsDisplay, p => p.Token, StringComparer.OrdinalIgnoreCase);
+        OnPropertyChanged(nameof(HasPendingNewAppApprovals));
         if (selectedPendingAppToken is not null)
         {
             SelectedPendingNewApp = PendingNewAppApprovals.FirstOrDefault(p =>
@@ -6339,9 +6433,9 @@ public sealed partial class MainViewModel : ObservableObject
         nameof(CustomDohNameInput) or nameof(CustomDohUrlInput) or nameof(CustomDohIpsInput) or
         nameof(SelectedFirewallMode) or nameof(AutoBindInterfaceDns) or nameof(EnforceSafeSearchAtDns) or
         nameof(BlockQuicAndDohBypassIps) or nameof(AllowQuicCompatibilityOptOut) or nameof(BlockVpnTunnelPorts) or nameof(DisableSmhnr) or
-        nameof(CaptivePortalBypassAllowed) or nameof(RemoteListsEnabled) or nameof(DnsAllowedDomainsInput) => "Dns",
+        nameof(CaptivePortalBypassAllowed) or nameof(DnsAllowedDomainsInput) => "Dns",
         nameof(SyncHageziMultiPro) or nameof(SyncHageziGambling) or nameof(SyncHageziThreatIntel) or nameof(SyncOisdBig) => "CommunityDns",
-        nameof(SafeSearchEnforced) or nameof(HostsProtectionEnabled) or nameof(AutoTrustSafeWindowsApps) or nameof(ScanTypedTextFields) or nameof(ContextBrainEnabled) or
+        nameof(SafeSearchEnforced) or nameof(RemoteListsEnabled) or nameof(HostsProtectionEnabled) or nameof(AutoTrustSafeWindowsApps) or nameof(ScanTypedTextFields) or nameof(ContextBrainEnabled) or
         nameof(SelectedSearchEngineMode) or nameof(SelectedKeywordScope) or nameof(BlockedDomainsInput) or
         nameof(AllowedWebPatternsInput) or nameof(BlockedKeywordsInput) or nameof(IgnoredKeywordsInput) or
         nameof(BrainStrictTopicsInput) or nameof(BrainAllowedContextNotesInput) or
@@ -6353,7 +6447,7 @@ public sealed partial class MainViewModel : ObservableObject
         nameof(BlockInstallerDownloads) or nameof(LockSafeSearchUrlParameters) or nameof(ForceBrowserDoH) or
         nameof(TextOnlyNoImagesMode) or nameof(ForcedExtensionsInput) or
         nameof(AllowChromeBrowser) or nameof(AllowEdgeBrowser) or nameof(AllowBraveBrowser) or
-        nameof(AllowFirefoxBrowser) or nameof(SelectedBlockPageStyle) => "BrowserHardening",
+        nameof(AllowFirefoxBrowser) or nameof(SelectedBlockPageStyle) or nameof(CompanionExtensionIdInput) => "BrowserHardening",
         nameof(SelectedYouTubeMode) => "YouTubeMode",
         nameof(SelectedBlockNotificationMode) => "BlockNotifications",
         nameof(FocusModeEnabled) or nameof(BlockUnsignedOrTamperedApps) or nameof(SelectedNewAppGuard) or
@@ -6966,7 +7060,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            SetFeedback($"Failed to start CoreGuardService: {ex.Message}", "Error");
+            SetFeedback($"Failed to start CoreVeto Service: {ex.Message}", "Error");
         }
         finally
         {

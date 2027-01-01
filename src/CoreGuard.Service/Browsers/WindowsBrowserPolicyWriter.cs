@@ -63,7 +63,11 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
         @"C:\Program Files (x86)\Mozilla Firefox"
     ];
 
-    public async Task ApplyAsync(PolicyConfiguration config, CancellationToken cancellationToken)
+    public async Task ApplyAsync(
+        PolicyConfiguration config,
+        CancellationToken cancellationToken,
+        IReadOnlyCollection<string>? remoteKeywords = null,
+        IReadOnlyCollection<string>? remoteDomains = null)
     {
         var lockRegistryAcls = config.Shields.LockEnforcementFilesImmutable ||
                                config.BrowserHardening.ProtectForcedExtensionSettingsOnDisk;
@@ -72,7 +76,7 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
 
         var provisionCompanion = BrowserPolicyPayloadBuilder.ShouldProvisionBuiltInCoreVetoPolicy(config);
         var companionPayload = provisionCompanion
-            ? BrowserPolicyPayloadBuilder.BuildCompanionManagedPolicyPayload(config, DateTimeOffset.UtcNow)
+            ? BrowserPolicyPayloadBuilder.BuildCompanionManagedPolicyPayload(config, DateTimeOffset.UtcNow, remoteKeywords, remoteDomains)
             : null;
         var customCompanionId = config.BrowserHardening.CompanionExtensionId?.Trim();
 
@@ -81,7 +85,7 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
         ApplyChromiumPolicy(EdgePolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Edge), lockRegistryAcls, companionPayload, BrowserExtensionParser.CoreVetoEdgeExtensionId, customCompanionId);
         ApplyChromiumPolicy(BravePolicyPath, BrowserPolicyPayloadBuilder.BuildChromiumPlan(config, ManagedBrowserKind.Brave), lockRegistryAcls, companionPayload, BrowserExtensionParser.CoreVetoChromeExtensionId, customCompanionId);
 
-        await ApplyFirefoxPoliciesAsync(config, lockRegistryAcls, cancellationToken);
+        await ApplyFirefoxPoliciesAsync(config, lockRegistryAcls, cancellationToken, remoteKeywords, remoteDomains);
     }
 
     private void ApplyDnsClientHardening(DnsPolicy dns, bool lockRegistryAcl)
@@ -335,9 +339,14 @@ public sealed class WindowsBrowserPolicyWriter(ILogger<WindowsBrowserPolicyWrite
         }
     }
 
-    private async Task ApplyFirefoxPoliciesAsync(PolicyConfiguration config, bool lockRegistryAcl, CancellationToken cancellationToken)
+    private async Task ApplyFirefoxPoliciesAsync(
+        PolicyConfiguration config,
+        bool lockRegistryAcl,
+        CancellationToken cancellationToken,
+        IReadOnlyCollection<string>? remoteKeywords = null,
+        IReadOnlyCollection<string>? remoteDomains = null)
     {
-        var json = BrowserPolicyPayloadBuilder.BuildFirefoxPoliciesJson(config);
+        var json = BrowserPolicyPayloadBuilder.BuildFirefoxPoliciesJson(config, remoteKeywords, remoteDomains);
         var hasPolicies = ApplyFirefoxRegistryPolicies(json, lockRegistryAcl);
 
         foreach (var installDir in FirefoxInstallDirs)

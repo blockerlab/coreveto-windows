@@ -427,6 +427,13 @@ internal static class Program
     {
         var tabCloseAttempts = new Dictionary<(nint Hwnd, string HitKeyword), (string Title, int Attempts, long LastTickMs)>();
         var nonWebMinimizeCooldowns = new Dictionary<nint, long>();
+        var proactiveScanCache = new Dictionary<nint, (string Signature, long TickMs)>();
+        var proactiveSkipProcs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "CoreGuard.App", "CoreGuard.Agent", "CoreGuard.Service",
+            "explorer", "ShellExperienceHost", "SearchHost",
+            "StartMenuExperienceHost", "LockApp", "Taskmgr"
+        };
         long lastFullScanTickMs = 0;
         long lastForegroundReportTickMs = 0;
         var fullScanTick = 0;
@@ -458,10 +465,12 @@ internal static class Program
                     }
 
                 var matcher = _keywordMatcher;
+                var hasManualKeywords = matcher is not null && !matcher.IsEmpty;
+                var proactiveBrainActive = policy?.WebFilter.ContextBrainEnabled == true;
                 var hasBlockSets = policy?.AppBlocker.IndependentBlockSets.Any(b => b.Enabled) == true;
-                if (policy is not null && ((matcher is not null && !matcher.IsEmpty) || hasBlockSets))
+                if (policy is not null && (hasManualKeywords || proactiveBrainActive || hasBlockSets))
                 {
-                    var scanKeywords = matcher is not null && !matcher.IsEmpty;
+                    var scanKeywords = hasManualKeywords || proactiveBrainActive;
                     var includeFocusedText = scanKeywords &&
                         policy.WebFilter.ScanTypedTextFields &&
                         policy.WebFilter.KeywordScope == KeywordBlockingScope.BrowsersAndWindowContent;
@@ -497,7 +506,7 @@ internal static class Program
                         _ = ipc.ReportForegroundActivityAsync(fgReport, ct);
                     }
 
-                    if (scanKeywords && matcher is not null && fg is not null &&
+                    if (scanKeywords && fg is not null &&
                         !scanner.TrustVerifier.IsScannerExemptProcess(fg.ProcessId, fg.ProcessName, fg.ExecutablePath, policy.WebFilter))
                     {
                         var isBrowser = ComUiAutomationScanner.BrowserProcessNames.Contains(fg.ProcessName);
@@ -536,11 +545,14 @@ internal static class Program
                                 }
                             }
 
-                            var hit = matcher.FindMatch(textList, browserAddressBarUrl: browserUrl, restrictAllowlistToBrowserUrl: true);
+                            var hit = (matcher is not null && !matcher.IsEmpty)
+                                ? matcher.FindMatch(textList, browserAddressBarUrl: browserUrl, restrictAllowlistToBrowserUrl: true)
+                                : null;
                             if (hit is not null && policy.WebFilter.ContextBrainEnabled)
                             {
                                 var hitFromTypedInput =
                                     !string.IsNullOrWhiteSpace(fg.FocusedElementText) &&
+                                    matcher is not null &&
                                     matcher.FindMatch([fg.FocusedElementText], browserAddressBarUrl: browserUrl, restrictAllowlistToBrowserUrl: true) is not null;
                                 var hitFromSearchUrl = ContextBrain.IsSearchQueryUrl(browserUrl);
 
@@ -558,7 +570,7 @@ internal static class Program
 
                                     if (eval.Verdict == ContextBrainVerdict.Allow)
                                     {
-                                        if (scannedPageFingerprint.HasValue)
+                                        if (scannedPageFingerprint.HasValue && matcher is not null)
                                         {
                                             lastCleanVisibleContentScan = (fg.WindowHandle, contentContextKey, scannedPageFingerprint.Value, matcher);
                                         }
@@ -578,11 +590,140 @@ internal static class Program
                                             timeout: TimeSpan.FromMilliseconds(900)).GetAwaiter().GetResult();
                                         if (tier2 == ContextBrainVerdict.Allow)
                                         {
-                                            if (scannedPageFingerprint.HasValue)
+                                            if (scannedPageFingerprint.HasValue && matcher is not null)
                                             {
                                                 lastCleanVisibleContentScan = (fg.WindowHandle, contentContextKey, scannedPageFingerprint.Value, matcher);
                                             }
                                             hit = null;
+                                        }
+                                    }
+                                }
+                            }
+                            else if (hit is null && proactiveBrainActive && !proactiveSkipProcs.Contains(fg.ProcessName))
+                            {
+                                static string HumanSmartShieldLabel(string reason) => reason switch
+                                {
+                                    "user_strict_topic" or "telegram_user_strict_topic" => "Smart Shield: blocked topic",
+                                    "proactive_search_intent" or "search_query_strict" or "typed_input_strict" => "Smart Shield: sensitive search",
+                                    "ml_proactive_high_risk" or "proactive_high_risk" => "Smart Shield: explicit content",
+                                    _ => "Smart Shield: unsafe content"
+                                };
+
+                                var urlAllowed = false;
+                                if (!string.IsNullOrWhiteSpace(browserUrl) &&
+                                    Uri.TryCreate(browserUrl, UriKind.Absolute, out var bUri))
+                                {
+                                    var host = bUri.Host.Trim().ToLowerInvariant();
+                                    if (host.StartsWith("www.", StringComparison.Ordinal)) host = host[4..];
+                                    var reqPath = string.IsNullOrEmpty(bUri.AbsolutePath) ? "/" : bUri.AbsolutePath.ToLowerInvariant();
+                                    foreach (var d in policy.Dns.AllowedDomains)
+                                    {
+                                        var cd = d.Trim().ToLowerInvariant();
+                                        if (cd.StartsWith("www.", StringComparison.Ordinal)) cd = cd[4..];
+                                        if (cd.Length > 0 && (host == cd || host.EndsWith("." + cd, StringComparison.Ordinal)))
+                                        {
+                                            urlAllowed = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!urlAllowed)
+                                    {
+                                        foreach (var rawPat in policy.WebFilter.AllowedWebPatterns)
+                                        {
+                                            var norm = WebFilterPolicy.NormalizeWebPattern(rawPat);
+                                            if (string.IsNullOrEmpty(norm)) continue;
+                                            var slashIdx = norm.IndexOf('/');
+                                            if (slashIdx >= 0)
+                                            {
+                                                var patHost = norm[..slashIdx];
+                                                if (patHost.StartsWith("www.", StringComparison.Ordinal)) patHost = patHost[4..];
+                                                var patPath = norm[slashIdx..];
+                                                if ((host == patHost || host.EndsWith("." + patHost, StringComparison.Ordinal)) &&
+                                                    (reqPath == patPath || reqPath.StartsWith(patPath.EndsWith('/') ? patPath : patPath + "/", StringComparison.Ordinal)))
+                                                {
+                                                    urlAllowed = true;
+                                                    break;
+                                                }
+                                            }
+                                            else
+                                            {
+                                                var patHost = norm.StartsWith("www.", StringComparison.Ordinal) ? norm[4..] : norm;
+                                                if (host == patHost || host.EndsWith("." + patHost, StringComparison.Ordinal))
+                                                {
+                                                    urlAllowed = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (!urlAllowed)
+                                {
+                                    // 1. Check focused/typed input strictly as typed intent first (enforce definite Block only).
+                                    if (policy.WebFilter.ScanTypedTextFields &&
+                                        !string.IsNullOrWhiteSpace(fg.FocusedElementText))
+                                    {
+                                        var typedEval = ContextBrain.EvaluateProactiveContext(
+                                            fg.ProcessName,
+                                            browserUrl,
+                                            string.Empty,
+                                            fg.FocusedElementText,
+                                            isSearchPage: ContextBrain.IsSearchQueryUrl(browserUrl),
+                                            isTypedInput: true,
+                                            strictTopics: policy.WebFilter.BrainStrictTopics,
+                                            allowedContextNotes: policy.WebFilter.BrainAllowedContextNotes);
+                                        if (typedEval.Verdict == ContextBrainVerdict.Block)
+                                        {
+                                            hit = HumanSmartShieldLabel(typedEval.Reason);
+                                        }
+                                    }
+
+                                    // 2. Check full window title/URL/body context if typed check didn't trigger.
+                                    if (hit is null)
+                                    {
+                                        var joined = string.Join(' ', textList);
+                                        if (joined.Length > 1500) joined = joined[..1500];
+                                        var sig = $"{fg.WindowTitle}|{browserUrl ?? ""}|{joined.GetHashCode()}";
+                                        var pNow = Environment.TickCount64;
+                                        var recentlyChecked = proactiveScanCache.TryGetValue(fg.WindowHandle, out var pPrev)
+                                            && string.Equals(pPrev.Signature, sig, StringComparison.Ordinal)
+                                            && (pNow - pPrev.TickMs) < 15_000;
+                                        if (!recentlyChecked)
+                                        {
+                                            if (proactiveScanCache.Count > 128) proactiveScanCache.Clear();
+                                            proactiveScanCache[fg.WindowHandle] = (sig, pNow);
+                                            var pEval = ContextBrain.EvaluateProactiveContext(
+                                                fg.ProcessName,
+                                                browserUrl,
+                                                fg.WindowTitle ?? string.Empty,
+                                                joined,
+                                                isSearchPage: ContextBrain.IsSearchQueryUrl(browserUrl),
+                                                isTypedInput: false,
+                                                strictTopics: policy.WebFilter.BrainStrictTopics,
+                                                allowedContextNotes: policy.WebFilter.BrainAllowedContextNotes);
+                                            if (pEval.Verdict == ContextBrainVerdict.Block)
+                                            {
+                                                hit = HumanSmartShieldLabel(pEval.Reason);
+                                            }
+                                            else if (pEval.Verdict == ContextBrainVerdict.Borderline)
+                                            {
+                                                var label = HumanSmartShieldLabel(pEval.Reason);
+                                                var tier2 = _windowsBrainTier2.ClassifyBorderlineAsync(
+                                                    fg.ProcessName,
+                                                    browserUrl,
+                                                    fg.WindowTitle ?? string.Empty,
+                                                    joined,
+                                                    label,
+                                                    policy.WebFilter.BrainStrictTopics,
+                                                    policy.WebFilter.BrainAllowedContextNotes,
+                                                    ct,
+                                                    timeout: TimeSpan.FromMilliseconds(900)).GetAwaiter().GetResult();
+                                                // Proactive borderline NEVER force-closes without explicit Tier 2 block confirmation.
+                                                if (tier2 == ContextBrainVerdict.Block)
+                                                {
+                                                    hit = label;
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -664,7 +805,7 @@ internal static class Program
                                     }
                                 }
                             }
-                            else if (scannedPageFingerprint is { } cleanFp)
+                            else if (scannedPageFingerprint is { } cleanFp && matcher is not null)
                             {
                                 lastCleanVisibleContentScan = (
                                     fg.WindowHandle,

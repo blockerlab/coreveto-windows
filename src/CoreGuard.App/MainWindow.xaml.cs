@@ -86,10 +86,22 @@ public partial class MainWindow : Window
         _pickerTimer.Tick += OnPickerTimerTick;
 
         InitializeTrayIcon();
+        PreviewKeyDown += OnMainWindowPreviewKeyDown;
         Loaded += OnLoaded;
         Closing += OnWindowClosing;
         Closed += OnWindowClosed;
         Application.Current.SessionEnding += OnSessionEnding;
+    }
+
+    private void OnMainWindowPreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (System.Windows.Input.Keyboard.Modifiers == System.Windows.Input.ModifierKeys.Control &&
+            (e.Key == System.Windows.Input.Key.K || e.Key == System.Windows.Input.Key.F))
+        {
+            SettingsSearchBox.Focus();
+            SettingsSearchBox.SelectAll();
+            e.Handled = true;
+        }
     }
 
     protected override void OnSourceInitialized(EventArgs e)

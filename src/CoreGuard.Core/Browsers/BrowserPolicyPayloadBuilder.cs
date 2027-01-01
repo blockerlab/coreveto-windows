@@ -274,6 +274,37 @@ public static class BrowserPolicyPayloadBuilder
             }
         }
 
+        // Block shared-host public DoH endpoints when DNS filtering + DoH bypass blocking are active
+        // (never blocking the active DNS provider's own host).
+        if (config.Dns.Enabled && config.Dns.BlockQuicAndDohBypassIps)
+        {
+            var activeDohHost = Uri.TryCreate(config.Dns.Provider.ServerUrl, UriKind.Absolute, out var activeUri)
+                ? activeUri.Host
+                : string.Empty;
+            string[] sharedDohHosts =
+            [
+                "dns.google",
+                "cloudflare-dns.com",
+                "mozilla.cloudflare-dns.com",
+                "dns.quad9.net",
+                "doh.opendns.com",
+                "dns.adguard-dns.com",
+                "doh.cleanbrowsing.org"
+            ];
+            foreach (var dohHost in sharedDohHosts)
+            {
+                if (!string.Equals(dohHost, activeDohHost, StringComparison.OrdinalIgnoreCase))
+                {
+                    AddBlock(dohHost);
+                }
+            }
+        }
+
+        // Prioritize explicit user-blocked domains before category-pack domains inside the 1,000-entry cap.
+        foreach (var domain in wf.BlockedDomains.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+        {
+            AddBlock(domain);
+        }
         foreach (var domain in wf.EffectiveBlockedDomains().OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
         {
             AddBlock(domain);
@@ -449,7 +480,10 @@ public static class BrowserPolicyPayloadBuilder
             allowlistExts);
     }
 
-    public static string BuildFirefoxPoliciesJson(PolicyConfiguration config)
+    public static string BuildFirefoxPoliciesJson(
+        PolicyConfiguration config,
+        IReadOnlyCollection<string>? remoteKeywords = null,
+        IReadOnlyCollection<string>? remoteDomains = null)
     {
         var bh = config.BrowserHardening;
         var wf = config.WebFilter;
@@ -594,7 +628,38 @@ public static class BrowserPolicyPayloadBuilder
                 }
             }
 
-            foreach (var domain in wf.EffectiveBlockedDomains().OrderBy(x => x, StringComparer.OrdinalIgnoreCase).Take(1000))
+            if (config.Dns.Enabled && config.Dns.BlockQuicAndDohBypassIps)
+            {
+                var activeDohHost = Uri.TryCreate(config.Dns.Provider.ServerUrl, UriKind.Absolute, out var activeUri)
+                    ? activeUri.Host
+                    : string.Empty;
+                string[] sharedDohHosts =
+                [
+                    "dns.google",
+                    "cloudflare-dns.com",
+                    "mozilla.cloudflare-dns.com",
+                    "dns.quad9.net",
+                    "doh.opendns.com",
+                    "dns.adguard-dns.com",
+                    "doh.cleanbrowsing.org"
+                ];
+                foreach (var dohHost in sharedDohHosts)
+                {
+                    if (!string.Equals(dohHost, activeDohHost, StringComparison.OrdinalIgnoreCase))
+                    {
+                        blockPatterns.Add($"*://*.{dohHost}/*");
+                        blockPatterns.Add($"*://{dohHost}/*");
+                    }
+                }
+            }
+
+            // Prioritize user-blocked domains before category-pack domains inside Firefox's 1,000-pattern cap.
+            var orderedFirefoxDomains = wf.BlockedDomains
+                .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
+                .Concat(wf.EffectiveBlockedDomains().OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(1000);
+            foreach (var domain in orderedFirefoxDomains)
             {
                 if (domain == "*")
                 {
@@ -749,7 +814,7 @@ public static class BrowserPolicyPayloadBuilder
 
         if (ShouldProvisionBuiltInCoreVetoPolicy(config))
         {
-            var payload = BuildCompanionManagedPolicyPayload(config, DateTimeOffset.UtcNow);
+            var payload = BuildCompanionManagedPolicyPayload(config, DateTimeOffset.UtcNow, remoteKeywords, remoteDomains);
             policies["3rdparty"] = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 ["Extensions"] = new Dictionary<string, object>(StringComparer.Ordinal)
@@ -773,9 +838,15 @@ public static class BrowserPolicyPayloadBuilder
     public static bool ShouldProvisionBuiltInCoreVetoPolicy(PolicyConfiguration config)
     {
         var bh = config.BrowserHardening;
+        var wf = config.WebFilter;
         var note = config.Accountability?.Normalized().CommitmentNote ?? string.Empty;
         if (bh.DistractionRemovalPresets.Count > 0 ||
             bh.MediaRules.Count > 0 ||
+            wf.BlockedKeywords.Count > 0 ||
+            wf.BrainStrictTopics.Count > 0 ||
+            wf.BrainAllowedContextNotes.Count > 0 ||
+            wf.MixedServiceBlocks.Count > 0 ||
+            config.RemoteLists.Enabled ||
             !string.IsNullOrWhiteSpace(note) ||
             !string.IsNullOrWhiteSpace(bh.CompanionExtensionId))
         {
@@ -803,7 +874,9 @@ public static class BrowserPolicyPayloadBuilder
     /// </summary>
     public static Dictionary<string, object> BuildCompanionManagedPolicyPayload(
         PolicyConfiguration config,
-        DateTimeOffset now)
+        DateTimeOffset now,
+        IReadOnlyCollection<string>? remoteKeywords = null,
+        IReadOnlyCollection<string>? remoteDomains = null)
     {
         var bh = config.BrowserHardening;
         var wf = config.WebFilter;
@@ -833,12 +906,36 @@ public static class BrowserPolicyPayloadBuilder
             })
             .ToArray();
 
-        var fleeKeywords = wf.BlockedKeywords
+        var localKeywords = wf.BlockedKeywords
             .Select(k => k.Trim())
             .Where(k => k.Length > 0)
             .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(k => k, StringComparer.OrdinalIgnoreCase)
-            .Take(250)
+            .OrderBy(k => k, StringComparer.OrdinalIgnoreCase);
+        var remoteKeywordsNormalized = (remoteKeywords ?? [])
+            .Select(k => k.Trim())
+            .Where(k => k.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(k => k, StringComparer.OrdinalIgnoreCase);
+        var fleeKeywords = localKeywords
+            .Concat(remoteKeywordsNormalized)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(4000)
+            .ToArray();
+
+        var localBlockedDomains = wf.BlockedDomains
+            .Select(d => WebFilterPolicy.ExtractHost(d) ?? d.Trim().TrimEnd('.').ToLowerInvariant())
+            .Where(d => d.Length > 0 && d != "*")
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(d => d, StringComparer.OrdinalIgnoreCase);
+        var remoteBlockedDomains = (remoteDomains ?? [])
+            .Select(d => WebFilterPolicy.ExtractHost(d) ?? d.Trim().TrimEnd('.').ToLowerInvariant())
+            .Where(d => d.Length > 0 && d != "*")
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(d => d, StringComparer.OrdinalIgnoreCase);
+        var blockedDomains = localBlockedDomains
+            .Concat(remoteBlockedDomains)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(4000)
             .ToArray();
 
         var ignoredKeywords = wf.IgnoredKeywords
@@ -883,6 +980,10 @@ public static class BrowserPolicyPayloadBuilder
             ["requireIncognitoNotice"] = !bh.DisableIncognito,
             ["commitmentNote"] = commitmentNote
         };
+        if (blockedDomains.Length > 0)
+        {
+            payload["blockedDomains"] = blockedDomains;
+        }
         if (wf.MixedServiceBlocks.Any(b => b.Service == MixedService.Telegram && b.Scope == MixedServiceScope.AppOnly))
         {
             payload["telegramGuard"] = new Dictionary<string, object>(StringComparer.Ordinal)
